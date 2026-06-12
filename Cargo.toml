@@ -45,7 +45,7 @@ metrics-exporter-prometheus = { version = "0.18", default-features = false, feat
 axum-prometheus = "0.10"
 http = "1"
 keyring = { version = "3", features = ["apple-native", "linux-native"] }
-rpassword = "5"
+rpassword = "7"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
