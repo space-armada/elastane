@@ -100,12 +100,36 @@ correlation now, enable OTLP or parse the JSON-log span fields. A response
 
 ### Health and readiness
 
-There is **no HTTP health endpoint** (`/healthz`, `/readyz`) yet. Until a
-dedicated health listener is available, use a **TCP-port probe** against the
-`--bind` port as the interim signal. Note its limit honestly: a successful TCP accept proves only that
-the listener is up — not that the database opened or that providers
-initialized. Each platform section shows the probe; replace it with real
-HTTP probes once the endpoints exist.
+`--health-bind <ADDR>` enables a dedicated health listener, separate from
+both the data-plane (`--bind`) and metrics (`--metrics-bind`) listeners. It
+is unauthenticated — access control is the operator-chosen bind plus the
+network boundary, not bearer auth — and always a TCP bind even when the data
+plane runs on a Unix socket. Omitting the flag leaves no health surface. The
+examples below use `9110`; the port is operator-chosen.
+
+It serves two endpoints:
+
+- **`/healthz` (liveness)** → `200 ok`. Process-only; it never touches the
+  database. A liveness failure tells the orchestrator to *restart*, and a
+  bad database is not repaired by a restart — so database trouble must pull
+  the instance from rotation (readiness), not crash-loop it.
+- **`/readyz` (readiness)** → `200 ready` when a cheap runtime database read
+  succeeds, or `503 not ready: database` when it fails. The read happens at
+  request time, so it catches a database that opened at startup but has since
+  gone unhealthy (lock lost, file removed). Providers are intentionally
+  excluded: a provider-less server is a legitimate deployment, so a failed
+  provider build does not fail readiness.
+
+`/readyz` goes ready as soon as the database read succeeds and does **not**
+require an admin token to exist, so health probes never block the two-step
+[bootstrap](#bootstrap-token-lifecycle).
+
+**Where to bind.** Kubernetes `httpGet` probes target the **Pod IP**, so k8s
+must bind a routable interface (e.g. `0.0.0.0:9110`). Docker `HEALTHCHECK`
+runs *inside* the container, and systemd / launchd probe locally, so a
+loopback bind (`127.0.0.1:9110`) suffices there. Probing from inside an image
+needs an HTTP client (`curl` or `wget`) on the `PATH`; minimal base images
+may need one added.
 
 ### Bootstrap-token lifecycle
 
@@ -149,11 +173,12 @@ Group=elastane
 LoadCredential=openai:/etc/elastane/openai.key
 # Bridge the file into the env var the binary reads, then exec.
 ExecStart=/bin/sh -c 'OPENAI_API_KEY="$(cat "$CREDENTIALS_DIRECTORY/openai")" \
-    exec /usr/bin/elastane serve --db-dir /var/lib/elastane/db --bind 0.0.0.0:9090'
+    exec /usr/bin/elastane serve --db-dir /var/lib/elastane/db \
+    --bind 0.0.0.0:9090 --health-bind 127.0.0.1:9110'
 Restart=on-failure
-# Optional readiness gate: fail startup if the port never accepts.
+# Optional readiness gate: fail startup until /readyz reports ready.
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 30); do \
-    /bin/nc -z 127.0.0.1 9090 && exit 0; sleep 1; done; exit 1'
+    curl -fsS http://127.0.0.1:9110/readyz && exit 0; sleep 1; done; exit 1'
 
 [Install]
 WantedBy=multi-user.target
@@ -202,7 +227,8 @@ systemctl daemon-reload && systemctl restart elastane
 
 **Health.** `Type=simple` + `Restart=on-failure` restarts on crash. The
 binary does not call `sd_notify`, so `Type=notify` is unavailable; the
-optional `ExecStartPost` TCP check above is the closest readiness gate.
+optional `ExecStartPost` above polls real readiness (`/readyz`, including a
+runtime database read) instead of a bare TCP accept.
 
 ---
 
@@ -216,10 +242,10 @@ docker run -d --name elastane \
     -v /var/lib/elastane/db:/data \
     --env-file /etc/elastane/env \
     --restart unless-stopped \
-    --health-cmd 'nc -z 127.0.0.1 9090 || exit 1' \
+    --health-cmd 'curl -fsS http://127.0.0.1:9110/readyz || exit 1' \
     --health-interval 10s \
     ghcr.io/example/elastane:latest \
-    serve --db-dir /data --bind 0.0.0.0:9090
+    serve --db-dir /data --bind 0.0.0.0:9090 --health-bind 127.0.0.1:9110
 ```
 
 A Compose stack using secrets (the stronger option):
@@ -238,10 +264,10 @@ services:
     entrypoint:
       - /bin/sh
       - -c
-      - 'OPENAI_API_KEY="$(cat /run/secrets/openai)" exec elastane serve --db-dir /data --bind 0.0.0.0:9090'
+      - 'OPENAI_API_KEY="$(cat /run/secrets/openai)" exec elastane serve --db-dir /data --bind 0.0.0.0:9090 --health-bind 127.0.0.1:9110'
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "nc", "-z", "127.0.0.1", "9090"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9110/readyz"]
       interval: 10s
 
 secrets:
@@ -279,15 +305,17 @@ docker run -d --name elastane ...   # same command, minus -e ELASTANE_BOOTSTRAP_
 **Rotation.** Update the secret/env file and recreate the container;
 `docker stop` sends SIGTERM, so in-flight requests drain before exit.
 
-**Health.** The `HEALTHCHECK` performs a TCP connect to the bind port. The
-caveat applies: a connect proves only that the listener is up.
+**Health.** The `HEALTHCHECK` hits `/readyz` on the loopback health bind
+(reachable in-container) so it reflects a runtime database read, not just a
+TCP accept. The image must carry an HTTP client (`curl` or `wget`); add one
+to minimal base images.
 
 ---
 
 ## Kubernetes
 
 Routine credentials via `envFrom`, the bootstrap token via `secretKeyRef`,
-and `tcpSocket` probes:
+and `httpGet` health probes:
 
 ```yaml
 apiVersion: v1
@@ -313,16 +341,18 @@ spec:
       containers:
         - name: elastane
           image: ghcr.io/example/elastane:latest
-          args: ["serve", "--db-dir", "/data", "--bind", "0.0.0.0:9090"]
+          args: ["serve", "--db-dir", "/data", "--bind", "0.0.0.0:9090",
+                  "--health-bind", "0.0.0.0:9110"]
           ports:
             - containerPort: 9090
+            - containerPort: 9110
           envFrom:
             - secretRef:
                 name: elastane-providers
           readinessProbe:
-            tcpSocket: { port: 9090 }
+            httpGet: { path: /readyz, port: 9110 }
           livenessProbe:
-            tcpSocket: { port: 9090 }
+            httpGet: { path: /healthz, port: 9110 }
           volumeMounts:
             - name: db
               mountPath: /data
@@ -380,9 +410,11 @@ kubectl rollout restart deployment/elastane
 deployment/elastane`. The rolling restart plus graceful SIGTERM drain gives
 zero-dropped-request rotation.
 
-**Health.** The `tcpSocket` probes above are the interim pattern; swap them
-for HTTP `/healthz` + `/readyz` probes once a dedicated health listener is
-available.
+**Health.** The `httpGet` probes target the dedicated health listener, which
+binds a routable interface (`0.0.0.0:9110`) so the kubelet can reach it on
+the Pod IP. `readinessProbe` `/readyz` reflects a runtime database read, so a
+database that goes unhealthy pulls the Pod from rotation; `livenessProbe`
+`/healthz` is process-only, restarting only a genuinely stuck process.
 
 ---
 
@@ -401,7 +433,8 @@ security add-generic-password -a elastane -s elastane-openai -w 'sk-...'
 ```sh
 #!/bin/sh
 OPENAI_API_KEY="$(security find-generic-password -a elastane -s elastane-openai -w)" \
-    exec /usr/local/bin/elastane serve --db-dir /usr/local/var/elastane/db --bind 127.0.0.1:9090
+    exec /usr/local/bin/elastane serve --db-dir /usr/local/var/elastane/db \
+    --bind 127.0.0.1:9090 --health-bind 127.0.0.1:9110
 ```
 
 `~/Library/LaunchAgents/com.example.elastane.plist` (or
@@ -448,9 +481,10 @@ launchctl kickstart -k gui/$(id -u)/com.example.elastane
 `launchctl kickstart -k gui/$(id -u)/com.example.elastane`; the graceful
 handler drains in-flight requests.
 
-**Health.** `KeepAlive` restarts the service on crash. There is no built-in
-readiness gate; a TCP probe of the bind port from a monitoring script is the
-interim option.
+**Health.** `KeepAlive` restarts the service on crash. launchd has no
+built-in readiness gate, but a monitoring script can now
+`curl -fsS http://127.0.0.1:9110/readyz` for readiness (runtime database
+read) or `/healthz` for liveness.
 
 ---
 
