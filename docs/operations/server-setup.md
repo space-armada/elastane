@@ -4,7 +4,10 @@ This runbook is for operators standing up a new shared elastane server.
 For users who want to *connect* to an existing server, see
 [getting-started-remote.md](../getting-started-remote.md). For ingestion
 configuration after the server is live, see
-[remote-ingestion-setup.md](remote-ingestion-setup.md).
+[remote-ingestion-setup.md](remote-ingestion-setup.md). For
+platform-specific deployment patterns (systemd, Docker, Kubernetes,
+launchd) with credential-injection examples, see
+[server-deployment.md](server-deployment.md).
 
 ## What `elastane serve` does
 
@@ -173,15 +176,20 @@ consumers store and use it.
   credentials (`OPENAI_API_KEY`, etc.) from its environment at startup.
   Inject them via the service manager (systemd `EnvironmentFile=` or
   `LoadCredential=`, container secret mounts, Kubernetes `Secret`
-  references) rather than in plaintext shell profiles. A first-class
-  server-side keychain integration is not yet implemented.
+  references) rather than in plaintext shell profiles. Because the binary
+  reads keys from environment variables only, file-delivered secrets need a
+  one-line file→env bridge in the entrypoint — see
+  [server-deployment.md](server-deployment.md) for per-platform examples. A
+  first-class server-side keychain integration is not yet implemented.
 - **Restarting the server.** No special drain step is needed — clients
   reconnect on next request. Ingestion runs that were mid-flight will
   resume from `--catch-up` state on the next invocation.
 - **Stale Unix sockets.** If `--socket` is used and the server crashed,
   the next `elastane serve` cleans up the stale socket file on startup.
-- **Deployment topology.** Common patterns (systemd unit, Docker
-  container, Kubernetes Deployment) and credential-injection examples
-  are tracked as a follow-up doc; for now, the principles above apply
-  uniformly: env-var inheritance, plain-HTTP behind a TLS proxy, and the
-  bootstrap flow runs once.
+- **Deployment topology.** Platform-specific patterns (systemd unit,
+  Docker container/Compose stack, Kubernetes Deployment, launchd) with
+  credential-injection examples, bootstrap-token lifecycle, rotation, and
+  readiness probes live in
+  [server-deployment.md](server-deployment.md). The principles above apply
+  uniformly across all of them: env-var inheritance, plain-HTTP behind a
+  TLS proxy, and the bootstrap flow runs once.
