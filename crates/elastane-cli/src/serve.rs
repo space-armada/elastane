@@ -10,7 +10,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 
 #[cfg(test)]
@@ -195,12 +195,14 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/search",
 ];
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_server(
     db_dir: PathBuf,
     bind: String,
     insecure: bool,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
+    health_bind: Option<String>,
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
@@ -215,16 +217,24 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure).await?;
+    let (app, manager) = router(db_dir, backup_dir, insecure).await?;
+    // Bind the dedicated health listener before `axum::serve` so a bad
+    // `--health-bind` aborts startup rather than failing later.
+    let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
     };
     info!(bind = %bind, "serve listening; graceful shutdown on SIGTERM/SIGINT");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))
+        .map_err(|e| format!("server error: {e}"));
+    // The health task shuts down on the same SIGTERM/SIGINT; drain it.
+    if let Some(task) = health_task {
+        let _ = task.await;
+    }
+    result
 }
 
 pub(crate) async fn run_server_unix(
@@ -232,6 +242,7 @@ pub(crate) async fn run_server_unix(
     insecure: bool,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
+    health_bind: Option<String>,
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
@@ -247,17 +258,25 @@ pub(crate) async fn run_server_unix(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let app = router(db_dir, backup_dir, insecure).await?;
+    let (app, manager) = router(db_dir, backup_dir, insecure).await?;
+    // The health listener is always a TCP bind, even when the data plane runs
+    // on a Unix socket. Bound before `axum::serve` so a bad bind aborts startup.
+    let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
     };
     let app = app.into_make_service();
     info!(socket = %sock_path.display(), "serve listening on unix socket; graceful shutdown on SIGTERM/SIGINT");
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))
+        .map_err(|e| format!("server error: {e}"));
+    // The health task shuts down on the same SIGTERM/SIGINT; drain it.
+    if let Some(task) = health_task {
+        let _ = task.await;
+    }
+    result
 }
 
 /// Sentinel `endpoint` label value reported for requests whose URI did not
@@ -349,6 +368,85 @@ fn install_metrics_listener(
         ))
         .build();
     Ok(Some(layer))
+}
+
+/// Liveness probe body. Fixed string — never carries secrets, content, paths,
+/// config, or error detail, so it cannot become a reconnaissance oracle.
+const HEALTHZ_OK_BODY: &str = "ok";
+/// Readiness probe body when the runtime database read succeeds.
+const READYZ_READY_BODY: &str = "ready";
+/// Readiness probe body when the runtime database read fails. Names the failing
+/// check by its fixed key only — never a raw error string.
+const READYZ_NOT_READY_BODY: &str = "not ready: database";
+
+/// Liveness: 200 whenever the process and health listener are running. Process-
+/// only — it must never touch the database. A liveness failure tells the
+/// orchestrator to *restart*, and a bad database is not repaired by a restart;
+/// database trouble belongs to readiness (pull from rotation), not liveness.
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, HEALTHZ_OK_BODY)
+}
+
+/// Readiness: 200 when a cheap runtime read through the [`DatabaseManager`]
+/// succeeds, 503 otherwise. The read touches the database at request time (not a
+/// cached startup flag) so it catches a database that opened at startup but has
+/// since gone unhealthy (lock lost, file removed). Any error is collapsed to the
+/// fixed `database` check key — no path, config, or error detail leaks.
+async fn readyz(State(manager): State<Arc<Mutex<DatabaseManager>>>) -> impl IntoResponse {
+    let ready = {
+        let manager = manager.lock().unwrap();
+        match manager.registry() {
+            Some(registry) => registry.has_active_tokens().is_ok(),
+            None => false,
+        }
+    };
+    if ready {
+        (StatusCode::OK, READYZ_READY_BODY)
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, READYZ_NOT_READY_BODY)
+    }
+}
+
+/// Build the dedicated health router. Hosts only `/healthz` and `/readyz`; it
+/// carries none of the data-plane middleware (auth, metrics, http-trace) and
+/// never joins the auth-gated router, so the endpoints are unauthenticated by
+/// construction — access control is the operator-chosen bind plus the network
+/// boundary, not bearer auth.
+fn health_router(manager: Arc<Mutex<DatabaseManager>>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .with_state(manager)
+}
+
+/// Bind the dedicated health listener and spawn its serve task, or `Ok(None)`
+/// when no `--health-bind` is supplied. The bind happens eagerly so an invalid
+/// address aborts startup the same way `--metrics-bind` does. The listener is
+/// always a TCP bind, even when the data plane runs on a Unix socket. The
+/// spawned task shuts down on the same SIGTERM/SIGINT as the data plane.
+async fn spawn_health_listener(
+    health_bind: Option<&str>,
+    manager: Arc<Mutex<DatabaseManager>>,
+) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    let Some(addr) = health_bind else {
+        return Ok(None);
+    };
+    let socket_addr: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| format!("invalid --health-bind `{addr}`: {e}"))?;
+    let listener = tokio::net::TcpListener::bind(socket_addr)
+        .await
+        .map_err(|e| format!("failed to bind health listener `{addr}`: {e}"))?;
+    info!(bind = %addr, "health endpoints listening on /healthz and /readyz");
+    let router = health_router(manager);
+    Ok(Some(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+        {
+            warn!(error = %e, "health listener error");
+        }
+    })))
 }
 
 /// Future that completes when the server should shut down gracefully.
@@ -495,7 +593,11 @@ pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc
     Ok(Some(verifier))
 }
 
-pub(crate) async fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecure: bool) -> Result<Router, String> {
+pub(crate) async fn router(
+    db_dir: PathBuf,
+    backup_dir: Option<PathBuf>,
+    insecure: bool,
+) -> Result<(Router, Arc<Mutex<DatabaseManager>>), String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
 
@@ -679,10 +781,14 @@ pub(crate) async fn router(db_dir: PathBuf, backup_dir: Option<PathBuf>, insecur
             },
         );
 
-    Ok(always_auth_data_plane
+    // Clone the manager handle before `state` is consumed by the sub-routers so
+    // the health listener can share the same opened database for `/readyz`.
+    let manager = state.manager.clone();
+    let app = always_auth_data_plane
         .merge(opt_out_data_plane)
         .merge(admin_router(state))
-        .layer(http_trace))
+        .layer(http_trace);
+    Ok((app, manager))
 }
 
 /// Body returned for 401s in the no-tokens startup window. Names both
@@ -9935,7 +10041,92 @@ mod tests {
         init_db(dir.path(), "alice");
 
         let result = router(dir.path().to_path_buf(), None, true).await;
-        assert!(result.is_ok(), "router should accept insecure=true: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "router should accept insecure=true: {:?}",
+            result.as_ref().err()
+        );
+    }
+
+    // ── Health/readiness endpoint tests ────────────────────────────
+
+    #[tokio::test]
+    async fn healthz_returns_200_ok() {
+        use tower::ServiceExt;
+
+        // Liveness is process-only; it never touches the database, so any
+        // manager handle suffices.
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open(dir.path()).unwrap();
+        let app = health_router(Arc::new(Mutex::new(manager)));
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/healthz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], HEALTHZ_OK_BODY.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_200_ready_when_db_healthy() {
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let manager = open_manager(dir.path()).unwrap();
+        let app = health_router(Arc::new(Mutex::new(manager)));
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/readyz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], READYZ_READY_BODY.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_when_registry_unavailable() {
+        use tower::ServiceExt;
+
+        // A manager opened without a registry stands in for a database that is
+        // no longer healthy: the runtime read cannot run, so readiness fails.
+        let dir = tempfile::tempdir().unwrap();
+        let manager = DatabaseManager::open(dir.path()).unwrap();
+        assert!(manager.registry().is_none());
+        let app = health_router(Arc::new(Mutex::new(manager)));
+
+        let req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/readyz")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], READYZ_NOT_READY_BODY.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn spawn_health_listener_rejects_invalid_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(Mutex::new(DatabaseManager::open(dir.path()).unwrap()));
+        let result = spawn_health_listener(Some("not-an-address"), manager).await;
+        assert!(result.is_err(), "invalid --health-bind should be rejected");
+    }
+
+    #[tokio::test]
+    async fn spawn_health_listener_none_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(Mutex::new(DatabaseManager::open(dir.path()).unwrap()));
+        let result = spawn_health_listener(None, manager).await.unwrap();
+        assert!(result.is_none(), "no --health-bind means no health listener");
     }
 
     fn store_test_token(dir: &Path) -> String {

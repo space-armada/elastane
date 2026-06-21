@@ -197,6 +197,13 @@ enum Command {
         #[arg(long)]
         metrics_bind: Option<String>,
 
+        /// Address to bind the health/readiness endpoints, such as
+        /// 0.0.0.0:9110. When omitted, no health listener is started and no
+        /// /healthz or /readyz surface exists. Always a TCP bind, even with
+        /// --socket. Unauthenticated; control access at the network boundary.
+        #[arg(long)]
+        health_bind: Option<String>,
+
         /// OTLP HTTP/protobuf endpoint to export traces to (for example
         /// http://127.0.0.1:4318). When omitted, the OpenTelemetry SDK is not
         /// initialized and no spans are exported. Auth headers travel via
@@ -1066,6 +1073,7 @@ fn run(cli: Cli) -> CliResult<()> {
             insecure,
             backup_dir,
             metrics_bind,
+            health_bind,
             otlp_endpoint,
             otlp_sample_rate,
         } => cmd_serve(
@@ -1075,6 +1083,7 @@ fn run(cli: Cli) -> CliResult<()> {
             insecure,
             backup_dir,
             metrics_bind.as_deref(),
+            health_bind.as_deref(),
             otlp_endpoint.as_deref(),
             otlp_sample_rate,
         ),
@@ -3291,11 +3300,13 @@ fn cmd_serve(
     insecure: bool,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<&str>,
+    health_bind: Option<&str>,
     otlp_endpoint: Option<&str>,
     otlp_sample_rate: Option<f64>,
 ) -> CliResult<()> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
     let metrics_bind = metrics_bind.map(str::to_string);
+    let health_bind = health_bind.map(str::to_string);
     let otlp_endpoint = otlp_endpoint.map(str::to_string);
     if socket {
         runtime
@@ -3304,6 +3315,7 @@ fn cmd_serve(
                 insecure,
                 backup_dir,
                 metrics_bind,
+                health_bind,
                 otlp_endpoint,
                 otlp_sample_rate,
             ))
@@ -3316,6 +3328,7 @@ fn cmd_serve(
                 insecure,
                 backup_dir,
                 metrics_bind,
+                health_bind,
                 otlp_endpoint,
                 otlp_sample_rate,
             ))

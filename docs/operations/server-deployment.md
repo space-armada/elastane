@@ -20,8 +20,7 @@ posture"](server-setup.md#step-1-choose-the-auth-posture).
 
 ### Credential-injection principle
 
-Per [ADR-0008](../../spec/adr/ADR-0008-secret-material-never-plaintext.md), secret
-material must never sit in plaintext on disk. Acceptable sources are
+Secret material must never sit in plaintext on disk. Acceptable sources are
 environment variables, an OS-native secret store (e.g. the macOS Keychain),
 or an external secret manager. Each platform section below **leads with a
 pattern that satisfies this** and flags the plaintext alternative as a last
@@ -101,10 +100,9 @@ correlation now, enable OTLP or parse the JSON-log span fields. A response
 
 ### Health and readiness
 
-There is **no HTTP health endpoint** (`/healthz`, `/readyz`) yet. Until
-[ELN-063](../../spec/proposals/ELN-063-health-and-readiness-endpoints.md)
-lands, use a **TCP-port probe** against the `--bind` port as the interim
-signal. Note its limit honestly: a successful TCP accept proves only that
+There is **no HTTP health endpoint** (`/healthz`, `/readyz`) yet. Until a
+dedicated health listener is available, use a **TCP-port probe** against the
+`--bind` port as the interim signal. Note its limit honestly: a successful TCP accept proves only that
 the listener is up — not that the database opened or that providers
 initialized. Each platform section shows the probe; replace it with real
 HTTP probes once the endpoints exist.
@@ -383,7 +381,8 @@ deployment/elastane`. The rolling restart plus graceful SIGTERM drain gives
 zero-dropped-request rotation.
 
 **Health.** The `tcpSocket` probes above are the interim pattern; swap them
-for HTTP `/healthz` + `/readyz` probes once ELN-063 ships.
+for HTTP `/healthz` + `/readyz` probes once a dedicated health listener is
+available.
 
 ---
 
@@ -432,11 +431,10 @@ OPENAI_API_KEY="$(security find-generic-password -a elastane -s elastane-openai 
 launchctl load ~/Library/LaunchAgents/com.example.elastane.plist
 ```
 
-**Credential injection.** Lead with the Keychain wrapper above —
-[ADR-0008](../../spec/adr/ADR-0008-secret-material-never-plaintext.md) explicitly
-endorses OS-native stores. Plaintext `EnvironmentVariables` in the plist is
-an **anti-pattern**: the plist is a plaintext file on disk, so embedding the
-key there violates ADR-0008.
+**Credential injection.** Lead with the Keychain wrapper above — the
+secret-handling principle explicitly endorses OS-native stores. Plaintext
+`EnvironmentVariables` in the plist is an **anti-pattern**: the plist is a
+plaintext file on disk, so embedding the key there violates that principle.
 
 **Bootstrap lifecycle.** Add the bootstrap token to the wrapper (or a
 one-shot Keychain item) for the first run, mint the admin token, then remove
@@ -461,8 +459,7 @@ interim option.
 - **Port already in use.** Startup fails loudly with `failed to bind
   <addr>`. Pick a free port via `--bind`, or stop the conflicting process.
 - **Credential not found at startup.** A missing provider key surfaces as a
-  startup error rather than a silent fallback
-  ([ADR-0010](../../spec/adr/ADR-0010-prefer-loud-errors.md)).
+  startup error rather than a silent fallback.
   Confirm the variable is actually in the process environment — for
   file-delivered secrets, verify the file→env bridge ran (a common mistake
   is pointing the binary at the file path directly).
