@@ -30,6 +30,7 @@ mod secret_rules_cmd;
 mod secret_scan;
 mod serve;
 mod slug;
+mod source_document;
 mod sync_check;
 mod sync_config;
 mod token_cmd;

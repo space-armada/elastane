@@ -37,7 +37,7 @@ const DOC_CANONICAL_ID_BYTE_CAP: usize = 2048;
 /// Sentinel section anchor used for content appearing before the first
 /// heading. The leading underscore cannot collide with any heading-derived
 /// slug (the slug alphabet is `[a-z0-9/-]`).
-const ROOT_SECTION_ANCHOR: &str = "_root";
+pub(crate) const ROOT_SECTION_ANCHOR: &str = "_root";
 
 /// Number of hex characters from the sub-chunk content's sha256 digest used
 /// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
@@ -425,20 +425,52 @@ fn build_doc_canonical_id(source_dir: &str, relative_path: &str, chunk: &Chunk) 
         slug_section_anchor(&chunk.heading_hierarchy)
     };
 
+    assemble_doc_canonical_id(
+        source_dir,
+        "source_dir",
+        relative_path,
+        "relative_path",
+        &section_anchor,
+        chunk.sub_chunk_total,
+        &chunk.content,
+    )
+}
+
+/// Assemble and validate a document canonical ID of the shape
+/// `ingest:doc:{seg_a}:{seg_b}:{section_anchor}` (with a `#hash` suffix when the
+/// parent section was split into N>=2 sub-chunks).
+///
+/// This is the single choke point both document ID forms route through: the
+/// path form (`source_dir` + `relative_path`) and the external page-ID form
+/// (`source_system` + `source_page_id`). `seg_a_label`/`seg_b_label` name the
+/// two keying fields so overflow diagnostics report each caller's own
+/// coordinate names.
+///
+/// An anchor that contains empty `/`-separated segments (a non-ASCII or
+/// all-punctuation heading slugged to `""`) is rejected loudly here rather than
+/// silently risking collisions, and the total byte length is capped.
+pub(crate) fn assemble_doc_canonical_id(
+    seg_a: &str,
+    seg_a_label: &str,
+    seg_b: &str,
+    seg_b_label: &str,
+    section_anchor: &str,
+    sub_chunk_total: usize,
+    content: &str,
+) -> CliResult<String> {
     if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
         return Err(CliError::IngestDocs {
             reason: format!(
-                "section anchor derived from heading hierarchy {:?} contains empty segment(s) \
-                (a heading slugged to the empty string — non-ASCII or punctuation-only). \
-                Rename the offending heading so it contains ASCII alphanumerics",
-                chunk.heading_hierarchy
+                "section anchor {section_anchor:?} contains empty segment(s) \
+                (a heading or section component slugged to the empty string — non-ASCII or \
+                punctuation-only). Rename the offending heading so it contains ASCII alphanumerics"
             ),
         });
     }
 
-    let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{source_dir}:{relative_path}:{section_anchor}");
-    if chunk.sub_chunk_total >= 2 {
-        let hash = sub_chunk_hash(&chunk.content);
+    let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
+    if sub_chunk_total >= 2 {
+        let hash = sub_chunk_hash(content);
         id.push('#');
         id.push_str(&hash);
     }
@@ -448,22 +480,22 @@ fn build_doc_canonical_id(source_dir: &str, relative_path: &str, chunk: &Chunk) 
     }
 
     let mut offenders: Vec<String> = Vec::new();
-    if source_dir.len() > SOURCE_DIR_BYTE_CAP {
-        offenders.push(format!("source_dir is {} bytes", source_dir.len()));
+    if seg_a.len() > 1024 {
+        offenders.push(format!("{seg_a_label} is {} bytes", seg_a.len()));
     }
-    if relative_path.len() > 1024 {
-        offenders.push(format!("relative_path is {} bytes", relative_path.len()));
+    if seg_b.len() > 1024 {
+        offenders.push(format!("{seg_b_label} is {} bytes", seg_b.len()));
     }
     if section_anchor.len() > 1024 {
         offenders.push(format!("section_anchor is {} bytes", section_anchor.len()));
     }
     if offenders.is_empty() {
         offenders.push(format!(
-            "combined source_dir ({} bytes) + relative_path ({} bytes) + section_anchor ({} bytes){} exceed budget",
-            source_dir.len(),
-            relative_path.len(),
+            "combined {seg_a_label} ({} bytes) + {seg_b_label} ({} bytes) + section_anchor ({} bytes){} exceed budget",
+            seg_a.len(),
+            seg_b.len(),
             section_anchor.len(),
-            if chunk.sub_chunk_total >= 2 {
+            if sub_chunk_total >= 2 {
                 format!(" + sub-chunk hash ({} bytes)", SUB_CHUNK_HASH_LEN + 1)
             } else {
                 String::new()
