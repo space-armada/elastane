@@ -63,6 +63,49 @@ pub struct DatabaseManager {
     tier_configs: TierConfigMap,
 }
 
+/// The outcome of [`DatabaseManager::ensure_writable_layer`].
+///
+/// Distinguishes a layer that already existed from one created by the call, and
+/// reports the would-be target for a dry-run that creates nothing.
+pub enum EnsuredLayer {
+    /// The layer was already registered; resolved to its open database.
+    Existing { layer_id: LayerId, db: Arc<GrafeoDB> },
+    /// The layer was created by this call, which also locked the tier hierarchy
+    /// on first use.
+    Created {
+        layer_id: LayerId,
+        tier: TierName,
+        db: Arc<GrafeoDB>,
+    },
+    /// `create_if_missing` was false and the layer is absent: nothing was
+    /// created. Reports the would-be target for a dry-run preview.
+    WouldCreate { layer_id: LayerId, tier: TierName },
+}
+
+impl EnsuredLayer {
+    /// The resolved (or would-be) writable layer's id.
+    pub fn layer_id(&self) -> &LayerId {
+        match self {
+            Self::Existing { layer_id, .. } | Self::Created { layer_id, .. } | Self::WouldCreate { layer_id, .. } => {
+                layer_id
+            }
+        }
+    }
+
+    /// The open layer database, or `None` for a dry-run that created nothing.
+    pub fn db(&self) -> Option<&Arc<GrafeoDB>> {
+        match self {
+            Self::Existing { db, .. } | Self::Created { db, .. } => Some(db),
+            Self::WouldCreate { .. } => None,
+        }
+    }
+
+    /// Whether this call created the layer.
+    pub fn was_created(&self) -> bool {
+        matches!(self, Self::Created { .. })
+    }
+}
+
 impl DatabaseManager {
     /// Opens (or creates) the project database directory and acquires an
     /// advisory file lock.
@@ -263,6 +306,65 @@ impl DatabaseManager {
 
         self.databases.insert(layer_id.as_str().to_owned(), Arc::clone(&db));
         Ok(db)
+    }
+
+    /// Resolves the writable layer identified by `layer_id`, creating it when
+    /// absent and `create_if_missing` is set.
+    ///
+    /// This is the single get-or-create seam every write path shares so they
+    /// cannot drift apart: a write to a freshly initialised database (which has
+    /// a tier hierarchy but no layers) resolves the principal's own writable
+    /// layer and creates it lazily on first write.
+    ///
+    /// `create_if_missing` is the create gate at the engine boundary — callers
+    /// pass `true` only after their own write-authorization check, and `false`
+    /// for a dry-run, which previews the would-be target without any side
+    /// effect (no creation, so the tier hierarchy stays unlocked).
+    ///
+    /// Resolution is by `layer_id`, which callers derive deterministically from
+    /// the identity convention, so re-running the same write resolves the same
+    /// id and never creates a duplicate. Creation delegates to
+    /// [`create_layer`](Self::create_layer), inheriting lock-on-first-use, the
+    /// sentinel node, path containment, and the loud
+    /// [`TierNotInHierarchy`](elastane_core::Error::TierNotInHierarchy) error for
+    /// a tier absent from the hierarchy.
+    pub fn ensure_writable_layer(
+        &mut self,
+        layer_id: &LayerId,
+        name: &str,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+        selectors: &BTreeMap<String, String>,
+        create_if_missing: bool,
+    ) -> Result<EnsuredLayer> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        // Resolve by layer id. `get_layer` returns an owned Option, so the
+        // immutable registry borrow ends here before any mutable use of `self`.
+        if registry.get_layer(layer_id)?.is_some() {
+            let db = self.get_layer(layer_id).ok_or_else(|| Error::LayerNotRegistered {
+                id: layer_id.as_str().to_owned(),
+            })?;
+            return Ok(EnsuredLayer::Existing {
+                layer_id: layer_id.clone(),
+                db,
+            });
+        }
+
+        // Absent. Dry-run previews the would-be target without side effects.
+        if !create_if_missing {
+            return Ok(EnsuredLayer::WouldCreate {
+                layer_id: layer_id.clone(),
+                tier: tier.clone(),
+            });
+        }
+
+        let db = self.create_layer(layer_id, name, tier, parent_layer_id, selectors)?;
+        Ok(EnsuredLayer::Created {
+            layer_id: layer_id.clone(),
+            tier: tier.clone(),
+            db,
+        })
     }
 
     /// Builds a [`LayerStack`] from all registered layers.

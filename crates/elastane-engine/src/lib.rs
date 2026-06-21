@@ -25,7 +25,7 @@ pub use backup::{
     BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
     restore_chain_to_round,
 };
-pub use database_manager::{DatabaseManager, registry_present};
+pub use database_manager::{DatabaseManager, EnsuredLayer, registry_present};
 pub use elastane_protocol::UpsertOutcome;
 pub use entity_dedup::{DEDUP_ACTOR, DedupConfig, DedupLayerResult, dedup_layer};
 pub use entity_fuzzy::{

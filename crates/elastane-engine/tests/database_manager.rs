@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use elastane_core::{
     ActivationContext, LayerId, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy, TierName,
 };
-use elastane_engine::DatabaseManager;
+use elastane_engine::{DatabaseManager, EnsuredLayer};
 
 #[test]
 fn open_creates_directory() {
@@ -615,4 +615,154 @@ fn open_existing_takes_advisory_lock() {
         Ok(_) => panic!("expected error"),
     };
     assert!(msg.contains("lock"), "error should mention lock: {msg}");
+}
+
+#[test]
+fn ensure_writable_layer_creates_when_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+    let outcome = mgr
+        .ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), true)
+        .unwrap();
+
+    assert!(outcome.was_created(), "absent layer should be created");
+    assert!(matches!(outcome, EnsuredLayer::Created { .. }));
+    assert_eq!(outcome.layer_id(), &id);
+
+    // The created database is usable: its sentinel node is present.
+    let db = outcome.db().expect("created outcome carries the db");
+    let result = db
+        .session()
+        .execute("MATCH (n:_ElastaneMeta) RETURN n.layer_id")
+        .unwrap();
+    assert_eq!(result.rows().len(), 1, "created layer should have a sentinel node");
+
+    // The layer is registered, and the hierarchy is now locked.
+    let registry = mgr.registry().unwrap();
+    assert_eq!(registry.list_layers().unwrap().len(), 1);
+    assert!(
+        registry.load_hierarchy().unwrap().is_some(),
+        "creating the first layer locks the hierarchy"
+    );
+}
+
+#[test]
+fn ensure_writable_layer_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+
+    let first = mgr
+        .ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), true)
+        .unwrap();
+    let second = mgr
+        .ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), true)
+        .unwrap();
+
+    assert!(first.was_created(), "first call creates");
+    assert!(!second.was_created(), "second call resolves the existing layer");
+    assert!(matches!(second, EnsuredLayer::Existing { .. }));
+
+    // No duplicate layer, and both calls return the same open database.
+    assert_eq!(
+        mgr.registry().unwrap().list_layers().unwrap().len(),
+        1,
+        "re-running the same write must not create a second layer"
+    );
+    assert!(std::sync::Arc::ptr_eq(first.db().unwrap(), second.db().unwrap()));
+}
+
+#[test]
+fn ensure_writable_layer_dry_run_creates_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+    let outcome = mgr
+        .ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), false)
+        .unwrap();
+
+    match outcome {
+        EnsuredLayer::WouldCreate { layer_id, tier: t } => {
+            assert_eq!(layer_id, id);
+            assert_eq!(t, tier);
+        }
+        EnsuredLayer::Existing { .. } => panic!("dry-run on an absent layer should report WouldCreate, got Existing"),
+        EnsuredLayer::Created { .. } => panic!("dry-run on an absent layer should report WouldCreate, got Created"),
+    }
+
+    // No side effects: no layer registered, hierarchy still unlocked.
+    let registry = mgr.registry().unwrap();
+    assert!(
+        registry.list_layers().unwrap().is_empty(),
+        "dry-run must create no layer"
+    );
+    assert!(
+        registry.load_hierarchy().unwrap().is_none(),
+        "dry-run must not lock the hierarchy"
+    );
+}
+
+#[test]
+fn ensure_writable_layer_resolves_existing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+    mgr.create_layer(&id, "Alice", &tier, None, &BTreeMap::new()).unwrap();
+
+    // A dry-run against an already-existing layer resolves it without creating.
+    let outcome = mgr
+        .ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), false)
+        .unwrap();
+
+    assert!(matches!(outcome, EnsuredLayer::Existing { .. }));
+    assert_eq!(outcome.layer_id(), &id);
+    assert_eq!(mgr.registry().unwrap().list_layers().unwrap().len(), 1);
+}
+
+#[test]
+fn ensure_writable_layer_without_registry_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mgr = DatabaseManager::open(tmp.path()).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+    let result = mgr.ensure_writable_layer(&id, "Alice", &tier, None, &BTreeMap::new(), true);
+
+    assert!(result.is_err(), "ensure without a registry should fail");
+    let msg = match result {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("expected error"),
+    };
+    assert!(msg.contains("registry"), "error should mention registry: {msg}");
+}
+
+#[test]
+fn ensure_writable_layer_invalid_tier_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let bogus = TierName::new("nonexistent").unwrap();
+    let result = mgr.ensure_writable_layer(&id, "Alice", &bogus, None, &BTreeMap::new(), true);
+
+    assert!(
+        result.is_err(),
+        "creating in a tier absent from the hierarchy should fail loudly"
+    );
+    // Nothing was registered.
+    assert!(mgr.registry().unwrap().list_layers().unwrap().is_empty());
 }
