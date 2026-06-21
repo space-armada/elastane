@@ -23,11 +23,6 @@
 //! The structs are crate-internal; promoting them to a shared crate for
 //! external connectors is deferred until those connectors exist.
 
-// This module defines the ingestion contract ahead of the parsing and upsert
-// paths that consume it; the items are exercised by unit tests until those
-// paths are wired up.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

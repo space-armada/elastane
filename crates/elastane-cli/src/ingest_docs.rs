@@ -16,7 +16,7 @@ use elastane_protocol::{
 use elastane_timeline::Timeline;
 
 use crate::instance;
-use crate::slug::slug_section_anchor;
+use crate::source_document::{SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id};
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -124,19 +124,19 @@ fn extract_frontmatter(text: &str) -> (Frontmatter, &str) {
 // Markdown chunking
 // ---------------------------------------------------------------------------
 
-/// A single content chunk from a Markdown document.
+/// One heading-bounded section of a Markdown document, with its raw content and
+/// the sub-chunk bodies it splits into when oversized.
 #[derive(Debug, Clone)]
-struct Chunk {
+struct ParsedSection {
+    /// Heading hierarchy that contains this section, outermost first. Empty for
+    /// content above the first heading.
     heading_hierarchy: Vec<String>,
-    #[allow(dead_code)]
-    heading_level: u8,
-    content: String,
-    #[allow(dead_code)]
-    index: usize,
-    /// Number of sub-chunks the parent section was split into. When this is
-    /// 2 or more the canonical ID gets a content-hash suffix to keep each
-    /// sub-chunk independently addressable.
-    sub_chunk_total: usize,
+    /// Trimmed section content before chunking/enrichment.
+    raw_content: String,
+    /// Section content split at paragraph boundaries so each piece fits the
+    /// token budget. Length 1 when the section fits in a single chunk; the
+    /// canonical ID gets a content-hash suffix only when this is 2 or more.
+    sub_contents: Vec<String>,
 }
 
 fn heading_level_to_u8(level: HeadingLevel) -> u8 {
@@ -215,11 +215,12 @@ fn split_oversized(content: &str, heading_stack: &[(String, u8)], max_tokens: us
     chunks
 }
 
-/// Split markdown text into heading-based chunks using pulldown-cmark.
+/// Split markdown text into heading-bounded sections using pulldown-cmark.
 ///
 /// `pulldown-cmark` handles code fences natively, so `#` inside fenced blocks
-/// is not mistaken for a heading.
-fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
+/// is not mistaken for a heading. Each returned section carries its raw content
+/// plus the paragraph-split sub-chunks that keep it within the token budget.
+fn parse_sections(text: &str, max_tokens: usize) -> Vec<ParsedSection> {
     // We parse with pulldown-cmark to identify heading boundaries, but store
     // the original text per section so the enriched body preserves formatting.
     // Strategy: scan events to find the byte offsets of headings, then slice
@@ -270,7 +271,7 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
     }
 
     // Now slice the source text at heading boundaries.
-    let mut chunks: Vec<Chunk> = Vec::new();
+    let mut sections: Vec<ParsedSection> = Vec::new();
     let mut heading_stack: Vec<(String, u8)> = Vec::new();
 
     // Content before the first heading (if any).
@@ -287,17 +288,11 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
 
     let pre_content = text[..first_content_end].trim();
     if !pre_content.is_empty() {
-        let sub_contents = split_oversized(pre_content, &heading_stack, max_tokens);
-        let total = sub_contents.len();
-        for sub in sub_contents {
-            chunks.push(Chunk {
-                heading_hierarchy: Vec::new(),
-                heading_level: 0,
-                content: sub,
-                index: chunks.len(),
-                sub_chunk_total: total,
-            });
-        }
+        sections.push(ParsedSection {
+            heading_hierarchy: Vec::new(),
+            raw_content: pre_content.to_string(),
+            sub_contents: split_oversized(pre_content, &heading_stack, max_tokens),
+        });
     }
 
     // Process each heading section.
@@ -322,48 +317,42 @@ fn chunk_markdown(text: &str, max_tokens: usize) -> Vec<Chunk> {
         }
 
         let hierarchy: Vec<String> = heading_stack.iter().map(|(t, _)| t.clone()).collect();
-        let level = heading.level;
 
-        let sub_contents = split_oversized(content, &heading_stack, max_tokens);
-        let total = sub_contents.len();
-        for sub in sub_contents {
-            chunks.push(Chunk {
-                heading_hierarchy: hierarchy.clone(),
-                heading_level: level,
-                content: sub,
-                index: chunks.len(),
-                sub_chunk_total: total,
-            });
-        }
+        sections.push(ParsedSection {
+            heading_hierarchy: hierarchy,
+            raw_content: content.to_string(),
+            sub_contents: split_oversized(content, &heading_stack, max_tokens),
+        });
     }
 
-    chunks
+    sections
 }
 
 // ---------------------------------------------------------------------------
 // Metadata enrichment
 // ---------------------------------------------------------------------------
 
-/// Build the structured metadata prefix for a chunk.
-fn build_metadata_prefix(path: &Path, frontmatter: &Frontmatter, chunk: &Chunk) -> String {
+/// Build the structured metadata prefix prepended to a chunk body.
+fn build_metadata_prefix(path: &Path, frontmatter: &Frontmatter, heading_path: &[String]) -> String {
     let mut lines = vec![format!("[Document: {}]", path.display())];
 
     if let Some(status) = frontmatter.get_ci("status") {
         lines.push(format!("[Status: {status}]"));
     }
 
-    if !chunk.heading_hierarchy.is_empty() {
-        let section = chunk.heading_hierarchy.join(" > ");
+    if !heading_path.is_empty() {
+        let section = heading_path.join(" > ");
         lines.push(format!("[Section: {section}]"));
     }
 
     lines.join("\n")
 }
 
-/// Build the enriched content string for a chunk.
-fn enrich_chunk(path: &Path, frontmatter: &Frontmatter, chunk: &Chunk) -> String {
-    let prefix = build_metadata_prefix(path, frontmatter, chunk);
-    format!("{prefix}\n\n{}", chunk.content)
+/// Build the enriched body string for a sub-chunk: the metadata prefix followed
+/// by the sub-chunk content.
+fn enrich_chunk(path: &Path, frontmatter: &Frontmatter, heading_path: &[String], content: &str) -> String {
+    let prefix = build_metadata_prefix(path, frontmatter, heading_path);
+    format!("{prefix}\n\n{content}")
 }
 
 // ---------------------------------------------------------------------------
@@ -407,33 +396,6 @@ fn sub_chunk_hash(text: &str) -> String {
     hasher.update(text.as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     digest[..SUB_CHUNK_HASH_LEN].to_string()
-}
-
-/// Construct `ingest:doc:{source_dir}:{relative_path}:{section_anchor}`
-/// (with `#hash` suffix when the parent section was split into N>=2
-/// sub-chunks) and validate the total byte length.
-///
-/// On overflow, the error names the components that contributed and their
-/// byte counts. An anchor that contains empty `/`-separated segments (a
-/// non-ASCII or all-punctuation heading slugged to `""`) is also rejected
-/// loudly here — the proposal explicitly leans on this check to surface
-/// silent-collision risks rather than letting them through.
-fn build_doc_canonical_id(source_dir: &str, relative_path: &str, chunk: &Chunk) -> CliResult<String> {
-    let section_anchor = if chunk.heading_hierarchy.is_empty() {
-        ROOT_SECTION_ANCHOR.to_string()
-    } else {
-        slug_section_anchor(&chunk.heading_hierarchy)
-    };
-
-    assemble_doc_canonical_id(
-        source_dir,
-        "source_dir",
-        relative_path,
-        "relative_path",
-        &section_anchor,
-        chunk.sub_chunk_total,
-        &chunk.content,
-    )
 }
 
 /// Assemble and validate a document canonical ID of the shape
@@ -510,6 +472,114 @@ pub(crate) fn assemble_doc_canonical_id(
             offenders.join("; ")
         ),
     })
+}
+
+// ---------------------------------------------------------------------------
+// Normalized document construction
+// ---------------------------------------------------------------------------
+
+/// Origin-system tag for file-backed Markdown. External connectors supply their
+/// own system name when they populate the same shape.
+const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
+
+/// Parse a Markdown document into the normalized [`SourceDocument`] shape.
+///
+/// Markdown has no external page ID or per-section ID, so every document takes
+/// the path-fallback identity form (`source_page_id`/`source_section_id` stay
+/// `None`) and the heading-slug section anchor. `source_url`, `title`, and
+/// `updated_at` are left unset; mapping frontmatter into those fields is
+/// deferred. Each sub-chunk body is the enriched text (metadata prefix +
+/// content), which is both what gets persisted/embedded and what the canonical
+/// ID hashes for sub-chunk disambiguation.
+fn build_source_document(
+    relative_path: &Path,
+    source_dir: &str,
+    frontmatter: &Frontmatter,
+    body: &str,
+    content_hash: &str,
+    max_tokens: usize,
+) -> CliResult<SourceDocument> {
+    let relative_path_str = relative_path.display().to_string();
+    let parsed = parse_sections(body, max_tokens);
+
+    let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
+    for (ordinal, section) in parsed.into_iter().enumerate() {
+        let sub_total = section.sub_contents.len();
+        let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
+        for sub in &section.sub_contents {
+            let enriched = enrich_chunk(relative_path, frontmatter, &section.heading_hierarchy, sub);
+            let chunk_hash = hash_content(&enriched);
+            chunks.push(SourceChunk {
+                canonical_id: String::new(),
+                token_estimate: estimate_tokens(&enriched),
+                content_hash: chunk_hash,
+                sub_chunk_total: sub_total,
+                body: enriched,
+            });
+        }
+        sections.push(SourceSection {
+            heading_path: section.heading_hierarchy,
+            source_section_id: None,
+            ordinal,
+            content: section.raw_content,
+            chunks,
+        });
+    }
+
+    let mut doc = SourceDocument {
+        source_system: MARKDOWN_SOURCE_SYSTEM.to_string(),
+        source_collection: source_dir.to_string(),
+        source_page_id: None,
+        source_url: None,
+        title: None,
+        source_dir: source_dir.to_string(),
+        relative_path: relative_path_str,
+        updated_at: None,
+        content_hash: content_hash.to_string(),
+        sections,
+    };
+
+    // Fill canonical IDs in a second pass: `derive_canonical_id` borrows the
+    // whole document, so IDs are computed up front and then assigned.
+    let ids: Vec<Vec<String>> = doc
+        .sections
+        .iter()
+        .map(|section| {
+            section
+                .chunks
+                .iter()
+                .map(|chunk| derive_canonical_id(&doc, section, chunk))
+                .collect::<CliResult<Vec<_>>>()
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    for (section, section_ids) in doc.sections.iter_mut().zip(ids) {
+        for (chunk, id) in section.chunks.iter_mut().zip(section_ids) {
+            chunk.canonical_id = id;
+        }
+    }
+
+    Ok(doc)
+}
+
+/// Convert the source-coordinate metadata map into stringified key/value pairs
+/// for persistence. The server's add-batch handler keeps only string-valued
+/// metadata, so numeric coordinates (e.g. `ordinal`) are stringified here to
+/// land identically on both the local and remote paths.
+fn chunk_metadata_string_props(
+    doc: &SourceDocument,
+    section: &SourceSection,
+    chunk: &SourceChunk,
+) -> Vec<(String, String)> {
+    chunk_metadata(doc, section, chunk)
+        .into_iter()
+        .map(|(k, v)| {
+            let s = match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            (k, s)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -691,17 +761,6 @@ fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
 // Orchestrator
 // ---------------------------------------------------------------------------
 
-struct PreparedChunk {
-    canonical_id: String,
-    enriched_text: String,
-}
-
-struct PreparedDoc {
-    relative_path: PathBuf,
-    chunks: Vec<PreparedChunk>,
-    hash: String,
-}
-
 /// Entry point: run the ingest-docs pipeline.
 pub(crate) fn run(
     directory: &Path,
@@ -798,41 +857,27 @@ pub(crate) fn run(
         return Ok(());
     }
 
-    let mut prepared: Vec<PreparedDoc> = Vec::new();
+    let mut prepared: Vec<SourceDocument> = Vec::new();
     let mut total_chunks = 0usize;
 
     for (path, content, hash) in &to_process {
         let (frontmatter, body) = extract_frontmatter(content);
-        let chunks = chunk_markdown(body, 800);
-        let relative_path = path.strip_prefix(&directory).unwrap_or(path).to_path_buf();
-        let relative_path_str = relative_path.display().to_string();
-
-        let mut prepared_chunks = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            let canonical_id = build_doc_canonical_id(&source_dir, &relative_path_str, chunk)?;
-            let enriched_text = enrich_chunk(&relative_path, &frontmatter, chunk);
-            prepared_chunks.push(PreparedChunk {
-                canonical_id,
-                enriched_text,
-            });
-        }
+        let relative_path = path.strip_prefix(&directory).unwrap_or(path);
+        let doc = build_source_document(relative_path, &source_dir, &frontmatter, body, hash, 800)?;
+        let doc_chunks: usize = doc.sections.iter().map(|s| s.chunks.len()).sum();
 
         if dry_run && !json {
             println!(
                 "[{}/{}] {} ({} chunks)",
                 prepared.len() + 1,
                 total,
-                relative_path.display(),
-                prepared_chunks.len()
+                doc.relative_path,
+                doc_chunks
             );
         }
 
-        total_chunks += prepared_chunks.len();
-        prepared.push(PreparedDoc {
-            relative_path,
-            chunks: prepared_chunks,
-            hash: hash.clone(),
-        });
+        total_chunks += doc_chunks;
+        prepared.push(doc);
     }
 
     if dry_run {
@@ -848,15 +893,9 @@ pub(crate) fn run(
     }
 
     match target {
-        ResolvedInstance::Local { db_dir } => run_local(
-            &db_dir,
-            &source_dir,
-            &prepared,
-            &mut doc_state,
-            &state_path,
-            files_skipped,
-            json,
-        ),
+        ResolvedInstance::Local { db_dir } => {
+            run_local(&db_dir, &prepared, &mut doc_state, &state_path, files_skipped, json)
+        }
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
                 reason: format!("failed to create tokio runtime: {e}"),
@@ -865,7 +904,6 @@ pub(crate) fn run(
                 &instance_str,
                 &base_url,
                 &config_path,
-                &source_dir,
                 &prepared,
                 &ingestion_run,
                 &mut doc_state,
@@ -950,8 +988,7 @@ fn emit_run_json_remote(
 
 fn run_local(
     db_dir: &Path,
-    source_dir: &str,
-    prepared: &[PreparedDoc],
+    prepared: &[SourceDocument],
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
@@ -990,56 +1027,43 @@ fn run_local(
 
     for (idx, doc) in prepared.iter().enumerate() {
         let mut doc_errors = 0usize;
-        for prepared_chunk in &doc.chunks {
-            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert(
-                "canonical_id".to_owned(),
-                grafeo::Value::String(prepared_chunk.canonical_id.clone().into()),
-            );
-            properties.insert(
-                "body".to_owned(),
-                grafeo::Value::String(prepared_chunk.enriched_text.clone().into()),
-            );
-            properties.insert("memory_type".to_owned(), grafeo::Value::String("semantic".into()));
-            properties.insert(
-                "source_file".to_owned(),
-                grafeo::Value::String(doc.relative_path.display().to_string().into()),
-            );
-            properties.insert(
-                "source_directory".to_owned(),
-                grafeo::Value::String(source_dir.to_owned().into()),
-            );
-            if let Some(config_id) = embedding_config_id {
-                properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-            }
+        let mut doc_chunks = 0usize;
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                doc_chunks += 1;
+                let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+                for (k, v) in chunk_metadata_string_props(doc, section, chunk) {
+                    properties.insert(k, grafeo::Value::String(v.into()));
+                }
+                properties.insert("body".to_owned(), grafeo::Value::String(chunk.body.clone().into()));
+                properties.insert("memory_type".to_owned(), grafeo::Value::String("semantic".into()));
+                if let Some(config_id) = embedding_config_id {
+                    properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+                }
 
-            match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-docs") {
-                Ok(_) => chunk_count += 1,
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("node already exists") {
-                        already_ingested += 1;
-                    } else {
-                        errors.push(format!("{}: {e}", doc.relative_path.display()));
-                        doc_errors += 1;
+                match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-docs") {
+                    Ok(_) => chunk_count += 1,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if msg.contains("node already exists") {
+                            already_ingested += 1;
+                        } else {
+                            errors.push(format!("{}: {e}", doc.relative_path));
+                            doc_errors += 1;
+                        }
                     }
                 }
             }
         }
 
         if doc_errors == 0 {
-            let rel_key = doc.relative_path.display().to_string();
-            doc_state.files.insert(rel_key, doc.hash.clone());
+            doc_state
+                .files
+                .insert(doc.relative_path.clone(), doc.content_hash.clone());
         }
 
         if !json {
-            println!(
-                "[{}/{}] {} ({} chunks)",
-                idx + 1,
-                total,
-                doc.relative_path.display(),
-                doc.chunks.len()
-            );
+            println!("[{}/{}] {} ({} chunks)", idx + 1, total, doc.relative_path, doc_chunks);
         }
         processed += 1;
     }
@@ -1073,8 +1097,7 @@ async fn run_remote(
     instance_str: &str,
     base_url: &str,
     config_path: &Path,
-    source_dir: &str,
-    prepared: &[PreparedDoc],
+    prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     doc_state: &mut DocState,
     state_path: &Path,
@@ -1085,35 +1108,30 @@ async fn run_remote(
     let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
 
     let total_files = prepared.len();
-    let total_chunks: usize = prepared.iter().map(|d| d.chunks.len()).sum();
+    let total_chunks: usize = prepared
+        .iter()
+        .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
+        .sum();
 
     // Flatten chunks across documents so sub-batching can split cleanly.
     let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total_chunks);
     for doc in prepared {
-        let source_file = doc.relative_path.display().to_string();
-        for chunk in &doc.chunks {
-            let mut metadata: HashMap<String, serde_json::Value> = HashMap::new();
-            metadata.insert(
-                "canonical_id".to_string(),
-                serde_json::Value::String(chunk.canonical_id.clone()),
-            );
-            metadata.insert(
-                "source_file".to_string(),
-                serde_json::Value::String(source_file.clone()),
-            );
-            metadata.insert(
-                "source_directory".to_string(),
-                serde_json::Value::String(source_dir.to_owned()),
-            );
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                let metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect();
 
-            items.push(MemoryAddRequest {
-                content: chunk.enriched_text.clone(),
-                layer_id: None,
-                actor: "ingest-docs".to_string(),
-                memory_type: Some("semantic".to_string()),
-                metadata: Some(metadata),
-                infer: Some(false),
-            });
+                items.push(MemoryAddRequest {
+                    content: chunk.body.clone(),
+                    layer_id: None,
+                    actor: "ingest-docs".to_string(),
+                    memory_type: Some("semantic".to_string()),
+                    metadata: Some(metadata),
+                    infer: Some(false),
+                });
+            }
         }
     }
 
@@ -1165,8 +1183,9 @@ async fn run_remote(
     // here — local mode's per-doc gate guards against `insert_node`'s
     // partial-success cases that have no analogue on the wire.
     for doc in prepared {
-        let rel_key = doc.relative_path.display().to_string();
-        doc_state.files.insert(rel_key, doc.hash.clone());
+        doc_state
+            .files
+            .insert(doc.relative_path.clone(), doc.content_hash.clone());
     }
     save_doc_state(state_path, doc_state)?;
 
@@ -1232,68 +1251,60 @@ mod tests {
         assert_eq!(fm.get_ci("Status"), Some("active"));
     }
 
-    // ── chunk_markdown ──────────────────────────────────────────────
+    // ── parse_sections ──────────────────────────────────────────────
 
     #[test]
-    fn chunk_basic_headings() {
+    fn parse_basic_headings() {
         let text = "# Introduction\n\nHello world.\n\n## Subsection\n\nDetails here.\n\n# Another\n\nMore.\n";
-        let chunks = chunk_markdown(text, 800);
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].heading_hierarchy, vec!["Introduction"]);
-        assert!(chunks[0].content.contains("Hello world."));
-        assert_eq!(chunks[1].heading_hierarchy, vec!["Introduction", "Subsection"]);
-        assert!(chunks[1].content.contains("Details here."));
-        assert_eq!(chunks[2].heading_hierarchy, vec!["Another"]);
-        assert!(chunks[2].content.contains("More."));
+        let sections = parse_sections(text, 800);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].heading_hierarchy, vec!["Introduction"]);
+        assert!(sections[0].raw_content.contains("Hello world."));
+        assert_eq!(sections[1].heading_hierarchy, vec!["Introduction", "Subsection"]);
+        assert!(sections[1].raw_content.contains("Details here."));
+        assert_eq!(sections[2].heading_hierarchy, vec!["Another"]);
+        assert!(sections[2].raw_content.contains("More."));
+        // Sections within the token budget produce a single sub-chunk each.
+        assert!(sections.iter().all(|s| s.sub_contents.len() == 1));
     }
 
     #[test]
-    fn chunk_content_before_first_heading() {
+    fn parse_content_before_first_heading() {
         let text = "Preamble text.\n\n# First Heading\n\nContent.\n";
-        let chunks = chunk_markdown(text, 800);
-        assert_eq!(chunks.len(), 2);
-        assert!(chunks[0].heading_hierarchy.is_empty());
-        assert!(chunks[0].content.contains("Preamble text."));
-        assert_eq!(chunks[1].heading_hierarchy, vec!["First Heading"]);
+        let sections = parse_sections(text, 800);
+        assert_eq!(sections.len(), 2);
+        assert!(sections[0].heading_hierarchy.is_empty());
+        assert!(sections[0].raw_content.contains("Preamble text."));
+        assert_eq!(sections[1].heading_hierarchy, vec!["First Heading"]);
     }
 
     #[test]
-    fn chunk_code_fence_hash_not_heading() {
+    fn parse_code_fence_hash_not_heading() {
         let text = "# Heading\n\n```\n# This is not a heading\nsome code\n```\n\nAfter fence.\n";
-        let chunks = chunk_markdown(text, 800);
-        assert_eq!(chunks.len(), 1);
-        assert!(chunks[0].content.contains("# This is not a heading"));
-        assert!(chunks[0].content.contains("After fence."));
+        let sections = parse_sections(text, 800);
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].raw_content.contains("# This is not a heading"));
+        assert!(sections[0].raw_content.contains("After fence."));
     }
 
     #[test]
-    fn chunk_nested_headings_maintain_hierarchy() {
+    fn parse_nested_headings_maintain_hierarchy() {
         let text = "# A\n\n## B\n\n### C\n\nDeep.\n\n## D\n\nBack to h2.\n";
-        let chunks = chunk_markdown(text, 800);
-        // A (empty content), B (empty content), C (Deep.), D (Back to h2.)
-        // But empty content sections are skipped, so:
-        let c_chunk = chunks.iter().find(|c| c.content.contains("Deep.")).unwrap();
-        assert_eq!(c_chunk.heading_hierarchy, vec!["A", "B", "C"]);
-        let d_chunk = chunks.iter().find(|c| c.content.contains("Back to h2.")).unwrap();
-        assert_eq!(d_chunk.heading_hierarchy, vec!["A", "D"]);
+        let sections = parse_sections(text, 800);
+        // Empty-content heading sections (A, B) are skipped.
+        let c = sections.iter().find(|s| s.raw_content.contains("Deep.")).unwrap();
+        assert_eq!(c.heading_hierarchy, vec!["A", "B", "C"]);
+        let d = sections.iter().find(|s| s.raw_content.contains("Back to h2.")).unwrap();
+        assert_eq!(d.heading_hierarchy, vec!["A", "D"]);
     }
 
     #[test]
-    fn chunk_oversized_splits_at_paragraphs() {
-        // Create content that exceeds 10 tokens per section.
+    fn parse_oversized_splits_at_paragraphs() {
         let text =
             "# Big Section\n\nParagraph one has several words here.\n\nParagraph two also has several words here.\n";
-        let chunks = chunk_markdown(text, 5); // Very low token limit.
-        assert!(chunks.len() > 1);
-    }
-
-    #[test]
-    fn chunk_indexes_are_sequential() {
-        let text = "# A\n\nContent a.\n\n# B\n\nContent b.\n\n# C\n\nContent c.\n";
-        let chunks = chunk_markdown(text, 800);
-        for (i, chunk) in chunks.iter().enumerate() {
-            assert_eq!(chunk.index, i);
-        }
+        let sections = parse_sections(text, 5); // Very low token limit.
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].sub_contents.len() > 1);
     }
 
     // ── build_metadata_prefix ───────────────────────────────────────
@@ -1302,14 +1313,8 @@ mod tests {
     fn metadata_prefix_all_fields() {
         let mut fm = Frontmatter::default();
         fm.raw.insert("Status".to_string(), "implemented".to_string());
-        let chunk = Chunk {
-            heading_hierarchy: vec!["Design".to_string(), "Details".to_string()],
-            heading_level: 2,
-            content: "test".to_string(),
-            index: 0,
-            sub_chunk_total: 1,
-        };
-        let prefix = build_metadata_prefix(Path::new("spec/proposal.md"), &fm, &chunk);
+        let heading = vec!["Design".to_string(), "Details".to_string()];
+        let prefix = build_metadata_prefix(Path::new("spec/proposal.md"), &fm, &heading);
         assert!(prefix.contains("[Document: spec/proposal.md]"));
         assert!(prefix.contains("[Status: implemented]"));
         assert!(prefix.contains("[Section: Design > Details]"));
@@ -1318,14 +1323,8 @@ mod tests {
     #[test]
     fn metadata_prefix_no_status() {
         let fm = Frontmatter::default();
-        let chunk = Chunk {
-            heading_hierarchy: vec!["Intro".to_string()],
-            heading_level: 1,
-            content: "test".to_string(),
-            index: 0,
-            sub_chunk_total: 1,
-        };
-        let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &chunk);
+        let heading = vec!["Intro".to_string()];
+        let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &heading);
         assert!(prefix.contains("[Document: doc.md]"));
         assert!(!prefix.contains("[Status:"));
         assert!(prefix.contains("[Section: Intro]"));
@@ -1334,14 +1333,7 @@ mod tests {
     #[test]
     fn metadata_prefix_no_section() {
         let fm = Frontmatter::default();
-        let chunk = Chunk {
-            heading_hierarchy: Vec::new(),
-            heading_level: 0,
-            content: "test".to_string(),
-            index: 0,
-            sub_chunk_total: 1,
-        };
-        let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &chunk);
+        let prefix = build_metadata_prefix(Path::new("doc.md"), &fm, &[]);
         assert!(!prefix.contains("[Section:"));
     }
 
@@ -1350,14 +1342,8 @@ mod tests {
     #[test]
     fn enrich_combines_prefix_and_content() {
         let fm = Frontmatter::default();
-        let chunk = Chunk {
-            heading_hierarchy: vec!["Intro".to_string()],
-            heading_level: 1,
-            content: "Hello world.".to_string(),
-            index: 0,
-            sub_chunk_total: 1,
-        };
-        let enriched = enrich_chunk(Path::new("doc.md"), &fm, &chunk);
+        let heading = vec!["Intro".to_string()];
+        let enriched = enrich_chunk(Path::new("doc.md"), &fm, &heading, "Hello world.");
         assert!(enriched.starts_with("[Document: doc.md]"));
         assert!(enriched.contains("\n\nHello world."));
     }
@@ -1497,14 +1483,14 @@ mod tests {
     fn full_parse_enrich_pipeline() {
         let text = "---\nStatus: draft\n---\n\n# Design\n\nSome design notes.\n\n## Details\n\nMore details here.\n";
         let (fm, body) = extract_frontmatter(text);
-        let chunks = chunk_markdown(body, 800);
-        assert!(!chunks.is_empty());
+        let doc = build_source_document(Path::new("spec/proposals/test.md"), "proposals", &fm, body, "h", 800).unwrap();
+        assert!(!doc.sections.is_empty());
 
-        let path = Path::new("spec/proposals/test.md");
-        for chunk in &chunks {
-            let enriched = enrich_chunk(path, &fm, chunk);
-            assert!(enriched.contains("[Document: spec/proposals/test.md]"));
-            assert!(enriched.contains("[Status: draft]"));
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                assert!(chunk.body.contains("[Document: spec/proposals/test.md]"));
+                assert!(chunk.body.contains("[Status: draft]"));
+            }
         }
     }
 
@@ -1545,168 +1531,98 @@ mod tests {
         assert!(derive_source_dir(&path).is_err());
     }
 
-    // ── build_doc_canonical_id ──────────────────────────────────────
+    // ── build_source_document ───────────────────────────────────────
 
-    fn make_chunk(hierarchy: &[&str], content: &str, sub_chunk_total: usize) -> Chunk {
-        Chunk {
-            heading_hierarchy: hierarchy.iter().map(|s| s.to_string()).collect(),
-            heading_level: hierarchy.len() as u8,
-            content: content.to_string(),
-            index: 0,
-            sub_chunk_total,
+    #[test]
+    fn build_doc_uses_markdown_path_form_identity() {
+        let fm = Frontmatter::default();
+        let text = "# Setup\n\n## Configure DB\n\nbody.\n";
+        let doc = build_source_document(Path::new("guide.md"), "docs", &fm, text, "h", 800).unwrap();
+
+        // Markdown never has an external page or section ID, so identity uses
+        // the path fallback and the heading-slug anchor.
+        assert_eq!(doc.source_system, "markdown");
+        assert_eq!(doc.source_collection, "docs");
+        assert!(doc.source_page_id.is_none());
+        assert!(doc.source_url.is_none());
+        assert!(doc.title.is_none());
+
+        let chunk = &doc.sections.last().unwrap().chunks[0];
+        assert_eq!(chunk.canonical_id, "ingest:doc:docs:guide.md:setup/configure-db");
+        assert!(doc.sections.iter().all(|s| s.source_section_id.is_none()));
+    }
+
+    #[test]
+    fn build_doc_assigns_sequential_ordinals_and_enriched_bodies() {
+        let mut fm = Frontmatter::default();
+        fm.raw.insert("Status".to_string(), "draft".to_string());
+        let text = "Preamble.\n\n# A\n\nAlpha.\n\n# B\n\nBeta.\n";
+        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+
+        assert_eq!(doc.sections.len(), 3);
+        for (i, section) in doc.sections.iter().enumerate() {
+            assert_eq!(section.ordinal, i);
         }
+        // Pre-heading section uses the root anchor; bodies carry the enrichment
+        // prefix and the frontmatter status.
+        assert_eq!(doc.sections[0].chunks[0].canonical_id, "ingest:doc:docs:f.md:_root");
+        assert!(doc.sections[0].chunks[0].body.contains("[Document: f.md]"));
+        assert!(doc.sections[0].chunks[0].body.contains("[Status: draft]"));
     }
 
     #[test]
-    fn canonical_id_typical_shape() {
-        let chunk = make_chunk(&["Setup", "Configure DB"], "body", 1);
-        let id = build_doc_canonical_id("docs", "guide.md", &chunk).unwrap();
-        assert_eq!(id, "ingest:doc:docs:guide.md:setup/configure-db");
-    }
+    fn build_doc_splits_oversized_section_with_hash_ids() {
+        let fm = Frontmatter::default();
+        let text = "# Big\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
+        let doc = build_source_document(Path::new("long.md"), "docs", &fm, text, "h", 5).unwrap();
 
-    #[test]
-    fn canonical_id_root_sentinel_when_no_heading() {
-        let chunk = make_chunk(&[], "preamble", 1);
-        let id = build_doc_canonical_id("docs", "intro.md", &chunk).unwrap();
-        assert_eq!(id, "ingest:doc:docs:intro.md:_root");
-    }
-
-    #[test]
-    fn canonical_id_appends_hash_when_split() {
-        let chunk = make_chunk(&["Big Section"], "first half", 2);
-        let id = build_doc_canonical_id("docs", "long.md", &chunk).unwrap();
-        let expected_hash = sub_chunk_hash("first half");
-        assert_eq!(expected_hash.len(), SUB_CHUNK_HASH_LEN);
-        assert_eq!(id, format!("ingest:doc:docs:long.md:big-section#{expected_hash}"));
-    }
-
-    #[test]
-    fn canonical_id_omits_hash_when_single() {
-        let chunk = make_chunk(&["Section"], "body", 1);
-        let id = build_doc_canonical_id("docs", "f.md", &chunk).unwrap();
-        assert!(!id.contains('#'), "single-chunk section should have no `#`: {id}");
-    }
-
-    #[test]
-    fn canonical_id_root_with_hash_when_split() {
-        let chunk = make_chunk(&[], "preamble part one", 2);
-        let id = build_doc_canonical_id("docs", "intro.md", &chunk).unwrap();
-        let expected_hash = sub_chunk_hash("preamble part one");
-        assert_eq!(id, format!("ingest:doc:docs:intro.md:_root#{expected_hash}"));
-    }
-
-    #[test]
-    fn canonical_id_unchanged_neighbour_keeps_id() {
-        // Three sub-chunks; mid edit doesn't perturb the outer two.
-        let first = make_chunk(&["S"], "alpha", 3);
-        let mid = make_chunk(&["S"], "beta", 3);
-        let last = make_chunk(&["S"], "gamma", 3);
-        let id_first = build_doc_canonical_id("d", "f.md", &first).unwrap();
-        let id_mid = build_doc_canonical_id("d", "f.md", &mid).unwrap();
-        let id_last = build_doc_canonical_id("d", "f.md", &last).unwrap();
-
-        let mid_edited = make_chunk(&["S"], "beta-edited", 3);
-        let id_mid_edited = build_doc_canonical_id("d", "f.md", &mid_edited).unwrap();
-
-        assert_eq!(id_first, build_doc_canonical_id("d", "f.md", &first).unwrap());
-        assert_eq!(id_last, build_doc_canonical_id("d", "f.md", &last).unwrap());
-        assert_ne!(id_mid, id_mid_edited);
-    }
-
-    #[test]
-    fn canonical_id_collapses_trivial_heading_edits() {
-        let baseline = make_chunk(&["Setup"], "body", 1);
-        let id_baseline = build_doc_canonical_id("d", "f.md", &baseline).unwrap();
-        for variant in [
-            make_chunk(&["setup"], "body", 1),
-            make_chunk(&["Setup."], "body", 1),
-            make_chunk(&["Setup:"], "body", 1),
-            make_chunk(&[" Setup "], "body", 1),
-            make_chunk(&["SETUP"], "body", 1),
-        ] {
-            assert_eq!(build_doc_canonical_id("d", "f.md", &variant).unwrap(), id_baseline);
+        let section = doc.sections.iter().find(|s| s.heading_path == ["Big"]).unwrap();
+        assert!(section.chunks.len() >= 2);
+        assert!(section.chunks.iter().all(|c| c.sub_chunk_total == section.chunks.len()));
+        // Split sub-chunks get a `#hash` disambiguator; the hash is over the
+        // persisted (enriched) body.
+        for chunk in &section.chunks {
+            assert!(chunk.canonical_id.starts_with("ingest:doc:docs:long.md:big#"));
+            assert_eq!(
+                chunk.canonical_id,
+                format!("ingest:doc:docs:long.md:big#{}", sub_chunk_hash(&chunk.body))
+            );
         }
+        // Distinct sub-chunk bodies yield distinct IDs.
+        let ids: std::collections::HashSet<_> = section.chunks.iter().map(|c| &c.canonical_id).collect();
+        assert_eq!(ids.len(), section.chunks.len());
     }
 
     #[test]
-    fn canonical_id_rejects_over_cap_relative_path() {
-        // Push relative_path past 1024 bytes (the per-component diagnostic
-        // threshold) and the total over 2048.
-        let long_path = "a".repeat(2100);
-        let chunk = make_chunk(&["x"], "body", 1);
-        let err = build_doc_canonical_id("d", &long_path, &chunk).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("relative_path"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
+    fn build_doc_propagates_anchor_validation_error() {
+        // A non-ASCII heading slugs to an empty anchor segment, which the shared
+        // ID assembler rejects loudly.
+        let fm = Frontmatter::default();
+        let text = "# 日本語\n\n## Setup\n\nbody.\n";
+        let err = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap_err();
+        assert!(err.to_string().contains("empty segment"), "got: {err}");
     }
 
-    #[test]
-    fn canonical_id_rejects_over_cap_section_anchor() {
-        let long_heading = "a".repeat(2100);
-        let chunk = make_chunk(&[&long_heading], "body", 1);
-        let err = build_doc_canonical_id("d", "f.md", &chunk).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("section_anchor"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
-    }
+    // ── chunk_metadata_string_props ─────────────────────────────────
 
     #[test]
-    fn canonical_id_rejects_empty_anchor_segment() {
-        // A non-ASCII heading slugs to "" — combined with a real heading it
-        // produces an anchor with an empty segment, which is collision-prone
-        // and should fail loudly.
-        let chunk = make_chunk(&["日本語", "Setup"], "body", 1);
-        let err = build_doc_canonical_id("d", "f.md", &chunk).unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("empty segment"), "got: {msg}");
-    }
+    fn metadata_props_are_all_strings_including_ordinal() {
+        let fm = Frontmatter::default();
+        let text = "# A\n\nAlpha.\n\n# B\n\nBeta.\n";
+        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+        let section = &doc.sections[1]; // ordinal 1
+        let props = chunk_metadata_string_props(&doc, section, &section.chunks[0]);
 
-    #[test]
-    fn canonical_id_at_total_cap_boundary() {
-        // Build a relative_path that puts the assembled ID exactly at the cap.
-        let chunk = make_chunk(&["s"], "body", 1);
-        // Fixed bytes: prefix("ingest:doc:") + "d" + ":" + ":s" with anchor "s"
-        let prefix = format!("{DOC_CANONICAL_ID_PREFIX}d:");
-        let suffix = ":s";
-        let budget = DOC_CANONICAL_ID_BYTE_CAP - prefix.len() - suffix.len();
-        let path = "p".repeat(budget);
-        let id = build_doc_canonical_id("d", &path, &chunk).unwrap();
-        assert_eq!(id.len(), DOC_CANONICAL_ID_BYTE_CAP);
-    }
-
-    #[test]
-    fn canonical_id_re_ingest_is_stable() {
-        // Same inputs always produce the same canonical ID — the property the
-        // collision check leans on for re-ingest no-ops.
-        let chunk_a = make_chunk(&["Setup", "Steps"], "body", 1);
-        let chunk_b = make_chunk(&["Setup", "Steps"], "body", 1);
-        assert_eq!(
-            build_doc_canonical_id("d", "f.md", &chunk_a).unwrap(),
-            build_doc_canonical_id("d", "f.md", &chunk_b).unwrap()
-        );
-    }
-
-    // ── chunk_markdown.sub_chunk_total ──────────────────────────────
-
-    #[test]
-    fn chunk_markdown_sets_sub_chunk_total_to_one_for_unsplit_section() {
-        let text = "# Section\n\nShort body.\n";
-        let chunks = chunk_markdown(text, 800);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].sub_chunk_total, 1);
-    }
-
-    #[test]
-    fn chunk_markdown_sets_sub_chunk_total_to_n_for_split_section() {
-        // Force a split with a tiny token limit and multiple paragraphs.
-        let text = "# Section\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
-        let chunks = chunk_markdown(text, 5);
-        assert!(chunks.len() >= 2);
-        let total = chunks[0].sub_chunk_total;
-        assert!(total >= 2);
-        for chunk in &chunks {
-            assert_eq!(chunk.sub_chunk_total, total);
-        }
+        let ordinal = props.iter().find(|(k, _)| k == "ordinal").map(|(_, v)| v.as_str());
+        assert_eq!(ordinal, Some("1"));
+        // Required coordinates are present and the source system is markdown.
+        let system = props
+            .iter()
+            .find(|(k, _)| k == "source_system")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(system, Some("markdown"));
+        assert!(props.iter().any(|(k, _)| k == "section_anchor"));
+        assert!(props.iter().any(|(k, _)| k == "source_file"));
     }
 
     // ── try_resolve_head_sha ────────────────────────────────────────
