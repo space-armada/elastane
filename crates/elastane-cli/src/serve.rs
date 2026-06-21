@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,11 +20,11 @@ use elastane_core::{
     ImportMetadata, LayerId, LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType,
     ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
-    resolve_operator_identity,
+    resolve_local_layer_actor, resolve_operator_identity,
 };
 use elastane_engine::{
-    AggregateDirection, AggregateEntry, DatabaseManager, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery,
-    TraversalAnchor, UpsertOutcome,
+    AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
+    RelatedQuery, TraversalAnchor, UpsertOutcome,
 };
 use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType};
 use elastane_protocol::{
@@ -2248,9 +2248,18 @@ fn resolve_layer_and_allowlist(
     headers: &HeaderMap,
     state: &AppState,
     explicit_layer: Option<LayerId>,
+    auth_user: Option<&AuthenticatedUser>,
+    create_if_missing: bool,
 ) -> HandlerResult<(LayerId, Vec<elastane_core::AllowlistRecord>)> {
     let mut manager = lock_manager(state)?;
-    let layer_id = resolve_writable_layer(headers, &mut manager, state, explicit_layer)?;
+    let layer_id = resolve_writable_layer(
+        headers,
+        &mut manager,
+        state,
+        explicit_layer,
+        auth_user,
+        create_if_missing,
+    )?;
     let records = match manager.registry() {
         Some(registry) => registry
             .load_active_allowlist(now_epoch_ms())
@@ -2260,13 +2269,95 @@ fn resolve_layer_and_allowlist(
     Ok((layer_id, records))
 }
 
+/// Computes the principal's own writable-layer target: its layer id, identity
+/// tier, and the identity-tier selector value.
+///
+/// The layer is keyed on the identity convention: an identity-tier layer (the
+/// least-authoritative tier) selected by `<identity_tier> = "<identity>"`. For
+/// an authenticated request the identity is the user's identity (or its registry
+/// override for the identity tier); for an unauthenticated request it is the
+/// local actor (`ELASTANE_USER` → `$USER`, fallback `"local"`).
+fn request_writable_layer_target(
+    manager: &DatabaseManager,
+    auth_user: Option<&AuthenticatedUser>,
+) -> HandlerResult<(LayerId, TierName, String)> {
+    let identity_tier = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?
+        .tiers()
+        .last()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
+        .clone();
+
+    let identity_value = match auth_user {
+        Some(user) => {
+            let override_value = match manager.registry() {
+                Some(registry) => registry
+                    .load_identity_mappings(&user.identity)
+                    .map_err(map_core_error)?
+                    .get(identity_tier.as_str())
+                    .cloned(),
+                None => None,
+            };
+            override_value.unwrap_or_else(|| user.identity.clone())
+        }
+        None => resolve_local_layer_actor(),
+    };
+
+    let layer_id =
+        LayerId::new(&identity_value).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
+    Ok((layer_id, identity_tier, identity_value))
+}
+
+/// Resolves (and, when `create_if_missing`, creates) the principal's own
+/// writable layer through the shared get-or-create seam.
+///
+/// `create_if_missing` is `false` for dry-run, which resolves and reports the
+/// would-be target without side effects.
+fn ensure_request_writable_layer(
+    manager: &mut DatabaseManager,
+    auth_user: Option<&AuthenticatedUser>,
+    create_if_missing: bool,
+) -> HandlerResult<EnsuredLayer> {
+    let (layer_id, identity_tier, identity_value) = request_writable_layer_target(manager, auth_user)?;
+    let mut selectors = BTreeMap::new();
+    selectors.insert(identity_tier.as_str().to_string(), identity_value.clone());
+
+    let ensured = manager
+        .ensure_writable_layer(
+            &layer_id,
+            &identity_value,
+            &identity_tier,
+            None,
+            &selectors,
+            create_if_missing,
+        )
+        .map_err(map_error)?;
+
+    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+        tracing::info!(
+            layer_id = layer_id.as_str(),
+            tier = tier.as_str(),
+            "created writable layer on first write"
+        );
+    }
+
+    Ok(ensured)
+}
+
 /// Resolves the writable target layer from an explicit layer ID, session, or
 /// global fallback (least-authoritative writable layer).
+///
+/// On a fresh database with no layers, the no-session fallback provisions the
+/// principal's own writable layer through [`ensure_request_writable_layer`]
+/// (creating it when `create_if_missing`).
 fn resolve_writable_layer(
     headers: &HeaderMap,
     manager: &mut DatabaseManager,
     state: &AppState,
     explicit: Option<LayerId>,
+    auth_user: Option<&AuthenticatedUser>,
+    create_if_missing: bool,
 ) -> HandlerResult<LayerId> {
     if let Some(explicit) = explicit {
         if let Some(sid) = extract_session_id(headers) {
@@ -2301,12 +2392,20 @@ fn resolve_writable_layer(
             .registry()
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         let layers = registry.list_layers().map_err(map_core_error)?;
-        layers
+        let existing = layers
             .into_iter()
             .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
             .max_by_key(|(_, p)| p.value())
-            .map(|(id, _)| id)
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer available".to_string()))
+            .map(|(id, _)| id);
+        match existing {
+            // A database with no layers provisions the principal's own writable
+            // layer on the first write (and reports the would-be target for a
+            // dry-run).
+            None => Ok(ensure_request_writable_layer(manager, auth_user, create_if_missing)?
+                .layer_id()
+                .clone()),
+            Some(id) => Ok(id),
+        }
     }
 }
 
@@ -2598,83 +2697,113 @@ async fn session_create(
     };
 
     let (active_layer_ids, writable_layer_id, filtered_layers) = {
-        let manager = lock_manager(&state)?;
-        let hierarchy = manager
-            .hierarchy()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
-        let resolved = manager
-            .resolve_active_layers(&activation, &project)
-            .map_err(map_error)?;
+        let mut manager = lock_manager(&state)?;
 
-        // Writable target: when authenticated, pick the layer that matches
-        // the identity-derived selectors (the user's own layer).  When
-        // activate_scope=All activates peer layers, the writable layer must
-        // still be the one belonging to the authenticated user.
-        // When unauthenticated, fall back to least-authoritative (highest
-        // priority value) from the active set.
-        let writable = if let Some(ref id_sel) = derived_identity_selectors {
-            let identity_tier = hierarchy.tiers().last().cloned();
-            resolved
-                .active_layers
-                .iter()
-                .filter(|reg| {
-                    // Match the identity-tier layer whose selector values
-                    // intersect with the identity-derived selectors.
-                    identity_tier.as_ref() == Some(&reg.tier)
-                        && reg
-                            .selectors
-                            .iter()
-                            .all(|(k, v)| id_sel.get(k).map(|vs| vs.contains(v)).unwrap_or(false))
-                })
-                .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
-                .max_by_key(|(_, p)| p.value())
-                .map(|(id, _)| id)
-        } else {
-            resolved
-                .active_layers
-                .iter()
-                .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
-                .max_by_key(|(_, p)| p.value())
-                .map(|(id, _)| id)
-        };
+        // Resolve the active set and the writable target under an immutable
+        // borrow; the inner scope ends that borrow before any provisioning.
+        let (mut active_ids, mut writable, filtered_response) = {
+            let hierarchy = manager
+                .hierarchy()
+                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+            let resolved = manager
+                .resolve_active_layers(&activation, &project)
+                .map_err(map_error)?;
 
-        // Apply read_scope filtering when auth is enabled.
-        let auth_required = state.auth_required.load(Ordering::Acquire);
-        let (kept_layers, filtered) = if auth_required {
-            let identity_tier = hierarchy
-                .tiers()
-                .last()
-                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
-                .clone();
-
-            let tier_policies: std::collections::HashMap<_, _> = match manager.registry() {
-                Some(registry) => registry
-                    .load_all_tier_policies()
-                    .map_err(map_core_error)?
-                    .into_iter()
-                    .map(|p| (p.tier_name.clone(), p))
-                    .collect(),
-                None => Default::default(),
+            // Writable target: when authenticated, pick the layer that matches
+            // the identity-derived selectors (the user's own layer).  When
+            // activate_scope=All activates peer layers, the writable layer must
+            // still be the one belonging to the authenticated user.
+            // When unauthenticated, fall back to least-authoritative (highest
+            // priority value) from the active set.
+            let writable = if let Some(ref id_sel) = derived_identity_selectors {
+                let identity_tier = hierarchy.tiers().last().cloned();
+                resolved
+                    .active_layers
+                    .iter()
+                    .filter(|reg| {
+                        // Match the identity-tier layer whose selector values
+                        // intersect with the identity-derived selectors.
+                        identity_tier.as_ref() == Some(&reg.tier)
+                            && reg
+                                .selectors
+                                .iter()
+                                .all(|(k, v)| id_sel.get(k).map(|vs| vs.contains(v)).unwrap_or(false))
+                    })
+                    .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+                    .max_by_key(|(_, p)| p.value())
+                    .map(|(id, _)| id)
+            } else {
+                resolved
+                    .active_layers
+                    .iter()
+                    .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
+                    .max_by_key(|(_, p)| p.value())
+                    .map(|(id, _)| id)
             };
 
-            filter_layers_by_read_scope(
-                resolved.active_layers,
-                &identity_tier,
-                writable.as_ref(),
-                &tier_policies,
-                hierarchy,
-                auth_required,
-            )
-            .map_err(map_core_error)?
-        } else {
-            (resolved.active_layers, Vec::new())
+            // Apply read_scope filtering when auth is enabled.
+            let auth_required = state.auth_required.load(Ordering::Acquire);
+            let (kept_layers, filtered) = if auth_required {
+                let identity_tier = hierarchy
+                    .tiers()
+                    .last()
+                    .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "hierarchy has no tiers".to_string()))?
+                    .clone();
+
+                let tier_policies: std::collections::HashMap<_, _> = match manager.registry() {
+                    Some(registry) => registry
+                        .load_all_tier_policies()
+                        .map_err(map_core_error)?
+                        .into_iter()
+                        .map(|p| (p.tier_name.clone(), p))
+                        .collect(),
+                    None => Default::default(),
+                };
+
+                filter_layers_by_read_scope(
+                    resolved.active_layers,
+                    &identity_tier,
+                    writable.as_ref(),
+                    &tier_policies,
+                    hierarchy,
+                    auth_required,
+                )
+                .map_err(map_core_error)?
+            } else {
+                (resolved.active_layers, Vec::new())
+            };
+
+            let active_ids: Vec<LayerId> = kept_layers.iter().map(|r| r.layer_id.clone()).collect();
+            let filtered_response: Vec<FilteredLayer> = filtered
+                .into_iter()
+                .map(|(layer_id, reason)| FilteredLayer { layer_id, reason })
+                .collect();
+
+            (active_ids, writable, filtered_response)
         };
 
-        let active_ids: Vec<LayerId> = kept_layers.iter().map(|r| r.layer_id.clone()).collect();
-        let filtered_response: Vec<FilteredLayer> = filtered
-            .into_iter()
-            .map(|(layer_id, reason)| FilteredLayer { layer_id, reason })
-            .collect();
+        // Provision the principal's own writable layer when none resolved (a
+        // fresh database with no layers). Injecting its selector into the
+        // activation makes the layer reachable in the session's rebuilt stack
+        // (the unauthenticated case has no identity selector otherwise); the
+        // created layer also joins the active set so the session's writable
+        // target is concrete for every later write and surfaces in list-layers.
+        if writable.is_none() {
+            let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+            let (_, identity_tier, identity_value) = request_writable_layer_target(&manager, auth)?;
+            activation
+                .selectors
+                .entry(identity_tier.as_str().to_string())
+                .or_default()
+                .insert(identity_value);
+            let created_id = ensure_request_writable_layer(&mut manager, auth, true)?
+                .layer_id()
+                .clone();
+            if !active_ids.contains(&created_id) {
+                active_ids.push(created_id.clone());
+            }
+            writable = Some(created_id);
+        }
 
         (active_ids, writable, filtered_response)
     };
@@ -3587,8 +3716,13 @@ async fn memory_add(
     // one brief manager-lock scope. The lock is dropped before scanning so
     // it doesn't span the embedding/extraction `await` points or the
     // off-thread `spawn_blocking` scan path.
-    let (resolved_layer_id, allowlist_records) =
-        resolve_layer_and_allowlist(&headers, &state, request.layer_id.clone())?;
+    let (resolved_layer_id, allowlist_records) = resolve_layer_and_allowlist(
+        &headers,
+        &state,
+        request.layer_id.clone(),
+        auth_user.as_ref().map(|axum::Extension(u)| u),
+        true,
+    )?;
     let doc_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&resolved_layer_id), None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -4409,7 +4543,13 @@ async fn memory_add_batch(
     // effective layer in scope so layer-scoped entries fire correctly even
     // for items that override the default. Permanently dropping the lock
     // here keeps it from spanning the embedding `await` below.
-    let (default_layer_id, allowlist_records) = resolve_layer_and_allowlist(&headers, &state, None)?;
+    let (default_layer_id, allowlist_records) = resolve_layer_and_allowlist(
+        &headers,
+        &state,
+        None,
+        auth_user.as_ref().map(|axum::Extension(u)| u),
+        !dry_run,
+    )?;
 
     // Per-item document scan: classifies each item against the active policy
     // before the pre-embed batch call. Under `reject`, only the offending
@@ -4490,8 +4630,21 @@ async fn memory_add_batch(
 
     let mut manager = lock_manager(&state)?;
 
+    // On a fresh database a dry-run resolves the would-be writable layer without
+    // creating it, so the default layer can be absent. A real run created it
+    // during resolution above, so absence only ever occurs under dry-run.
+    let default_layer_exists = match manager.registry() {
+        Some(registry) => registry.get_layer(&default_layer_id).map_err(map_core_error)?.is_some(),
+        None => false,
+    };
+
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
-    check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
+    // Authorization compares the target against the principal's writable layer;
+    // the would-be layer is the principal's own (Own scope), so there is nothing
+    // to authorize against until it exists.
+    if default_layer_exists {
+        check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?;
+    }
 
     // Resolve operator identity for the run when invocation provenance is
     // attached. Consumed below to populate the IngestionRun node.
@@ -4606,6 +4759,20 @@ async fn memory_add_batch(
         // overridden the UUID with a client-supplied value.
         if let Some(grafeo::Value::String(s)) = properties.get("canonical_id") {
             canonical_id = s.to_string();
+        }
+
+        // Dry-run against a would-be-created layer: the layer has no contents
+        // yet, so every item is a new insert. Predict without touching the
+        // stack (the absent layer is not present in it).
+        if dry_run && stack.get_layer(layer_id.as_str()).is_none() {
+            results.push(MemoryAddResponse {
+                canonical_id,
+                layer_id,
+                extracted_facts: None,
+                upsert_outcome: Some(UpsertOutcome::Created),
+                rejection: None,
+            });
+            continue;
         }
 
         let layer_ref = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
@@ -4848,9 +5015,9 @@ async fn memory_summarize(
     // Step 1: Read existing memories (under lock), then release lock.
     let (layer_id, memory_entries, allowlist_records) = {
         let mut manager = lock_manager(&state)?;
-        let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
-
         let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+        let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
+
         check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
         let allowlist_records = match manager.registry() {
@@ -5053,9 +5220,9 @@ async fn memory_import(
     Json(request): Json<MemoryImportRequest>,
 ) -> ApiResult<MemoryImportResponse> {
     let mut manager = lock_manager(&state)?;
-    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id)?;
-
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
+
     check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
 
     let stack = build_stack_for_request(&headers, &state, &manager)?;
@@ -9884,6 +10051,203 @@ mod tests {
         assert_eq!(resp.status(), 200);
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["layer_id"].as_str().unwrap(), "bob");
+    }
+
+    /// Initialises a database with a persisted tier hierarchy but no layers,
+    /// matching what `elastane init` produces before the first write.
+    fn init_layerless_db(dir: &Path) {
+        let manager = DatabaseManager::open_with_registry(dir, four_tier_hierarchy()).unwrap();
+        let registry = manager.registry().unwrap();
+        if registry.load_hierarchy().unwrap().is_none() {
+            registry
+                .store_hierarchy(&four_tier_hierarchy(), &elastane_core::TierConfigMap::default())
+                .unwrap();
+        }
+    }
+
+    /// Counts registered layers by reopening the database. The caller must drop
+    /// the server first so the advisory lock is free.
+    fn registered_layer_count(dir: &Path) -> usize {
+        let manager = DatabaseManager::open_existing(dir).unwrap();
+        manager.registry().unwrap().list_layers().unwrap().len()
+    }
+
+    #[test]
+    fn first_no_session_write_provisions_writable_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // First write to a layerless database creates the writable layer.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({ "content": "first note", "actor": "tester" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let first: serde_json::Value = resp.json().unwrap();
+        let layer = first["layer_id"].as_str().unwrap().to_owned();
+        assert!(!layer.is_empty());
+
+        // A second write resolves the same layer rather than creating another.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({ "content": "second note", "actor": "tester" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let second: serde_json::Value = resp.json().unwrap();
+        assert_eq!(second["layer_id"].as_str().unwrap(), layer);
+
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 1, "exactly one writable layer");
+    }
+
+    #[test]
+    fn session_create_provisions_writable_layer_on_layerless_db() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // A session against a layerless database provisions its writable layer.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({ "selectors": {} }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session: serde_json::Value = resp.json().unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+        let writable = session["writable_layer_id"]
+            .as_str()
+            .expect("writable layer provisioned");
+        assert!(!writable.is_empty());
+
+        // A session write lands in the provisioned writable layer.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({ "content": "session note", "actor": "tester" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"].as_str().unwrap(), writable);
+
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 1);
+    }
+
+    #[test]
+    fn authenticated_session_provisions_identity_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // An authenticated session keys the writable layer on the identity.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "selectors": { "user": ["alice@test.com"] } }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let session: serde_json::Value = resp.json().unwrap();
+        let session_id = session["session_id"].as_str().unwrap();
+        assert_eq!(session["writable_layer_id"].as_str().unwrap(), "alice@test.com");
+
+        // list-layers marks the provisioned identity layer writable.
+        let resp = client
+            .post(format!("{}/elastane/list-layers", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let layers: serde_json::Value = resp.json().unwrap();
+        let writable_entry = layers["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["writable"].as_bool() == Some(true))
+            .expect("a writable layer is listed");
+        assert_eq!(writable_entry["layer_id"].as_str().unwrap(), "alice@test.com");
+
+        // A session write succeeds into the identity layer.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", session_id)
+            .json(&serde_json::json!({ "content": "alice note", "actor": "alice" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.json::<serde_json::Value>().unwrap()["layer_id"].as_str().unwrap(),
+            "alice@test.com"
+        );
+    }
+
+    #[test]
+    fn explicit_missing_layer_target_is_not_provisioned() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // An explicit target that does not exist is never auto-created; the
+        // write fails loudly.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "note",
+                "actor": "tester",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_ne!(resp.status(), 200, "absent explicit target must not succeed");
+
+        drop(server);
+        assert_eq!(
+            registered_layer_count(dir.path()),
+            0,
+            "no layer provisioned for an explicit target"
+        );
+    }
+
+    #[test]
+    fn batch_dry_run_on_layerless_db_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [{ "content": "preview note", "actor": "tester" }],
+                "dry_run": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let outcome = body["results"][0]["upsert_outcome"].as_str().unwrap();
+        assert_eq!(outcome, "created", "a would-be-created layer predicts a new insert");
+
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 0, "dry-run must create no layer");
     }
 
     #[test]

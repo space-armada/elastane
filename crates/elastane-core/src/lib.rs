@@ -20,7 +20,7 @@ pub use activation::{
 pub use auth::{
     AuthenticatedUser, Credential, OperatorIdentity, OperatorIdentitySource, PrincipalType, TokenRecord,
     engine_autonomous_user, generate_token, hash_token, now_epoch_secs, resolve_credential, resolve_identity_selectors,
-    resolve_operator_identity,
+    resolve_local_layer_actor, resolve_operator_identity,
 };
 pub use context::{ContextPath, ContextTree};
 pub use error::{Error, Result};
