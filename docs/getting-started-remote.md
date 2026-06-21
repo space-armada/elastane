@@ -103,6 +103,13 @@ The remote instance is the only path that runs the embedding pipeline —
 local-mode ingestion writes nodes directly and skips embeddings, so any
 content ingested locally is **not** searchable on the remote.
 
+Your first write against a fresh remote database — the first ingest or your
+agent's first `memory_add` — provisions your own writable layer on the server
+automatically, keyed to your authenticated identity (the same selector
+convention the server uses for every layer). There's no separate provisioning
+step, and the server logs the creation once at info level. See
+[architecture/access-control.md](architecture/access-control.md#first-write-layer-provisioning).
+
 For ingestion specifics — including the `service`-typed token requirement
 and CI integration — see
 [operations/remote-ingestion-setup.md](operations/remote-ingestion-setup.md).

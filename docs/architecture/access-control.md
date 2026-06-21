@@ -60,7 +60,9 @@ An incoming HTTP request passes through three stages:
    `auth_with_insecure_opt_out` set) and no authenticated user is present, the
    write is allowed. With a session, the target layer is compared against the
    session's pre-computed `writable_layer_id`. Without a session, the writable
-   layer is resolved from the identity on the fly. A mismatch returns 403.
+   layer is resolved from the identity on the fly. A mismatch returns 403. When
+   the resolved own-tier layer does not exist yet, the write creates it rather
+   than failing — see [First-write layer provisioning](#first-write-layer-provisioning).
 
 ### Key types
 
@@ -109,6 +111,47 @@ Resolution follows three levels in priority order:
    extend the selector set. Only relevant when the auth protocol provides attributes.
    API keys currently populate only `identity`. Mappings are managed using the
   `elastane identity map-attribute` command.
+
+## First-Write Layer Provisioning
+
+A database created by `elastane init` or `elastane db create` has a tier
+hierarchy but no layer instances. Rather than requiring a separate provisioning
+step, the **first write lazily provisions the principal's own writable layer**.
+When a write resolves its writable layer and that layer does not exist yet, the
+write creates it instead of erroring.
+
+- **Convention-derived identity, never a user-chosen name.** The created layer is
+  the identity-tier (least-authoritative) layer, keyed by the same selector
+  convention as every other layer: `<identity_tier> = "<identity>"`, honoring
+  override and attribute mappings (see [Identity selector
+  resolution](#identity-selector-resolution)). For authenticated and session writes
+  the identity is the authenticated user. For local and no-session writes it is
+  the actor Elastane already resolves for provenance — `ELASTANE_USER` →
+  `$USER`, with a fixed `"local"` fallback when no OS user resolves. Because the
+  selectors follow the convention, a later write resolves the same layer; the
+  create happens once and is idempotent.
+
+- **Authorization-gated to the principal's own layer.** Creation runs inside
+  `check_write_authorization` and is limited to the layer the principal's
+  `write_scope = own` already authorizes. A write targeting an
+  ancestor tier whose layer is absent stays a loud error and is **never**
+  auto-created — ancestor tiers remain `service-only`. Provisioning of
+  consensus-materialization target layers in shared ancestor tiers is a separate
+  system-autonomous path and is out of scope here.
+
+- **Announced, not silent.** Creating the first layer also locks the tier
+  hierarchy (see the `Tier lock` row under Infrastructure operations below), so
+  it is surfaced: an info-level server log line, and a one-line CLI notice
+  (`Created writable layer <id> in tier <tier>.`). It is expected behavior, so
+  it is info-level, not a warning.
+
+- **Dry-run creates nothing.** `ingest-docs --dry-run` and the server's `dry_run`
+  batch path resolve and report the layer that *would* be created without
+  creating it, so a preview never predicts a spurious "no writable layer"
+  failure.
+
+All four write paths (local ingest, no-session server, session, and MCP) share a
+single get-or-create seam, so this behavior cannot drift apart between them.
 
 ## Operation Classes
 

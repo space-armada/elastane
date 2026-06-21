@@ -258,6 +258,22 @@ Step 6 the counts will grow.
 Optionally, seed the knowledge base with your project's existing documentation
 and history.
 
+### Your first write creates the writable layer
+
+A freshly `init`-ed database has the tier hierarchy but no layer to write into
+yet. The **first write** — the first ingest below, or your agent's first
+`memory_add` — creates your writable layer automatically; there's no separate
+"create layer" step. You'll see a one-line notice:
+
+```
+Created writable layer `<id>` in tier `<tier>`.
+```
+
+The layer is keyed on your OS user (`ELASTANE_USER` if set, otherwise `$USER`,
+falling back to `local`), so re-running ingestion resolves the same layer
+instead of creating a second one. Pass `--dry-run` to preview the target layer
+without creating anything.
+
 ### What gets ingested?
 
 `ingest-docs` and `ingest-commits` are **separate corpora** with no overlap:
