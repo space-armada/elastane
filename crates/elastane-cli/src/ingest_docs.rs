@@ -9,7 +9,8 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 use elastane_core::LayerId;
-use elastane_engine::DatabaseManager;
+use elastane_core::auth::resolve_local_layer_actor;
+use elastane_engine::{DatabaseManager, EnsuredLayer};
 use elastane_protocol::{
     IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
 };
@@ -735,25 +736,39 @@ fn try_resolve_head_sha(dir: &Path) -> Option<String> {
     if sha.is_empty() { None } else { Some(sha) }
 }
 
-/// Resolve the target layer ID (least-authoritative layer).
-fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
-    let hierarchy = manager.hierarchy().ok_or_else(|| CliError::IngestDocs {
-        reason: "no hierarchy loaded".to_string(),
-    })?;
-    let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
-        reason: "no registry loaded".to_string(),
-    })?;
-    let layers = registry.list_layers().map_err(|e| CliError::IngestDocs {
-        reason: format!("failed to list layers: {e}"),
-    })?;
-
-    layers
-        .into_iter()
-        .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
-        .max_by_key(|(_, p)| p.value())
-        .map(|(id, _)| id)
+/// Resolve (and, when `create_if_missing`, create) the writable layer for a
+/// local write through the shared get-or-create seam.
+///
+/// The local/no-session write keys its layer on the actor convention: an
+/// identity-tier layer (the least-authoritative tier) selected by
+/// `<identity_tier> = "<actor>"`, where the actor is `ELASTANE_USER` → `$USER`,
+/// falling back to `"local"`. The first write creates this layer (and locks the
+/// tier hierarchy); a later write resolves the same layer. `create_if_missing`
+/// is `false` for dry-run, which resolves and reports without side effects.
+fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -> CliResult<EnsuredLayer> {
+    let identity_tier = manager
+        .hierarchy()
         .ok_or_else(|| CliError::IngestDocs {
-            reason: "no writable layer available".to_string(),
+            reason: "no hierarchy loaded".to_string(),
+        })?
+        .tiers()
+        .last()
+        .ok_or_else(|| CliError::IngestDocs {
+            reason: "hierarchy has no tiers".to_string(),
+        })?
+        .clone();
+
+    let actor = resolve_local_layer_actor();
+    let layer_id = LayerId::new(&actor).map_err(|e| CliError::IngestDocs {
+        reason: format!("invalid actor identity for layer: {e}"),
+    })?;
+    let mut selectors = BTreeMap::new();
+    selectors.insert(identity_tier.as_str().to_string(), actor.clone());
+
+    manager
+        .ensure_writable_layer(&layer_id, &actor, &identity_tier, None, &selectors, create_if_missing)
+        .map_err(|e| CliError::IngestDocs {
+            reason: format!("failed to resolve writable layer: {e}"),
         })
 }
 
@@ -888,6 +903,24 @@ pub(crate) fn run(
                 "\nDry run: {} files, {} chunks would be ingested, {} skipped",
                 total, total_chunks, files_skipped
             );
+            // For local targets, resolve the writable layer (without creating it)
+            // so the preview reports the layer the real run would write to or
+            // create. Remote targets resolve server-side.
+            if let ResolvedInstance::Local { db_dir } = &target {
+                let mut manager = transport::open_existing(db_dir)?;
+                match ensure_target_layer(&mut manager, false)? {
+                    EnsuredLayer::WouldCreate { layer_id, tier } => {
+                        println!(
+                            "Would create writable layer `{}` in tier `{}`.",
+                            layer_id.as_str(),
+                            tier.as_str()
+                        );
+                    }
+                    ensured => {
+                        println!("Would write to layer `{}`.", ensured.layer_id().as_str());
+                    }
+                }
+            }
         }
         return Ok(());
     }
@@ -1002,7 +1035,17 @@ fn run_local(
     }
 
     let mut manager = transport::open_existing(db_dir)?;
-    let layer_id = resolve_target_layer(&manager)?;
+    let ensured = ensure_target_layer(&mut manager, true)?;
+    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+        if !json {
+            println!(
+                "Created writable layer `{}` in tier `{}`.",
+                layer_id.as_str(),
+                tier.as_str()
+            );
+        }
+    }
+    let layer_id = ensured.layer_id().clone();
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestDocs {
         reason: format!("failed to open timeline: {e}"),
@@ -1714,5 +1757,67 @@ mod tests {
             ],
         };
         meta.validate().expect("freshly minted IngestionRunMeta must validate");
+    }
+
+    // ── ensure_target_layer (writable-layer seam) ───────────────────
+
+    use elastane_core::{TierHierarchy, TierName};
+
+    fn test_hierarchy() -> TierHierarchy {
+        TierHierarchy::new(vec![TierName::new("shared").unwrap(), TierName::new("user").unwrap()]).unwrap()
+    }
+
+    #[test]
+    fn ensure_target_layer_creates_on_first_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(tmp.path(), test_hierarchy()).unwrap();
+
+        let ensured = ensure_target_layer(&mut manager, true).unwrap();
+        assert!(ensured.was_created(), "first write should create the writable layer");
+
+        // The created layer sits on the least-authoritative ("user") tier and is
+        // selected by `<identity_tier> = <actor>`, so a later resolve finds it.
+        let actor = ensured.layer_id().as_str().to_string();
+        let registry = manager.registry().unwrap();
+        let layers = registry.list_layers().unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].tier.as_str(), "user");
+        assert_eq!(
+            layers[0].selectors.get("user").map(String::as_str),
+            Some(actor.as_str())
+        );
+    }
+
+    #[test]
+    fn ensure_target_layer_is_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(tmp.path(), test_hierarchy()).unwrap();
+
+        let first = ensure_target_layer(&mut manager, true).unwrap();
+        let second = ensure_target_layer(&mut manager, true).unwrap();
+
+        assert!(first.was_created());
+        assert!(
+            !second.was_created(),
+            "re-running the write must not create a second layer"
+        );
+        assert_eq!(first.layer_id(), second.layer_id());
+        assert_eq!(manager.registry().unwrap().list_layers().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ensure_target_layer_dry_run_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(tmp.path(), test_hierarchy()).unwrap();
+
+        let ensured = ensure_target_layer(&mut manager, false).unwrap();
+        assert!(
+            matches!(ensured, EnsuredLayer::WouldCreate { .. }),
+            "dry-run on a fresh database should report the would-be target"
+        );
+        assert!(
+            manager.registry().unwrap().list_layers().unwrap().is_empty(),
+            "dry-run must create no layer"
+        );
     }
 }

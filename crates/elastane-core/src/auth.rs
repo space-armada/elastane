@@ -121,7 +121,21 @@ pub fn resolve_operator_identity(auth: Option<&AuthenticatedUser>) -> OperatorId
         };
     }
 
-    let identity = std::env::var("ELASTANE_USER")
+    let identity = resolve_os_user().unwrap_or_else(|| "unknown".to_string());
+
+    let hostname = gethostname::gethostname().into_string().ok().filter(|s| !s.is_empty());
+
+    OperatorIdentity {
+        identity,
+        hostname,
+        source: OperatorIdentitySource::LocalOs,
+    }
+}
+
+/// Resolve the OS user for the current process: `$ELASTANE_USER` → `$USER`
+/// (Unix only), returning `None` when neither yields a non-empty value.
+fn resolve_os_user() -> Option<String> {
+    std::env::var("ELASTANE_USER")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -134,15 +148,17 @@ pub fn resolve_operator_identity(auth: Option<&AuthenticatedUser>) -> OperatorId
                 None
             }
         })
-        .unwrap_or_else(|| "unknown".to_string());
+}
 
-    let hostname = gethostname::gethostname().into_string().ok().filter(|s| !s.is_empty());
+/// Conventional fallback actor for local writes when no OS user resolves.
+pub const LOCAL_LAYER_ACTOR: &str = "local";
 
-    OperatorIdentity {
-        identity,
-        hostname,
-        source: OperatorIdentitySource::LocalOs,
-    }
+/// Actor identity used to key the writable layer for local/no-session writes:
+/// `$ELASTANE_USER` → `$USER`, falling back to the fixed conventional identity
+/// `"local"` (rather than the `"unknown"` provenance sentinel) so the selector
+/// is always clean.
+pub fn resolve_local_layer_actor() -> String {
+    resolve_os_user().unwrap_or_else(|| LOCAL_LAYER_ACTOR.to_string())
 }
 
 /// A resolved client-side credential for authenticating to a remote server.
