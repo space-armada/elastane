@@ -6,17 +6,19 @@
 //! direct engine path is covered separately in `engine::sync_local_layers`
 //! library tests.
 //!
-//! `Project::bootstrap_with_slug` registers a `<slug>-user` layer in the
-//! `user` tier with selector `user=e2e`. We add a memory to project A's
-//! layer through a server-backed `memory add`, then sync that layer's
-//! contents into the target layer registered in project B, then assert
-//! the node is visible in B.
+//! Both projects start as tiers-only databases (no seeded layer). Each
+//! project's writable layer is created on its first write through the
+//! create-on-first-write path: project A via a server-backed `memory add`,
+//! project B via a local `ingest-docs`. Both writes resolve the actor
+//! `ELASTANE_USER=e2e`, so both layers are named `e2e`. `sync` requires its
+//! target layer to already exist, so provisioning B with a real write is what
+//! gives `sync` somewhere to write into.
 //!
 //! Scope guard: this test asserts on JSON shape, exit code, and the
 //! presence of the node after sync. It does NOT assert on score, fusion
 //! weights, or rank order.
 
-use elastane_e2e::{Project, ServeChild, tempdir};
+use elastane_e2e::{Project, ServeChild, doc_tree, tempdir};
 
 #[test]
 fn sync_copies_node_from_project_a_to_project_b() {
@@ -26,7 +28,8 @@ fn sync_copies_node_from_project_a_to_project_b() {
 
     // Spawn a server for project A so we can write a memory through the
     // server transport (memory add via local:// without a running server
-    // would hit the auto-launch path, which doesn't pass --insecure).
+    // would hit the auto-launch path, which doesn't pass --insecure). This
+    // first write creates A's `e2e` writable layer.
     let serve_a = ServeChild::spawn(&project_a);
     serve_a.wait_until_ready().expect("serve_a ready");
 
@@ -53,10 +56,28 @@ fn sync_copies_node_from_project_a_to_project_b() {
 
     drop(serve_a);
 
-    // sync uses direct engine access; both DBs must be quiescent.
-    let source_layer = format!("{}-user", project_a.slug());
-    let target_layer = format!("{}-user", project_b.slug());
+    // Provision project B's writable layer with a local first write. `sync`
+    // only opens its target layer (it never creates one), so B needs an `e2e`
+    // layer to exist before the sync runs. A local ingest creates it and leaves
+    // the database quiescent for the direct-engine sync that follows.
+    let seed = tmp.path().join("seed");
+    doc_tree(&seed, &[("seed.md", "# Seed\n\nProvision the target layer.")]);
+    let instance_b = format!("local://{}", project_b.slug());
+    project_b
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            seed.to_str().expect("utf8 path"),
+            "--instance",
+            &instance_b,
+            "--json",
+        ])
+        .assert()
+        .success();
 
+    // sync uses direct engine access; both DBs must be quiescent.
     let sync_assert = project_a
         .cmd()
         .args([
@@ -64,11 +85,11 @@ fn sync_copies_node_from_project_a_to_project_b() {
             "--source-db-dir",
             project_a.db_dir().to_str().expect("utf8"),
             "--source-layer",
-            &source_layer,
+            "e2e",
             "--target-db-dir",
             project_b.db_dir().to_str().expect("utf8"),
             "--target-layer",
-            &target_layer,
+            "e2e",
             "--json",
         ])
         .assert()
@@ -89,7 +110,6 @@ fn sync_copies_node_from_project_a_to_project_b() {
     // Verify the node now lives in project B by querying through a server.
     let serve_b = ServeChild::spawn(&project_b);
     serve_b.wait_until_ready().expect("serve_b ready");
-    let instance_b = format!("local://{}", project_b.slug());
     project_b
         .cmd()
         .args(["memory", "get", &canonical_id, "--instance", &instance_b, "-o", "json"])

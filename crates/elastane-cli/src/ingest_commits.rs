@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use elastane_core::LayerId;
-use elastane_engine::DatabaseManager;
+use elastane_core::auth::resolve_local_layer_actor;
+use elastane_engine::{DatabaseManager, EnsuredLayer};
 use elastane_protocol::{
     IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
 };
@@ -364,25 +365,38 @@ fn resolve_head_sha(repo_path: &Path) -> CliResult<String> {
 /// embedding-pass memory between batches.
 pub(crate) const REMOTE_BATCH_SIZE: usize = 100;
 
-/// Resolve the target layer ID (least-authoritative layer).
-fn resolve_target_layer(manager: &DatabaseManager) -> CliResult<LayerId> {
-    let hierarchy = manager.hierarchy().ok_or_else(|| CliError::IngestCommits {
-        reason: "no hierarchy loaded".to_string(),
-    })?;
-    let registry = manager.registry().ok_or_else(|| CliError::IngestCommits {
-        reason: "no registry loaded".to_string(),
-    })?;
-    let layers = registry.list_layers().map_err(|e| CliError::IngestCommits {
-        reason: format!("failed to list layers: {e}"),
-    })?;
-
-    layers
-        .into_iter()
-        .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
-        .max_by_key(|(_, p)| p.value())
-        .map(|(id, _)| id)
+/// Resolve (and create on first write) the writable layer for a local commit
+/// ingest through the shared get-or-create seam.
+///
+/// Mirrors the document path: an identity-tier layer (the least-authoritative
+/// tier) selected by `<identity_tier> = "<actor>"`, where the actor is
+/// `ELASTANE_USER` → `$USER`, falling back to `"local"`. The first write creates
+/// this layer (and locks the tier hierarchy); a later write resolves the same
+/// layer.
+fn ensure_target_layer(manager: &mut DatabaseManager) -> CliResult<EnsuredLayer> {
+    let identity_tier = manager
+        .hierarchy()
         .ok_or_else(|| CliError::IngestCommits {
-            reason: "no writable layer available".to_string(),
+            reason: "no hierarchy loaded".to_string(),
+        })?
+        .tiers()
+        .last()
+        .ok_or_else(|| CliError::IngestCommits {
+            reason: "hierarchy has no tiers".to_string(),
+        })?
+        .clone();
+
+    let actor = resolve_local_layer_actor();
+    let layer_id = LayerId::new(&actor).map_err(|e| CliError::IngestCommits {
+        reason: format!("invalid actor identity for layer: {e}"),
+    })?;
+    let mut selectors = BTreeMap::new();
+    selectors.insert(identity_tier.as_str().to_string(), actor.clone());
+
+    manager
+        .ensure_writable_layer(&layer_id, &actor, &identity_tier, None, &selectors, true)
+        .map_err(|e| CliError::IngestCommits {
+            reason: format!("failed to resolve writable layer: {e}"),
         })
 }
 
@@ -830,7 +844,17 @@ fn run_local(
     }
 
     let mut manager = transport::open_existing(db_dir)?;
-    let layer_id = resolve_target_layer(&manager)?;
+    let ensured = ensure_target_layer(&mut manager)?;
+    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+        if !json {
+            println!(
+                "Created writable layer `{}` in tier `{}`.",
+                layer_id.as_str(),
+                tier.as_str()
+            );
+        }
+    }
+    let layer_id = ensured.layer_id().clone();
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to open timeline: {e}"),

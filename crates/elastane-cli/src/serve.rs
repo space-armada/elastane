@@ -2318,6 +2318,7 @@ fn ensure_request_writable_layer(
     manager: &mut DatabaseManager,
     auth_user: Option<&AuthenticatedUser>,
     create_if_missing: bool,
+    embedding_dims: Option<usize>,
 ) -> HandlerResult<EnsuredLayer> {
     let (layer_id, identity_tier, identity_value) = request_writable_layer_target(manager, auth_user)?;
     let mut selectors = BTreeMap::new();
@@ -2334,7 +2335,14 @@ fn ensure_request_writable_layer(
         )
         .map_err(map_error)?;
 
-    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+    if let EnsuredLayer::Created { layer_id, tier, db } = &ensured {
+        // Startup `ensure_indexes` only declares the `Memory` text and vector
+        // indexes on layers that exist when the server boots. A layer created
+        // lazily on first write arrives after that pass, so its indexes must be
+        // declared here — otherwise nodes are persisted but never enter the
+        // search index and the write is silently unsearchable.
+        ensure_created_layer_indexes(db, layer_id, embedding_dims)?;
+
         tracing::info!(
             layer_id = layer_id.as_str(),
             tier = tier.as_str(),
@@ -2343,6 +2351,31 @@ fn ensure_request_writable_layer(
     }
 
     Ok(ensured)
+}
+
+/// Declares the `Memory` text and embedding indexes on a freshly created layer,
+/// mirroring startup [`ensure_indexes`] for the lazy create-on-first-write path.
+fn ensure_created_layer_indexes(
+    db: &grafeo::GrafeoDB,
+    layer_id: &LayerId,
+    embedding_dims: Option<usize>,
+) -> HandlerResult<()> {
+    db.create_text_index("Memory", "body").map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("text index on `{}`: {e}", layer_id.as_str()),
+        )
+    })?;
+    if let Some(dims) = embedding_dims {
+        db.create_vector_index("Memory", "embedding", Some(dims), Some("cosine"), None, None, None)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("vector index on `{}`: {e}", layer_id.as_str()),
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// Resolves the writable target layer from an explicit layer ID, session, or
@@ -2401,9 +2434,14 @@ fn resolve_writable_layer(
             // A database with no layers provisions the principal's own writable
             // layer on the first write (and reports the would-be target for a
             // dry-run).
-            None => Ok(ensure_request_writable_layer(manager, auth_user, create_if_missing)?
-                .layer_id()
-                .clone()),
+            None => {
+                let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
+                Ok(
+                    ensure_request_writable_layer(manager, auth_user, create_if_missing, embedding_dims)?
+                        .layer_id()
+                        .clone(),
+                )
+            }
             Some(id) => Ok(id),
         }
     }
@@ -2796,7 +2834,8 @@ async fn session_create(
                 .entry(identity_tier.as_str().to_string())
                 .or_default()
                 .insert(identity_value);
-            let created_id = ensure_request_writable_layer(&mut manager, auth, true)?
+            let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
+            let created_id = ensure_request_writable_layer(&mut manager, auth, true, embedding_dims)?
                 .layer_id()
                 .clone();
             if !active_ids.contains(&created_id) {

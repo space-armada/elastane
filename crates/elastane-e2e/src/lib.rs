@@ -6,7 +6,6 @@
 //! (numeric scores, rank order, fusion weights, extraction-content shape)
 //! are out of scope per the e2e scope guard.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read as _, Write};
@@ -18,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
-use elastane_core::{LayerId, StarterTemplate};
+use elastane_core::StarterTemplate;
 use elastane_engine::DatabaseManager;
 use insta::Settings;
 
@@ -73,6 +72,11 @@ impl Project {
     /// `<tempdir>/home/.local/share/elastane/dbs/<slug>/` with the `personal`
     /// starter template's tier hierarchy. The `DatabaseManager` is dropped
     /// before this returns so its advisory lock is released.
+    ///
+    /// The result is a *tiers-only* database — the realistic state of a freshly
+    /// `init`-ed project. No writable layer is seeded: the product creates the
+    /// principal's own writable layer on the first write, and journeys exercise
+    /// that path rather than a pre-baked layer.
     pub fn bootstrap(tempdir: &Path) -> Self {
         Self::bootstrap_with_slug(tempdir, PROJECT_SLUG)
     }
@@ -80,6 +84,13 @@ impl Project {
     /// Like [`Self::bootstrap`] but with a caller-supplied slug. Use only
     /// when a journey needs two distinct projects under the same tempdir
     /// (e.g. the sync journey).
+    ///
+    /// Harness scope guard: bootstrap must not create state the product does
+    /// not create on its own. It installs only the tier hierarchy (what `init`
+    /// writes); the writable layer is left to be created by the first write
+    /// through `DatabaseManager::ensure_writable_layer`. Do not re-introduce a
+    /// manual `create_layer` here — doing so masks the create-on-first-write
+    /// path the suite exists to cover.
     pub fn bootstrap_with_slug(tempdir: &Path, slug: &str) -> Self {
         let home = tempdir.join("home");
         let db_dir = home.join(".local/share/elastane/dbs").join(slug);
@@ -89,33 +100,30 @@ impl Project {
         let hierarchy = template.tier_hierarchy();
         let tier_configs = template.tier_config_map();
 
-        let mut manager =
+        let manager =
             DatabaseManager::open_with_registry(&db_dir, hierarchy.clone()).expect("bootstrap project database");
         if let Some(registry) = manager.registry() {
             registry
                 .store_hierarchy(&hierarchy, &tier_configs)
                 .expect("store tier hierarchy");
         }
-
-        // Register a default writable layer in the least-authoritative ("user")
-        // tier with a `user=e2e` selector so a session created without project
-        // config picks it up as the writable layer. Without this, every
-        // server-backed write fails with "no writable layer in session".
-        let user_tier = hierarchy
-            .tiers()
-            .last()
-            .expect("personal hierarchy has at least one tier")
-            .clone();
-        let user_layer_id = LayerId::new(format!("{slug}-user")).expect("valid layer id");
-        let mut selectors = BTreeMap::new();
-        selectors.insert("user".to_owned(), "e2e".to_owned());
-        manager
-            .create_layer(&user_layer_id, "e2e user layer", &user_tier, None, &selectors)
-            .expect("create default user layer");
         drop(manager);
 
         Self {
             home,
+            db_dir,
+            slug: slug.to_owned(),
+        }
+    }
+
+    /// Handle for a project whose database was created by a real `elastane init`
+    /// run (see [`init_cmd`]), rather than by [`Self::bootstrap`]. Computes the
+    /// standard `HOME`-relative db directory for `slug` without creating or
+    /// seeding anything; the caller is responsible for having run `init` first.
+    pub fn existing(home: &Path, slug: &str) -> Self {
+        let db_dir = home.join(".local/share/elastane/dbs").join(slug);
+        Self {
+            home: home.to_path_buf(),
             db_dir,
             slug: slug.to_owned(),
         }
@@ -136,8 +144,9 @@ impl Project {
     /// Pre-configured `assert_cmd::Command` pointing at the elastane binary
     /// with `HOME` set to this project's tempdir-backed home and any
     /// dev-environment instance/credential env vars cleared. `ELASTANE_USER`
-    /// is pinned to `"e2e"` so session creation activates the default user
-    /// layer registered by [`Self::bootstrap_with_slug`].
+    /// is pinned to `"e2e"` so the actor that keys the writable layer is stable
+    /// across runs and machines; the first write creates an identity-tier layer
+    /// `user = "e2e"`, and later writes resolve the same layer.
     pub fn cmd(&self) -> Command {
         let mut cmd = Command::new(cli_binary_path());
         cmd.env("HOME", &self.home);
@@ -147,6 +156,25 @@ impl Project {
         cmd.env_remove("XDG_CACHE_HOME");
         cmd
     }
+}
+
+/// Returns the ids of all layers registered in the database at `db_dir`,
+/// sorted for stable assertions.
+///
+/// Opens the database with [`DatabaseManager::open_existing`], which takes the
+/// advisory lock — call this only when the database is quiescent (no running
+/// `serve` child holding the lock).
+pub fn layer_ids(db_dir: &Path) -> Vec<String> {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let registry = manager.registry().expect("database has a registry");
+    let mut ids: Vec<String> = registry
+        .list_layers()
+        .expect("list layers")
+        .into_iter()
+        .map(|layer| layer.layer_id.as_str().to_owned())
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// Creates a tempdir suitable for [`Project::bootstrap`].
@@ -316,6 +344,10 @@ impl ServeChild {
     pub fn spawn(project: &Project) -> Self {
         let mut cmd = StdCommand::new(cli_binary_path());
         cmd.env("HOME", project.home());
+        // Pin the server-side actor so a no-session first write creates a
+        // deterministic `user = "e2e"` layer, matching the client convention in
+        // [`Project::cmd`].
+        cmd.env("ELASTANE_USER", "e2e");
         cmd.env_remove("ELASTANE_INSTANCE");
         cmd.env_remove("ELASTANE_API_KEY");
         cmd.env_remove("XDG_CACHE_HOME");
