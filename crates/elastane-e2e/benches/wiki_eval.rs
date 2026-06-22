@@ -43,7 +43,9 @@ use elastane_engine::DatabaseManager;
 use elastane_engine::reembed::{ReembedConfig, reembed_layer};
 use elastane_inference::{EmbeddingProvider, FakeEmbeddingProvider};
 
-use elastane_e2e::wiki_eval::{Label, QueryCase, Relevance, load_wiki_query_set, wiki_corpus_dir};
+use elastane_e2e::wiki_eval::{
+    Label, QueryCase, Relevance, Section, load_wiki_query_set, resolve_section, wiki_corpus_dir,
+};
 use elastane_e2e::{Project, tempdir};
 
 /// Recall/precision cutoffs reported. The search fetches `MAX_K` once per
@@ -137,9 +139,6 @@ fn variants() -> Vec<Variant> {
     ]
 }
 
-/// A single (page, section_anchor) location; the section-level match unit.
-type Section = (String, String);
-
 /// One query's outcome under one variant: the ranked top-`MAX_K` hits resolved
 /// to sections (`None` for any hit that is not an ingested doc chunk) and the
 /// search latency.
@@ -185,23 +184,6 @@ impl Labels {
             primary_pages,
         }
     }
-}
-
-/// Resolves a chunk canonical ID to its `(page, section_anchor)`, section-level:
-/// `ingest:doc:{source_dir}:{relative_path}:{section_anchor}[#{sub_chunk_hash}]`.
-/// The trailing `#{sub_chunk_hash}` (present only when a section splits) is
-/// dropped so labels survive re-chunking. Returns `None` for any ID that is not
-/// an ingested doc chunk.
-fn resolve_section(canonical_id: &str) -> Option<Section> {
-    let rest = canonical_id.strip_prefix("ingest:doc:")?;
-    // relative_path and section_anchor never contain ':' (rejected at ingestion),
-    // so the first two ':' separators bound source_dir and relative_path.
-    let mut parts = rest.splitn(3, ':');
-    let _source_dir = parts.next()?;
-    let page = parts.next()?;
-    let anchor = parts.next()?;
-    let anchor = anchor.split('#').next().unwrap_or(anchor);
-    Some((page.to_owned(), anchor.to_owned()))
 }
 
 fn mean(values: &[f64]) -> f64 {

@@ -34,11 +34,22 @@ pub struct QueryCase {
     /// The natural-language query issued against the corpus.
     pub text: String,
     /// Marks an unambiguous query eligible for the binary must-hit CI gate.
-    /// Optional metadata; it carries no behavior in this fixture layer.
     #[serde(default)]
     pub must_hit: bool,
     /// Graded relevance labels for this query.
     pub labels: Vec<Label>,
+}
+
+impl QueryCase {
+    /// The `(page, section_anchor)` locations this query labels `primary` — the
+    /// authoritative answers the binary must-hit gate requires in the results.
+    pub fn primary_sections(&self) -> Vec<Section> {
+        self.labels
+            .iter()
+            .filter(|l| l.relevance == Relevance::Primary)
+            .map(|l| (l.page.clone(), l.section.clone()))
+            .collect()
+    }
 }
 
 /// One graded relevance judgment: a section of a page and how relevant it is.
@@ -85,4 +96,28 @@ pub fn load_wiki_query_set() -> QuerySet {
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("read wiki query fixtures at {}: {e}", path.display()));
     toml::from_str(&raw).unwrap_or_else(|e| panic!("parse wiki query fixtures at {}: {e}", path.display()))
+}
+
+/// A single `(page, section_anchor)` location — the section-level match unit
+/// that both labels and search hits resolve to.
+pub type Section = (String, String);
+
+/// Resolves a chunk canonical ID to its `(page, section_anchor)`, section-level:
+/// `ingest:doc:{source_dir}:{relative_path}:{section_anchor}[#{sub_chunk_hash}]`.
+/// The trailing `#{sub_chunk_hash}` (present only when a section splits) is
+/// dropped so labels survive re-chunking. Returns `None` for any ID that is not
+/// an ingested doc chunk.
+///
+/// Shared by the dev-report bench (`benches/wiki_eval.rs`) and the gated
+/// invariants (`tests/wiki_eval_invariants.rs`) so both score against one rule.
+pub fn resolve_section(canonical_id: &str) -> Option<Section> {
+    let rest = canonical_id.strip_prefix("ingest:doc:")?;
+    // relative_path and section_anchor never contain ':' (rejected at ingestion),
+    // so the first two ':' separators bound source_dir and relative_path.
+    let mut parts = rest.splitn(3, ':');
+    let _source_dir = parts.next()?;
+    let page = parts.next()?;
+    let anchor = parts.next()?;
+    let anchor = anchor.split('#').next().unwrap_or(anchor);
+    Some((page.to_owned(), anchor.to_owned()))
 }

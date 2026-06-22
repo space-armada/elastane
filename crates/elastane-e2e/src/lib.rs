@@ -340,6 +340,24 @@ pub fn doc_tree(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+/// Recursively copies the directory tree at `src` into `dst`, creating `dst`
+/// and any intermediate directories. Used to obtain a mutable working copy of a
+/// read-only fixture corpus so a test can edit it (e.g. removing a section) and
+/// re-ingest without touching the committed fixtures.
+pub fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create copy-dir destination");
+    for entry in fs::read_dir(src).expect("read copy-dir source") {
+        let entry = entry.expect("read copy-dir entry");
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().expect("stat copy-dir entry").is_dir() {
+            copy_dir_all(&from, &to);
+        } else {
+            fs::copy(&from, &to).expect("copy fixture file");
+        }
+    }
+}
+
 /// A running `elastane serve` child for journeys that drive the server
 /// lifecycle directly. Spawns either a Unix-socket data plane ([`Self::spawn`],
 /// used by SIGTERM and first-write journeys) or a TCP data plane
