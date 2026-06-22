@@ -7,8 +7,10 @@ quality report.
 
 This README documents the **corpus** — its shape, archetypes, and the
 conventions the content follows. The query/relevance fixtures live in
-`queries.toml` alongside this file (see below). A guide on how to add cases and
-interpret results lands once the eval runner exists.
+`queries.toml` alongside this file (see below). The recorded reference numbers
+for current retrieval behavior live in `baseline.md` (regenerate with
+`make wiki-eval`). A guide on how to add cases and interpret results lands once
+the eval runner exists.
 
 ## Query/relevance fixtures (`queries.toml`)
 

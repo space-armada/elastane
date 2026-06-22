@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
+.PHONY: build build-rust bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
 build: build-rust ## Build all components
 
@@ -84,6 +84,9 @@ lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
 
 bench-rust: ## Run Rust benchmarks
 	cargo bench --workspace
+
+wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
+	cargo bench -p elastane-e2e --bench wiki_eval
 
 fix-rust: ## Fix Rust clippy warnings
 	cargo clippy --workspace --fix --allow-dirty -- -D warnings
