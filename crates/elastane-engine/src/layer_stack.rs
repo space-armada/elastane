@@ -1564,7 +1564,21 @@ impl LayerStack {
             }
         }
 
-        Ok(injected.into_values().collect())
+        // Return in a deterministic order. The HashMap above dedupes neighbors
+        // reached from several anchors, but its iteration order is arbitrary, and
+        // injected neighbors routinely share a score (`decay` × a tied anchor
+        // score). The caller's later sort is by score alone, so without a stable
+        // ordering here the top-k truncation would pick different equal-scored
+        // neighbors run to run. Ordering by descending score then `canonical_id`
+        // makes expansion reproducible without changing which neighbors win.
+        let mut neighbors: Vec<RankedHit> = injected.into_values().collect();
+        neighbors.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+        });
+        Ok(neighbors)
     }
 
     /// One-hop graph traversal: from an anchor fact (or entity), returns the
@@ -1811,7 +1825,7 @@ impl LayerStack {
         let results: Vec<Result<_>> = layers
             .par_iter()
             .map(|layer| {
-                let hits = match (&request.vector, &request.text) {
+                let mut hits = match (&request.vector, &request.text) {
                     (Some(v), Some(t)) => layer.hybrid_search(
                         &request.label,
                         &t.property,
@@ -1838,6 +1852,19 @@ impl LayerStack {
                         });
                     }
                 };
+
+                // Break score ties on `canonical_id` so the per-layer order — and
+                // thus the cross-layer RRF ranks and the top-k cutoff — is stable
+                // across runs. The underlying index can return equal-scored hits
+                // (e.g. BM25 ties) in an order that depends on internal node
+                // identity, which is not reproducible run to run; `canonical_id`
+                // is content-derived and stable.
+                hits.sort_by(|a, b| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+                });
 
                 Ok(LayerSearchResult {
                     layer_id: layer.id().clone(),

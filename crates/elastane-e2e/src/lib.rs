@@ -43,7 +43,11 @@ pub const CLI_BIN_NAME: &str = "elastane";
 /// file without `test-fakes`. `escargot` sidesteps that by invoking
 /// `cargo build -p elastane-cli --features test-fakes` itself, into a
 /// dedicated artifact path the e2e suite owns.
-fn cli_binary_path() -> &'static Path {
+///
+/// Exposed for the wiki-eval bench, which drives the same `test-fakes`
+/// binary for the ingestion half of the harness; the journey tests use
+/// [`Project::cmd`], which wraps this path.
+pub fn cli_binary_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
         escargot::CargoBuild::new()

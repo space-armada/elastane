@@ -1225,6 +1225,7 @@ dependencies = [
  "assert_cmd",
  "elastane-core",
  "elastane-engine",
+ "elastane-inference",
  "escargot",
  "insta",
  "libc",
@@ -1232,6 +1233,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "toml 0.8.23",
 ]
 

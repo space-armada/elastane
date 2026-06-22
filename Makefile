@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
+.PHONY: build build-rust bench-rust fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
 
 build: build-rust ## Build all components
 
@@ -40,6 +40,21 @@ install-nextest: ## Install cargo-nextest (required for the e2e suite)
 test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nextest)
 	cargo build -p elastane-cli --features test-fakes
 	cargo nextest run -p elastane-e2e
+
+# Run an arbitrary, caller-chosen subset of tests in one reviewed invocation.
+# TESTS is a space-separated list of substrings; each matches either a test
+# binary/journey name or a test-fn name (the two are OR'd, and the list is OR'd
+# via a regex alternation). Builds the test-fakes CLI first so e2e journeys can
+# run. Examples:
+#   make test-select TESTS='journey_03_serve_memory journey_12_init_first_write_server'
+#   make test-select TESTS='search_expansion'
+# With no TESTS, runs the whole workspace.
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+TESTS_RE = $(subst $(SPACE),|,$(strip $(TESTS)))
+test-select: ## Run a chosen subset of tests, e.g. make test-select TESTS='journey_03_serve_memory journey_12_init_first_write_server'
+	cargo build -p elastane-cli --features test-fakes
+	cargo nextest run --workspace -E 'binary(/$(TESTS_RE)/) | test(/$(TESTS_RE)/)'
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings
