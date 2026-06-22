@@ -9,6 +9,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read as _, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, ExitStatus, Stdio};
@@ -196,6 +197,17 @@ pub fn tempdir() -> tempfile::TempDir {
         .expect("create tempdir")
 }
 
+/// Reserves an ephemeral TCP port on `127.0.0.1` and returns it.
+///
+/// Binds to port `0` so the OS assigns a free port, reads it, then drops the
+/// listener. A small window exists before the caller re-binds the port, which
+/// is acceptable for hermetic, per-process e2e tests; it avoids hard-coding a
+/// port that could collide with a parallel test or a host service.
+pub fn free_tcp_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    listener.local_addr().expect("read local addr").port()
+}
+
 /// `insta::Settings` pre-loaded with the canonical e2e redaction set.
 ///
 /// Each call returns a fresh settings clone; tests can chain
@@ -322,9 +334,10 @@ pub fn doc_tree(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-/// A running `elastane serve --socket` child for journeys that drive the
-/// server lifecycle directly (currently only journey #8, which asserts on
-/// SIGTERM-triggered graceful shutdown).
+/// A running `elastane serve` child for journeys that drive the server
+/// lifecycle directly. Spawns either a Unix-socket data plane ([`Self::spawn`],
+/// used by SIGTERM and first-write journeys) or a TCP data plane
+/// ([`Self::spawn_http`], used by the remote-ingest mode-parity journey).
 ///
 /// Other journeys talk to the server via `--instance local://<slug>`, which
 /// auto-launches a server process via the production `transport::launch_server`
@@ -333,6 +346,9 @@ pub fn doc_tree(root: &Path, files: &[(&str, &str)]) {
 pub struct ServeChild {
     child: Child,
     sock_path: PathBuf,
+    /// `Some(addr)` for a TCP data plane (`--bind <addr>`); `None` for the
+    /// Unix-socket data plane. Drives which endpoint readiness polling targets.
+    bind_addr: Option<String>,
     stderr_collector: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_thread: Option<thread::JoinHandle<()>>,
 }
@@ -342,6 +358,21 @@ impl ServeChild {
     /// with the project's `HOME` and a piped stderr drained by a background
     /// thread (the kernel pipe would otherwise block the child once full).
     pub fn spawn(project: &Project) -> Self {
+        Self::spawn_inner(project, &["--socket", "--insecure"], None)
+    }
+
+    /// Spawns `elastane serve --db-dir <project.db_dir()> --bind <bind>
+    /// --insecure`, exposing a TCP data plane reachable at `http://<bind>`. Use
+    /// [`Self::base_url`] for the `--instance` value and [`free_tcp_port`] to
+    /// pick a non-conflicting `bind` like `127.0.0.1:<port>`.
+    pub fn spawn_http(project: &Project, bind: &str) -> Self {
+        Self::spawn_inner(project, &["--bind", bind, "--insecure"], Some(bind.to_owned()))
+    }
+
+    /// Shared spawn body: pins `HOME`/`ELASTANE_USER`, clears dev-env vars,
+    /// appends `serve_args` after `serve --db-dir <db_dir>`, and drains stderr
+    /// on a background thread.
+    fn spawn_inner(project: &Project, serve_args: &[&str], bind_addr: Option<String>) -> Self {
         let mut cmd = StdCommand::new(cli_binary_path());
         cmd.env("HOME", project.home());
         // Pin the server-side actor so a no-session first write creates a
@@ -351,9 +382,7 @@ impl ServeChild {
         cmd.env_remove("ELASTANE_INSTANCE");
         cmd.env_remove("ELASTANE_API_KEY");
         cmd.env_remove("XDG_CACHE_HOME");
-        cmd.args(["serve", "--db-dir"])
-            .arg(project.db_dir())
-            .args(["--socket", "--insecure"]);
+        cmd.args(["serve", "--db-dir"]).arg(project.db_dir()).args(serve_args);
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn().expect("spawn elastane serve");
@@ -381,6 +410,7 @@ impl ServeChild {
         Self {
             child,
             sock_path,
+            bind_addr,
             stderr_collector,
             stderr_thread,
         }
@@ -390,12 +420,23 @@ impl ServeChild {
         &self.sock_path
     }
 
+    /// The `http://<bind>` base URL for a TCP server spawned via
+    /// [`Self::spawn_http`]. Panics if this child runs on a Unix socket.
+    pub fn base_url(&self) -> String {
+        let bind = self
+            .bind_addr
+            .as_ref()
+            .expect("base_url called on a socket-mode ServeChild");
+        format!("http://{bind}")
+    }
+
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
 
-    /// Polls the Unix socket via blocking `connect` every 25 ms up to
-    /// `timeout` (default 5 s). Returns `Ok(())` on first successful connect.
+    /// Polls the data-plane endpoint (TCP for [`Self::spawn_http`], Unix socket
+    /// otherwise) via blocking `connect` every 25 ms up to `timeout`
+    /// (default 5 s). Returns `Ok(())` on first successful connect.
     pub fn wait_until_ready(&self) -> std::io::Result<()> {
         self.wait_until_ready_with_timeout(Duration::from_secs(5))
     }
@@ -403,19 +444,27 @@ impl ServeChild {
     pub fn wait_until_ready_with_timeout(&self, timeout: Duration) -> std::io::Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.sock_path.exists()
-                && let Ok(stream) = UnixStream::connect(&self.sock_path)
-            {
-                drop(stream);
+            if self.is_ready() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                let endpoint = match &self.bind_addr {
+                    Some(addr) => addr.clone(),
+                    None => self.sock_path.display().to_string(),
+                };
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("serve did not become ready at {}", self.sock_path.display()),
+                    format!("serve did not become ready at {endpoint}"),
                 ));
             }
             thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        match &self.bind_addr {
+            Some(addr) => TcpStream::connect(addr).is_ok(),
+            None => self.sock_path.exists() && UnixStream::connect(&self.sock_path).is_ok(),
         }
     }
 
