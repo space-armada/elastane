@@ -433,6 +433,28 @@ pub(crate) fn assemble_doc_canonical_id(
         });
     }
 
+    // `:` is the canonical-ID segment separator, and the orphan-GC namespace
+    // parse recovers `(seg_a, seg_b)` positionally by splitting on it. A colon in
+    // either keying field would mis-split that parse, collapsing distinct
+    // namespaces. Reject it here so both ID forms stay sound (the section anchor,
+    // the trailing segment, may contain colons — it does not affect grouping).
+    let mut colon_offenders: Vec<&str> = Vec::new();
+    if seg_a.contains(':') {
+        colon_offenders.push(seg_a_label);
+    }
+    if seg_b.contains(':') {
+        colon_offenders.push(seg_b_label);
+    }
+    if !colon_offenders.is_empty() {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "keying field(s) {} contain a `:`, which is the canonical-ID segment \
+                separator; they must be colon-free so orphan-GC namespace grouping stays sound",
+                colon_offenders.join(" and ")
+            ),
+        });
+    }
+
     let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
     if sub_chunk_total >= 2 {
         let hash = sub_chunk_hash(content);
@@ -1620,6 +1642,60 @@ mod tests {
         assert!(multibyte.len() > SOURCE_DIR_BYTE_CAP);
         let path = PathBuf::from(format!("/tmp/{multibyte}"));
         assert!(derive_source_dir(&path).is_err());
+    }
+
+    // ── assemble_doc_canonical_id: colon-free keying ────────────────
+
+    #[test]
+    fn assemble_rejects_colon_in_first_keying_field() {
+        let err = assemble_doc_canonical_id("a:b", "source_dir", "guide.md", "relative_path", "_root", 1, "body")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_dir"), "got: {msg}");
+        assert!(msg.contains(':'), "got: {msg}");
+    }
+
+    #[test]
+    fn assemble_rejects_colon_in_second_keying_field() {
+        let err = assemble_doc_canonical_id(
+            "docs",
+            "source_dir",
+            "weird:path.md",
+            "relative_path",
+            "setup",
+            1,
+            "body",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("relative_path"), "got: {msg}");
+    }
+
+    #[test]
+    fn assemble_names_both_keying_fields_when_both_have_colon() {
+        let err =
+            assemble_doc_canonical_id("a:b", "source_system", "c:d", "source_page_id", "_root", 1, "body").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_system"), "got: {msg}");
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+    }
+
+    #[test]
+    fn assemble_accepts_colon_in_section_anchor() {
+        // The anchor is the trailing segment; the positional namespace parse
+        // absorbs any colons there, so they do not break grouping and are allowed
+        // (e.g. a source-provided section ID).
+        let id = assemble_doc_canonical_id(
+            "docs",
+            "source_dir",
+            "guide.md",
+            "relative_path",
+            "block:abc",
+            1,
+            "body",
+        )
+        .unwrap();
+        assert_eq!(id, "ingest:doc:docs:guide.md:block:abc");
     }
 
     // ── build_source_document ───────────────────────────────────────

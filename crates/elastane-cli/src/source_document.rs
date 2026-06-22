@@ -307,6 +307,45 @@ mod tests {
     }
 
     #[test]
+    fn rejects_colon_in_path_relative_path() {
+        let mut doc = doc_with(None);
+        doc.relative_path = "weird:path.md".into();
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("relative_path"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_colon_in_path_source_dir() {
+        let mut doc = doc_with(None);
+        doc.source_dir = "weird:dir".into();
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_dir"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_colon_in_page_id_form_page_id() {
+        let mut doc = doc_with(Some("ns:12345"));
+        doc.source_system = "confluence".into();
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+    }
+
+    #[test]
+    fn accepts_colon_in_source_provided_section_id() {
+        // A source-provided section ID lands in the trailing anchor segment, which
+        // may carry colons without breaking the orphan-GC namespace grouping.
+        let section = section_with(&["Setup"], Some("block:abc"));
+        let id = derive_canonical_id(&doc_with(None), &section, &chunk_with("body", 1)).unwrap();
+        assert_eq!(id, "ingest:doc:docs:guide.md:block:abc");
+    }
+
+    #[test]
     fn rejects_over_cap_with_page_id_label() {
         let mut doc = doc_with(Some(&"x".repeat(2100)));
         doc.source_system = "s".into();
