@@ -1,0 +1,88 @@
+//! Query and relevance fixtures for the wiki retrieval evaluation harness.
+//!
+//! These types deserialize the hand-authored ground truth at
+//! `fixtures/wiki/queries.toml` and locate the co-located Markdown corpus.
+//! They are the shared input for the harness: the same on-disk fixtures back
+//! both the developer-facing quality report and the gated end-to-end
+//! invariants.
+//!
+//! Labels are **section-level** — each is keyed on a page's relative path and
+//! its `section_anchor` (the heading-path slug; see
+//! `crates/elastane-cli/src/slug.rs`). That pair fully determines both the
+//! section match and the page-level rollup prefix of a chunk's canonical ID,
+//! `ingest:doc:{source_dir}:{relative_path}:{section_anchor}`. Labels are also
+//! **graded** (`primary` / `acceptable` / `irrelevant`); the binary `primary`
+//! subset is what the gated invariants rely on.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+/// Top-level deserialized form of `queries.toml`.
+#[derive(Debug, Deserialize)]
+pub struct QuerySet {
+    /// One entry per `[[query]]` table.
+    #[serde(rename = "query")]
+    pub queries: Vec<QueryCase>,
+}
+
+/// A single evaluation query and its graded relevance labels.
+#[derive(Debug, Deserialize)]
+pub struct QueryCase {
+    /// Stable, unique identifier used to name the case in reports.
+    pub id: String,
+    /// The natural-language query issued against the corpus.
+    pub text: String,
+    /// Marks an unambiguous query eligible for the binary must-hit CI gate.
+    /// Optional metadata; it carries no behavior in this fixture layer.
+    #[serde(default)]
+    pub must_hit: bool,
+    /// Graded relevance labels for this query.
+    pub labels: Vec<Label>,
+}
+
+/// One graded relevance judgment: a section of a page and how relevant it is.
+#[derive(Debug, Deserialize)]
+pub struct Label {
+    /// Page path relative to the corpus root (e.g. `services/billing-worker.md`).
+    pub page: String,
+    /// Section anchor (heading-path slug) within the page, or `_root` for
+    /// content before the first heading.
+    pub section: String,
+    /// Graded relevance of this section to the query.
+    pub relevance: Relevance,
+}
+
+/// Graded relevance value. The binary `primary` subset gates CI; the full
+/// grading feeds the rank-aware metrics of the developer report.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Relevance {
+    /// The authoritative best answer for the query.
+    Primary,
+    /// A correct but secondary source (e.g. an overview or FAQ rollup).
+    Acceptable,
+    /// A plausible distractor that should not be treated as an answer.
+    Irrelevant,
+}
+
+/// Absolute path to the wiki fixtures directory (`fixtures/wiki`).
+pub fn wiki_fixtures_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/wiki")
+}
+
+/// Absolute path to the wiki corpus directory (`fixtures/wiki/corpus`).
+pub fn wiki_corpus_dir() -> PathBuf {
+    wiki_fixtures_dir().join("corpus")
+}
+
+/// Loads and parses the query/relevance fixtures from `queries.toml`.
+///
+/// Panics if the file is missing or malformed; the fixtures are committed
+/// in-tree, so either is a test-authoring bug rather than a runtime condition.
+pub fn load_wiki_query_set() -> QuerySet {
+    let path = wiki_fixtures_dir().join("queries.toml");
+    let raw = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read wiki query fixtures at {}: {e}", path.display()));
+    toml::from_str(&raw).unwrap_or_else(|e| panic!("parse wiki query fixtures at {}: {e}", path.display()))
+}

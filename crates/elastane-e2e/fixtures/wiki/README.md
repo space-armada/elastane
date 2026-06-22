@@ -6,9 +6,23 @@ fixtures back both the gated end-to-end invariants and the developer-facing
 quality report.
 
 This README documents the **corpus** — its shape, archetypes, and the
-conventions the content follows. The query/relevance fixtures and the guide on
-how to add cases and interpret results are added by later milestones and live
-alongside this file once they exist.
+conventions the content follows. The query/relevance fixtures live in
+`queries.toml` alongside this file (see below). A guide on how to add cases and
+interpret results lands once the eval runner exists.
+
+## Query/relevance fixtures (`queries.toml`)
+
+`queries.toml` holds the labeled ground truth the harness scores against. Each
+`[[query]]` has a stable `id`, the natural-language `text`, an optional
+`must_hit` flag, and one or more graded `[[query.labels]]`. A label names a
+`page` (path relative to `corpus/`), a `section` (the heading-path slug — the
+H1 title is the root component and `##` sections nest under it, e.g.
+`# Billing Worker` / `## Ownership` -> `billing-worker/ownership`; `_root` for
+pre-heading content), and a `relevance` of `primary`, `acceptable`, or
+`irrelevant`. Every query carries at least one `primary` label, and `must_hit`
+marks the unambiguous queries eligible for the binary CI gate. The
+`wiki_eval_fixtures` test fails if any label names a page or section the corpus
+does not contain, keeping the labels co-versioned with the content.
 
 ## Layout
 

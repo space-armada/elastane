@@ -22,6 +22,8 @@ use elastane_core::StarterTemplate;
 use elastane_engine::DatabaseManager;
 use insta::Settings;
 
+pub mod wiki_eval;
+
 /// Project slug used by the harness. Stable across all e2e tests so snapshots
 /// can hard-code it; uniqueness is provided by the per-test tempdir's `HOME`.
 pub const PROJECT_SLUG: &str = "e2e";

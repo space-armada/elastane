@@ -1,0 +1,298 @@
+# Query and relevance fixtures for the wiki retrieval evaluation harness.
+#
+# Each [[query]] is a natural-language search with graded relevance labels.
+# Labels are section-level: `page` is a path relative to corpus/ and `section`
+# is the heading-path slug (the H1 title is the root component; `##` sections
+# nest under it, e.g. `# Billing Worker` / `## Ownership` ->
+# `billing-worker/ownership`). Content before the first heading is `_root`.
+#
+# `relevance` is one of:
+#   primary     the authoritative best answer
+#   acceptable  a correct but secondary source (overview, FAQ rollup, glossary)
+#   irrelevant  a plausible distractor that must not be treated as an answer
+#
+# Every query has at least one `primary` label. `must_hit = true` marks an
+# unambiguous query eligible for the binary must-hit CI gate.
+#
+# Anchors are pinned to the committed corpus; the wiki_eval_fixtures test fails
+# if any label names a page or section that does not exist.
+
+# --- Ownership ---------------------------------------------------------------
+
+[[query]]
+id = "owns-billing-worker"
+text = "who owns the billing worker"
+must_hit = true
+[[query.labels]]
+page = "services/billing-worker.md"
+section = "billing-worker/ownership"
+relevance = "primary"
+[[query.labels]]
+page = "faq.md"
+section = "platform-faq/who-owns-the-billing-worker"
+relevance = "acceptable"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/pegasus"
+relevance = "acceptable"
+[[query.labels]]
+page = "services/notification-gateway.md"
+section = "notification-gateway/ownership"
+relevance = "irrelevant"
+
+[[query]]
+id = "owns-ledger-api"
+text = "who maintains the ledger API"
+[[query.labels]]
+page = "services/ledger-api.md"
+section = "ledger-api/ownership"
+relevance = "primary"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/atlas"
+relevance = "acceptable"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/payments-platform-team"
+relevance = "acceptable"
+
+[[query]]
+id = "owns-notification-gateway"
+text = "which team owns the notification gateway"
+[[query.labels]]
+page = "services/notification-gateway.md"
+section = "notification-gateway/ownership"
+relevance = "primary"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/hermes"
+relevance = "acceptable"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/messaging-team"
+relevance = "acceptable"
+[[query.labels]]
+page = "services/billing-worker.md"
+section = "billing-worker/ownership"
+relevance = "irrelevant"
+
+# --- Codenames ---------------------------------------------------------------
+
+[[query]]
+id = "codename-pegasus"
+text = "what is PEGASUS"
+must_hit = true
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/pegasus"
+relevance = "primary"
+[[query.labels]]
+page = "services/billing-worker.md"
+section = "billing-worker"
+relevance = "acceptable"
+[[query.labels]]
+page = "faq.md"
+section = "platform-faq/what-is-the-difference-between-pegasus-atlas-and-hermes"
+relevance = "acceptable"
+
+[[query]]
+id = "codename-atlas"
+text = "what is ATLAS"
+must_hit = true
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/atlas"
+relevance = "primary"
+[[query.labels]]
+page = "services/ledger-api.md"
+section = "ledger-api"
+relevance = "acceptable"
+
+[[query]]
+id = "codename-hermes"
+text = "what is HERMES"
+must_hit = true
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/hermes"
+relevance = "primary"
+[[query.labels]]
+page = "services/notification-gateway.md"
+section = "notification-gateway"
+relevance = "acceptable"
+
+# --- Decisions, supersession, and staleness ----------------------------------
+
+[[query]]
+id = "current-ledger-architecture"
+text = "what is the current ledger architecture"
+[[query.labels]]
+page = "decisions/dr-005-event-sourced-ledger.md"
+section = "dr-005-event-sourced-ledger/decision"
+relevance = "primary"
+[[query.labels]]
+page = "decisions/dr-005-event-sourced-ledger.md"
+section = "dr-005-event-sourced-ledger"
+relevance = "acceptable"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/atlas"
+relevance = "acceptable"
+[[query.labels]]
+page = "decisions/dr-001-monolith-split.md"
+section = "dr-001-split-the-monolith-into-services/decision"
+relevance = "irrelevant"
+
+[[query]]
+id = "why-monolith-split"
+text = "why was the monolith split into services"
+[[query.labels]]
+page = "decisions/dr-001-monolith-split.md"
+section = "dr-001-split-the-monolith-into-services/context"
+relevance = "primary"
+[[query.labels]]
+page = "decisions/dr-001-monolith-split.md"
+section = "dr-001-split-the-monolith-into-services/decision"
+relevance = "acceptable"
+[[query.labels]]
+page = "glossary.md"
+section = "glossary/dr-001-and-dr-005"
+relevance = "acceptable"
+
+[[query]]
+id = "idempotent-charges"
+text = "why are charges idempotent"
+[[query.labels]]
+page = "faq.md"
+section = "platform-faq/why-are-charges-idempotent"
+relevance = "primary"
+[[query.labels]]
+page = "decisions/dr-005-event-sourced-ledger.md"
+section = "dr-005-event-sourced-ledger/decision"
+relevance = "acceptable"
+[[query.labels]]
+page = "services/ledger-api.md"
+section = "ledger-api/endpoints"
+relevance = "acceptable"
+
+# --- Runbooks and troubleshooting --------------------------------------------
+
+[[query]]
+id = "billing-queue-backing-up"
+text = "invoices stopped and the orders queue is backing up"
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook/symptoms"
+relevance = "primary"
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook"
+relevance = "acceptable"
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook/diagnosis"
+relevance = "acceptable"
+[[query.labels]]
+page = "runbooks/database-failover.md"
+section = "database-failover-runbook"
+relevance = "irrelevant"
+
+[[query]]
+id = "missing-invoice-email-who-to-page"
+text = "customer did not receive an invoice email, who do I page"
+[[query.labels]]
+page = "faq.md"
+section = "platform-faq/a-customer-did-not-get-an-invoice-email-who-do-i-page"
+relevance = "primary"
+[[query.labels]]
+page = "services/notification-gateway.md"
+section = "notification-gateway/ownership"
+relevance = "acceptable"
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook/escalation"
+relevance = "acceptable"
+
+[[query]]
+id = "duplicate-invoices"
+text = "customer received two invoices for one order"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices/causes"
+relevance = "primary"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices"
+relevance = "acceptable"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices/symptoms"
+relevance = "acceptable"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices/fixes"
+relevance = "acceptable"
+
+[[query]]
+id = "payment-declined"
+text = "a customer's payment was declined"
+[[query.labels]]
+page = "troubleshooting/payment-failures.md"
+section = "troubleshooting-payment-failures/causes"
+relevance = "primary"
+[[query.labels]]
+page = "troubleshooting/payment-failures.md"
+section = "troubleshooting-payment-failures"
+relevance = "acceptable"
+[[query.labels]]
+page = "troubleshooting/payment-failures.md"
+section = "troubleshooting-payment-failures/fixes"
+relevance = "acceptable"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices"
+relevance = "irrelevant"
+
+[[query]]
+id = "database-failover"
+text = "how do I fail the primary database over to the standby"
+[[query.labels]]
+page = "runbooks/database-failover.md"
+section = "database-failover-runbook/procedure"
+relevance = "primary"
+[[query.labels]]
+page = "runbooks/database-failover.md"
+section = "database-failover-runbook"
+relevance = "acceptable"
+[[query.labels]]
+page = "runbooks/database-failover.md"
+section = "database-failover-runbook/trigger"
+relevance = "acceptable"
+
+# --- Stable cross-reference tokens -------------------------------------------
+
+[[query]]
+id = "incident-ops-1421"
+text = "what is OPS-1421"
+must_hit = true
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook"
+relevance = "primary"
+[[query.labels]]
+page = "runbooks/billing-worker-oncall.md"
+section = "billing-worker-on-call-runbook/escalation"
+relevance = "acceptable"
+
+[[query]]
+id = "incident-ops-1588"
+text = "what is OPS-1588"
+must_hit = true
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices"
+relevance = "primary"
+[[query.labels]]
+page = "troubleshooting/duplicate-invoices.md"
+section = "troubleshooting-duplicate-invoices/causes"
+relevance = "acceptable"
