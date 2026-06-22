@@ -17,10 +17,9 @@ use axum::{Json, Router};
 use elastane_core::TierHierarchy;
 use elastane_core::{
     ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, GraphExpansionConfig,
-    ImportMetadata, LayerId, LayerRegistry, OperatorIdentity, OperatorIdentitySource, PrincipalType,
-    ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
-    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
-    resolve_local_layer_actor, resolve_operator_identity,
+    ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy,
+    WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
+    resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
 };
 use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
@@ -44,20 +43,19 @@ use elastane_protocol::{
     AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
     DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
     GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
-    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IngestionRunMeta, InsertEdgeRequest,
-    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
-    LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto,
-    LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse,
-    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
-    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
-    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, InsertEdgeRequest, InternalizeRequest,
+    InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
+    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
+    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
+    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest,
+    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -3728,7 +3726,7 @@ fn parse_memory_type(s: Option<&str>) -> MemoryType {
 /// `canonical_id` in `request.metadata` (set by the doc/commit ingest
 /// CLI paths) and falls back to a generic placeholder when neither is
 /// present.
-fn memory_add_document_label(request: &MemoryAddRequest) -> String {
+pub(crate) fn memory_add_document_label(request: &MemoryAddRequest) -> String {
     if let Some(ref meta) = request.metadata {
         for key in ["source_file", "canonical_id", "path"] {
             if let Some(v) = meta.get(key).and_then(|v| v.as_str()) {
@@ -4445,14 +4443,6 @@ async fn memory_list(
     }))
 }
 
-/// Deterministic canonical_id for an `IngestionRun` node, scoped to one layer.
-///
-/// Mirrors the `ingest:doc:` / `ingest:commit:` prefix scheme so the run nodes
-/// sit alongside the rest of the ingestion-derived graph.
-fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
-    format!("ingest:run:{}:{}", run_uuid, layer_id.as_str())
-}
-
 /// Provisional deterministic identity for an extracted entity node.
 ///
 /// Both `name` and `entity_type` are slugged so the LLM-supplied strings cannot
@@ -4503,60 +4493,14 @@ fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text: &str) -> S
     format!("fact:{}:{:x}", layer_id, hasher.finalize())
 }
 
-/// Builds the property map for an `IngestionRun` node.
-///
-/// `argv` is JSON-encoded into a single string property because the codebase's
-/// `grafeo::Value` usage is restricted to scalars (`String`, `Int64`) plus the
-/// embedding-vector form; encoding into JSON keeps the values machine-readable
-/// without inventing a new representation.
-fn build_ingestion_run_properties(
-    meta: &IngestionRunMeta,
-    operator: &OperatorIdentity,
-    layer_id: &LayerId,
-    started_at_ms: i64,
-) -> HandlerResult<HashMap<String, grafeo::Value>> {
-    let mut props: HashMap<String, grafeo::Value> = HashMap::new();
-    props.insert(
-        "canonical_id".to_owned(),
-        grafeo::Value::String(ingestion_run_canonical_id(&meta.run_uuid, layer_id).into()),
-    );
-    props.insert(
-        "run_uuid".to_owned(),
-        grafeo::Value::String(meta.run_uuid.clone().into()),
-    );
-    let argv_json = serde_json::to_string(&meta.argv).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to encode ingestion_run.argv: {e}"),
-        )
-    })?;
-    props.insert("argv".to_owned(), grafeo::Value::String(argv_json.into()));
-    if let Some(ref rev) = meta.source_repo_revision {
-        props.insert(
-            "source_repo_revision".to_owned(),
-            grafeo::Value::String(rev.clone().into()),
-        );
+/// Maps a shared-ingestion-service error onto an HTTP response. Engine and core
+/// errors keep their precise status via [`map_error`]; service-authored messages
+/// are internal-class.
+fn map_ingest_error(error: crate::memory_ingest::IngestError) -> (StatusCode, String) {
+    match error {
+        crate::memory_ingest::IngestError::Engine(e) => map_error(e),
+        crate::memory_ingest::IngestError::Message(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
     }
-    props.insert(
-        "operator_identity".to_owned(),
-        grafeo::Value::String(operator.identity.clone().into()),
-    );
-    if let Some(ref host) = operator.hostname {
-        props.insert(
-            "operator_hostname".to_owned(),
-            grafeo::Value::String(host.clone().into()),
-        );
-    }
-    let source = match operator.source {
-        OperatorIdentitySource::Authenticated => "authenticated",
-        OperatorIdentitySource::LocalOs => "local_os",
-    };
-    props.insert(
-        "operator_identity_source".to_owned(),
-        grafeo::Value::String(source.to_owned().into()),
-    );
-    props.insert("started_at".to_owned(), grafeo::Value::Int64(started_at_ms));
-    Ok(props)
 }
 
 #[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run, feature = "ingestion"))]
@@ -4590,82 +4534,20 @@ async fn memory_add_batch(
         !dry_run,
     )?;
 
-    // Per-item document scan: classifies each item against the active policy
-    // before the pre-embed batch call. Under `reject`, only the offending
-    // item ends up rejected — other items proceed, preserving the
-    // partial-success contract on `MemoryAddBatchResponse.results[]`.
-    //
-    // The document label embedded in each rejection prefers any `source_file`
-    // / `canonical_id` metadata the caller supplied (the doc/commit ingest
-    // CLI sets these), and falls back to `item[N]` when neither is present.
-    let mut request_items: Vec<MemoryAddRequest> = request.items;
-    let mut item_outcomes: Vec<crate::secret_scan::DocumentScanOutcome> = Vec::with_capacity(request_items.len());
-    for (i, item) in request_items.iter().enumerate() {
-        let item_layer = item.layer_id.as_ref().unwrap_or(&default_layer_id);
-        let item_allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(item_layer), None)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let hits = crate::secret_scan::scan_document_text(&item.content, item_allowlist)
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        let label_from_meta = memory_add_document_label(item);
-        // The fallback in `memory_add_document_label` is a generic placeholder;
-        // for batch items a per-item index is more useful, so prefer it when
-        // the metadata-derived label is the generic placeholder.
-        let document_label = if label_from_meta == "<memory_add request>" {
-            format!("item[{i}]")
-        } else {
-            label_from_meta
-        };
-        item_outcomes.push(crate::secret_scan::enforce_document_scan(
-            &item.content,
-            hits,
-            policy,
-            &document_label,
-            context_chars,
-        ));
-    }
-    // Apply redaction in place so the (possibly redacted) content is what
-    // gets embedded and persisted.
-    for (i, outcome) in item_outcomes.iter_mut().enumerate() {
-        if let crate::secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } = outcome {
-            request_items[i].content = std::mem::take(redacted_text);
-        }
-    }
-
-    // Pre-embed only the non-rejected items. The embedding-provider sees the
-    // post-redaction content, and rejected items never cross the provider
-    // trust boundary at all. Skipped in dry-run because the prediction is
-    // independent of embedding values (they're in non_diffable), so a
-    // provider call would burn quota and produce no signal the caller can
-    // observe.
-    let embed_targets: Vec<(usize, &str)> = request_items
-        .iter()
-        .enumerate()
-        .zip(item_outcomes.iter())
-        .filter_map(|((i, item), outcome)| match outcome {
-            crate::secret_scan::DocumentScanOutcome::Reject { .. } => None,
-            _ => Some((i, item.content.as_str())),
-        })
-        .collect();
-    let embed_inputs: Vec<&str> = embed_targets.iter().map(|(_, t)| *t).collect();
-    let embedded: Vec<Vec<f32>> = if dry_run {
-        Vec::new()
-    } else if let Some(provider) = &state.embedding_provider {
-        provider.embed(&embed_inputs, None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("batch embedding failed: {e}"),
-            )
-        })?
-    } else {
-        Vec::new()
-    };
-    // Map embedding back to the original request index so the persist loop
-    // can grab the right vector by item position.
-    let mut embeddings_by_index: HashMap<usize, Vec<f32>> = HashMap::new();
-    for ((orig_index, _), emb) in embed_targets.iter().zip(embedded.into_iter()) {
-        embeddings_by_index.insert(*orig_index, emb);
-    }
+    // Scan, redact, and pre-embed every item with no database lock held; the
+    // provider call must not span a lock. Embeddings stay server-only — the
+    // provider comes from app state.
+    let prepared = crate::memory_ingest::prepare_batch(
+        request.items,
+        &allowlist_records,
+        policy,
+        context_chars,
+        &default_layer_id,
+        state.embedding_provider.as_ref(),
+        dry_run,
+    )
+    .await
+    .map_err(map_ingest_error)?;
 
     let mut manager = lock_manager(&state)?;
 
@@ -4690,7 +4572,7 @@ async fn memory_add_batch(
     let operator = request.ingestion_run.as_ref().map(|_| resolve_operator_identity(auth));
 
     // Validate all per-item layer overrides before writing anything (fail-fast).
-    for item in &request_items {
+    for item in &prepared.items {
         if let Some(ref override_id) = item.layer_id
             && override_id.as_str() != default_layer_id.as_str()
         {
@@ -4720,214 +4602,20 @@ async fn memory_add_batch(
         .expect("system clock before UNIX epoch")
         .as_millis() as i64;
 
-    let mut results = Vec::with_capacity(request_items.len());
-    // Tracks layers in which the IngestionRun node has already been considered
-    // (created or confirmed pre-existing) within this batch, so subsequent
-    // items targeting the same layer skip the existence lookup.
-    let mut runs_created: HashSet<LayerId> = HashSet::new();
-    for (i, (item, outcome)) in request_items.into_iter().zip(item_outcomes.into_iter()).enumerate() {
-        let layer_id = item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone());
-
-        // Reject path: don't persist the item, but record a per-item rejection
-        // so the rest of the batch's partial-success contract holds. Matched
-        // bytes never appear in the response — the `context` field is the
-        // elided window with `[...]` in place of the matched span.
-        if let crate::secret_scan::DocumentScanOutcome::Reject { details } = &outcome {
-            results.push(MemoryAddResponse {
-                canonical_id: String::new(),
-                layer_id: layer_id.clone(),
-                extracted_facts: None,
-                upsert_outcome: None,
-                rejection: Some(MemoryAddRejection {
-                    rule_id: details.rule_id.clone(),
-                    item_index: Some(i),
-                    action: "rejected".to_owned(),
-                    offset: Some(details.offset),
-                    context: Some(details.context.clone()),
-                    remediation: Some(details.remediation.to_owned()),
-                }),
-            });
-            continue;
-        }
-
-        // Build the persistable scan-property pair for this item from the
-        // doc-level outcome. Empty when no hits or under reject (handled
-        // above).
-        let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&outcome);
-        let scan_property_pair = crate::secret_scan::persisted_scan_properties(&doc_persisted_hits, policy);
-
-        let mut canonical_id = uuid::Uuid::new_v4().to_string();
-
-        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert(
-            "canonical_id".to_owned(),
-            grafeo::Value::String(canonical_id.clone().into()),
-        );
-        properties.insert("body".to_owned(), grafeo::Value::String(item.content.into()));
-        if let Some(ref mt) = item.memory_type {
-            properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-        }
-        if let Some(metadata) = item.metadata {
-            for (k, v) in metadata {
-                if let Some(s) = v.as_str() {
-                    properties.insert(k, grafeo::Value::String(s.to_owned().into()));
-                }
-            }
-        }
-        if let Some(vec) = embeddings_by_index.get(&i) {
-            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-        }
-        if let Some(config_id) = state.embedding_config_id {
-            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-        }
-        // Scanner-authored properties land after the metadata loop so any
-        // caller-supplied `secret_scan_*` keys are overwritten by the
-        // authoritative scanner write.
-        if let Some((action, ref hits_json)) = scan_property_pair {
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
-                grafeo::Value::String(action.to_owned().into()),
-            );
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
-                grafeo::Value::String(hits_json.clone().into()),
-            );
-        }
-
-        // Re-read the canonical_id from properties because metadata may have
-        // overridden the UUID with a client-supplied value.
-        if let Some(grafeo::Value::String(s)) = properties.get("canonical_id") {
-            canonical_id = s.to_string();
-        }
-
-        // Dry-run against a would-be-created layer: the layer has no contents
-        // yet, so every item is a new insert. Predict without touching the
-        // stack (the absent layer is not present in it).
-        if dry_run && stack.get_layer(layer_id.as_str()).is_none() {
-            results.push(MemoryAddResponse {
-                canonical_id,
-                layer_id,
-                extracted_facts: None,
-                upsert_outcome: Some(UpsertOutcome::Created),
-                rejection: None,
-            });
-            continue;
-        }
-
-        let layer_ref = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("layer missing from stack: {layer_id}"),
-            )
-        })?;
-
-        let preserved_created_at: Option<i64> =
-            layer_ref
-                .export_subgraph(&canonical_id)
-                .ok()
-                .and_then(|sg| match sg.properties.get("created_at") {
-                    Some(grafeo::Value::Int64(ts)) => Some(*ts),
-                    _ => None,
-                });
-        let created_at = preserved_created_at.unwrap_or(now_ms);
-        properties.insert("created_at".to_owned(), grafeo::Value::Int64(created_at));
-        properties.insert("last_ingested_at".to_owned(), grafeo::Value::Int64(now_ms));
-
-        if dry_run {
-            let (returned_cid, outcome) = stack
-                .predict_upsert_outcome(layer_id.as_str(), &properties, &["embedding", "last_ingested_at"])
-                .map_err(map_error)?;
-
-            results.push(MemoryAddResponse {
-                canonical_id: returned_cid,
-                layer_id,
-                extracted_facts: None,
-                upsert_outcome: Some(outcome),
-                rejection: None,
-            });
-            continue;
-        }
-
-        let (returned_cid, outcome) = stack
-            .upsert_node(
-                layer_id.as_str(),
-                "Memory",
-                properties,
-                &["embedding", "last_ingested_at"],
-                &item.actor,
-            )
-            .map_err(map_error)?;
-
-        // The primitive returns Unchanged without writing, so the bumped
-        // last_ingested_at value never reaches storage. Touch the property
-        // directly to satisfy the freshness contract.
-        if matches!(outcome, UpsertOutcome::Unchanged) {
-            let touch_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("layer missing from stack: {layer_id}"),
-                )
-            })?;
-            let mut params = HashMap::new();
-            params.insert("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()));
-            params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
-            touch_layer
-                .execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now", params)
-                .map_err(map_core_error)?;
-        }
-
-        // Attach invocation provenance: ensure the layer-local IngestionRun
-        // node exists and link the just-written Memory to it. The PRODUCED_BY
-        // edge is written for every item — including no-op upserts — because
-        // the question this models is "what did the run touch", not "what did
-        // it change".
-        if let (Some(meta), Some(op)) = (request.ingestion_run.as_ref(), operator.as_ref()) {
-            let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
-            if !runs_created.contains(&layer_id) {
-                let run_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("layer missing from stack: {layer_id}"),
-                    )
-                })?;
-                if run_layer
-                    .node_by_canonical_id(&run_cid)
-                    .map_err(map_core_error)?
-                    .is_none()
-                {
-                    let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
-                    stack
-                        .insert_node(layer_id.as_str(), "IngestionRun", run_props, &item.actor)
-                        .map_err(map_error)?;
-                }
-                runs_created.insert(layer_id.clone());
-            }
-
-            // Bypass `stack.insert_edge` deliberately: it records a node-Update
-            // timeline entry on the source Memory for every edge, which would
-            // add one Update entry per item (including no-op upserts) just for
-            // edge attachment and undo the timeline-collapse. The provenance
-            // signal lives on the IngestionRun node and its outgoing structure;
-            // it should not pollute Memory-node history.
-            let edge_layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("layer missing from stack: {layer_id}"),
-                )
-            })?;
-            edge_layer
-                .insert_edge(&returned_cid, &run_cid, "PRODUCED_BY", HashMap::new())
-                .map_err(map_core_error)?;
-        }
-
-        results.push(MemoryAddResponse {
-            canonical_id: returned_cid,
-            layer_id,
-            extracted_facts: None,
-            upsert_outcome: None,
-            rejection: None,
-        });
-    }
+    // Persist every prepared item under the lock: upsert with provenance, the
+    // server's authenticated identity riding through as the operator.
+    let results = crate::memory_ingest::persist_batch(
+        &mut stack,
+        prepared,
+        &default_layer_id,
+        request.ingestion_run.as_ref(),
+        operator.as_ref(),
+        state.embedding_config_id,
+        policy,
+        dry_run,
+        now_ms,
+    )
+    .map_err(map_ingest_error)?;
 
     Ok(Json(MemoryAddBatchResponse { results }))
 }

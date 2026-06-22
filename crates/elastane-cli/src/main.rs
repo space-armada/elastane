@@ -20,6 +20,7 @@ mod instance;
 mod llm_metrics;
 mod logging;
 mod memory_cmd;
+mod memory_ingest;
 mod otlp;
 mod policy_cmd;
 mod project_config;

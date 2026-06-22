@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
@@ -9,11 +10,12 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 use elastane_core::LayerId;
-use elastane_core::auth::resolve_local_layer_actor;
+use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_engine::{DatabaseManager, EnsuredLayer};
 use elastane_protocol::{
     IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
 };
+use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
 use crate::instance;
@@ -583,6 +585,40 @@ fn chunk_metadata_string_props(
         .collect()
 }
 
+/// Flatten the prepared documents into per-chunk `MemoryAddRequest` items, the
+/// shared shape both the local and remote ingestion paths persist through.
+///
+/// The actor is the fixed `ingest-docs` label (node-attribution on the timeline)
+/// in both modes; the operator identity recorded as ingest-run provenance is
+/// resolved separately per mode (authenticated user remotely, OS user locally).
+fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
+    let total_chunks: usize = prepared
+        .iter()
+        .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
+        .sum();
+    let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total_chunks);
+    for doc in prepared {
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                let metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
+                    .into_iter()
+                    .map(|(k, v)| (k, serde_json::Value::String(v)))
+                    .collect();
+
+                items.push(MemoryAddRequest {
+                    content: chunk.body.clone(),
+                    layer_id: None,
+                    actor: "ingest-docs".to_string(),
+                    memory_type: Some("semantic".to_string()),
+                    metadata: Some(metadata),
+                    infer: Some(false),
+                });
+            }
+        }
+    }
+    items
+}
+
 // ---------------------------------------------------------------------------
 // Document discovery and sorting
 // ---------------------------------------------------------------------------
@@ -926,9 +962,15 @@ pub(crate) fn run(
     }
 
     match target {
-        ResolvedInstance::Local { db_dir } => {
-            run_local(&db_dir, &prepared, &mut doc_state, &state_path, files_skipped, json)
-        }
+        ResolvedInstance::Local { db_dir } => run_local(
+            &db_dir,
+            &prepared,
+            &ingestion_run,
+            &mut doc_state,
+            &state_path,
+            files_skipped,
+            json,
+        ),
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
                 reason: format!("failed to create tokio runtime: {e}"),
@@ -1019,9 +1061,11 @@ fn emit_run_json_remote(
 // Local (direct-DB) ingestion path
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn run_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
@@ -1047,6 +1091,31 @@ fn run_local(
     }
     let layer_id = ensured.layer_id().clone();
 
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64;
+
+    // Read the same secret-scan policy, context window, and allowlist the server
+    // loads from the registry, so a local run scans, redacts, and rejects
+    // identically to a remote one.
+    let (policy, context_chars, allowlist_records, embedding_config_id) = match manager.registry() {
+        Some(registry) => (
+            registry.load_secret_scan_policy().unwrap_or_default(),
+            registry
+                .load_secret_scan_context_chars()
+                .unwrap_or(elastane_secret_scanner::DEFAULT_CONTEXT_CHARS),
+            registry.load_active_allowlist(now_ms).unwrap_or_default(),
+            registry.current_embedding_config_id().ok().flatten(),
+        ),
+        None => (
+            SecretScanPolicy::default(),
+            elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            Vec::new(),
+            None,
+        ),
+    };
+
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestDocs {
         reason: format!("failed to open timeline: {e}"),
     })?;
@@ -1058,74 +1127,72 @@ fn run_local(
     })?;
     stack.set_timeline(Arc::new(timeline));
 
-    let embedding_config_id = manager
-        .registry()
-        .and_then(|r| r.current_embedding_config_id().ok().flatten());
+    // Local ingestion has no authenticated principal, so the operator recorded as
+    // ingest-run provenance is the OS user/hostname — what the server records for
+    // an unauthenticated call.
+    let operator = resolve_operator_identity(None);
 
-    let total = prepared.len();
-    let mut processed = 0usize;
+    let items = source_documents_to_items(prepared);
+
+    // The document scanner is async, so the scan step runs on a short-lived
+    // runtime; local mode supplies no embedding provider, so nothing is embedded.
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    let prepared_batch = runtime
+        .block_on(crate::memory_ingest::prepare_batch(
+            items,
+            &allowlist_records,
+            policy,
+            context_chars,
+            &layer_id,
+            None,
+            false,
+        ))
+        .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
+
+    let results = crate::memory_ingest::persist_batch(
+        &mut stack,
+        prepared_batch,
+        &layer_id,
+        Some(ingestion_run),
+        Some(&operator),
+        embedding_config_id,
+        policy,
+        false,
+        now_ms,
+    )
+    .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
+
+    let processed = prepared.len();
+    // Mirror the remote counters: a no-op upsert is an "already ingested" chunk,
+    // anything else (insert, update, rejection) counts as a processed chunk.
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
-    let mut errors: Vec<String> = Vec::new();
-
-    for (idx, doc) in prepared.iter().enumerate() {
-        let mut doc_errors = 0usize;
-        let mut doc_chunks = 0usize;
-        for section in &doc.sections {
-            for chunk in &section.chunks {
-                doc_chunks += 1;
-                let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-                for (k, v) in chunk_metadata_string_props(doc, section, chunk) {
-                    properties.insert(k, grafeo::Value::String(v.into()));
-                }
-                properties.insert("body".to_owned(), grafeo::Value::String(chunk.body.clone().into()));
-                properties.insert("memory_type".to_owned(), grafeo::Value::String("semantic".into()));
-                if let Some(config_id) = embedding_config_id {
-                    properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-                }
-
-                match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-docs") {
-                    Ok(_) => chunk_count += 1,
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("node already exists") {
-                            already_ingested += 1;
-                        } else {
-                            errors.push(format!("{}: {e}", doc.relative_path));
-                            doc_errors += 1;
-                        }
-                    }
-                }
-            }
+    for result in &results {
+        match result.upsert_outcome {
+            Some(UpsertOutcome::Unchanged) => already_ingested += 1,
+            _ => chunk_count += 1,
         }
-
-        if doc_errors == 0 {
-            doc_state
-                .files
-                .insert(doc.relative_path.clone(), doc.content_hash.clone());
-        }
-
-        if !json {
-            println!("[{}/{}] {} ({} chunks)", idx + 1, total, doc.relative_path, doc_chunks);
-        }
-        processed += 1;
     }
 
+    // The batch is all-or-nothing — any persist error early-returns above — so on
+    // reaching here every document landed. Record each source hash so a later
+    // catch-up run skips unchanged files.
+    for doc in prepared {
+        doc_state
+            .files
+            .insert(doc.relative_path.clone(), doc.content_hash.clone());
+    }
     save_doc_state(state_path, doc_state)?;
 
     if json {
-        emit_run_json_local(processed, chunk_count, already_ingested, files_skipped, &errors)?;
+        emit_run_json_local(processed, chunk_count, already_ingested, files_skipped, &[])?;
     } else {
         println!(
             "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
             processed, chunk_count, already_ingested, files_skipped
         );
-        if !errors.is_empty() {
-            eprintln!("{} error(s):", errors.len());
-            for err in &errors {
-                eprintln!("  {err}");
-            }
-        }
     }
 
     Ok(())
@@ -1157,26 +1224,7 @@ async fn run_remote(
         .sum();
 
     // Flatten chunks across documents so sub-batching can split cleanly.
-    let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total_chunks);
-    for doc in prepared {
-        for section in &doc.sections {
-            for chunk in &section.chunks {
-                let metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
-                    .into_iter()
-                    .map(|(k, v)| (k, serde_json::Value::String(v)))
-                    .collect();
-
-                items.push(MemoryAddRequest {
-                    content: chunk.body.clone(),
-                    layer_id: None,
-                    actor: "ingest-docs".to_string(),
-                    memory_type: Some("semantic".to_string()),
-                    metadata: Some(metadata),
-                    infer: Some(false),
-                });
-            }
-        }
-    }
+    let items = source_documents_to_items(prepared);
 
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
