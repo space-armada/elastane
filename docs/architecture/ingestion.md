@@ -43,17 +43,95 @@ upserts onto the existing nodes.
 
 ### Documents
 
+Document identity is **layered**: a stable external page ID is used when the
+source provides one, and the filesystem path is the fallback when it does not.
+
 ```
-ingest:doc:{source_dir}:{relative_path}:{section_anchor}
+page_id present -> ingest:doc:{source_system}:{source_page_id}:{section_anchor}
+page_id absent  -> ingest:doc:{source_dir}:{relative_path}:{section_anchor}
 ```
 
+The branch keys only on the explicit presence of a page ID, never on
+inference. Both forms route through one assemble-and-validate choke point, so
+the byte cap and segment checks below apply to either.
+
+- `source_system` — origin system, e.g. a connector name. Plain Markdown has
+  no page ID, so it always uses the path form.
+- `source_page_id` — the source's own stable identifier for the page.
 - `source_dir` — basename of the directory passed to `--directory`.
 - `relative_path` — path of the markdown file, relative to `source_dir`.
-- `section_anchor` — GitHub-style slug of the heading hierarchy that
-  contains the chunk, or `_root` for content above the first heading. Each
-  heading produces one chunk.
+- `section_anchor` — see [Sections](#sections) below.
 
-Example: `ingest:doc:docs:guide.md:setup/configure-db`.
+Example (path form): `ingest:doc:docs:guide.md:setup/configure-db`.
+
+The layered form exists because wiki pages move and get renamed. An external
+page ID (Confluence, Notion, MediaWiki) survives a move; a URL or a file path
+does not, so keying on the path alone would orphan-and-recreate a page every
+time an editor reorganizes the corpus. Markdown keeps the path form because it
+has no page ID to offer; when a connector later supplies a page ID, the chunk
+shifts from the path form to the ID form exactly once, and that one-time drift
+is bridged by lineage edges (see [Stale and deleted source
+pages](#stale-and-deleted-source-pages)).
+
+#### Keying fields must be colon-free
+
+`:` is the canonical-ID segment separator, and the orphan-GC namespace parse
+recovers the two keying fields positionally by splitting on it. ID
+construction therefore rejects a colon in either keying field
+(`source_system`/`source_page_id` for the ID form,
+`source_dir`/`relative_path` for the path form): a colon there would mis-split
+that parse and collapse distinct namespaces. The trailing `section_anchor`
+segment may contain colons — it is parsed as the remainder and does not affect
+grouping.
+
+### Sections
+
+The `section_anchor` component layers the same way as document identity, one
+level down: a source-provided section ID wins, and a derived heading anchor is
+the fallback.
+
+```
+section_id present -> {source_section_id}
+section_id absent  -> heading-slug anchor, or _root before the first heading
+```
+
+- A connector that exposes stable per-section IDs (e.g. Notion block IDs) uses
+  them, so a heading rename does not churn the anchor.
+- Otherwise the anchor is a GitHub-style slug of the heading hierarchy that
+  contains the chunk (each heading produces one chunk), or `_root` for content
+  above the first heading.
+
+A section that is too large is split into ordered sub-chunks; when a section
+splits into two or more, each sub-chunk's canonical ID gets a `#{hash}`
+disambiguator (the first 8 hex characters of the body's SHA-256) so every
+sub-chunk is independently addressable.
+
+Editing a section's prose must not change its identity, so a content hash is
+deliberately *not* the identity basis. In the heading-slug fallback case a
+heading rename still shifts the anchor; that drift is bridged by `SUPERSEDES`
+lineage edges, not by changing what identity is derived from.
+
+### Source metadata on chunks
+
+Every ingested Memory chunk carries the source coordinates a search result
+needs to identify its originating page and section. These are reserved
+metadata fields; first-class `Page`/`Section` graph nodes are not created
+here, but the coordinates that would materialize them are already present.
+
+Always written:
+
+- `canonical_id` — the chunk's deterministic ID.
+- `source_system`, `source_collection` — origin system and logical grouping.
+- `source_directory`, `source_file` — the path-form keying fields.
+- `section_anchor` — the resolved anchor (source section ID or heading slug).
+- `ordinal` — the section's position within the document.
+
+Written only when present (omitted, never blank, when absent):
+
+- `source_page_id` — the external page ID, when the source has one.
+- `source_url`, `title` — the most volatile coordinates a wiki exposes. They
+  travel as **metadata only** and are never part of identity.
+- `heading_path` — the heading hierarchy, joined for display.
 
 ### Commits
 
@@ -82,15 +160,28 @@ Two consequences fall out of using deterministic IDs:
    double-counting.
 
 The catch is that any input that contributes to an ID must be stable across
-runs. The basename of `--directory` and the repo's `origin` remote (or
-`--repo-name`) are the load-bearing inputs; if either drifts, dedup breaks
-silently.
+runs. For the document path form the load-bearing inputs are the basename of
+`--directory` and the file's relative path; for the document ID form they are
+the external `source_system` and `source_page_id`; for commits it is the
+repo's `origin` remote (or `--repo-name`). If a load-bearing input drifts,
+dedup breaks silently. The one expected drift — a Markdown file that later
+gains a page ID and shifts from the path form to the ID form — is bridged by
+`SUPERSEDES` lineage edges so the old and new nodes stay linked.
 
 ## Upsert semantics
 
-Both ingestion paths use upsert rather than insert. The server's
-`memory/add-batch` endpoint reads each item's existing node (by canonical
-ID), compares against the incoming content, and:
+Both ingestion paths use upsert rather than insert, and — critically — both
+modes run the *same* upsert. Local ingest and the `memory/add-batch` HTTP
+handler call one shared in-process service, so secret scanning, the
+read-compare-update step, and `IngestionRun` provenance are byte-for-byte the
+same code regardless of mode; the HTTP handler is a thin adapter over that
+service. The only mode-dependent step is embedding generation,
+which still requires an available provider (local mode often has none). This
+is why a local run after a remote run — or vice versa — converges on the same
+nodes instead of diverging.
+
+The shared service reads each item's existing node (by canonical ID),
+compares against the incoming content, and:
 
 - Skips the write entirely when content is byte-identical (recorded as a
   no-op timeline entry, embedding is not regenerated).
@@ -153,6 +244,40 @@ Local mode populates and reads its state directly. Remote-mode catch-up
 relies on the server's deterministic-ID upsert dedup as the primary
 correctness guarantee — the local catch-up file is an optimization that
 avoids re-sending unchanged items on every run.
+
+## Stale and deleted source pages
+
+A wiki sync must cope with pages that are edited, moved, and deleted. Edits and
+moves are handled by identity and upsert above. Deletion is deliberately *not*
+handled automatically during ingestion — it is an operator-controlled prune.
+
+Catch-up ingestion never auto-retires a node. In catch-up mode only changed
+files are re-sent, so a page that is simply absent from a run is
+indistinguishable from one that is unchanged and therefore not re-sent. Acting
+on that absence would silently retire live pages, so catch-up has no
+"this page was deleted" signal at all.
+
+Deletion surfaces only through a **full-sweep orphan scan**, which is sound
+precisely because a full sweep touches every live page in one run. The scan
+groups nodes by their canonical-ID namespace (the two keying fields) and
+applies a per-namespace high-water mark on `last_ingested_at`: a node is an
+orphan candidate when its `last_ingested_at` falls below the namespace maximum
+beyond a tolerance (zero by default). A page that survived the latest full
+sweep clusters at the top of its namespace; one that was deleted from source
+is left behind and falls below the mark.
+
+Pruning the candidates is a loud, gated, destructive step:
+
+- It is capped at a fraction of the layer's live nodes (10% by default);
+  exceeding the cap requires `--force`.
+- Each retirement is recorded on the timeline with the reserved actor
+  `system:gc:orphan-scan` and emits a `SUPERSEDES` lineage edge.
+- Until pruned, an orphaned node remains live and searchable; its staleness is
+  observable through its metadata rather than by disappearing.
+
+Operators drive this with `elastane db gc <name> scan` (scoped with `--layer`
+or `--all-layers`, previewed with `--dry-run`, forced past the cap with
+`--force`); `elastane db gc <name> revive` clears an orphan soft-mark.
 
 ## Hooks and cron
 
