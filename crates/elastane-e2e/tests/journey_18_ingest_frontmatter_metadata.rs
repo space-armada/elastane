@@ -143,3 +143,78 @@ fn frontmatter_url_and_title_surface_in_search_metadata() {
 
     drop(serve);
 }
+
+#[test]
+fn frontmatter_typed_metadata_surfaces_with_natural_types() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+
+    // `typed.md` carries a list (`tags`), a number (`priority`), and a
+    // frontmatter key that shadows a reserved property name (`canonical_id`).
+    let docs = tmp.path().join("docs");
+    doc_tree(
+        &docs,
+        &[(
+            "typed.md",
+            "---\n\
+             tags:\n  - alpha\n  - beta\n\
+             priority: 7\n\
+             canonical_id: should-not-clobber\n\
+             ---\n\n\
+             # Migration\n\n\
+             The pangolin migration playbook covers cutover sequencing.",
+        )],
+    );
+
+    let instance = format!("local://{}", project.slug());
+    let ingest = project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            docs.to_str().expect("utf8 path"),
+            "--instance",
+            &instance,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let ingest_json: serde_json::Value =
+        serde_json::from_slice(&ingest.get_output().stdout).expect("ingest-docs --json is valid JSON");
+    assert!(
+        ingest_json["errors"].as_array().expect("errors array").is_empty(),
+        "ingest must not error; got {ingest_json}",
+    );
+
+    let serve = ServeChild::spawn(&project);
+    serve.wait_until_ready().expect("serve becomes ready");
+
+    let hits = search_hits(&project, "pangolin migration playbook");
+    let hit = hit_for_file(&hits, "typed.md");
+
+    // A list value persists as a typed `List`, not a stringified blob.
+    assert_eq!(
+        hit["properties"]["frontmatter.tags"],
+        serde_json::json!({"List": [{"String": "alpha"}, {"String": "beta"}]}),
+        "frontmatter list must surface as a typed List; got {hit}",
+    );
+    // A numeric value persists as `Int64`, so it compares relationally.
+    assert_eq!(
+        hit["properties"]["frontmatter.priority"]["Int64"], 7,
+        "frontmatter number must surface as Int64; got {hit}",
+    );
+    // A frontmatter `canonical_id` is namespaced under the prefix and does not
+    // clobber the computed identity.
+    assert_eq!(
+        hit["properties"]["frontmatter.canonical_id"]["String"],
+        serde_json::json!("should-not-clobber"),
+        "shadowing frontmatter key must land under the prefix; got {hit}",
+    );
+    assert!(
+        hit["canonical_id"].as_str().is_some_and(|id| id.contains("typed.md")),
+        "computed canonical_id must win over the frontmatter key; got {hit}",
+    );
+
+    drop(serve);
+}

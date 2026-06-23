@@ -19,6 +19,7 @@ use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::EmbeddingProvider;
 use elastane_protocol::{IngestionRunMeta, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse};
 use elastane_secret_scanner::SecretScanPolicy;
+use grafeo_common::types::PropertyKey;
 
 use crate::secret_scan::DocumentScanOutcome;
 
@@ -164,6 +165,45 @@ pub(crate) async fn prepare_batch(
     })
 }
 
+/// Convert a `serde_json::Value` (the wire shape carried by
+/// [`MemoryAddRequest::metadata`]) into its natural `grafeo::Value`.
+///
+/// This is the single coercion choke point both ingestion paths share: the
+/// local `ingest-docs` path and the remote `/memory/add-batch` handler both
+/// funnel metadata through [`persist_batch`], so converting here keeps locally-
+/// and remotely-ingested documents byte-identical instead of the remote path
+/// silently dropping every non-string value.
+///
+/// The mapping is version-stable: JSON null/bool/string map directly; a JSON
+/// number is `Int64` when it fits an `i64` and `Float64` otherwise (a `u64`
+/// above `i64::MAX` widens to `Float64`, accepting the documented precision
+/// loss); arrays become `List` and objects become `Map`, both recursively.
+fn json_to_grafeo(value: serde_json::Value) -> grafeo::Value {
+    match value {
+        serde_json::Value::Null => grafeo::Value::Null,
+        serde_json::Value::Bool(b) => grafeo::Value::Bool(b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                grafeo::Value::Int64(i)
+            } else {
+                // A u64 above i64::MAX, or any non-integral number: f64 is the
+                // widest target the coercion contract commits to. `as_f64`
+                // yields `Some` for every finite JSON number.
+                grafeo::Value::Float64(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => grafeo::Value::String(s.into()),
+        serde_json::Value::Array(items) => grafeo::Value::List(items.into_iter().map(json_to_grafeo).collect()),
+        serde_json::Value::Object(map) => {
+            let converted: std::collections::BTreeMap<PropertyKey, grafeo::Value> = map
+                .into_iter()
+                .map(|(k, v)| (PropertyKey::from(k), json_to_grafeo(v)))
+                .collect();
+            grafeo::Value::Map(Arc::new(converted))
+        }
+    }
+}
+
 /// Step two (database lock held by caller, `stack` already built with its
 /// timeline): persist each prepared item.
 ///
@@ -238,9 +278,7 @@ pub(crate) fn persist_batch(
         }
         if let Some(metadata) = item.metadata {
             for (k, v) in metadata {
-                if let Some(s) = v.as_str() {
-                    properties.insert(k, grafeo::Value::String(s.to_owned().into()));
-                }
+                properties.insert(k, json_to_grafeo(v));
             }
         }
         if let Some(vec) = embeddings_by_index.get(&i) {
@@ -664,5 +702,59 @@ mod tests {
                 "chunk {cid} should link to the ingestion run"
             );
         }
+    }
+
+    // ── json_to_grafeo coercion ─────────────────────────────────────
+
+    #[test]
+    fn json_to_grafeo_maps_scalars() {
+        assert_eq!(json_to_grafeo(serde_json::Value::Null), grafeo::Value::Null);
+        assert_eq!(json_to_grafeo(serde_json::json!(true)), grafeo::Value::Bool(true));
+        assert_eq!(
+            json_to_grafeo(serde_json::json!("hi")),
+            grafeo::Value::String("hi".into())
+        );
+    }
+
+    #[test]
+    fn json_to_grafeo_splits_integers_and_floats() {
+        // An integral number fits i64 and stays Int64; a fractional one is Float64.
+        assert_eq!(json_to_grafeo(serde_json::json!(42)), grafeo::Value::Int64(42));
+        assert_eq!(json_to_grafeo(serde_json::json!(-7)), grafeo::Value::Int64(-7));
+        assert_eq!(json_to_grafeo(serde_json::json!(1.5)), grafeo::Value::Float64(1.5));
+    }
+
+    #[test]
+    fn json_to_grafeo_widens_oversized_unsigned_to_float() {
+        // A u64 above i64::MAX cannot be Int64; the contract widens it to Float64.
+        let big = serde_json::json!(u64::MAX);
+        match json_to_grafeo(big) {
+            grafeo::Value::Float64(_) => {}
+            other => panic!("expected Float64 for oversized unsigned, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_to_grafeo_maps_arrays_to_lists() {
+        let list = json_to_grafeo(serde_json::json!(["a", "b"]));
+        assert_eq!(
+            list,
+            grafeo::Value::List(vec![grafeo::Value::String("a".into()), grafeo::Value::String("b".into())].into())
+        );
+    }
+
+    #[test]
+    fn json_to_grafeo_recurses_into_nested_arrays_and_objects() {
+        let nested = json_to_grafeo(serde_json::json!({"tags": ["x", 1], "count": 3}));
+        let grafeo::Value::Map(map) = nested else {
+            panic!("expected Map for JSON object");
+        };
+        assert_eq!(map.get(&PropertyKey::from("count")), Some(&grafeo::Value::Int64(3)));
+        assert_eq!(
+            map.get(&PropertyKey::from("tags")),
+            Some(&grafeo::Value::List(
+                vec![grafeo::Value::String("x".into()), grafeo::Value::Int64(1)].into()
+            ))
+        );
     }
 }

@@ -61,6 +61,10 @@ pub(crate) struct SourceDocument {
     pub updated_at: Option<String>,
     /// Content hash of the whole document, used to short-circuit re-ingest.
     pub content_hash: String,
+    /// Non-identity frontmatter carried as typed queryable passthrough, already
+    /// keyed `frontmatter.<key>`. Document-level; replicated onto every chunk's
+    /// metadata at persistence time.
+    pub frontmatter: BTreeMap<String, Value>,
     pub sections: Vec<SourceSection>,
 }
 
@@ -112,6 +116,46 @@ const SOURCE_URL_ALIASES: &[&str] = &["url", "source_url"];
 
 /// Fixed, case-insensitive frontmatter key aliases that map to `title`.
 const TITLE_ALIASES: &[&str] = &["title"];
+
+/// Frontmatter keys consumed for existing ingest behavior (file sort order and
+/// the enriched-body status line), excluded from metadata passthrough so they
+/// are not duplicated as `frontmatter.<key>` properties.
+const CONSUMED_BEHAVIOR_KEYS: &[&str] = &["created", "date", "status"];
+
+/// Namespace prefix for non-identity frontmatter persisted as queryable node
+/// properties. The flat prefix is structural, not cosmetic: it keeps a
+/// frontmatter key from colliding with a reserved property — including
+/// `canonical_id`, which the ingest service re-reads back out of the merged
+/// property map to recover the computed identity.
+const FRONTMATTER_PROPERTY_PREFIX: &str = "frontmatter.";
+
+/// Build the typed, namespaced metadata passthrough from a document's
+/// frontmatter.
+///
+/// Every key not already consumed as identity (the alias sets) or for existing
+/// behavior ([`CONSUMED_BEHAVIOR_KEYS`]) is emitted as
+/// `frontmatter.<lowercased-key>` carrying its parsed value verbatim, so list
+/// and numeric metadata persist with their natural types. Exclusion matching is
+/// case-insensitive.
+pub(crate) fn frontmatter_passthrough(fm: &Frontmatter) -> BTreeMap<String, Value> {
+    let excluded: Vec<String> = PAGE_ID_ALIASES
+        .iter()
+        .chain(SOURCE_URL_ALIASES)
+        .chain(TITLE_ALIASES)
+        .chain(CONSUMED_BEHAVIOR_KEYS)
+        .map(|k| k.to_lowercase())
+        .collect();
+
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    for (key, value) in fm.entries() {
+        let lower = key.to_lowercase();
+        if excluded.contains(&lower) {
+            continue;
+        }
+        out.insert(format!("{FRONTMATTER_PROPERTY_PREFIX}{lower}"), value.clone());
+    }
+    out
+}
 
 /// Identity and metadata fields resolved from a document's frontmatter.
 ///
@@ -334,7 +378,7 @@ mod tests {
 
     /// Parse a frontmatter block from its body-less YAML lines.
     fn fm(lines: &str) -> Frontmatter {
-        let (fm, _) = extract_frontmatter(&format!("---\n{lines}\n---\n"));
+        let (fm, _) = extract_frontmatter(&format!("---\n{lines}\n---\n")).unwrap();
         fm
     }
 
@@ -417,6 +461,7 @@ mod tests {
             relative_path: "guide.md".into(),
             updated_at: None,
             content_hash: "deadbeef".into(),
+            frontmatter: BTreeMap::new(),
             sections: vec![],
         }
     }
@@ -674,5 +719,49 @@ mod tests {
         // Required coordinates are still present.
         assert!(meta.contains_key("source_system"));
         assert_eq!(meta["section_anchor"], Value::String("_root".into()));
+    }
+
+    // ── frontmatter passthrough ─────────────────────────────────────
+
+    #[test]
+    fn passthrough_namespaces_and_lowercases_keys() {
+        let pass = frontmatter_passthrough(&fm("Author: Ada\nTeam: Platform"));
+        assert_eq!(pass["frontmatter.author"], serde_json::json!("Ada"));
+        assert_eq!(pass["frontmatter.team"], serde_json::json!("Platform"));
+    }
+
+    #[test]
+    fn passthrough_preserves_list_and_numeric_types() {
+        let pass = frontmatter_passthrough(&fm("tags:\n  - a\n  - b\ncount: 7"));
+        assert_eq!(pass["frontmatter.tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(pass["frontmatter.count"], serde_json::json!(7));
+    }
+
+    #[test]
+    fn passthrough_excludes_identity_aliases() {
+        let pass = frontmatter_passthrough(&fm("page_id: 1\nid: 1\nurl: https://w/x\ntitle: T\nauthor: Ada"));
+        // Identity-consumed keys keep their dedicated homes, never duplicated.
+        assert!(!pass.keys().any(|k| k.contains("page_id")));
+        assert!(!pass.keys().any(|k| k.contains("url")));
+        assert!(!pass.keys().any(|k| k.contains("title")));
+        assert_eq!(pass["frontmatter.author"], serde_json::json!("Ada"));
+    }
+
+    #[test]
+    fn passthrough_excludes_existing_behavior_keys() {
+        let pass = frontmatter_passthrough(&fm("Status: draft\nCreated: 2026-04-12\nDate: 2026-04-12\nteam: P"));
+        assert!(!pass.keys().any(|k| k.contains("status")));
+        assert!(!pass.keys().any(|k| k.contains("created")));
+        assert!(!pass.keys().any(|k| k.contains("date")));
+        assert_eq!(pass["frontmatter.team"], serde_json::json!("P"));
+    }
+
+    #[test]
+    fn passthrough_namespaces_reserved_property_name() {
+        // A frontmatter `canonical_id` lands under the prefix, so it can never
+        // overwrite the computed identity the ingest service re-reads.
+        let pass = frontmatter_passthrough(&fm("canonical_id: attacker-supplied"));
+        assert_eq!(pass["frontmatter.canonical_id"], serde_json::json!("attacker-supplied"));
+        assert!(!pass.contains_key("canonical_id"));
     }
 }

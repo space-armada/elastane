@@ -27,6 +27,17 @@ pub struct SeparateDbLayer {
     priority: Priority,
 }
 
+/// Render a property name as a GQL delimited identifier.
+///
+/// Property keys are interpolated into the GQL text of `INSERT` statements, so a
+/// key outside the bare-identifier grammar — one containing a `.` (the
+/// `frontmatter.<key>` namespace), a space, or other punctuation — would
+/// otherwise be a parse error. Backtick-quoting accepts any key; a literal
+/// backtick is escaped by doubling, matching the lexer's escape rule.
+fn quote_property_key(key: &str) -> String {
+    format!("`{}`", key.replace('`', "``"))
+}
+
 impl SeparateDbLayer {
     /// Opens (or creates) a layer database at `{base_dir}/{id}.db`.
     pub fn open(base_dir: &Path, id: LayerId, priority: Priority) -> crate::Result<Self> {
@@ -195,7 +206,7 @@ impl Layer for SeparateDbLayer {
         let mut params = HashMap::new();
         for (i, (key, value)) in properties.iter().enumerate() {
             let param_name = format!("p{i}");
-            prop_parts.push(format!("{key}: ${param_name}"));
+            prop_parts.push(format!("{}: ${param_name}", quote_property_key(key)));
             params.insert(param_name, value.clone());
         }
         let props_str = prop_parts.join(", ");
@@ -226,7 +237,7 @@ impl Layer for SeparateDbLayer {
             let mut prop_parts = Vec::new();
             for (i, (key, value)) in properties.iter().enumerate() {
                 let param_name = format!("ep{i}");
-                prop_parts.push(format!("{key}: ${param_name}"));
+                prop_parts.push(format!("{}: ${param_name}", quote_property_key(key)));
                 params.insert(param_name, value.clone());
             }
             let props_str = prop_parts.join(", ");

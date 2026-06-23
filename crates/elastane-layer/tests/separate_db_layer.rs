@@ -185,6 +185,33 @@ fn insert_node_persists_with_correct_label_and_properties() {
 }
 
 #[test]
+fn insert_node_persists_dotted_and_typed_property_keys() {
+    let l = layer("insert_node_dotted", 0);
+
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), grafeo::Value::String("n-dot".into()));
+    // A namespaced key with a `.` would break an unquoted GQL identifier.
+    props.insert("frontmatter.priority".to_owned(), grafeo::Value::Int64(7));
+    props.insert(
+        "frontmatter.tags".to_owned(),
+        grafeo::Value::List(vec![grafeo::Value::String("alpha".into())].into()),
+    );
+
+    let cid = l.insert_node("Memory", props).unwrap();
+    assert_eq!(cid, "n-dot");
+
+    let sg = l.export_subgraph("n-dot").unwrap();
+    assert_eq!(
+        sg.properties.get("frontmatter.priority"),
+        Some(&grafeo::Value::Int64(7))
+    );
+    assert_eq!(
+        sg.properties.get("frontmatter.tags"),
+        Some(&grafeo::Value::List(vec![grafeo::Value::String("alpha".into())].into()))
+    );
+}
+
+#[test]
 fn insert_node_requires_canonical_id() {
     let l = layer("insert_node_no_cid", 0);
 

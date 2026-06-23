@@ -17,6 +17,7 @@ metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 elastane-core = { path = "../elastane-core" }
 grafeo.workspace = true
+grafeo-common.workspace = true
 elastane-engine = { path = "../elastane-engine" }
 elastane-inference = { path = "../elastane-inference" }
 elastane-protocol = { path = "../elastane-protocol" }
@@ -50,6 +51,7 @@ opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 uuid.workspace = true
+yaml-rust2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
