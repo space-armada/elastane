@@ -168,6 +168,139 @@ dedup breaks silently. The one expected drift — a Markdown file that later
 gains a page ID and shifts from the path form to the ID form — is bridged by
 `SUPERSEDES` lineage edges so the old and new nodes stay linked.
 
+## Markdown frontmatter
+
+`ingest-docs` reads an optional YAML frontmatter block at the very top of a
+Markdown file, fenced by `---` lines:
+
+```markdown
+---
+id: 81234
+url: https://wiki.example.com/pages/81234
+title: Deploying the gateway
+team: platform
+tags: [runbook, gateway]
+---
+
+# Deploying the gateway
+...
+```
+
+A file with no leading `---` fence, or an unterminated one, simply carries no
+frontmatter and ingests exactly as before. A present-but-malformed block is a
+loud error — invalid YAML, a non-mapping top level, or a non-scalar key all fail
+the run rather than ingesting partial metadata. Frontmatter feeds three things:
+document identity (the `source_page_id` keying field), reserved metadata
+(`source_url`, `title`), and arbitrary queryable node properties.
+
+### Identity and metadata fields
+
+A fixed, case-insensitive set of frontmatter keys maps to the identity and
+metadata fields described under [Source metadata on chunks](#source-metadata-on-chunks):
+
+| Field | Accepted frontmatter keys | Role |
+|-------|---------------------------|------|
+| `source_page_id` | `page_id`, `page-id`, `id` | Identity — selects the ID-form canonical ID |
+| `source_url` | `url`, `source_url` | Metadata only |
+| `title` | `title` | Metadata only |
+
+Key matching is case-insensitive, so `ID`, `Id`, and `id` are the same key. When
+two aliases for the same field are both present with *different* non-empty values
+(e.g. `page_id: 7` and `id: 9`), ingestion fails loudly and names both keys
+rather than silently choosing one; aliases that agree collapse to one value. Only
+`source_page_id` participates in identity — `source_url` and `title` always travel
+as metadata and never key the canonical ID.
+
+The alias set is fixed in code; there is no per-corpus override table yet.
+
+### Resolving `source_system`
+
+The ID form's canonical ID is `ingest:doc:{source_system}:{source_page_id}:...`,
+so a frontmatter page ID also needs a `source_system`. That value is resolved
+**per run, not per file**:
+
+1. the `--source-system` flag, if given, wins;
+2. otherwise `[ingest].source_system` in the project's `.elastane.toml`.
+
+`source_system` is never read from frontmatter. It is a keying field, and keying
+fields must be uniform across a corpus and stable across runs — the same property
+that makes deterministic dedup work. Letting it vary file-to-file would fork the
+canonical-ID namespace, so it is drawn from run-level configuration the operator
+keeps stable, mirroring how `source_dir` derives from a stable `--directory`.
+
+A document that supplies a frontmatter page ID but resolves *no* `source_system`
+fails loudly rather than minting a half-namespaced ID. A document with no page ID
+ignores `source_system` entirely: it falls back to the path form under the
+built-in `markdown` system, exactly as before.
+
+### Validating the keying fields
+
+Both keying fields the ID form consumes — `source_page_id` from frontmatter and
+the resolved `source_system` — are validated at ID construction. A field is
+rejected when it:
+
+- is empty or whitespace-only after trimming;
+- contains a `:` (the canonical-ID segment separator — see [Keying fields must be
+  colon-free](#keying-fields-must-be-colon-free));
+- contains a `#` (the reserved sub-chunk separator suffix);
+- contains any ASCII control character (newline, tab, CR included);
+- exceeds its byte cap — 256 bytes for `source_system`, 1024 bytes for
+  `source_page_id`.
+
+Rejection is loud and at ingest time. The page ID is never normalized or escaped,
+so the stored canonical ID stays byte-identical to the source page ID. Interior
+spaces are allowed; they do not break the positional namespace parse.
+
+### Arbitrary frontmatter as queryable properties
+
+Every frontmatter key that is *not* consumed as identity/metadata (the aliases
+above) or for existing behavior (`created`/`date` for sort order, `status`) is
+persisted on the Memory node as a queryable property under a flat, lowercased
+`frontmatter.` prefix:
+
+```text
+team: platform        -> frontmatter.team   = "platform"
+tags: [runbook, api]  -> frontmatter.tags   = ["runbook", "api"]
+author: { name: Jo }  -> frontmatter.author = { name: "Jo" }
+```
+
+So a corpus's `author`, `team`, and `tags` become filterable in search like any
+other node property. The mapped identity/metadata fields keep their dedicated
+homes and are not duplicated under the prefix.
+
+The prefix is load-bearing, not cosmetic. Ingestion writes reserved properties
+(`canonical_id`, `body`, `memory_type`, `source_file`, …), and a raw passthrough
+of a frontmatter key named, say, `canonical_id` would overwrite the computed
+identity. Namespacing every author-supplied key under `frontmatter.` closes that
+hole structurally instead of relying on a blocklist that future reserved keys
+would defeat.
+
+### Frontmatter value types
+
+Values keep their natural YAML type end-to-end, so numeric and date fields compare
+relationally instead of lexicographically:
+
+| YAML | Stored property type |
+|------|----------------------|
+| string | `String` |
+| integer | `Int64` |
+| float | `Float64` |
+| boolean | `Bool` |
+| null | `Null` |
+| sequence | `List` (elements typed recursively) |
+| mapping | `Map` (values typed recursively, keys coerced to strings) |
+
+YAML's implicit typing has well-known footguns: `NO` and `off` become booleans,
+`01234` loses its leading zero, and `1.10` becomes `1.1`. Quote the value to force
+a string (`version: "1.10"`). A non-finite float (`Infinity`, `NaN`) degrades to
+its source string rather than failing. A property whose type differs between
+documents (a scalar in one file, a list in another) is stored with heterogeneous
+types across nodes, so type-assuming filters should account for that.
+
+Local and remote ingest persist identical types: the remote `memory/add-batch`
+path performs the full type conversion, not just the string case, so a document
+ingested either way lands the same typed properties.
+
 ## Upsert semantics
 
 Both ingestion paths use upsert rather than insert, and — critically — both

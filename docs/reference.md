@@ -196,7 +196,14 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dr
 | `--catch-up` | Only documents changed since last ingestion |
 | `--directory` | Root directory to scan (default: `.`) |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--source-system` | Origin system tag for the corpus (overrides `[ingest].source_system` in `.elastane.toml`); required when a document's frontmatter supplies a page id |
 | `--dry-run` | Process documents without storing |
+
+A leading `---`-fenced YAML frontmatter block supplies a document's stable page
+id (`id`/`page_id`), `url`, and `title`, and any other key is persisted as a
+queryable `frontmatter.<key>` property. See
+[architecture/ingestion.md](architecture/ingestion.md#markdown-frontmatter) for
+the identity and metadata contract.
 
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
