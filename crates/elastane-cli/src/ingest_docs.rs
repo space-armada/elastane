@@ -19,7 +19,10 @@ use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
 use crate::instance;
-use crate::source_document::{SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id};
+use crate::project_config;
+use crate::source_document::{
+    SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id, resolve_frontmatter_identity,
+};
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -69,13 +72,13 @@ pub(crate) enum IngestMode {
 
 /// Parsed YAML-style frontmatter as a string-keyed map.
 #[derive(Debug, Clone, Default)]
-struct Frontmatter {
+pub(crate) struct Frontmatter {
     raw: HashMap<String, String>,
 }
 
 impl Frontmatter {
     /// Case-insensitive lookup.
-    fn get_ci(&self, key: &str) -> Option<&str> {
+    pub(crate) fn get_ci(&self, key: &str) -> Option<&str> {
         let lower = key.to_lowercase();
         self.raw
             .iter()
@@ -87,7 +90,7 @@ impl Frontmatter {
 /// Extract YAML-style frontmatter delimited by `---`.
 ///
 /// Returns the frontmatter and the byte offset where the remaining content starts.
-fn extract_frontmatter(text: &str) -> (Frontmatter, &str) {
+pub(crate) fn extract_frontmatter(text: &str) -> (Frontmatter, &str) {
     let lines: Vec<&str> = text.split('\n').collect();
 
     if lines.is_empty() || lines[0].trim() != "---" {
@@ -393,6 +396,31 @@ fn derive_source_dir(directory: &Path) -> CliResult<String> {
     Ok(basename)
 }
 
+/// Resolve the corpus `source_system`: the `--source-system` flag wins, then
+/// `[ingest].source_system` in `.elastane.toml`, else `None`.
+///
+/// `source_system` is a keying field of the page-ID identity form, so it is
+/// drawn from the flag or per-directory config — both stable across runs — and
+/// never from per-file frontmatter, which would let the namespace vary
+/// file-to-file. A whitespace-only value is treated as unset.
+fn resolve_source_system(flag: Option<&str>, config_path: &Path) -> CliResult<Option<String>> {
+    if let Some(system) = flag {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if config_path.exists() {
+        if let Some(system) = project_config::load_ingest_source_system(config_path)? {
+            let trimmed = system.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
 fn sub_chunk_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
@@ -509,22 +537,42 @@ const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
 
 /// Parse a Markdown document into the normalized [`SourceDocument`] shape.
 ///
-/// Markdown has no external page ID or per-section ID, so every document takes
-/// the path-fallback identity form (`source_page_id`/`source_section_id` stay
-/// `None`) and the heading-slug section anchor. `source_url`, `title`, and
-/// `updated_at` are left unset; mapping frontmatter into those fields is
-/// deferred. Each sub-chunk body is the enriched text (metadata prefix +
-/// content), which is both what gets persisted/embedded and what the canonical
-/// ID hashes for sub-chunk disambiguation.
+/// The origin tag comes from the resolved corpus `source_system` (flag or
+/// config), falling back to [`MARKDOWN_SOURCE_SYSTEM`]. Frontmatter identity is
+/// resolved here so a page id present without a resolved `source_system` fails
+/// loudly — the two are the keying fields of the page-ID identity form and must
+/// not be half-namespaced. Mapping the resolved page id/url/title onto the
+/// document (and its per-section anchor) is deferred, so for now every document
+/// still takes the path-fallback identity form (`source_page_id` stays `None`)
+/// and the heading-slug section anchor. Each sub-chunk body is the enriched text
+/// (metadata prefix + content), which is both what gets persisted/embedded and
+/// what the canonical ID hashes for sub-chunk disambiguation.
 fn build_source_document(
     relative_path: &Path,
     source_dir: &str,
+    source_system: Option<&str>,
     frontmatter: &Frontmatter,
     body: &str,
     content_hash: &str,
     max_tokens: usize,
 ) -> CliResult<SourceDocument> {
     let relative_path_str = relative_path.display().to_string();
+
+    // A frontmatter page id is a keying field; minting an id without its
+    // companion `source_system` would half-namespace the canonical ID, so
+    // refuse loudly rather than silently degrade to the path form.
+    let identity = resolve_frontmatter_identity(frontmatter)?;
+    if identity.source_page_id.is_some() && source_system.is_none() {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "document `{relative_path_str}` supplies a frontmatter page id but no \
+                source_system is resolved; set `[ingest].source_system` in .elastane.toml \
+                or pass --source-system"
+            ),
+        });
+    }
+    let resolved_system = source_system.unwrap_or(MARKDOWN_SOURCE_SYSTEM).to_string();
+
     let parsed = parse_sections(body, max_tokens);
 
     let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
@@ -552,7 +600,7 @@ fn build_source_document(
     }
 
     let mut doc = SourceDocument {
-        source_system: MARKDOWN_SOURCE_SYSTEM.to_string(),
+        source_system: resolved_system,
         source_collection: source_dir.to_string(),
         source_page_id: None,
         source_url: None,
@@ -840,6 +888,7 @@ pub(crate) fn run(
     mode: IngestMode,
     dry_run: bool,
     instance_override: Option<&str>,
+    source_system_override: Option<&str>,
     argv_subset: Vec<String>,
     json: bool,
 ) -> CliResult<()> {
@@ -856,6 +905,10 @@ pub(crate) fn run(
         None => transport::resolve_instance(Some(&config_path))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
+
+    // Resolve the corpus origin tag once (--source-system flag >
+    // .elastane.toml > none); it is uniform per corpus, never per file.
+    let resolved_source_system = resolve_source_system(source_system_override, &config_path)?;
 
     // Mint a single run UUID per invocation; the same UUID rides on every
     // sub-batch so the server's idempotent IngestionRun creation kicks in.
@@ -936,7 +989,15 @@ pub(crate) fn run(
     for (path, content, hash) in &to_process {
         let (frontmatter, body) = extract_frontmatter(content);
         let relative_path = path.strip_prefix(&directory).unwrap_or(path);
-        let doc = build_source_document(relative_path, &source_dir, &frontmatter, body, hash, 800)?;
+        let doc = build_source_document(
+            relative_path,
+            &source_dir,
+            resolved_source_system.as_deref(),
+            &frontmatter,
+            body,
+            hash,
+            800,
+        )?;
         let doc_chunks: usize = doc.sections.iter().map(|s| s.chunks.len()).sum();
 
         if dry_run && !json {
@@ -1596,7 +1657,16 @@ mod tests {
     fn full_parse_enrich_pipeline() {
         let text = "---\nStatus: draft\n---\n\n# Design\n\nSome design notes.\n\n## Details\n\nMore details here.\n";
         let (fm, body) = extract_frontmatter(text);
-        let doc = build_source_document(Path::new("spec/proposals/test.md"), "proposals", &fm, body, "h", 800).unwrap();
+        let doc = build_source_document(
+            Path::new("spec/proposals/test.md"),
+            "proposals",
+            None,
+            &fm,
+            body,
+            "h",
+            800,
+        )
+        .unwrap();
         assert!(!doc.sections.is_empty());
 
         for section in &doc.sections {
@@ -1704,7 +1774,7 @@ mod tests {
     fn build_doc_uses_markdown_path_form_identity() {
         let fm = Frontmatter::default();
         let text = "# Setup\n\n## Configure DB\n\nbody.\n";
-        let doc = build_source_document(Path::new("guide.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("guide.md"), "docs", None, &fm, text, "h", 800).unwrap();
 
         // Markdown never has an external page or section ID, so identity uses
         // the path fallback and the heading-slug anchor.
@@ -1724,7 +1794,7 @@ mod tests {
         let mut fm = Frontmatter::default();
         fm.raw.insert("Status".to_string(), "draft".to_string());
         let text = "Preamble.\n\n# A\n\nAlpha.\n\n# B\n\nBeta.\n";
-        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
 
         assert_eq!(doc.sections.len(), 3);
         for (i, section) in doc.sections.iter().enumerate() {
@@ -1741,7 +1811,7 @@ mod tests {
     fn build_doc_splits_oversized_section_with_hash_ids() {
         let fm = Frontmatter::default();
         let text = "# Big\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
-        let doc = build_source_document(Path::new("long.md"), "docs", &fm, text, "h", 5).unwrap();
+        let doc = build_source_document(Path::new("long.md"), "docs", None, &fm, text, "h", 5).unwrap();
 
         let section = doc.sections.iter().find(|s| s.heading_path == ["Big"]).unwrap();
         assert!(section.chunks.len() >= 2);
@@ -1766,8 +1836,79 @@ mod tests {
         // ID assembler rejects loudly.
         let fm = Frontmatter::default();
         let text = "# 日本語\n\n## Setup\n\nbody.\n";
-        let err = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap_err();
+        let err = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap_err();
         assert!(err.to_string().contains("empty segment"), "got: {err}");
+    }
+
+    // ── resolve_source_system ───────────────────────────────────────
+
+    #[test]
+    fn source_system_flag_wins_over_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"from_config\"\n").unwrap();
+        let resolved = resolve_source_system(Some("from_flag"), &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from_flag"));
+    }
+
+    #[test]
+    fn source_system_falls_back_to_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"confluence\"\n").unwrap();
+        let resolved = resolve_source_system(None, &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("confluence"));
+    }
+
+    #[test]
+    fn source_system_is_none_when_unset_and_missing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        // No file written: a corpus without config and without the flag resolves
+        // to no source_system rather than erroring.
+        let resolved = resolve_source_system(None, &path).unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn source_system_blank_flag_is_treated_as_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[ingest]\nsource_system = \"confluence\"\n").unwrap();
+        let resolved = resolve_source_system(Some("   "), &path).unwrap();
+        assert_eq!(resolved.as_deref(), Some("confluence"));
+    }
+
+    // ── build_source_document: source_system + page-id guard ────────
+
+    #[test]
+    fn build_doc_uses_resolved_source_system() {
+        let fm = Frontmatter::default();
+        let text = "# Setup\n\nbody.\n";
+        let doc =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap();
+        assert_eq!(doc.source_system, "confluence");
+    }
+
+    #[test]
+    fn build_doc_page_id_without_source_system_fails_loudly() {
+        let mut fm = Frontmatter::default();
+        fm.raw.insert("page_id".to_string(), "12345".to_string());
+        let text = "# Setup\n\nbody.\n";
+        let err = build_source_document(Path::new("guide.md"), "docs", None, &fm, text, "h", 800).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_system"), "got: {msg}");
+        assert!(msg.contains("guide.md"), "got: {msg}");
+    }
+
+    #[test]
+    fn build_doc_page_id_with_source_system_is_accepted() {
+        let mut fm = Frontmatter::default();
+        fm.raw.insert("page_id".to_string(), "12345".to_string());
+        let text = "# Setup\n\nbody.\n";
+        let doc =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap();
+        assert_eq!(doc.source_system, "confluence");
     }
 
     // ── chunk_metadata_string_props ─────────────────────────────────
@@ -1776,7 +1917,7 @@ mod tests {
     fn metadata_props_are_all_strings_including_ordinal() {
         let fm = Frontmatter::default();
         let text = "# A\n\nAlpha.\n\n# B\n\nBeta.\n";
-        let doc = build_source_document(Path::new("f.md"), "docs", &fm, text, "h", 800).unwrap();
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
         let section = &doc.sections[1]; // ordinal 1
         let props = chunk_metadata_string_props(&doc, section, &section.chunks[0]);
 

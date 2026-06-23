@@ -14,11 +14,18 @@ struct ProjectConfigFile {
     defaults: DefaultsSection,
     #[serde(default)]
     project: ProjectSection,
+    #[serde(default)]
+    ingest: IngestSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct DefaultsSection {
     instance: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IngestSection {
+    source_system: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -56,6 +63,25 @@ pub(crate) fn load_project_defaults(path: &Path) -> CliResult<Option<String>> {
     })?;
 
     Ok(raw.defaults.instance)
+}
+
+/// Load the `[ingest].source_system` value from `.elastane.toml`, if present.
+///
+/// `source_system` is the corpus-wide origin tag and a keying field of the
+/// page-ID identity form, so it is resolved from per-directory config (kept
+/// stable across runs) rather than per-file frontmatter.
+pub(crate) fn load_ingest_source_system(path: &Path) -> CliResult<Option<String>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    Ok(raw.ingest.source_system)
 }
 
 #[allow(dead_code)]
@@ -293,6 +319,39 @@ instance = "local://my-team-db"
 
         let instance = load_project_defaults(&path).unwrap();
         assert_eq!(instance, None);
+    }
+
+    #[test]
+    fn parses_ingest_source_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[ingest]
+source_system = "confluence"
+"#,
+        )
+        .unwrap();
+
+        let system = load_ingest_source_system(&path).unwrap();
+        assert_eq!(system, Some("confluence".to_string()));
+    }
+
+    #[test]
+    fn ingest_source_system_is_none_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[project]
+"#,
+        )
+        .unwrap();
+
+        let system = load_ingest_source_system(&path).unwrap();
+        assert_eq!(system, None);
     }
 
     #[test]

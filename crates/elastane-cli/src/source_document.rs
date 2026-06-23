@@ -28,9 +28,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::CliResult;
-use crate::ingest_docs::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
+use crate::ingest_docs::{Frontmatter, ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
 use crate::slug::slug_section_anchor;
+use crate::{CliError, CliResult};
 
 /// A normalized source document: one logical page from a corpus, split into
 /// ordered sections.
@@ -94,6 +94,82 @@ pub(crate) struct SourceChunk {
     /// canonical ID gets a content-hash disambiguator so each sub-chunk is
     /// independently addressable.
     pub sub_chunk_total: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Frontmatter identity/metadata mapping
+// ---------------------------------------------------------------------------
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `source_page_id`.
+/// The set is closed; a configurable override is deferred until a concrete
+/// export format the fixed set cannot express appears.
+const PAGE_ID_ALIASES: &[&str] = &["page_id", "page-id", "id"];
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `source_url`.
+const SOURCE_URL_ALIASES: &[&str] = &["url", "source_url"];
+
+/// Fixed, case-insensitive frontmatter key aliases that map to `title`.
+const TITLE_ALIASES: &[&str] = &["title"];
+
+/// Identity and metadata fields resolved from a document's frontmatter.
+///
+/// `source_page_id` selects the layered identity form; `source_url` and `title`
+/// are metadata only, never identity.
+#[derive(Debug)]
+pub(crate) struct FrontmatterIdentity {
+    pub source_page_id: Option<String>,
+    /// Metadata only. Carried here but mapped onto the persisted node by the
+    /// identity/metadata wiring that follows; not yet stored.
+    #[allow(dead_code)]
+    pub source_url: Option<String>,
+    /// Metadata only. Carried here but mapped onto the persisted node by the
+    /// identity/metadata wiring that follows; not yet stored.
+    #[allow(dead_code)]
+    pub title: Option<String>,
+}
+
+/// Resolve identity/metadata fields from frontmatter via the fixed alias sets.
+///
+/// Each field draws from a closed, case-insensitive set of frontmatter keys.
+/// When two aliases for the same field co-occur with different values,
+/// resolution fails loudly rather than silently choosing one — the keying
+/// fields must be unambiguous.
+pub(crate) fn resolve_frontmatter_identity(fm: &Frontmatter) -> CliResult<FrontmatterIdentity> {
+    Ok(FrontmatterIdentity {
+        source_page_id: resolve_aliased_field(fm, "source_page_id", PAGE_ID_ALIASES)?,
+        source_url: resolve_aliased_field(fm, "source_url", SOURCE_URL_ALIASES)?,
+        title: resolve_aliased_field(fm, "title", TITLE_ALIASES)?,
+    })
+}
+
+/// Resolve one field from its alias set. Empty/whitespace-only values are
+/// treated as absent (`extract_frontmatter` already trims, so a bare `id:` is
+/// "absent", not a malformed id). Two aliases present with different non-empty
+/// values fail loudly; identical values collapse to one.
+fn resolve_aliased_field(fm: &Frontmatter, field: &str, aliases: &[&str]) -> CliResult<Option<String>> {
+    let mut chosen: Option<(&str, String)> = None;
+    for alias in aliases {
+        let Some(raw) = fm.get_ci(alias) else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match &chosen {
+            None => chosen = Some((alias, value.to_string())),
+            Some((prev_alias, prev_value)) if prev_value != value => {
+                return Err(CliError::IngestDocs {
+                    reason: format!(
+                        "frontmatter keys `{prev_alias}` and `{alias}` both map to `{field}` \
+                        but disagree (`{prev_value}` vs `{value}`); remove or reconcile one"
+                    ),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(chosen.map(|(_, value)| value))
 }
 
 /// Derive the section anchor for a section, layering a source-provided section
@@ -191,6 +267,81 @@ pub(crate) fn chunk_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ingest_docs::extract_frontmatter;
+
+    /// Parse a frontmatter block from its body-less YAML lines.
+    fn fm(lines: &str) -> Frontmatter {
+        let (fm, _) = extract_frontmatter(&format!("---\n{lines}\n---\n"));
+        fm
+    }
+
+    // ── frontmatter identity alias resolution ───────────────────────
+
+    #[test]
+    fn resolves_each_identity_field_from_canonical_alias() {
+        let id = resolve_frontmatter_identity(&fm("page_id: 12345\nurl: https://wiki/x\ntitle: Setup Guide")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("12345"));
+        assert_eq!(id.source_url.as_deref(), Some("https://wiki/x"));
+        assert_eq!(id.title.as_deref(), Some("Setup Guide"));
+    }
+
+    #[test]
+    fn page_id_accepts_each_alias() {
+        for line in ["page_id: p1", "page-id: p1", "id: p1"] {
+            let id = resolve_frontmatter_identity(&fm(line)).unwrap();
+            assert_eq!(id.source_page_id.as_deref(), Some("p1"), "alias `{line}`");
+        }
+    }
+
+    #[test]
+    fn source_url_accepts_each_alias() {
+        for line in ["url: https://w/x", "source_url: https://w/x"] {
+            let id = resolve_frontmatter_identity(&fm(line)).unwrap();
+            assert_eq!(id.source_url.as_deref(), Some("https://w/x"), "alias `{line}`");
+        }
+    }
+
+    #[test]
+    fn alias_lookup_is_case_insensitive() {
+        let id = resolve_frontmatter_identity(&fm("PAGE_ID: 99")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("99"));
+    }
+
+    #[test]
+    fn agreeing_aliases_collapse_to_one_value() {
+        let id = resolve_frontmatter_identity(&fm("page_id: same\nid: same")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("same"));
+    }
+
+    #[test]
+    fn conflicting_aliases_fail_loudly() {
+        let err = resolve_frontmatter_identity(&fm("page_id: 111\nid: 222")).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains("111") && msg.contains("222"), "got: {msg}");
+    }
+
+    #[test]
+    fn empty_alias_value_is_absent() {
+        let id = resolve_frontmatter_identity(&fm("id:   \ntitle: Real")).unwrap();
+        assert_eq!(id.source_page_id, None);
+        assert_eq!(id.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn empty_alias_does_not_conflict_with_real_value() {
+        // A present-but-empty alias must not trip the conflict check.
+        let id = resolve_frontmatter_identity(&fm("id:\npage_id: p1")).unwrap();
+        assert_eq!(id.source_page_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn no_frontmatter_identity_is_all_none() {
+        let id = resolve_frontmatter_identity(&Frontmatter::default()).unwrap();
+        assert_eq!(id.source_page_id, None);
+        assert_eq!(id.source_url, None);
+        assert_eq!(id.title, None);
+    }
 
     fn doc_with(page_id: Option<&str>) -> SourceDocument {
         SourceDocument {

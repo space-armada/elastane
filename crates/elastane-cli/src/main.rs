@@ -250,6 +250,12 @@ enum Command {
         #[arg(long)]
         instance: Option<String>,
 
+        /// Origin system tag for the corpus (overrides `[ingest].source_system`
+        /// in .elastane.toml). Required when a document's frontmatter supplies a
+        /// page id.
+        #[arg(long)]
+        source_system: Option<String>,
+
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
@@ -1096,6 +1102,7 @@ fn run(cli: Cli) -> CliResult<()> {
             directory,
             dry_run,
             instance,
+            source_system,
             json,
         } => {
             let mode = if catch_up {
@@ -1113,7 +1120,19 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--instance".to_string());
                 argv.push(inst.clone());
             }
-            ingest_docs::run(&directory, mode, dry_run, instance.as_deref(), argv, json)
+            if let Some(system) = &source_system {
+                argv.push("--source-system".to_string());
+                argv.push(system.clone());
+            }
+            ingest_docs::run(
+                &directory,
+                mode,
+                dry_run,
+                instance.as_deref(),
+                source_system.as_deref(),
+                argv,
+                json,
+            )
         }
         Command::IngestCommits {
             bulk: _,
