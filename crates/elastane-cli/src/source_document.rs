@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ingest_docs::{Frontmatter, ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
+use crate::ingest_docs::{
+    Frontmatter, ROOT_SECTION_ANCHOR, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP, assemble_doc_canonical_id,
+};
 use crate::slug::slug_section_anchor;
 use crate::{CliError, CliResult};
 
@@ -118,13 +120,9 @@ const TITLE_ALIASES: &[&str] = &["title"];
 #[derive(Debug)]
 pub(crate) struct FrontmatterIdentity {
     pub source_page_id: Option<String>,
-    /// Metadata only. Carried here but mapped onto the persisted node by the
-    /// identity/metadata wiring that follows; not yet stored.
-    #[allow(dead_code)]
+    /// Metadata only — never identity. Mapped onto `SourceDocument.source_url`.
     pub source_url: Option<String>,
-    /// Metadata only. Carried here but mapped onto the persisted node by the
-    /// identity/metadata wiring that follows; not yet stored.
-    #[allow(dead_code)]
+    /// Metadata only — never identity. Mapped onto `SourceDocument.title`.
     pub title: Option<String>,
 }
 
@@ -172,6 +170,64 @@ fn resolve_aliased_field(fm: &Frontmatter, field: &str, aliases: &[&str]) -> Cli
     Ok(chosen.map(|(_, value)| value))
 }
 
+/// Validate a page-ID-form keying field (`source_system` or `source_page_id`)
+/// before it is positionally embedded in a canonical ID.
+///
+/// These fields are rejected loudly at construction rather than escaped, so the
+/// stored ID stays byte-identical to the source page ID. Each rejected character
+/// maps to a concrete parse mechanism:
+///
+/// - `:` is the canonical-ID segment separator that orphan-GC namespace grouping
+///   splits on positionally, so a colon would fork the namespace.
+/// - `#` is the reserved sub-chunk separator [`assemble_doc_canonical_id`]
+///   appends, so a `#` in a keying field is ambiguous with that suffix.
+/// - ASCII control characters corrupt both the line-based frontmatter parse and
+///   the ID string.
+/// - An empty/whitespace-only field yields a malformed namespace.
+/// - A field over its byte cap risks pushing the assembled ID past its cap.
+///
+/// Interior spaces remain allowed — they do not break the positional parse.
+fn validate_page_id_keying_field(value: &str, label: &str, byte_cap: usize) -> CliResult<()> {
+    if value.trim().is_empty() {
+        return Err(CliError::IngestDocs {
+            reason: format!("page-ID-form keying field `{label}` is empty or whitespace-only"),
+        });
+    }
+    if value.contains(':') {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains a `:`, which is the canonical-ID \
+                segment separator; it must be colon-free so orphan-GC namespace grouping stays sound"
+            ),
+        });
+    }
+    if value.contains('#') {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains a `#`, which is the reserved \
+                sub-chunk separator and is ambiguous with that suffix"
+            ),
+        });
+    }
+    if value.chars().any(|c| c.is_ascii_control()) {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` contains an ASCII control character \
+                (newline/tab/CR included), which corrupts the canonical-ID string"
+            ),
+        });
+    }
+    if value.len() > byte_cap {
+        return Err(CliError::IngestDocs {
+            reason: format!(
+                "page-ID-form keying field `{label}` is {} bytes, exceeds {byte_cap}-byte cap",
+                value.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Derive the section anchor for a section, layering a source-provided section
 /// ID over the heading-slug fallback.
 pub(crate) fn section_anchor(section: &SourceSection) -> String {
@@ -202,12 +258,19 @@ pub(crate) fn derive_canonical_id(
 ) -> CliResult<String> {
     let anchor = section_anchor(section);
     let (seg_a, seg_a_label, seg_b, seg_b_label) = match &doc.source_page_id {
-        Some(page_id) => (
-            doc.source_system.as_str(),
-            "source_system",
-            page_id.as_str(),
-            "source_page_id",
-        ),
+        Some(page_id) => {
+            // The page-ID form's keying fields come from frontmatter / config, so
+            // they are validated here at construction; the path form's fields keep
+            // their existing colon/byte checks in the shared assemble step.
+            validate_page_id_keying_field(&doc.source_system, "source_system", SOURCE_DIR_BYTE_CAP)?;
+            validate_page_id_keying_field(page_id, "source_page_id", SOURCE_PAGE_ID_BYTE_CAP)?;
+            (
+                doc.source_system.as_str(),
+                "source_system",
+                page_id.as_str(),
+                "source_page_id",
+            )
+        }
         None => (
             doc.source_dir.as_str(),
             "source_dir",
@@ -497,14 +560,79 @@ mod tests {
     }
 
     #[test]
-    fn rejects_over_cap_with_page_id_label() {
-        let mut doc = doc_with(Some(&"x".repeat(2100)));
+    fn rejects_over_cap_page_id_with_per_field_cap() {
+        // A page id over the per-component cap is rejected by keying-field
+        // validation before the assembled-ID total cap is reached.
+        let mut doc = doc_with(Some(&"x".repeat(SOURCE_PAGE_ID_BYTE_CAP + 1)));
         doc.source_system = "s".into();
         let section = section_with(&["Intro"], None);
         let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("source_page_id"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
+        assert!(msg.contains(&SOURCE_PAGE_ID_BYTE_CAP.to_string()), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_hash_in_page_id() {
+        let doc = doc_with(Some("page#1"));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains('#'), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_control_char_in_page_id() {
+        let doc = doc_with(Some("page\nid"));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_page_id"), "got: {msg}");
+        assert!(msg.contains("control"), "got: {msg}");
+    }
+
+    #[test]
+    fn rejects_whitespace_only_page_id() {
+        let doc = doc_with(Some("   "));
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        assert!(err.to_string().contains("source_page_id"), "got: {err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_source_system_in_page_id_form() {
+        // `source_system` is the other page-ID-form keying field, validated too.
+        for bad in ["ns:1", "ns#1", "ns\tx"] {
+            let mut doc = doc_with(Some("p1"));
+            doc.source_system = bad.into();
+            let section = section_with(&["Intro"], None);
+            let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+            assert!(err.to_string().contains("source_system"), "input `{bad}`, got: {err}");
+        }
+    }
+
+    #[test]
+    fn over_cap_source_system_in_page_id_form() {
+        let mut doc = doc_with(Some("p1"));
+        doc.source_system = "s".repeat(SOURCE_DIR_BYTE_CAP + 1);
+        let section = section_with(&["Intro"], None);
+        let err = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("source_system"), "got: {msg}");
+        assert!(msg.contains(&SOURCE_DIR_BYTE_CAP.to_string()), "got: {msg}");
+    }
+
+    #[test]
+    fn path_form_unaffected_by_page_id_keying_validation() {
+        // A `#` in a path-form keying field is not newly rejected: the page-ID
+        // validation runs only on the page-ID branch, leaving the path form's
+        // existing rules (colon, empty-segment, byte cap) the sole authority.
+        let mut doc = doc_with(None);
+        doc.relative_path = "weird#path.md".into();
+        let section = section_with(&["Intro"], None);
+        let id = derive_canonical_id(&doc, &section, &chunk_with("body", 1)).unwrap();
+        assert_eq!(id, "ingest:doc:docs:weird#path.md:intro");
     }
 
     // ── metadata contract ───────────────────────────────────────────

@@ -31,8 +31,15 @@ use crate::{CliError, CliResult};
 // ---------------------------------------------------------------------------
 
 /// Maximum byte length accepted for the `--directory` basename used as
-/// `source_dir` in canonical IDs.
-const SOURCE_DIR_BYTE_CAP: usize = 256;
+/// `source_dir` in canonical IDs. Also caps `source_system` in the page-ID
+/// identity form, which occupies the same positional namespace slot.
+pub(crate) const SOURCE_DIR_BYTE_CAP: usize = 256;
+
+/// Maximum byte length accepted for a frontmatter-supplied `source_page_id` in
+/// the page-ID identity form. Sized to match the per-field threshold
+/// [`assemble_doc_canonical_id`] already uses, keeping a single keying field
+/// comfortably under [`DOC_CANONICAL_ID_BYTE_CAP`].
+pub(crate) const SOURCE_PAGE_ID_BYTE_CAP: usize = 1024;
 
 /// Static prefix shared by every document canonical ID.
 const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
@@ -539,14 +546,16 @@ const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
 ///
 /// The origin tag comes from the resolved corpus `source_system` (flag or
 /// config), falling back to [`MARKDOWN_SOURCE_SYSTEM`]. Frontmatter identity is
-/// resolved here so a page id present without a resolved `source_system` fails
-/// loudly — the two are the keying fields of the page-ID identity form and must
-/// not be half-namespaced. Mapping the resolved page id/url/title onto the
-/// document (and its per-section anchor) is deferred, so for now every document
-/// still takes the path-fallback identity form (`source_page_id` stays `None`)
-/// and the heading-slug section anchor. Each sub-chunk body is the enriched text
-/// (metadata prefix + content), which is both what gets persisted/embedded and
-/// what the canonical ID hashes for sub-chunk disambiguation.
+/// resolved here and mapped onto the document: a valid `source_page_id` selects
+/// the page-ID identity form, while `source_url` and `title` ride as metadata
+/// only. A page id present without a resolved `source_system` fails loudly — the
+/// two are the keying fields of the page-ID identity form and must not be
+/// half-namespaced. When no page id is present the document takes the path
+/// fallback (`source_page_id` stays `None`) exactly as before. Per-section
+/// anchors still use the heading-slug fallback (source-provided section IDs are a
+/// later connector concern). Each sub-chunk body is the enriched text (metadata
+/// prefix + content), which is both what gets persisted/embedded and what the
+/// canonical ID hashes for sub-chunk disambiguation.
 fn build_source_document(
     relative_path: &Path,
     source_dir: &str,
@@ -602,9 +611,9 @@ fn build_source_document(
     let mut doc = SourceDocument {
         source_system: resolved_system,
         source_collection: source_dir.to_string(),
-        source_page_id: None,
-        source_url: None,
-        title: None,
+        source_page_id: identity.source_page_id,
+        source_url: identity.source_url,
+        title: identity.title,
         source_dir: source_dir.to_string(),
         relative_path: relative_path_str,
         updated_at: None,
@@ -1902,13 +1911,33 @@ mod tests {
     }
 
     #[test]
-    fn build_doc_page_id_with_source_system_is_accepted() {
+    fn build_doc_maps_frontmatter_identity_into_document() {
         let mut fm = Frontmatter::default();
         fm.raw.insert("page_id".to_string(), "12345".to_string());
+        fm.raw.insert("url".to_string(), "https://wiki/x".to_string());
+        fm.raw.insert("title".to_string(), "Setup Guide".to_string());
         let text = "# Setup\n\nbody.\n";
         let doc =
             build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap();
+
+        // The resolved page id selects the id-form canonical ID, and url/title
+        // ride along as metadata on the document.
         assert_eq!(doc.source_system, "confluence");
+        assert_eq!(doc.source_page_id.as_deref(), Some("12345"));
+        assert_eq!(doc.source_url.as_deref(), Some("https://wiki/x"));
+        assert_eq!(doc.title.as_deref(), Some("Setup Guide"));
+        let chunk = &doc.sections.last().unwrap().chunks[0];
+        assert_eq!(chunk.canonical_id, "ingest:doc:confluence:12345:setup");
+    }
+
+    #[test]
+    fn build_doc_unsafe_frontmatter_page_id_fails_loudly() {
+        let mut fm = Frontmatter::default();
+        fm.raw.insert("page_id".to_string(), "ns:12345".to_string());
+        let text = "# Setup\n\nbody.\n";
+        let err =
+            build_source_document(Path::new("guide.md"), "docs", Some("confluence"), &fm, text, "h", 800).unwrap_err();
+        assert!(err.to_string().contains("source_page_id"), "got: {err}");
     }
 
     // ── chunk_metadata_string_props ─────────────────────────────────
