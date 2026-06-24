@@ -704,8 +704,9 @@ enum DbAction {
         action: gc_cmd::GcAction,
     },
 
-    /// Seed deterministic cross-reference edges from ingested docs to the
-    /// proposals and decision records they cite.
+    /// Seed deterministic cross-reference edges from ingested docs: to the
+    /// proposals and decision records they cite, and to the wiki pages they
+    /// link (markdown `[text](other.md)` and wiki-link `[[page]]`).
     Crossref {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
         #[arg(default_value = "default")]
@@ -718,6 +719,10 @@ enum DbAction {
         /// Process every registered layer in sequence.
         #[arg(long, default_value_t = false)]
         all_layers: bool,
+
+        /// Skip inter-page link resolution; seed only stable-reference tokens.
+        #[arg(long, default_value_t = false)]
+        no_links: bool,
 
         /// Preview what would change without writing nodes or edges.
         #[arg(long, default_value_t = false)]
@@ -1281,8 +1286,9 @@ fn run(cli: Cli) -> CliResult<()> {
                 name,
                 layer,
                 all_layers,
+                no_links,
                 dry_run,
-            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, dry_run),
+            } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, !no_links, dry_run),
             DbAction::EnrichDocs {
                 name,
                 layer,
@@ -5682,12 +5688,14 @@ new_parent_layer_id = "shared"
                         name,
                         layer,
                         all_layers,
+                        no_links,
                         dry_run,
                     },
             } => {
                 assert_eq!(name, "mydb");
                 assert_eq!(layer.as_deref(), Some("L1"));
                 assert!(!all_layers);
+                assert!(!no_links, "links default on");
                 assert!(dry_run);
             }
             other => panic!("expected db crossref command, got {other:?}"),
