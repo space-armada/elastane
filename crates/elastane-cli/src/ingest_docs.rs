@@ -1007,6 +1007,7 @@ fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -
 // ---------------------------------------------------------------------------
 
 /// Entry point: run the ingest-docs pipeline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     directory: &Path,
     mode: IngestMode,
@@ -1014,6 +1015,7 @@ pub(crate) fn run(
     instance_override: Option<&str>,
     source_system_override: Option<&str>,
     argv_subset: Vec<String>,
+    infer: bool,
     json: bool,
 ) -> CliResult<()> {
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
@@ -1029,6 +1031,16 @@ pub(crate) fn run(
         None => transport::resolve_instance(Some(&config_path))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
+
+    // Inline enrichment runs directly against the local database (the same
+    // local-only path `db enrich-docs` uses), so it cannot run against a remote
+    // server. Reject the combination loudly and up-front rather than ingesting
+    // and silently skipping extraction.
+    if infer && matches!(target, ResolvedInstance::Remote { .. }) {
+        return Err(CliError::Validation {
+            reason: "--infer requires a local instance; run `db enrich-docs` after a remote ingest".to_string(),
+        });
+    }
 
     // Resolve the corpus origin tag once (--source-system flag >
     // .elastane.toml > none); it is uniform per corpus, never per file.
@@ -1176,6 +1188,7 @@ pub(crate) fn run(
             &mut doc_state,
             &state_path,
             files_skipped,
+            infer,
             json,
         ),
         ResolvedInstance::Remote { base_url } => {
@@ -1214,6 +1227,57 @@ struct IngestDocsRemoteOutput<'a> {
     skipped: usize,
     sub_batches_sent: usize,
     errors: &'a [String],
+}
+
+/// Inline-enrichment counters folded into the local run's JSON output, present
+/// only when `--infer` ran.
+#[derive(Serialize)]
+struct IngestDocsEnrichment {
+    chunks_enriched: u64,
+    facts_extracted: u64,
+    facts_new: u64,
+    derived_from_created: u64,
+}
+
+#[derive(Serialize)]
+struct IngestDocsEnrichedOutput<'a> {
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enrichment: Option<IngestDocsEnrichment>,
+    errors: &'a [String],
+}
+
+fn emit_run_json_local_enriched(
+    processed: usize,
+    chunks: usize,
+    already_ingested: usize,
+    skipped: usize,
+    enrich: Option<&crate::enrich_docs_cmd::LayerCounts>,
+    errors: &[String],
+) -> CliResult<()> {
+    let output = IngestDocsEnrichedOutput {
+        processed,
+        chunks,
+        already_ingested,
+        skipped,
+        enrichment: enrich.map(|c| IngestDocsEnrichment {
+            chunks_enriched: c.chunks_scanned,
+            facts_extracted: c.facts_extracted,
+            facts_new: c.facts_new,
+            derived_from_created: c.derived_from_created,
+        }),
+        errors,
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| CliError::IngestDocs {
+            reason: format!("failed to serialize ingest report as JSON: {e}"),
+        })?,
+    );
+    Ok(())
 }
 
 fn emit_run_json_local(
@@ -1276,6 +1340,7 @@ fn run_local(
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
+    infer: bool,
     json: bool,
 ) -> CliResult<()> {
     if !json {
@@ -1393,13 +1458,60 @@ fn run_local(
     }
     save_doc_state(state_path, doc_state)?;
 
+    // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
+    // runs, scoped to just the chunks this invocation wrote. The open stack,
+    // manager lock, and runtime are reused. The remote guard in `run` already
+    // rejected `--infer` against a server, so reaching here means a local target.
+    let enrich = if infer {
+        let chunk_cids: std::collections::HashSet<String> = results
+            .iter()
+            .map(|r| r.canonical_id.clone())
+            .filter(|cid| !cid.is_empty())
+            .collect();
+        let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
+            reason: "registry unavailable after opening database".to_string(),
+        })?;
+        let provider = crate::serve::build_extraction_provider(registry)
+            .map_err(|reason| CliError::Validation { reason })?
+            .ok_or_else(|| CliError::Validation {
+                reason: "no extraction provider configured; --infer requires one".to_string(),
+            })?;
+        Some(crate::enrich_docs_cmd::enrich_layer(
+            &runtime,
+            &stack,
+            layer_id.as_str(),
+            Some(provider.as_ref()),
+            Some(&chunk_cids),
+            false,
+            crate::enrich_docs_cmd::ENRICH_ACTOR,
+        )?)
+    } else {
+        None
+    };
+
     if json {
-        emit_run_json_local(processed, chunk_count, already_ingested, files_skipped, &[])?;
+        emit_run_json_local_enriched(
+            processed,
+            chunk_count,
+            already_ingested,
+            files_skipped,
+            enrich.as_ref(),
+            &[],
+        )?;
     } else {
         println!(
             "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
             processed, chunk_count, already_ingested, files_skipped
         );
+        if let Some(counts) = &enrich {
+            println!(
+                "Enriched {} chunk(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s).",
+                counts.chunks_scanned, counts.facts_new, counts.derived_from_created,
+            );
+            if counts.facts_new > 0 {
+                println!("Facts were minted without embeddings; run `db reembed` to index them for semantic search.");
+            }
+        }
     }
 
     Ok(())

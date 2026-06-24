@@ -8,6 +8,7 @@ mod backup_cmd;
 mod connect;
 mod credential;
 mod crossref_cmd;
+mod enrich_docs_cmd;
 mod gc_cmd;
 mod graph_cmd;
 mod graph_expansion_cmd;
@@ -255,6 +256,12 @@ enum Command {
         /// page id.
         #[arg(long)]
         source_system: Option<String>,
+
+        /// After ingesting, extract facts, entities, and relations from the
+        /// chunks just written (local instances only). Equivalent to running
+        /// `db enrich-docs` over the new chunks.
+        #[arg(long)]
+        infer: bool,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -716,6 +723,26 @@ enum DbAction {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+
+    /// Extract facts, entities, and relations from already-ingested document
+    /// chunks, anchoring each fact to its source chunk.
+    EnrichDocs {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Process a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Process every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Count eligible chunks without extracting or writing anything.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1103,6 +1130,7 @@ fn run(cli: Cli) -> CliResult<()> {
             dry_run,
             instance,
             source_system,
+            infer,
             json,
         } => {
             let mode = if catch_up {
@@ -1124,6 +1152,9 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--source-system".to_string());
                 argv.push(system.clone());
             }
+            if infer {
+                argv.push("--infer".to_string());
+            }
             ingest_docs::run(
                 &directory,
                 mode,
@@ -1131,6 +1162,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 instance.as_deref(),
                 source_system.as_deref(),
                 argv,
+                infer,
                 json,
             )
         }
@@ -1251,6 +1283,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 all_layers,
                 dry_run,
             } => crossref_cmd::cmd_db_crossref(&name, layer.as_deref(), all_layers, dry_run),
+            DbAction::EnrichDocs {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+            } => enrich_docs_cmd::cmd_db_enrich_docs(&name, layer.as_deref(), all_layers, dry_run),
         },
         Command::InstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -5653,6 +5691,29 @@ new_parent_layer_id = "shared"
                 assert!(dry_run);
             }
             other => panic!("expected db crossref command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_enrich_docs_with_layer() {
+        let cli = Cli::parse_from(["elastane", "db", "enrich-docs", "mydb", "--layer", "L1", "--dry-run"]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::EnrichDocs {
+                        name,
+                        layer,
+                        all_layers,
+                        dry_run,
+                    },
+            } => {
+                assert_eq!(name, "mydb");
+                assert_eq!(layer.as_deref(), Some("L1"));
+                assert!(!all_layers);
+                assert!(dry_run);
+            }
+            other => panic!("expected db enrich-docs command, got {other:?}"),
         }
     }
 

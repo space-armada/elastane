@@ -534,7 +534,9 @@ pub(crate) async fn build_embedding_provider(
     Ok(Some(provider))
 }
 
-fn build_extraction_provider(registry: &LayerRegistry) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
+pub(crate) fn build_extraction_provider(
+    registry: &LayerRegistry,
+) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
     let config = registry
         .load_extraction_config()
         .map_err(|e| format!("failed to load extraction config: {e}"))?;
@@ -2227,7 +2229,7 @@ fn lookup_session<'a>(
 
 /// Returns the current epoch in milliseconds, used as `now` when filtering
 /// expired allowlist entries.
-fn now_epoch_ms() -> i64 {
+pub(crate) fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -4483,7 +4485,7 @@ fn normalize_fact_text(text: &str) -> String {
 /// with a sentinel for the absent case. The type and normalized text are hashed
 /// as separate newline-delimited segments so they cannot be ambiguously
 /// concatenated.
-fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text: &str) -> String {
+pub(crate) fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text: &str) -> String {
     use sha2::{Digest, Sha256};
     let type_segment = memory_type.unwrap_or(FACT_UNTYPED_SENTINEL);
     let mut hasher = Sha256::new();
@@ -4990,7 +4992,7 @@ async fn memory_import(
 /// unparameterized and an LLM-supplied label would be unsafe.
 ///
 /// The caller must already hold the manager lock.
-fn persist_entities_relations_and_mentions(
+pub(crate) fn persist_entities_relations_and_mentions(
     stack: &elastane_engine::LayerStack,
     layer_id: &str,
     entities: &[elastane_inference::Entity],
