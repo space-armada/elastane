@@ -72,6 +72,24 @@ pub fn link_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> 
     Ok(true)
 }
 
+/// Removes the `(fact) -[DERIVED_FROM]-> (chunk)` edge between `fact_cid` and
+/// `chunk_cid`, returning whether an edge was actually removed.
+///
+/// The inverse of [`link_derived_from`], used by re-enrichment to drop a now-false
+/// anchor when a chunk's changed text no longer produces a fact it once did. Only
+/// the edge is removed — both nodes are left untouched; a fact left with no live
+/// anchor is retired separately through the operator-controlled orphan prune,
+/// never here.
+///
+/// Idempotent: removing an absent edge is a no-op returning `Ok(false)`; a removed
+/// edge returns `Ok(true)`. Writes through [`Layer::remove_edge`] directly (no
+/// timeline entry), matching the `link_derived_from` precedent so the per-run edge
+/// diff does not churn fact-node history.
+pub fn unlink_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> Result<bool> {
+    let removed = layer.remove_edge(fact_cid, chunk_cid, DERIVED_FROM_EDGE_TYPE)?;
+    Ok(removed > 0)
+}
+
 /// Returns the canonical IDs of every fact anchored to `chunk_cid` — the facts
 /// `f` with `(f) -[DERIVED_FROM]-> (chunk_cid)`.
 ///
@@ -236,6 +254,41 @@ mod tests {
             .filter(|(t, target)| t == DERIVED_FROM_EDGE_TYPE && target == chunk)
             .count();
         assert_eq!(count, 1, "no duplicate edge after re-mint");
+    }
+
+    #[test]
+    fn unlink_derived_from_removes_only_the_named_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let stack = build_stack(dir.path());
+        let layer = stack.get_layer("alice").unwrap();
+
+        let fact = "fact:alice:abcd";
+        let chunk_1 = "ingest:doc:docs:a.md:setup";
+        let chunk_2 = "ingest:doc:docs:b.md:setup";
+        insert_memory(layer, fact, "alice owns billing");
+        insert_memory(layer, chunk_1, "Billing is owned by Alice.");
+        insert_memory(layer, chunk_2, "Alice owns billing.");
+        link_derived_from(layer, fact, chunk_1).unwrap();
+        link_derived_from(layer, fact, chunk_2).unwrap();
+
+        // Removing one anchor leaves the other anchor and both nodes intact.
+        assert!(unlink_derived_from(layer, fact, chunk_1).unwrap(), "edge was present");
+        assert_eq!(source_chunks_of_fact(layer, fact).unwrap(), vec![chunk_2.to_owned()]);
+        assert!(
+            layer.node_by_canonical_id(fact).unwrap().is_some(),
+            "fact node untouched"
+        );
+        assert!(
+            layer.node_by_canonical_id(chunk_1).unwrap().is_some(),
+            "chunk node untouched"
+        );
+
+        // Removing an already-absent edge is a no-op.
+        assert!(
+            !unlink_derived_from(layer, fact, chunk_1).unwrap(),
+            "re-removal of an absent edge is a no-op"
+        );
     }
 
     #[test]

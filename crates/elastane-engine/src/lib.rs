@@ -61,7 +61,9 @@ pub use graph_traversal::{
 pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
-pub use provenance::{DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact};
+pub use provenance::{
+    DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
+};
 pub use storage_migration::{
     MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,
 };

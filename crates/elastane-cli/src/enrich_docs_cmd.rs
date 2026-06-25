@@ -19,6 +19,21 @@
 //! idempotent: a surviving fact hits the content-id existence-skip and its
 //! anchor edge is a no-op on re-run.
 //!
+//! Re-enrichment diffs the `DERIVED_FROM` anchors of each chunk at the edge level.
+//! For a chunk `C`, `Old` is the set of facts anchored to `C` before re-extraction
+//! and `New` is the set the chunk's current text produces:
+//!
+//! ```text
+//! in both     -> no-op   (content-id existence-skip; anchor already present)
+//! New − Old   -> mint fact (if new) + add DERIVED_FROM -> C
+//! Old − New   -> remove the now-false DERIVED_FROM -> C edge (fact node untouched)
+//! ```
+//!
+//! Removing a stale anchor is a non-destructive correctness update: only the edge
+//! is dropped, never the fact node. A fact left with no live anchor becomes an
+//! orphan-prune candidate, retired only through the operator-controlled orphan
+//! prune (`gc`) — enrichment never auto-retires a fact node.
+//!
 //! Facts are minted *without* an embedding. The embedding backfill is a separate
 //! operator pass — `db reembed` already migrates `Memory` nodes whose
 //! `embedding_config_id` is unset — so semantic recall over these facts becomes
@@ -26,9 +41,8 @@
 //! provider.
 //!
 //! Re-extraction cost: every scanned chunk is sent to the extraction provider on
-//! each run. Skipping chunks whose source text is unchanged, and retiring facts a
-//! changed chunk no longer asserts, are deliberately not handled here — the pass
-//! only ever *adds* anchors.
+//! each run. Skipping chunks whose source text is unchanged is deliberately not
+//! handled here.
 
 use std::collections::{HashMap, HashSet};
 
@@ -59,6 +73,9 @@ pub(crate) struct LayerCounts {
     pub(crate) relations_extracted: u64,
     pub(crate) derived_from_created: u64,
     pub(crate) derived_from_existing: u64,
+    /// Stale anchors removed: facts a chunk used to assert but its changed text no
+    /// longer produces. The fact nodes are left untouched.
+    pub(crate) derived_from_removed: u64,
 }
 
 impl LayerCounts {
@@ -70,6 +87,7 @@ impl LayerCounts {
         self.relations_extracted += other.relations_extracted;
         self.derived_from_created += other.derived_from_created;
         self.derived_from_existing += other.derived_from_existing;
+        self.derived_from_removed += other.derived_from_removed;
     }
 }
 
@@ -144,7 +162,7 @@ pub(crate) fn cmd_db_enrich_docs(
             );
         } else {
             println!(
-                "Layer {layer_id}: scanned {} chunk(s); minted {} new fact(s) of {} extracted, {} entity/-ies and {} relation(s); anchored {} DERIVED_FROM edge(s) ({} already present)",
+                "Layer {layer_id}: scanned {} chunk(s); minted {} new fact(s) of {} extracted, {} entity/-ies and {} relation(s); anchored {} DERIVED_FROM edge(s) ({} already present, {} stale removed)",
                 counts.chunks_scanned,
                 counts.facts_new,
                 counts.facts_extracted,
@@ -152,6 +170,7 @@ pub(crate) fn cmd_db_enrich_docs(
                 counts.relations_extracted,
                 counts.derived_from_created,
                 counts.derived_from_existing,
+                counts.derived_from_removed,
             );
         }
     }
@@ -163,8 +182,8 @@ pub(crate) fn cmd_db_enrich_docs(
         );
     } else {
         println!(
-            "\nEnrichment complete across {layers_processed} layer(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s).",
-            total.facts_new, total.derived_from_created,
+            "\nEnrichment complete across {layers_processed} layer(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s), removed {} stale anchor(s).",
+            total.facts_new, total.derived_from_created, total.derived_from_removed,
         );
         if total.facts_new > 0 {
             println!("Facts were minted without embeddings; run `db reembed` to index them for semantic search.");
@@ -184,7 +203,9 @@ pub(crate) fn cmd_db_enrich_docs(
 ///
 /// Idempotent: a fact that already exists (content-id existence-skip) is left
 /// untouched and its `DERIVED_FROM` anchor is a no-op; only genuinely new facts
-/// and anchors are written.
+/// and anchors are written. Anchors a chunk's changed text no longer produces are
+/// removed (the `Old − New` edge diff); the de-anchored fact nodes are left for
+/// the orphan prune and never retired here.
 pub(crate) fn enrich_layer(
     rt: &tokio::runtime::Runtime,
     stack: &elastane_engine::LayerStack,
@@ -238,76 +259,102 @@ pub(crate) fn enrich_layer(
     })?;
 
     for (chunk_cid, body) in &chunks {
-        // An empty-bodied chunk has nothing to extract; skip the provider call.
-        if body.trim().is_empty() {
-            continue;
-        }
-
-        let result = rt
-            .block_on(extraction.extract(body, &ExtractionContext::new(MemoryType::Semantic)))
-            .map_err(|e| CliError::Server {
-                reason: format!("extraction failed for chunk `{chunk_cid}`: {e}"),
+        // Old anchor set: the facts currently DERIVED_FROM this chunk, read before
+        // re-extraction so the post-extraction diff can drop anchors the chunk's
+        // changed text no longer produces.
+        let old_anchors: Vec<String> = {
+            let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+                reason: format!("layer missing from stack: {layer_id}"),
             })?;
+            elastane_engine::facts_derived_from(layer, chunk_cid)?
+        };
 
-        // One extraction group per chunk run, matching the per-call grouping the
-        // server's inline `infer` path stamps.
-        let group_id = uuid::Uuid::new_v4().to_string();
-        let mut fact_cids: Vec<String> = Vec::with_capacity(result.facts.len());
+        // New anchor set: the facts the chunk's current text extracts to. An
+        // empty-bodied chunk has nothing to extract (skip the provider call), so its
+        // new set is empty and every old anchor below is treated as stale.
+        let mut new_anchors: Vec<String> = Vec::new();
 
-        for fact in &result.facts {
-            counts.facts_extracted += 1;
-            // Doc chunks are semantic memories; key the fact accordingly so it
-            // matches a fact the server's semantic `infer` path would mint.
-            let cid = serve::fact_canonical_id(layer_id, Some("semantic"), &fact.text);
-
-            let already_present = {
-                let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
-                    reason: format!("layer missing from stack: {layer_id}"),
+        if !body.trim().is_empty() {
+            let result = rt
+                .block_on(extraction.extract(body, &ExtractionContext::new(MemoryType::Semantic)))
+                .map_err(|e| CliError::Server {
+                    reason: format!("extraction failed for chunk `{chunk_cid}`: {e}"),
                 })?;
-                layer.node_by_canonical_id(&cid)?.is_some()
-            };
 
-            if !already_present {
-                counts.facts_new += 1;
-                let mut properties: HashMap<String, Value> = HashMap::new();
-                properties.insert("canonical_id".to_owned(), Value::String(cid.clone().into()));
-                properties.insert("body".to_owned(), Value::String(fact.text.clone().into()));
-                properties.insert("created_at".to_owned(), Value::Int64(serve::now_epoch_ms()));
-                properties.insert("extraction_group".to_owned(), Value::String(group_id.clone().into()));
-                properties.insert("memory_type".to_owned(), Value::String("semantic".into()));
-                stack.insert_node(layer_id, "Memory", properties, actor)?;
+            // One extraction group per chunk run, matching the per-call grouping the
+            // server's inline `infer` path stamps.
+            let group_id = uuid::Uuid::new_v4().to_string();
+            let mut fact_cids: Vec<String> = Vec::with_capacity(result.facts.len());
+
+            for fact in &result.facts {
+                counts.facts_extracted += 1;
+                // Doc chunks are semantic memories; key the fact accordingly so it
+                // matches a fact the server's semantic `infer` path would mint.
+                let cid = serve::fact_canonical_id(layer_id, Some("semantic"), &fact.text);
+
+                let already_present = {
+                    let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+                        reason: format!("layer missing from stack: {layer_id}"),
+                    })?;
+                    layer.node_by_canonical_id(&cid)?.is_some()
+                };
+
+                if !already_present {
+                    counts.facts_new += 1;
+                    let mut properties: HashMap<String, Value> = HashMap::new();
+                    properties.insert("canonical_id".to_owned(), Value::String(cid.clone().into()));
+                    properties.insert("body".to_owned(), Value::String(fact.text.clone().into()));
+                    properties.insert("created_at".to_owned(), Value::Int64(serve::now_epoch_ms()));
+                    properties.insert("extraction_group".to_owned(), Value::String(group_id.clone().into()));
+                    properties.insert("memory_type".to_owned(), Value::String("semantic".into()));
+                    stack.insert_node(layer_id, "Memory", properties, actor)?;
+                }
+
+                // Dedup within the chunk so a repeated claim does not double-attach
+                // MENTIONS or DERIVED_FROM edges (neither insert dedups).
+                if !fact_cids.contains(&cid) {
+                    fact_cids.push(cid);
+                }
             }
 
-            // Dedup within the chunk so a repeated claim does not double-attach
-            // MENTIONS or DERIVED_FROM edges (neither insert dedups).
-            if !fact_cids.contains(&cid) {
-                fact_cids.push(cid);
+            counts.entities_extracted += result.entities.len() as u64;
+            counts.relations_extracted += result.relations.len() as u64;
+
+            serve::persist_entities_relations_and_mentions(
+                stack,
+                layer_id,
+                &result.entities,
+                &result.relations,
+                &fact_cids,
+                actor,
+            )
+            .map_err(|(_, reason)| CliError::Server { reason })?;
+
+            // Anchor every fact (new and pre-existing) to this chunk: a fact already
+            // asserted by another chunk gains a second live anchor here.
+            let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+                reason: format!("layer missing from stack: {layer_id}"),
+            })?;
+            for fact_cid in &fact_cids {
+                if elastane_engine::link_derived_from(layer, fact_cid, chunk_cid)? {
+                    counts.derived_from_created += 1;
+                } else {
+                    counts.derived_from_existing += 1;
+                }
             }
+
+            new_anchors = fact_cids;
         }
 
-        counts.entities_extracted += result.entities.len() as u64;
-        counts.relations_extracted += result.relations.len() as u64;
-
-        serve::persist_entities_relations_and_mentions(
-            stack,
-            layer_id,
-            &result.entities,
-            &result.relations,
-            &fact_cids,
-            actor,
-        )
-        .map_err(|(_, reason)| CliError::Server { reason })?;
-
-        // Anchor every fact (new and pre-existing) to this chunk: a fact already
-        // asserted by another chunk gains a second live anchor here.
+        // Old − New: drop the anchors this chunk no longer produces. Only the edge
+        // is removed; a fact left with no live anchor is an orphan-prune candidate
+        // retired separately by `gc`, never here.
         let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
             reason: format!("layer missing from stack: {layer_id}"),
         })?;
-        for fact_cid in &fact_cids {
-            if elastane_engine::link_derived_from(layer, fact_cid, chunk_cid)? {
-                counts.derived_from_created += 1;
-            } else {
-                counts.derived_from_existing += 1;
+        for stale in &old_anchors {
+            if !new_anchors.contains(stale) && elastane_engine::unlink_derived_from(layer, stale, chunk_cid)? {
+                counts.derived_from_removed += 1;
             }
         }
     }
@@ -373,6 +420,31 @@ mod tests {
             ],
             relations: vec![Relation {
                 source: "Alice".to_owned(),
+                target: "Billing".to_owned(),
+                relation_type: "owns".to_owned(),
+            }],
+        }
+    }
+
+    /// `(fact "Bob owns billing", entities Bob/Billing, relation owns)` — a
+    /// different claim than `ownership_result`, for re-extraction diff tests.
+    fn bob_result() -> ExtractionResult {
+        ExtractionResult {
+            facts: vec![Fact {
+                text: "Bob owns billing".to_owned(),
+            }],
+            entities: vec![
+                Entity {
+                    name: "Bob".to_owned(),
+                    entity_type: "person".to_owned(),
+                },
+                Entity {
+                    name: "Billing".to_owned(),
+                    entity_type: "service".to_owned(),
+                },
+            ],
+            relations: vec![Relation {
+                source: "Bob".to_owned(),
                 target: "Billing".to_owned(),
                 relation_type: "owns".to_owned(),
             }],
@@ -527,9 +599,139 @@ mod tests {
         assert_eq!(second.facts_new, 0, "no new fact node on re-run");
         assert_eq!(second.derived_from_created, 0, "no new anchor on re-run");
         assert_eq!(second.derived_from_existing, 1, "the surviving anchor is recognized");
+        assert_eq!(second.derived_from_removed, 0, "unchanged text removes no anchor");
 
         let layer = stack.get_layer("alice").unwrap();
         assert_eq!(count_edge_type(layer, "DERIVED_FROM"), 1, "no duplicate anchor edge");
+    }
+
+    #[test]
+    fn changed_text_de_anchors_the_stale_fact() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let chunk = "ingest:doc:specs:billing.md:owners";
+        {
+            let stack = build_stack(dir.path());
+            insert_doc_node(stack.get_layer("alice").unwrap(), chunk, "Alice owns billing.");
+        }
+
+        let rt = runtime();
+
+        // First pass: the chunk asserts the Alice claim.
+        {
+            let stub = StubExtraction::new(ownership_result());
+            let stack = build_stack(dir.path());
+            enrich_layer(
+                &rt,
+                &stack,
+                "alice",
+                Some(&stub as &dyn ExtractionProvider),
+                None,
+                false,
+                ENRICH_ACTOR,
+            )
+            .unwrap();
+        }
+
+        // Second pass over the same chunk now extracts a different claim, so the
+        // old anchor is stale.
+        let stack = build_stack(dir.path());
+        let stub = StubExtraction::new(bob_result());
+        let counts = enrich_layer(
+            &rt,
+            &stack,
+            "alice",
+            Some(&stub as &dyn ExtractionProvider),
+            None,
+            false,
+            ENRICH_ACTOR,
+        )
+        .unwrap();
+
+        assert_eq!(counts.derived_from_created, 1, "the new claim is anchored");
+        assert_eq!(counts.derived_from_removed, 1, "the old claim is de-anchored");
+
+        let layer = stack.get_layer("alice").unwrap();
+        let alice = serve::fact_canonical_id("alice", Some("semantic"), "Alice owns billing");
+        let bob = serve::fact_canonical_id("alice", Some("semantic"), "Bob owns billing");
+
+        // The chunk now anchors only the new fact.
+        assert_eq!(
+            elastane_engine::facts_derived_from(layer, chunk).unwrap(),
+            vec![bob.clone()]
+        );
+
+        // The stale fact node survives the de-anchoring (retirement is the orphan
+        // prune's job, not enrichment's) but has lost its only source chunk.
+        assert!(node_exists(layer, &alice), "de-anchored fact node is left untouched");
+        assert!(
+            elastane_engine::source_chunks_of_fact(layer, &alice)
+                .unwrap()
+                .is_empty(),
+            "the de-anchored fact is now an orphan-prune candidate"
+        );
+    }
+
+    #[test]
+    fn de_anchoring_one_chunk_preserves_other_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let chunk_a = "ingest:doc:specs:a.md:owners";
+        let chunk_b = "ingest:doc:specs:b.md:owners";
+        {
+            let stack = build_stack(dir.path());
+            let layer = stack.get_layer("alice").unwrap();
+            insert_doc_node(layer, chunk_a, "Billing is owned by Alice.");
+            insert_doc_node(layer, chunk_b, "Alice owns billing.");
+        }
+
+        let rt = runtime();
+
+        // Both chunks assert the same Alice claim: one fact, two anchors.
+        {
+            let stub = StubExtraction::new(ownership_result());
+            let stack = build_stack(dir.path());
+            enrich_layer(
+                &rt,
+                &stack,
+                "alice",
+                Some(&stub as &dyn ExtractionProvider),
+                None,
+                false,
+                ENRICH_ACTOR,
+            )
+            .unwrap();
+        }
+
+        // Re-enrich only chunk_a with a different claim. chunk_a's Alice anchor is
+        // stale; chunk_b still asserts it.
+        let stack = build_stack(dir.path());
+        let stub = StubExtraction::new(bob_result());
+        let mut only = HashSet::new();
+        only.insert(chunk_a.to_owned());
+        let counts = enrich_layer(
+            &rt,
+            &stack,
+            "alice",
+            Some(&stub as &dyn ExtractionProvider),
+            Some(&only),
+            false,
+            ENRICH_ACTOR,
+        )
+        .unwrap();
+
+        assert_eq!(counts.derived_from_removed, 1, "only chunk_a's anchor is dropped");
+
+        let layer = stack.get_layer("alice").unwrap();
+        let alice = serve::fact_canonical_id("alice", Some("semantic"), "Alice owns billing");
+        // The surviving anchor from chunk_b keeps the fact off the orphan list.
+        assert_eq!(
+            elastane_engine::source_chunks_of_fact(layer, &alice).unwrap(),
+            vec![chunk_b.to_owned()],
+            "the still-asserting chunk keeps the fact anchored"
+        );
     }
 
     #[test]
