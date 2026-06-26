@@ -16,6 +16,21 @@ use std::fs;
 
 use elastane_e2e::wiki_eval::{Relevance, load_wiki_query_set, wiki_corpus_dir};
 
+/// Does `token` have the crossref stable-reference shape `KEY-123` — an
+/// uppercase-initial run of `[A-Z0-9]`, a hyphen, then digits? Mirrors the
+/// crossref regex `\b[A-Z][A-Z0-9]*-\d+\b` in `crates/elastane-cli/src/crossref_cmd.rs`
+/// closely enough to reject a token that would seed no `REFERENCES` edge (e.g. a
+/// bare codename like `PEGASUS`).
+fn is_stable_reference_token(token: &str) -> bool {
+    let Some((key, num)) = token.split_once('-') else {
+        return false;
+    };
+    let key_ok = key.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    let num_ok = !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
+    key_ok && num_ok
+}
+
 /// Anchor used for content that precedes the first heading.
 const ROOT_SECTION_ANCHOR: &str = "_root";
 
@@ -134,6 +149,59 @@ fn query_fixtures_resolve_against_corpus() {
                 label.section,
                 label.page,
                 anchors,
+            );
+        }
+    }
+}
+
+#[test]
+fn graph_query_fixtures_resolve_against_corpus() {
+    let set = load_wiki_query_set();
+    let corpus = wiki_corpus_dir();
+
+    assert!(
+        !set.graph_queries.is_empty(),
+        "expected at least one graph_query citation case",
+    );
+
+    let mut seen_ids = HashSet::new();
+    for case in &set.graph_queries {
+        assert!(
+            seen_ids.insert(case.id.as_str()),
+            "duplicate graph_query id: {}",
+            case.id,
+        );
+        assert!(!case.text.trim().is_empty(), "graph_query {} has empty text", case.id);
+        assert!(
+            !case.expect_citers.is_empty(),
+            "graph_query {} lists no expected citers",
+            case.id,
+        );
+        assert!(
+            is_stable_reference_token(&case.token),
+            "graph_query {} token `{}` is not a `KEY-123` stable reference token; \
+             crossref would seed no REFERENCES edge for it",
+            case.id,
+            case.token,
+        );
+
+        // Each expected citer must exist and literally contain the token, so the
+        // REFERENCES edge the assertion relies on actually exists after crossref.
+        for citer in &case.expect_citers {
+            let path = corpus.join(citer);
+            assert!(
+                path.is_file(),
+                "graph_query {} expects missing citer page: {}",
+                case.id,
+                citer,
+            );
+            let body = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read corpus page {citer}: {e}"));
+            assert!(
+                body.contains(&case.token),
+                "graph_query {} expects {} to cite `{}`, but the page does not contain that token",
+                case.id,
+                citer,
+                case.token,
             );
         }
     }

@@ -26,6 +26,10 @@ marks the unambiguous queries eligible for the binary CI gate. The
 `wiki_eval_fixtures` test fails if any label names a page or section the corpus
 does not contain, keeping the labels co-versioned with the content.
 
+`queries.toml` also holds `[[graph_query]]` tables — graph-shaped *citation*
+questions ("which documents cite this artifact?") scored against the graph, not
+text retrieval. See "Adding a graph-citation case" below.
+
 ## Layout
 
 ```
@@ -144,6 +148,41 @@ Validate the fixtures with `make test-e2e`: the `query_fixtures_resolve_against_
 test fails if any label names a page or section the corpus does not contain, keeping
 the labels co-versioned with the content.
 
+## Adding a graph-citation case
+
+`[[graph_query]]` cases ask a structural question text search answers only by
+coincidence: "which documents cite this artifact?" They are answered by the
+`REFERENCES` edges `db crossref` seeds from stable reference tokens, traversed
+with the `graph` commands — not by lexical ranking.
+
+```toml
+[[graph_query]]
+id = "cites-dr-005"                  # stable, unique; names the case in reports
+text = "which documents reference DR-005"   # the question, run through direct search for contrast
+token = "DR-005"                     # the cited artifact's stable token
+expect_citers = [                    # other pages whose chunks cite the token
+  "decisions/dr-001-monolith-split.md",
+  "glossary.md",
+]
+```
+
+Rules the validators (`graph_query_fixtures_resolve_against_corpus`) enforce:
+
+- **`token` must be a stable reference token** of shape `KEY-123` (the crossref
+  regex `\b[A-Z][A-Z0-9]*-\d+\b`). A bare codename like `PEGASUS` has no
+  hyphen-digit and would seed no `REFERENCES` edge, so it is rejected.
+- **Each `expect_citers` page must exist and literally contain the token**, so
+  the citation edge the assertion relies on actually exists after crossref. The
+  cited artifact's own page may additionally self-cite; assertions check that
+  each expected citer is recalled, not exact set equality.
+
+What this demonstrates: graph traversal returns the complete, deduplicated citer
+set plus an exact citation count, where direct search returns a similarity-ranked,
+count-less mix of the artifact's own page and lexical distractors. The
+complete-citer-set property is a gated invariant
+(`tests/wiki_eval_graph.rs`); the graph-vs-direct numbers are in the dev report
+and `baseline.md`.
+
 ## Adding or changing a corpus page
 
 Follow the **Authoring conventions** above for the content rules. Two couplings are
@@ -192,6 +231,15 @@ bug: the SHA-256-derived fake vectors carry no semantic structure, so they canno
 move the text ranking, and graph expansion pulls in no new relevant sections on this
 corpus. The variant spread becomes meaningful only under live embeddings.
 
+`graph_citation` is the contrast for the `[[graph_query]]` cases: per case it
+reports the inbound `REFERENCES` count (`citation_count`), the citer set the
+graph enumerates (`graph_citers`), the pages direct search returned
+(`direct_pages`), and recall of the expected citers each way. `direct_citer_prec`
+is the fraction of direct search's top-k that are actual citers — low values mean
+direct search returns mostly non-citers for a citation question, which the graph
+query does not. The runner also runs `db crossref` before measuring so the
+`REFERENCES` edges exist.
+
 `expansion_contribution_by_k` is the diagnostic for graph expansion:
 `delta_recall_primary` is how much `recall_primary` moved from `hybrid` to
 `hybrid_expansion`, and `added_relevant_sections` is how many relevant sections
@@ -231,6 +279,9 @@ the e2e suite (`tests/wiki_eval_invariants.rs`), separate from the dev report:
   orphan candidate.
 - **Binary must-hit recall** — every `must_hit` query recalls its `primary`
   section within the top-k on the text-only path.
+- **Graph citation completeness** (`tests/wiki_eval_graph.rs`) — after
+  `db crossref`, every `[[graph_query]]` recalls its complete expected citer set
+  through the `REFERENCES` graph, with a citation count covering it.
 
 These are pass/fail correctness properties that ordinary ranking and chunking
 tuning must never break; the tuning-sensitive recall/precision grid stays in the

@@ -24,6 +24,10 @@ pub struct QuerySet {
     /// One entry per `[[query]]` table.
     #[serde(rename = "query")]
     pub queries: Vec<QueryCase>,
+    /// One entry per `[[graph_query]]` table — the graph-shaped citation cases.
+    /// Defaulted so older or partial fixtures without the section still parse.
+    #[serde(rename = "graph_query", default)]
+    pub graph_queries: Vec<GraphQueryCase>,
 }
 
 /// A single evaluation query and its graded relevance labels.
@@ -50,6 +54,51 @@ impl QueryCase {
             .map(|l| (l.page.clone(), l.section.clone()))
             .collect()
     }
+}
+
+/// A single graph-shaped citation question and the documents that should answer
+/// it. Unlike [`QueryCase`] (text retrieval scored by section recall), this is a
+/// reverse-citation question — "which documents cite this artifact?" — answered
+/// by the `REFERENCES` edges `db crossref` seeds and the `graph` traversal
+/// commands, not by lexical search.
+#[derive(Debug, Deserialize)]
+pub struct GraphQueryCase {
+    /// Stable, unique identifier used to name the case in reports and assertions.
+    pub id: String,
+    /// Natural-language phrasing of the question. Used by the dev report to run
+    /// the same question through direct search for the graph-vs-direct contrast.
+    pub text: String,
+    /// The stable reference token whose citing documents the question asks for
+    /// (e.g. `DR-005`). Must match the crossref token shape so it seeds a `ref:`
+    /// node; see [`reference_node_slug`].
+    pub token: String,
+    /// Pages (relative to the corpus root) whose chunks cite `token`. The cited
+    /// artifact's own page may additionally self-cite; assertions check that
+    /// each of these is recalled, not exact set equality.
+    pub expect_citers: Vec<String>,
+}
+
+/// Slug a stable reference token to the `{slug}` component of its crossref
+/// placeholder canonical ID `ref:{slug}:{layer_id}` — lowercase, with each run
+/// of non-`[a-z0-9]` collapsed to a single `-` and leading/trailing `-` trimmed.
+///
+/// Mirrors `slug_heading` in `crates/elastane-cli/src/slug.rs` (the source of
+/// truth, crate-private to the binary), so e.g. `DR-005` -> `dr-005`. Used to
+/// locate a token's reference node without hard-coding the per-run layer id.
+pub fn reference_node_slug(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut prev_dash = false;
+    for ch in token.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_owned()
 }
 
 /// One graded relevance judgment: a section of a page and how relevant it is.

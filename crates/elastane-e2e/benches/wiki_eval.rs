@@ -39,12 +39,13 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use elastane_core::{ExpansionPolicy, GraphExpansionConfig, RankingPolicy, SearchRequest, TextQuery, VectorQuery};
-use elastane_engine::DatabaseManager;
 use elastane_engine::reembed::{ReembedConfig, reembed_layer};
+use elastane_engine::{AggregateDirection, DatabaseManager, LayerStack};
 use elastane_inference::{EmbeddingProvider, FakeEmbeddingProvider};
 
 use elastane_e2e::wiki_eval::{
-    Label, QueryCase, Relevance, Section, load_wiki_query_set, resolve_section, wiki_corpus_dir,
+    GraphQueryCase, Label, QueryCase, Relevance, Section, load_wiki_query_set, reference_node_slug, resolve_section,
+    wiki_corpus_dir,
 };
 use elastane_e2e::{Project, tempdir};
 
@@ -273,6 +274,12 @@ fn main() {
     let processed = ingest_json["processed"].as_u64().unwrap_or(0);
     let chunks = ingest_json["chunks"].as_u64().unwrap_or(0);
 
+    // ── Seed the deterministic cross-reference graph ─────────────
+    // `db crossref` mints `REFERENCES` edges from each chunk citing a stable
+    // token to a `ref:` placeholder. Local-only and lock-taking, so it runs as a
+    // subprocess before the in-process database open below acquires the lock.
+    run_cli(&project, &["db", "crossref", project.slug(), "--all-layers"]);
+
     // ── Open in-process and populate the vector path ─────────────
     // The local ingest subprocess has exited, releasing its advisory lock.
     let manager = DatabaseManager::open_existing(project.db_dir()).expect("open ingested database");
@@ -372,6 +379,17 @@ fn main() {
 
     let labels: Vec<Labels> = query_set.queries.iter().map(Labels::from_case).collect();
 
+    // ── Graph-shaped citation contrast ───────────────────────────
+    // For each `[[graph_query]]`, compare the REFERENCES-edge answer ("which
+    // documents cite this artifact?") against direct text search of the same
+    // question. The graph answer is complete and counted; direct search returns a
+    // similarity-ranked mix — the gap this section exists to show.
+    let graph_citations: Vec<GraphCitation> = query_set
+        .graph_queries
+        .iter()
+        .map(|case| graph_citation(&stack, case))
+        .collect();
+
     report(
         &cfg,
         &query_set.queries,
@@ -380,7 +398,160 @@ fn main() {
         &variants,
         &outcomes,
         &labels,
+        &graph_citations,
     );
+}
+
+/// One graph-shaped citation case scored two ways: by graph traversal of the
+/// `REFERENCES` edges, and by direct text search of the same question.
+struct GraphCitation {
+    id: String,
+    token: String,
+    /// Expected citing pages from the fixture (the cross-page citers we assert on).
+    expected: Vec<String>,
+    /// Inbound `REFERENCES` count on the token's `ref:` node — the citation
+    /// tally direct search has no analog for. `None` if the token seeded no node.
+    citation_count: Option<u64>,
+    /// Distinct citing pages the graph enumerates (the complete citer set; may
+    /// include the artifact's own self-citing page).
+    graph_citers: Vec<String>,
+    /// Pages direct search returns in its top-`MAX_K` for the question text.
+    direct_pages: Vec<String>,
+    /// Fraction of `expected` recalled by the graph traversal (1.0 by design).
+    graph_recall: f64,
+    /// Fraction of `expected` recalled by direct search within top-`MAX_K`.
+    direct_recall: f64,
+    /// Fraction of `direct_pages` that are actually citers (present in
+    /// `graph_citers`) — direct search's precision *as a citation answer*.
+    direct_citer_precision: f64,
+}
+
+/// Scores one citation case against the seeded `REFERENCES` graph and direct
+/// search over `stack`.
+fn graph_citation(stack: &LayerStack, case: &GraphQueryCase) -> GraphCitation {
+    // Locate the token's reference node and its inbound citation count.
+    let prefix = format!("ref:{}:", reference_node_slug(&case.token));
+    let aggregate = stack
+        .graph_aggregate(Some("REFERENCES"), AggregateDirection::In, None, 50)
+        .expect("graph aggregate REFERENCES in");
+    let node = aggregate
+        .iter()
+        .find(|entry| entry.node.canonical_id.starts_with(&prefix));
+    let citation_count = node.map(|entry| entry.count);
+
+    // Enumerate the citing pages by walking the reference node's neighbors.
+    let graph_citers: Vec<String> = match node {
+        Some(entry) => {
+            let neighbors = stack
+                .graph_neighbors(&entry.node.canonical_id, 1, None, None, 50)
+                .expect("graph neighbors of reference node");
+            dedup_pages(neighbors.iter().filter_map(|n| resolve_section(&n.node.canonical_id)))
+        }
+        None => Vec::new(),
+    };
+
+    // Direct text search of the natural-language question.
+    let request = SearchRequest {
+        label: NODE_LABEL.to_owned(),
+        vector: None,
+        text: Some(TextQuery {
+            property: TEXT_PROPERTY.to_owned(),
+            query_text: case.text.clone(),
+        }),
+        k: MAX_K,
+        ranking: RankingPolicy::Rrf { k: 60 },
+        per_layer_fusion: None,
+        include_derivations: false,
+        diversity: None,
+        expansion: None,
+    };
+    let hits = stack.search_with_expansion(&request, None).expect("direct search");
+    let direct_pages = dedup_pages(
+        hits.iter()
+            .filter_map(|h| h.canonical_id.as_deref().and_then(resolve_section)),
+    );
+
+    let expected: Vec<String> = case.expect_citers.clone();
+    let graph_set: HashSet<&String> = graph_citers.iter().collect();
+    let direct_set: HashSet<&String> = direct_pages.iter().collect();
+
+    let graph_recall = recall(&expected, &graph_set);
+    let direct_recall = recall(&expected, &direct_set);
+    let direct_citer_precision = if direct_pages.is_empty() {
+        0.0
+    } else {
+        direct_pages.iter().filter(|p| graph_set.contains(*p)).count() as f64 / direct_pages.len() as f64
+    };
+
+    GraphCitation {
+        id: case.id.clone(),
+        token: case.token.clone(),
+        expected,
+        citation_count,
+        graph_citers,
+        direct_pages,
+        graph_recall,
+        direct_recall,
+        direct_citer_precision,
+    }
+}
+
+/// Collapses `(page, section)` pairs to the distinct page set, order-preserving.
+fn dedup_pages(sections: impl Iterator<Item = Section>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (page, _section) in sections {
+        if seen.insert(page.clone()) {
+            out.push(page);
+        }
+    }
+    out
+}
+
+/// Fraction of `wanted` pages present in `retrieved`. Empty `wanted` is 1.0.
+fn recall(wanted: &[String], retrieved: &HashSet<&String>) -> f64 {
+    if wanted.is_empty() {
+        return 1.0;
+    }
+    wanted.iter().filter(|p| retrieved.contains(*p)).count() as f64 / wanted.len() as f64
+}
+
+/// Emits the graph-citation contrast table (stderr) and returns its JSON form.
+fn report_graph_citations(cases: &[GraphCitation]) -> serde_json::Value {
+    eprintln!("\n=== Graph-shaped citation contrast ===");
+    eprintln!("\"which documents cite this artifact?\" — REFERENCES graph vs direct search");
+    eprintln!(
+        "{:>16} {:>8} {:>7} {:>12} {:>13} {:>16}",
+        "case", "token", "n_cites", "graph_recall", "direct_recall", "direct_citer_prec"
+    );
+
+    let mut json = Vec::with_capacity(cases.len());
+    for c in cases {
+        let count = c
+            .citation_count
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        eprintln!(
+            "{:>16} {:>8} {:>7} {:>12.3} {:>13.3} {:>16.3}",
+            c.id, c.token, count, c.graph_recall, c.direct_recall, c.direct_citer_precision,
+        );
+        json.push(serde_json::json!({
+            "id": c.id,
+            "token": c.token,
+            "expected_citers": c.expected,
+            "citation_count": c.citation_count,
+            "graph_citers": c.graph_citers,
+            "direct_pages": c.direct_pages,
+            "graph_recall": c.graph_recall,
+            "direct_recall": c.direct_recall,
+            "direct_citer_precision": c.direct_citer_precision,
+        }));
+    }
+    eprintln!(
+        "graph recalls the full citer set and reports a count; direct search recalls only part \
+         and returns mostly non-citers."
+    );
+    serde_json::Value::Array(json)
 }
 
 /// Runs the elastane CLI for `args`, asserting success and returning stdout.
@@ -444,6 +615,7 @@ fn report(
     variants: &[Variant],
     outcomes: &[Vec<VariantOutcome>],
     labels: &[Labels],
+    graph_citations: &[GraphCitation],
 ) {
     let mut variants_json = Vec::new();
     eprintln!("\n=== Wiki retrieval evaluation report ===");
@@ -567,6 +739,12 @@ fn report(
         }
     }
 
+    // ── Graph-shaped citation contrast ───────────────────────────
+    // "Which documents cite this artifact?" — graph traversal of the REFERENCES
+    // edges versus direct text search of the same question. Graph returns a
+    // complete, counted citer set; direct search returns a similarity-ranked mix.
+    let graph_citation_json = report_graph_citations(graph_citations);
+
     let report = serde_json::json!({
         "mode": cfg.mode,
         "embedding": {
@@ -578,11 +756,13 @@ fn report(
             "pages_processed": processed,
             "chunks": chunks,
             "queries": queries.len(),
+            "graph_queries": graph_citations.len(),
         },
         "k_values": KS,
         "primary_metric": "recall_primary",
         "variants": variants_json,
         "expansion_contribution_by_k": contribution,
+        "graph_citation": graph_citation_json,
         "deferred": ["nDCG", "MAP"],
     });
 

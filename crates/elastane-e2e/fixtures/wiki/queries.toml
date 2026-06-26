@@ -296,3 +296,43 @@ relevance = "primary"
 page = "troubleshooting/duplicate-invoices.md"
 section = "troubleshooting-duplicate-invoices/causes"
 relevance = "acceptable"
+
+# --- Graph-shaped citation questions -----------------------------------------
+#
+# These are NOT text-search queries. Each `[[graph_query]]` asks "which documents
+# cite this artifact?" — a reverse-citation question answered by the REFERENCES
+# edges `db crossref` seeds from stable reference tokens, then traversed with the
+# `graph` commands. Direct search has no equivalent: it returns text similar to a
+# phrasing, not the complete, deduplicated, counted set of citing documents.
+#
+# `token` must be a stable reference token (shape `KEY-123`, the crossref regex
+# `\b[A-Z][A-Z0-9]*-\d+\b`) so it actually seeds a `ref:` node; codenames like
+# PEGASUS carry no hyphen-digit and would seed no edge. `expect_citers` lists the
+# other pages whose chunks cite the token (the cited artifact's own page may also
+# self-cite; assertions check membership, not exact equality). `text` is the
+# natural-language phrasing the dev report runs through direct search for the
+# graph-vs-direct contrast.
+
+[[graph_query]]
+id = "cites-dr-005"
+text = "which documents reference DR-005"
+token = "DR-005"
+expect_citers = ["decisions/dr-001-monolith-split.md", "glossary.md"]
+
+[[graph_query]]
+id = "cites-dr-001"
+text = "which documents reference DR-001"
+token = "DR-001"
+expect_citers = ["decisions/dr-005-event-sourced-ledger.md", "glossary.md"]
+
+[[graph_query]]
+id = "cites-ops-1421"
+text = "which documents reference incident OPS-1421"
+token = "OPS-1421"
+expect_citers = ["runbooks/billing-worker-oncall.md"]
+
+[[graph_query]]
+id = "cites-ops-1588"
+text = "which documents reference incident OPS-1588"
+token = "OPS-1588"
+expect_citers = ["troubleshooting/duplicate-invoices.md"]
