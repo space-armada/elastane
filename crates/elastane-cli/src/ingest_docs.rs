@@ -268,7 +268,11 @@ fn heading_level_to_u8(level: HeadingLevel) -> u8 {
 }
 
 /// Estimate token count using word-count approximation (matches Python).
-fn estimate_tokens(text: &str) -> usize {
+///
+/// `pub(crate)` so the enrichment command projects token cost over already-stored
+/// chunk bodies with the exact estimate ingestion used, keeping `--dry-run`
+/// projections consistent with the chunk `token_estimate` written at ingest time.
+pub(crate) fn estimate_tokens(text: &str) -> usize {
     text.split_whitespace().count()
 }
 

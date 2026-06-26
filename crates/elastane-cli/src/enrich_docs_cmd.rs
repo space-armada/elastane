@@ -45,10 +45,12 @@
 //! handled here.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use tracing::warn;
 
-use elastane_inference::{ExtractionContext, ExtractionProvider, MemoryType};
+use elastane_core::LayerRegistry;
+use elastane_inference::{ExtractionContext, ExtractionProvider, MemoryType, RateLimitConfig, RateLimited};
 use grafeo::Value;
 
 use crate::{CliError, CliResult, instance, serve, transport};
@@ -91,11 +93,126 @@ impl LayerCounts {
     }
 }
 
+/// Aggregate projection of an enrichment run's work, summed across target layers.
+/// Tokens and pages are projected from already-stored chunk bodies and canonical
+/// ids; no dollar figure is computed — operators price tokens dashboard-side from
+/// the per-call usage telemetry the providers already emit.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Projection {
+    pub(crate) chunks: u64,
+    pub(crate) pages: u64,
+    pub(crate) projected_tokens: u64,
+}
+
+/// The page a chunk belongs to: its canonical id with the section anchor removed,
+/// i.e. the first four colon-delimited segments `ingest:doc:{seg_a}:{seg_b}`.
+/// `seg_a`/`seg_b` are colon-free by construction (validated at ingest in
+/// `source_document.rs`), so the section anchor — which may itself carry colons —
+/// is everything from the fifth segment on. Derived purely from the canonical id
+/// the scan already collects, mirroring the orphan-GC namespace grouping; a
+/// malformed id with fewer than four colons groups under itself.
+fn page_key(canonical_id: &str) -> &str {
+    let mut colons = 0;
+    for (idx, ch) in canonical_id.char_indices() {
+        if ch == ':' {
+            colons += 1;
+            if colons == 4 {
+                return &canonical_id[..idx];
+            }
+        }
+    }
+    canonical_id
+}
+
+/// Project the token/page cost of a layer's eligible chunks. Per-layer because a
+/// page is layer-local; the run-wide projection sums these so the same page id in
+/// two layers counts as the two units of work it is.
+fn project_chunks(chunks: &[(String, String)]) -> Projection {
+    let mut pages: HashSet<&str> = HashSet::new();
+    let mut projected_tokens: u64 = 0;
+    for (cid, body) in chunks {
+        pages.insert(page_key(cid));
+        projected_tokens += crate::ingest_docs::estimate_tokens(body) as u64;
+    }
+    Projection {
+        chunks: chunks.len() as u64,
+        pages: pages.len() as u64,
+        projected_tokens,
+    }
+}
+
+/// Resolve the bounded `&'static str` provider label for the configured
+/// extraction provider, kept in sync with the `PROVIDER_*` constants so the
+/// rate-limiter's retry counter shares the `provider` axis with usage telemetry.
+fn extraction_provider_label(registry: &LayerRegistry) -> CliResult<&'static str> {
+    let config = registry
+        .load_extraction_config()
+        .map_err(|e| CliError::Server {
+            reason: format!("failed to load extraction config: {e}"),
+        })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no extraction provider configured; enrichment requires one".to_owned(),
+        })?;
+    match config.provider.as_str() {
+        "openai" => Ok(elastane_inference::usage::PROVIDER_OPENAI),
+        other => Err(CliError::Validation {
+            reason: format!("rate limiting is not supported for extraction provider `{other}`"),
+        }),
+    }
+}
+
+/// Wrap `inner` in the rate limiter when the operator set a pacing flag, reusing
+/// the same `RateLimited` wrapper the embedding path uses. With no pacing flag the
+/// provider is returned unwrapped, so enrichment is unrate-limited by default.
+fn maybe_rate_limit(
+    registry: &LayerRegistry,
+    inner: Arc<dyn ExtractionProvider>,
+    requests_per_minute: Option<usize>,
+    tokens_per_minute: Option<usize>,
+) -> CliResult<Arc<dyn ExtractionProvider>> {
+    if requests_per_minute.is_none() && tokens_per_minute.is_none() {
+        return Ok(inner);
+    }
+
+    let label = extraction_provider_label(registry)?;
+    let config = RateLimitConfig {
+        requests_per_minute,
+        tokens_per_minute,
+        ..RateLimitConfig::default()
+    };
+
+    let wrapped: Arc<dyn ExtractionProvider> = if tokens_per_minute.is_some() {
+        // The token budget paces against the same whitespace word-count estimate
+        // the projection and ingest use, so the cap and the pacing agree.
+        Arc::new(
+            RateLimited::with_token_estimator(label, inner, config, |texts: &[&str]| {
+                texts.iter().map(|t| crate::ingest_docs::estimate_tokens(t)).sum()
+            })
+            .map_err(|e| CliError::Validation {
+                reason: format!("invalid rate-limit configuration: {e}"),
+            })?,
+        )
+    } else {
+        Arc::new(
+            RateLimited::new(label, inner, config).map_err(|e| CliError::Validation {
+                reason: format!("invalid rate-limit configuration: {e}"),
+            })?,
+        )
+    };
+
+    Ok(wrapped)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_db_enrich_docs(
     name: &str,
     layer_filter: Option<&str>,
     all_layers: bool,
     dry_run: bool,
+    max_pages: Option<u64>,
+    max_tokens: Option<u64>,
+    requests_per_minute: Option<usize>,
+    tokens_per_minute: Option<usize>,
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
@@ -103,20 +220,25 @@ pub(crate) fn cmd_db_enrich_docs(
     // A real run needs the extraction provider; build it up-front so a
     // misconfiguration fails before any layer is touched. A dry-run only counts
     // eligible chunks and makes no provider call, so it skips the build — an
-    // operator can preview scope without the provider's API key in the
-    // environment.
+    // operator can preview scope (and cap exposure) without the provider's API key
+    // in the environment.
     let provider = if dry_run {
         None
     } else {
         let registry = manager.registry().ok_or_else(|| CliError::Server {
             reason: "registry unavailable after opening database".to_string(),
         })?;
-        let provider = serve::build_extraction_provider(registry)
+        let inner = serve::build_extraction_provider(registry)
             .map_err(|reason| CliError::Validation { reason })?
             .ok_or_else(|| CliError::Validation {
                 reason: format!("no extraction provider configured for database `{name}`; enrichment requires one"),
             })?;
-        Some(provider)
+        Some(maybe_rate_limit(
+            registry,
+            inner,
+            requests_per_minute,
+            tokens_per_minute,
+        )?)
     };
 
     let stack = manager.build_layer_stack()?;
@@ -139,126 +261,200 @@ pub(crate) fn cmd_db_enrich_docs(
         reason: format!("failed to create tokio runtime: {e}"),
     })?;
 
-    let mut total = LayerCounts::default();
-    let mut layers_processed: u64 = 0;
-
-    for layer_id in &targets {
-        let counts = enrich_layer(
-            &runtime,
-            &stack,
-            layer_id,
-            provider.as_deref(),
-            None,
-            dry_run,
-            ENRICH_ACTOR,
-        )?;
-        layers_processed += 1;
-        total.add(&counts);
-
-        if dry_run {
-            println!(
-                "Layer {layer_id}: {} eligible chunk(s) would be enriched",
-                counts.chunks_scanned,
-            );
-        } else {
-            println!(
-                "Layer {layer_id}: scanned {} chunk(s); minted {} new fact(s) of {} extracted, {} entity/-ies and {} relation(s); anchored {} DERIVED_FROM edge(s) ({} already present, {} stale removed)",
-                counts.chunks_scanned,
-                counts.facts_new,
-                counts.facts_extracted,
-                counts.entities_extracted,
-                counts.relations_extracted,
-                counts.derived_from_created,
-                counts.derived_from_existing,
-                counts.derived_from_removed,
-            );
-        }
-    }
+    let (projection, per_layer) = run_enrichment(
+        &runtime,
+        &stack,
+        &targets,
+        provider.as_deref(),
+        dry_run,
+        max_pages,
+        max_tokens,
+        ENRICH_ACTOR,
+    )?;
 
     if dry_run {
         println!(
-            "\nDry run complete across {layers_processed} layer(s): {} chunk(s) eligible. No nodes or edges were modified and no extraction was performed.",
-            total.chunks_scanned,
+            "Dry run: {} eligible chunk(s) across {} page(s), ~{} projected token(s) over {} layer(s).",
+            projection.chunks,
+            projection.pages,
+            projection.projected_tokens,
+            targets.len(),
         );
-    } else {
-        println!(
-            "\nEnrichment complete across {layers_processed} layer(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s), removed {} stale anchor(s).",
-            total.facts_new, total.derived_from_created, total.derived_from_removed,
-        );
-        if total.facts_new > 0 {
-            println!("Facts were minted without embeddings; run `db reembed` to index them for semantic search.");
+        if let Some(cap) = max_pages {
+            let exceeded = projection.pages > cap;
+            println!(
+                "  --max-pages {cap}: {} ({} page(s))",
+                if exceeded { "WOULD EXCEED" } else { "within cap" },
+                projection.pages,
+            );
         }
+        if let Some(cap) = max_tokens {
+            let exceeded = projection.projected_tokens > cap;
+            println!(
+                "  --max-tokens {cap}: {} (~{} token(s))",
+                if exceeded { "WOULD EXCEED" } else { "within cap" },
+                projection.projected_tokens,
+            );
+        }
+        println!("No nodes or edges were modified and no extraction was performed.");
+        return Ok(());
+    }
+
+    let mut total = LayerCounts::default();
+    for (layer_id, counts) in &per_layer {
+        total.add(counts);
+        println!(
+            "Layer {layer_id}: scanned {} chunk(s); minted {} new fact(s) of {} extracted, {} entity/-ies and {} relation(s); anchored {} DERIVED_FROM edge(s) ({} already present, {} stale removed)",
+            counts.chunks_scanned,
+            counts.facts_new,
+            counts.facts_extracted,
+            counts.entities_extracted,
+            counts.relations_extracted,
+            counts.derived_from_created,
+            counts.derived_from_existing,
+            counts.derived_from_removed,
+        );
+    }
+
+    println!(
+        "\nEnrichment complete across {} layer(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s), removed {} stale anchor(s).",
+        per_layer.len(),
+        total.facts_new,
+        total.derived_from_created,
+        total.derived_from_removed,
+    );
+    if total.facts_new > 0 {
+        println!("Facts were minted without embeddings; run `db reembed` to index them for semantic search.");
     }
     Ok(())
 }
 
-/// Enriches one layer's eligible `ingest:doc:` chunks, returning the pass
-/// counters. With `only_chunks = Some(set)` only chunks whose canonical id is in
-/// `set` are processed (the inline-ingest path enriches just the chunks it wrote);
-/// `None` processes every eligible chunk in the layer.
+/// Scan, project, cap-gate, and (for a real run) extract over `targets`.
 ///
-/// When `dry_run` is set the function counts eligible chunks and returns without
-/// calling `extraction` or writing anything — so `extraction` may be `None`. A
-/// real run requires `extraction` to be `Some`.
-///
-/// Idempotent: a fact that already exists (content-id existence-skip) is left
-/// untouched and its `DERIVED_FROM` anchor is a no-op; only genuinely new facts
-/// and anchors are written. Anchors a chunk's changed text no longer produces are
-/// removed (the `Old − New` edge diff); the de-anchored fact nodes are left for
-/// the orphan prune and never retired here.
-pub(crate) fn enrich_layer(
+/// Scanning every target layer up-front lets the run-bound caps gate the whole
+/// run before any extraction call, and lets the dry-run projection and a real run
+/// share one scan. A dry run returns the projection with no per-layer counts and
+/// touches nothing. A real run that would breach `max_pages`/`max_tokens` stops
+/// loudly before any extraction — it never silently enriches a truncated subset.
+#[allow(clippy::too_many_arguments)]
+fn run_enrichment(
     rt: &tokio::runtime::Runtime,
     stack: &elastane_engine::LayerStack,
-    layer_id: &str,
+    targets: &[String],
     extraction: Option<&dyn ExtractionProvider>,
-    only_chunks: Option<&HashSet<String>>,
     dry_run: bool,
+    max_pages: Option<u64>,
+    max_tokens: Option<u64>,
     actor: &str,
-) -> CliResult<LayerCounts> {
-    let mut counts = LayerCounts::default();
+) -> CliResult<(Projection, Vec<(String, LayerCounts)>)> {
+    let mut scanned: Vec<(String, Vec<(String, String)>)> = Vec::with_capacity(targets.len());
+    let mut projection = Projection::default();
+    for layer_id in targets {
+        let chunks = scan_layer_chunks(stack, layer_id, None)?;
+        let layer_projection = project_chunks(&chunks);
+        projection.chunks += layer_projection.chunks;
+        projection.pages += layer_projection.pages;
+        projection.projected_tokens += layer_projection.projected_tokens;
+        scanned.push((layer_id.clone(), chunks));
+    }
 
-    // Collect eligible chunks up-front so the per-chunk extraction loop does not
-    // hold a borrow of the layer across the async provider call.
-    let chunks: Vec<(String, String)> = {
-        let Some(layer) = stack.get_layer(layer_id) else {
-            warn!(layer_id = %layer_id, "skipped: layer not accessible");
-            return Ok(counts);
-        };
-        let result =
-            layer.execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.body")?;
-        let mut chunks: Vec<(String, String)> = Vec::new();
-        for row in result.rows() {
-            let cid = match row.first() {
-                Some(Value::String(s)) => s.to_string(),
-                _ => continue,
-            };
-            if !cid.starts_with(DOC_NODE_PREFIX) {
-                continue;
-            }
-            if let Some(filter) = only_chunks {
-                if !filter.contains(&cid) {
-                    continue;
-                }
-            }
-            let body = match row.get(1) {
-                Some(Value::String(s)) => s.to_string(),
-                _ => String::new(),
-            };
-            chunks.push((cid, body));
-        }
-        chunks
-    };
-
-    counts.chunks_scanned = chunks.len() as u64;
     if dry_run {
-        return Ok(counts);
+        return Ok((projection, Vec::new()));
+    }
+
+    if max_pages.is_some_and(|cap| projection.pages > cap) {
+        return Err(CliError::Validation {
+            reason: format!(
+                "enrichment would process {} page(s), over the --max-pages {} cap; \
+                 narrow the layer/source scope or raise the cap (use --dry-run to preview)",
+                projection.pages,
+                max_pages.unwrap(),
+            ),
+        });
+    }
+    if max_tokens.is_some_and(|cap| projection.projected_tokens > cap) {
+        return Err(CliError::Validation {
+            reason: format!(
+                "enrichment is projected to send ~{} token(s), over the --max-tokens {} cap; \
+                 narrow the layer/source scope or raise the cap (use --dry-run to preview)",
+                projection.projected_tokens,
+                max_tokens.unwrap(),
+            ),
+        });
     }
 
     let extraction = extraction.ok_or_else(|| CliError::Server {
         reason: "enrichment requires an extraction provider for a non-dry-run pass".to_string(),
     })?;
 
-    for (chunk_cid, body) in &chunks {
+    let mut per_layer: Vec<(String, LayerCounts)> = Vec::with_capacity(scanned.len());
+    for (layer_id, chunks) in &scanned {
+        let counts = enrich_chunks(rt, stack, layer_id, extraction, chunks, actor)?;
+        per_layer.push((layer_id.clone(), counts));
+    }
+
+    Ok((projection, per_layer))
+}
+
+/// Collect one layer's eligible `ingest:doc:` chunks as `(canonical_id, body)`
+/// pairs. With `only_chunks = Some(set)` only chunks whose canonical id is in `set`
+/// are returned (the inline-ingest path enriches just the chunks it wrote); `None`
+/// returns every eligible chunk. A layer that is not accessible yields an empty
+/// list (with a warning), not an error.
+pub(crate) fn scan_layer_chunks(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    only_chunks: Option<&HashSet<String>>,
+) -> CliResult<Vec<(String, String)>> {
+    let Some(layer) = stack.get_layer(layer_id) else {
+        warn!(layer_id = %layer_id, "skipped: layer not accessible");
+        return Ok(Vec::new());
+    };
+    let result = layer.execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.body")?;
+    let mut chunks: Vec<(String, String)> = Vec::new();
+    for row in result.rows() {
+        let cid = match row.first() {
+            Some(Value::String(s)) => s.to_string(),
+            _ => continue,
+        };
+        if !cid.starts_with(DOC_NODE_PREFIX) {
+            continue;
+        }
+        if let Some(filter) = only_chunks {
+            if !filter.contains(&cid) {
+                continue;
+            }
+        }
+        let body = match row.get(1) {
+            Some(Value::String(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        chunks.push((cid, body));
+    }
+    Ok(chunks)
+}
+
+/// Run extraction over already-scanned `chunks`, returning the pass counters.
+///
+/// Idempotent: a fact that already exists (content-id existence-skip) is left
+/// untouched and its `DERIVED_FROM` anchor is a no-op; only genuinely new facts
+/// and anchors are written. Anchors a chunk's changed text no longer produces are
+/// removed (the `Old − New` edge diff); the de-anchored fact nodes are left for
+/// the orphan prune and never retired here.
+fn enrich_chunks(
+    rt: &tokio::runtime::Runtime,
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    extraction: &dyn ExtractionProvider,
+    chunks: &[(String, String)],
+    actor: &str,
+) -> CliResult<LayerCounts> {
+    let mut counts = LayerCounts {
+        chunks_scanned: chunks.len() as u64,
+        ..LayerCounts::default()
+    };
+
+    for (chunk_cid, body) in chunks {
         // Old anchor set: the facts currently DERIVED_FROM this chunk, read before
         // re-extraction so the post-extraction diff can drop anchors the chunk's
         // changed text no longer produces.
@@ -360,6 +556,34 @@ pub(crate) fn enrich_layer(
     }
 
     Ok(counts)
+}
+
+/// Scan and enrich one layer in a single call — the inline-ingest convenience
+/// path. With `only_chunks = Some(set)` only those chunks are processed; `None`
+/// processes every eligible chunk. When `dry_run` is set the function counts
+/// eligible chunks without calling `extraction` (so it may be `None`); a real run
+/// requires `extraction` to be `Some`. The batch command drives `scan_layer_chunks`
+/// and `enrich_chunks` directly so its run-bound caps gate the whole run.
+pub(crate) fn enrich_layer(
+    rt: &tokio::runtime::Runtime,
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    extraction: Option<&dyn ExtractionProvider>,
+    only_chunks: Option<&HashSet<String>>,
+    dry_run: bool,
+    actor: &str,
+) -> CliResult<LayerCounts> {
+    let chunks = scan_layer_chunks(stack, layer_id, only_chunks)?;
+    if dry_run {
+        return Ok(LayerCounts {
+            chunks_scanned: chunks.len() as u64,
+            ..LayerCounts::default()
+        });
+    }
+    let extraction = extraction.ok_or_else(|| CliError::Server {
+        reason: "enrichment requires an extraction provider for a non-dry-run pass".to_string(),
+    })?;
+    enrich_chunks(rt, stack, layer_id, extraction, &chunks, actor)
 }
 
 #[cfg(test)]
@@ -878,5 +1102,165 @@ mod tests {
             elastane_engine::source_chunks_of_fact(layer, &fact_cid).unwrap(),
             vec![chunk_a.to_owned(), chunk_b.to_owned()],
         );
+    }
+
+    // ── projection and run-bound caps ───────────────────────────────
+
+    #[test]
+    fn page_key_strips_section_anchor() {
+        assert_eq!(
+            page_key("ingest:doc:docs:guide.md:setup/configure-db"),
+            "ingest:doc:docs:guide.md"
+        );
+        // Page-ID identity form keys on source_system + page_id.
+        assert_eq!(
+            page_key("ingest:doc:confluence:12345:setup"),
+            "ingest:doc:confluence:12345"
+        );
+        // A source-provided section id may carry colons; only the anchor is dropped.
+        assert_eq!(
+            page_key("ingest:doc:docs:guide.md:block:abc"),
+            "ingest:doc:docs:guide.md"
+        );
+        // The sub-chunk hash lives inside the anchor segment.
+        assert_eq!(
+            page_key("ingest:doc:docs:guide.md:big#deadbeef"),
+            "ingest:doc:docs:guide.md"
+        );
+    }
+
+    #[test]
+    fn project_chunks_counts_distinct_pages_and_summed_tokens() {
+        let chunks = vec![
+            ("ingest:doc:docs:a.md:intro".to_owned(), "one two three".to_owned()),
+            ("ingest:doc:docs:a.md:setup".to_owned(), "four five".to_owned()),
+            ("ingest:doc:docs:b.md:intro".to_owned(), "six".to_owned()),
+        ];
+        let projection = project_chunks(&chunks);
+        assert_eq!(projection.chunks, 3);
+        assert_eq!(projection.pages, 2, "a.md and b.md are two pages");
+        assert_eq!(projection.projected_tokens, 6, "3 + 2 + 1 whitespace words");
+    }
+
+    /// Two doc chunks on two pages, with bodies of 2 and 1 words (3 projected
+    /// tokens), seeded into one layer.
+    fn seed_two_page_layer(dir: &Path) {
+        init_db(dir, "alice");
+        let stack = build_stack(dir);
+        let layer = stack.get_layer("alice").unwrap();
+        insert_doc_node(layer, "ingest:doc:docs:a.md:intro", "alpha beta");
+        insert_doc_node(layer, "ingest:doc:docs:b.md:intro", "gamma");
+    }
+
+    #[test]
+    fn dry_run_projects_without_extracting() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_two_page_layer(dir.path());
+
+        let rt = runtime();
+        let stub = StubExtraction::new(ownership_result());
+        let stack = build_stack(dir.path());
+        let (projection, per_layer) = run_enrichment(
+            &rt,
+            &stack,
+            &["alice".to_owned()],
+            Some(&stub as &dyn ExtractionProvider),
+            true,
+            None,
+            None,
+            ENRICH_ACTOR,
+        )
+        .unwrap();
+
+        assert_eq!(projection.chunks, 2);
+        assert_eq!(projection.pages, 2);
+        assert_eq!(projection.projected_tokens, 3);
+        assert!(per_layer.is_empty(), "dry run reports no per-layer work");
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 0, "dry run calls no provider");
+    }
+
+    #[test]
+    fn max_pages_cap_stops_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_two_page_layer(dir.path());
+
+        let rt = runtime();
+        let stub = StubExtraction::new(ownership_result());
+        let stack = build_stack(dir.path());
+        let err = run_enrichment(
+            &rt,
+            &stack,
+            &["alice".to_owned()],
+            Some(&stub as &dyn ExtractionProvider),
+            false,
+            Some(1),
+            None,
+            ENRICH_ACTOR,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, CliError::Validation { .. }));
+        assert!(err.to_string().contains("--max-pages"), "got: {err}");
+        assert_eq!(
+            stub.calls.load(Ordering::SeqCst),
+            0,
+            "the cap stops before any extraction"
+        );
+    }
+
+    #[test]
+    fn max_tokens_cap_stops_before_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_two_page_layer(dir.path());
+
+        let rt = runtime();
+        let stub = StubExtraction::new(ownership_result());
+        let stack = build_stack(dir.path());
+        // Projected tokens are 3; a cap of 2 must trip.
+        let err = run_enrichment(
+            &rt,
+            &stack,
+            &["alice".to_owned()],
+            Some(&stub as &dyn ExtractionProvider),
+            false,
+            None,
+            Some(2),
+            ENRICH_ACTOR,
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, CliError::Validation { .. }));
+        assert!(err.to_string().contains("--max-tokens"), "got: {err}");
+        assert_eq!(
+            stub.calls.load(Ordering::SeqCst),
+            0,
+            "the cap stops before any extraction"
+        );
+    }
+
+    #[test]
+    fn under_caps_proceeds_and_enriches() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_two_page_layer(dir.path());
+
+        let rt = runtime();
+        let stub = StubExtraction::new(ownership_result());
+        let stack = build_stack(dir.path());
+        let (projection, per_layer) = run_enrichment(
+            &rt,
+            &stack,
+            &["alice".to_owned()],
+            Some(&stub as &dyn ExtractionProvider),
+            false,
+            Some(5),
+            Some(100),
+            ENRICH_ACTOR,
+        )
+        .unwrap();
+
+        assert_eq!(projection.pages, 2);
+        assert_eq!(per_layer.len(), 1);
+        assert_eq!(per_layer[0].1.chunks_scanned, 2);
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 2, "both chunks extracted");
     }
 }

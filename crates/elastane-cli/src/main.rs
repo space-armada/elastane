@@ -744,9 +744,28 @@ enum DbAction {
         #[arg(long, default_value_t = false)]
         all_layers: bool,
 
-        /// Count eligible chunks without extracting or writing anything.
+        /// Count eligible chunks and project token/page cost without extracting or
+        /// writing anything.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+
+        /// Stop before extracting if the run would process more than this many
+        /// source pages.
+        #[arg(long)]
+        max_pages: Option<u64>,
+
+        /// Stop before extracting if the run is projected to send more than this
+        /// many tokens.
+        #[arg(long)]
+        max_tokens: Option<u64>,
+
+        /// Pace extraction to at most this many requests per minute.
+        #[arg(long)]
+        requests_per_minute: Option<usize>,
+
+        /// Pace extraction to at most this many tokens per minute.
+        #[arg(long)]
+        tokens_per_minute: Option<usize>,
     },
 }
 
@@ -1294,7 +1313,20 @@ fn run(cli: Cli) -> CliResult<()> {
                 layer,
                 all_layers,
                 dry_run,
-            } => enrich_docs_cmd::cmd_db_enrich_docs(&name, layer.as_deref(), all_layers, dry_run),
+                max_pages,
+                max_tokens,
+                requests_per_minute,
+                tokens_per_minute,
+            } => enrich_docs_cmd::cmd_db_enrich_docs(
+                &name,
+                layer.as_deref(),
+                all_layers,
+                dry_run,
+                max_pages,
+                max_tokens,
+                requests_per_minute,
+                tokens_per_minute,
+            ),
         },
         Command::InstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
@@ -5714,12 +5746,61 @@ new_parent_layer_id = "shared"
                         layer,
                         all_layers,
                         dry_run,
+                        max_pages,
+                        max_tokens,
+                        requests_per_minute,
+                        tokens_per_minute,
                     },
             } => {
                 assert_eq!(name, "mydb");
                 assert_eq!(layer.as_deref(), Some("L1"));
                 assert!(!all_layers);
                 assert!(dry_run);
+                // Cost/rate controls default to unset.
+                assert_eq!(max_pages, None);
+                assert_eq!(max_tokens, None);
+                assert_eq!(requests_per_minute, None);
+                assert_eq!(tokens_per_minute, None);
+            }
+            other => panic!("expected db enrich-docs command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_enrich_docs_cost_and_rate_controls() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "enrich-docs",
+            "mydb",
+            "--all-layers",
+            "--max-pages",
+            "50",
+            "--max-tokens",
+            "100000",
+            "--requests-per-minute",
+            "60",
+            "--tokens-per-minute",
+            "40000",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::EnrichDocs {
+                        all_layers,
+                        max_pages,
+                        max_tokens,
+                        requests_per_minute,
+                        tokens_per_minute,
+                        ..
+                    },
+            } => {
+                assert!(all_layers);
+                assert_eq!(max_pages, Some(50));
+                assert_eq!(max_tokens, Some(100_000));
+                assert_eq!(requests_per_minute, Some(60));
+                assert_eq!(tokens_per_minute, Some(40_000));
             }
             other => panic!("expected db enrich-docs command, got {other:?}"),
         }

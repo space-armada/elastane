@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use crate::Result;
@@ -54,6 +56,15 @@ impl ExtractionContext {
 pub trait ExtractionProvider: Send + Sync {
     /// Extracts facts, entities, and relations from one input text.
     async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult>;
+}
+
+/// Forward through a shared handle so a built `Arc<dyn ExtractionProvider>` can be
+/// wrapped (e.g. by `RateLimited`) without re-plumbing the provider builder.
+#[async_trait]
+impl<T: ExtractionProvider + ?Sized> ExtractionProvider for Arc<T> {
+    async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
+        (**self).extract(text, context).await
+    }
 }
 
 /// Flat extraction output mirroring the established Python shape.

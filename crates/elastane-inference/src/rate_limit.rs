@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::{Error, Result};
 
 const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
@@ -232,6 +233,34 @@ impl<P> RateLimited<P> {
             }
         }
     }
+
+    async fn extract_with_retries(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult>
+    where
+        P: ExtractionProvider,
+    {
+        let mut retries = 0usize;
+        let mut next_backoff = self.config.initial_backoff;
+
+        loop {
+            self.acquire_budget(&[text]).await;
+
+            match self.inner.extract(text, context).await {
+                Ok(result) => return Ok(result),
+                Err(error) if retries < self.config.max_retries && is_retryable(&error) => {
+                    metrics::counter!(
+                        RETRIES_METRIC,
+                        "provider" => self.provider,
+                        "reason" => retry_reason_label(&error),
+                    )
+                    .increment(1);
+                    tokio::time::sleep(next_backoff).await;
+                    retries += 1;
+                    next_backoff = scale_backoff(next_backoff, self.config.max_backoff, self.config.backoff_multiplier);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -271,6 +300,24 @@ where
 
     fn dimensions(&self) -> usize {
         self.inner.dimensions()
+    }
+}
+
+#[async_trait]
+impl<P> ExtractionProvider for RateLimited<P>
+where
+    P: ExtractionProvider + Send + Sync,
+{
+    // Unlike the embedding impl, no `extract` span is opened here: the inner
+    // provider's `extract` already carries the instrumented span that
+    // `LlmMetricsLayer` counts and that emits the usage event, so a second span
+    // would double-count `elastane_llm_calls_total`. This wrapper only adds
+    // request/token pacing and retries.
+    async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
+        if text.is_empty() {
+            return Err(Error::EmptyInput);
+        }
+        self.extract_with_retries(text, context).await
     }
 }
 
@@ -601,5 +648,132 @@ mod tests {
         let error = wrapper.embed(&["a", "b"], Some(&callback)).await.unwrap_err();
         assert!(matches!(error, Error::Cancelled));
         assert_eq!(*seen.lock().unwrap(), vec![EmbedProgress { completed: 1, total: 2 }]);
+    }
+
+    // ── extraction wrapper ──────────────────────────────────────────
+
+    use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType};
+
+    /// Extraction provider scripted with a per-call sequence of outcomes and a
+    /// call counter, so a test can assert pacing and retry behavior without HTTP.
+    struct ScriptedExtraction {
+        /// One entry consumed per call; `None` means succeed, `Some(status)` means
+        /// fail with that `ExtractionApi` status.
+        outcomes: Mutex<std::collections::VecDeque<Option<u16>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl ScriptedExtraction {
+        fn new(outcomes: impl IntoIterator<Item = Option<u16>>, calls: Arc<Mutex<usize>>) -> Self {
+            Self {
+                outcomes: Mutex::new(outcomes.into_iter().collect()),
+                calls,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExtractionProvider for ScriptedExtraction {
+        async fn extract(&self, _text: &str, _context: &ExtractionContext) -> crate::Result<ExtractionResult> {
+            *self.calls.lock().unwrap() += 1;
+            let outcome = self.outcomes.lock().unwrap().pop_front().flatten();
+            match outcome {
+                None => Ok(ExtractionResult {
+                    facts: vec![Fact {
+                        text: "a claim".to_owned(),
+                    }],
+                    ..ExtractionResult::default()
+                }),
+                Some(status) => Err(Error::ExtractionApi {
+                    status,
+                    message: "scripted failure".to_owned(),
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limits_extraction_requests() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let inner = ScriptedExtraction::new([None, None, None], calls.clone());
+        let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
+            inner,
+            RateLimitConfig {
+                requests_per_minute: Some(3),
+                tokens_per_minute: None,
+                max_retries: 0,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+                backoff_multiplier: 1.0,
+            },
+            Duration::from_millis(90),
+        )
+        .unwrap();
+
+        let context = ExtractionContext::new(MemoryType::Semantic);
+        let started = Instant::now();
+        for _ in 0..3 {
+            wrapper.extract("some text", &context).await.unwrap();
+        }
+        let elapsed = started.elapsed();
+
+        assert_eq!(*calls.lock().unwrap(), 3);
+        // Three requests in a 90ms / 3-per-window budget pace to ~two 30ms gaps.
+        assert!(
+            elapsed >= Duration::from_millis(55),
+            "expected pacing, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_retryable_extraction_failures() {
+        let calls = Arc::new(Mutex::new(0usize));
+        // First call rate-limited (429), then success.
+        let inner = ScriptedExtraction::new([Some(429), None], calls.clone());
+        let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
+            inner,
+            RateLimitConfig {
+                requests_per_minute: Some(100),
+                tokens_per_minute: None,
+                max_retries: 1,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+                backoff_multiplier: 1.0,
+            },
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let context = ExtractionContext::new(MemoryType::Semantic);
+        let result = wrapper.extract("some text", &context).await.unwrap();
+        assert_eq!(result.facts.len(), 1);
+        assert_eq!(*calls.lock().unwrap(), 2, "one retry after the 429");
+    }
+
+    #[tokio::test]
+    async fn non_retryable_extraction_failure_returns_immediately() {
+        let calls = Arc::new(Mutex::new(0usize));
+        let inner = ScriptedExtraction::new([Some(401)], calls.clone());
+        let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
+            inner,
+            RateLimitConfig {
+                requests_per_minute: Some(100),
+                tokens_per_minute: None,
+                max_retries: 3,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+                backoff_multiplier: 1.0,
+            },
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let context = ExtractionContext::new(MemoryType::Semantic);
+        let error = wrapper.extract("some text", &context).await.unwrap_err();
+        assert!(matches!(error, Error::ExtractionApi { status: 401, .. }));
+        assert_eq!(*calls.lock().unwrap(), 1, "a 401 is not retried");
     }
 }
