@@ -13,6 +13,10 @@ The operations runbooks
 cover the operator-facing how-tos. This document is the explanation of how
 the pieces fit together.
 
+Ingestion stops at searchable chunks. Turning those chunks into a graph of
+facts, entities, and relations is an opt-in next step — see
+[workflows/semantic-enrichment.md](../workflows/semantic-enrichment.md).
+
 Secret scanning runs as part of both ingest paths before the pre-embed
 batch call. See [secret-scanning.md](secret-scanning.md) for placement,
 policy modes, and the on-hit contract;

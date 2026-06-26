@@ -23,7 +23,10 @@ focus it with `--entity-type` and `--relation-type`. Full flags are in the
 
 - **LLM-extracted relations** (`RELATES_TO` edges carrying a relation type like
   `owns` or `supersedes`) come from fact extraction — `memory add --infer` and
-  document/commit ingestion. Their quality tracks the extractor.
+  document/commit ingestion. Their quality tracks the extractor. For how a wiki
+  corpus is enriched into these edges, the standard relation-type vocabulary, and
+  what review they expect, see
+  [Semantic Enrichment](semantic-enrichment.md).
 - **Deterministic cross-references** (`REFERENCES` edges) come from the seeding
   pass `elastane db crossref`. It scans ingested doc nodes for stable-reference
   tokens by shape — an uppercase key, a hyphen, a number

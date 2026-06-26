@@ -197,6 +197,7 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dr
 | `--directory` | Root directory to scan (default: `.`) |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--source-system` | Origin system tag for the corpus (overrides `[ingest].source_system` in `.elastane.toml`); required when a document's frontmatter supplies a page id |
+| `--infer` | After ingesting, extract facts, entities, and relations from the chunks just written (local instances only); equivalent to running `db enrich-docs` over them. See [workflows/semantic-enrichment.md](workflows/semantic-enrichment.md) |
 | `--dry-run` | Process documents without storing |
 
 A leading `---`-fenced YAML frontmatter block supplies a document's stable page
@@ -359,6 +360,58 @@ elastane db reembed [NAME] (--layer ID | --all-layers) [--rebuild-index] [--dry-
 The pipeline is resumable: re-running with the same arguments picks up where
 a previous run left off. Re-embedding is the only supported way to switch
 embedding models without dropping the database.
+
+### elastane db crossref
+
+Seed deterministic cross-reference (`REFERENCES`) edges from ingested document
+chunks — to the proposals and decision records they cite (stable-reference
+tokens like `FOO-123`), and to the wiki pages they link (markdown
+`[text](other.md)` and `[[page]]` wiki-links). No LLM is involved, so the edges
+are reliable on day one.
+
+```
+elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Process every registered layer in sequence |
+| `--no-links` | Seed only stable-reference tokens; skip inter-page link resolution |
+| `--dry-run` | Preview what would change without writing nodes or edges |
+
+See [workflows/graph-queries.md](workflows/graph-queries.md) for querying the
+resulting edges.
+
+### elastane db enrich-docs
+
+Extract facts, entities, and relations from already-ingested `ingest:doc:`
+chunks, anchoring each fact to its source chunk with a `DERIVED_FROM` edge. A
+local-only, opt-in pass that requires a configured extraction provider; the
+sibling of `db crossref` and `db fact-dedup`.
+
+```
+elastane db enrich-docs [NAME] (--layer ID | --all-layers) [--dry-run] \
+  [--max-pages N] [--max-tokens N] [--requests-per-minute N] [--tokens-per-minute N]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Process every registered layer in sequence |
+| `--dry-run` | Count eligible chunks and project token/page cost without extracting or writing (makes no provider call) |
+| `--max-pages` | Stop before extracting if the run would process more than this many source pages |
+| `--max-tokens` | Stop before extracting if the run is projected to send more than this many tokens |
+| `--requests-per-minute` | Pace extraction to at most this many requests per minute |
+| `--tokens-per-minute` | Pace extraction to at most this many tokens per minute |
+
+A run that would exceed a cap stops loudly before any extraction; it never
+enriches a truncated subset. Extracted facts are minted without embeddings — run
+`db reembed` afterward to make them searchable. See
+[workflows/semantic-enrichment.md](workflows/semantic-enrichment.md) for the full
+workflow, graph vocabulary, and review expectations.
 
 ### elastane db materialize
 
