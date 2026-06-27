@@ -183,14 +183,47 @@ Key considerations:
   `db migrate-metadata` → `db reembed`. See the CLI reference for these
   commands. Deleting the database and re-ingesting also works as a last
   resort.
-- **Extraction always uses OpenAI** (chat completions for structured JSON
-  output). This is independent of your embedding provider choice.
+- **Extraction is configured separately** from embedding and is currently
+  backed by OpenAI (chat completions for structured JSON output). It is set
+  per-database with `elastane db extraction` — see
+  [Configuring extraction](#configuring-extraction) — and is independent of
+  your embedding provider choice.
+
+## Configuring extraction
+
+Embedding is fixed for a database when it is created. Extraction is configured
+separately and must be set explicitly before any inference runs — until you
+configure it, `infer: true` memory adds and summarization are unavailable.
+
+```sh
+elastane db extraction openai gpt-4o-mini --api-key-env OPENAI_API_KEY
+```
+
+`provider` and `model` are positional; `--api-key-env` names the environment
+variable holding the API key. `openai` is the only extraction backend today.
+
+The command resolves which instance to configure the same way other admin
+mutators do — pass `--instance` or `--project` to target a specific instance,
+or `--db-dir` as a local escape hatch.
+
+- **Local instances**: the new config is written to the registry and applied at
+  the next `elastane serve` start.
+- **Remote instances**: the change is hot-swapped into the running server with
+  no restart. The server builds the provider against *its own* environment
+  first, so the named `--api-key-env` variable must be set where `elastane
+  serve` runs, not where you run the command.
+
+If the provider fails to build — an unset key variable in the server's
+environment, or an unknown provider — the mutation is rejected and the stored
+config and live provider are left unchanged.
 
 ## Multiple providers
 
-You can use one provider for embedding and another for extraction. The
-embedding provider is configured per-database (determined at creation time),
-while extraction uses `OPENAI_API_KEY` regardless of the embedding provider.
+Embedding and extraction are separate per-database settings. You can embed with
+one provider and extract with another, each carrying its own `--api-key-env`.
 
-This means if you use Voyage AI for embedding, you still need `OPENAI_API_KEY`
-set for extraction to work.
+For example, if you embed with Voyage AI but extract with OpenAI, set
+`VOYAGE_API_KEY` for embedding and configure extraction with
+`--api-key-env OPENAI_API_KEY`; both variables must be available where they are
+used (extraction credentials must be present in the `elastane serve`
+environment).
