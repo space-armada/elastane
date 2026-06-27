@@ -83,8 +83,8 @@ struct AppState {
     /// Live extraction (LLM) provider resolved at startup from `_registry.db`.
     /// State-preserving: switching it only affects future extractions and makes
     /// no claim about already-stored memories, so [`admin_extraction_set`]
-    /// hot-swaps it in place behind this `RwLock` rather than requiring a
-    /// restart.
+    /// hot-swaps it in place via [`refresh_extraction_provider`] behind this
+    /// `RwLock` rather than requiring a restart.
     extraction_provider: Arc<RwLock<Option<Arc<dyn ExtractionProvider>>>>,
     /// Whether the data plane requires bearer-token authentication.
     ///
@@ -1901,15 +1901,7 @@ async fn admin_extraction_set(
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry.store_extraction_config(&config).map_err(map_core_error)?;
     }
-    {
-        let mut guard = state.extraction_provider.write().map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("extraction provider lock poisoned: {e}"),
-            )
-        })?;
-        *guard = Some(provider);
-    }
+    refresh_extraction_provider(&state, Some(provider))?;
 
     Ok(Json(AdminExtractionSetResponse {
         provider: config.provider,
@@ -2276,6 +2268,29 @@ fn refresh_graph_expansion(state: &AppState) -> HandlerResult<()> {
         )
     })?;
     *cached = config;
+    Ok(())
+}
+
+/// Swaps the live extraction provider in `AppState` to `provider`, the
+/// state-preserving extraction analogue of [`refresh_graph_expansion`]: the
+/// swap is safe without a restart because changing the provider only affects
+/// future extractions and makes no claim about already-stored memories.
+///
+/// Unlike `refresh_graph_expansion`, this does not re-read the registry and
+/// rebuild — it takes the already-built provider. The extraction build reads
+/// `api_key_env` and can fail, so the admin handler builds and validates it
+/// against the server's environment *before* committing anything (build-then-
+/// commit). Rebuilding inside this helper would move that fallible step after
+/// the registry write, reopening the transient window where the registry holds
+/// the new config while the live provider is still old.
+fn refresh_extraction_provider(state: &AppState, provider: Option<Arc<dyn ExtractionProvider>>) -> HandlerResult<()> {
+    let mut guard = state.extraction_provider.write().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("extraction provider lock poisoned: {e}"),
+        )
+    })?;
+    *guard = provider;
     Ok(())
 }
 
