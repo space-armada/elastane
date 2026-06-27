@@ -6,6 +6,7 @@
 
 mod backup_cmd;
 mod connect;
+mod connectors;
 mod credential;
 mod crossref_cmd;
 mod enrich_docs_cmd;

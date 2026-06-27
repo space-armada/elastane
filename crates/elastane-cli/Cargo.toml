@@ -10,6 +10,7 @@ name = "elastane"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 axum-prometheus.workspace = true
 clap = { version = "4", features = ["derive"] }
@@ -54,7 +55,6 @@ uuid.workspace = true
 yaml-rust2.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 elastane-layer = { path = "../elastane-layer" }
 metrics-util = "0.20"
 reqwest.workspace = true

@@ -59,6 +59,10 @@ pub(crate) struct SourceDocument {
     /// Source-reported last-modified marker, when available. Used for staleness,
     /// not identity.
     pub updated_at: Option<String>,
+    /// Source-reported revision/version marker, when available. Like
+    /// `updated_at`, it tracks how current a page is for sync; it is never part
+    /// of identity and is not persisted as chunk metadata.
+    pub revision_id: Option<String>,
     /// Content hash of the whole document, used to short-circuit re-ingest.
     pub content_hash: String,
     /// Non-identity frontmatter carried as typed queryable passthrough, already
@@ -333,6 +337,33 @@ pub(crate) fn derive_canonical_id(
     )
 }
 
+/// Fill every chunk's `canonical_id` in place from its document/section context.
+///
+/// [`derive_canonical_id`] borrows the whole document, so IDs are computed up
+/// front in a first pass and assigned in a second. Any connector (or the
+/// Markdown path) that builds a [`SourceDocument`] with empty chunk IDs calls
+/// this once after the document's identity fields are set; a derivation error
+/// (over-cap or unsafe keying field) surfaces loudly.
+pub(crate) fn assign_canonical_ids(doc: &mut SourceDocument) -> CliResult<()> {
+    let ids: Vec<Vec<String>> = doc
+        .sections
+        .iter()
+        .map(|section| {
+            section
+                .chunks
+                .iter()
+                .map(|chunk| derive_canonical_id(doc, section, chunk))
+                .collect::<CliResult<Vec<_>>>()
+        })
+        .collect::<CliResult<Vec<_>>>()?;
+    for (section, section_ids) in doc.sections.iter_mut().zip(ids) {
+        for (chunk, id) in section.chunks.iter_mut().zip(section_ids) {
+            chunk.canonical_id = id;
+        }
+    }
+    Ok(())
+}
+
 /// Build the source-coordinate metadata a `Memory` chunk carries so a search
 /// result can identify its originating page and section.
 ///
@@ -460,6 +491,7 @@ mod tests {
             source_dir: "docs".into(),
             relative_path: "guide.md".into(),
             updated_at: None,
+            revision_id: None,
             content_hash: "deadbeef".into(),
             frontmatter: BTreeMap::new(),
             sections: vec![],
@@ -515,6 +547,50 @@ mod tests {
         let path_id = derive_canonical_id(&doc_with(None), &section, &chunk).unwrap();
         let page_id = derive_canonical_id(&doc_with(Some("p1")), &section, &chunk).unwrap();
         assert_ne!(path_id, page_id);
+    }
+
+    // ── canonical-ID assignment pass ────────────────────────────────
+
+    #[test]
+    fn assign_canonical_ids_fills_every_chunk() {
+        let mut doc = doc_with(None);
+        doc.sections = vec![
+            SourceSection {
+                chunks: vec![chunk_with("a", 1)],
+                ..section_with(&["Intro"], None)
+            },
+            SourceSection {
+                ordinal: 1,
+                chunks: vec![chunk_with("first", 2), chunk_with("second", 2)],
+                ..section_with(&["Body"], None)
+            },
+        ];
+        assign_canonical_ids(&mut doc).unwrap();
+
+        assert_eq!(doc.sections[0].chunks[0].canonical_id, "ingest:doc:docs:guide.md:intro");
+        // Split section gets the per-sub-chunk `#hash` disambiguator.
+        for chunk in &doc.sections[1].chunks {
+            assert!(
+                chunk.canonical_id.starts_with("ingest:doc:docs:guide.md:body#"),
+                "{chunk:?}"
+            );
+        }
+        assert_ne!(
+            doc.sections[1].chunks[0].canonical_id,
+            doc.sections[1].chunks[1].canonical_id
+        );
+    }
+
+    #[test]
+    fn assign_canonical_ids_surfaces_derivation_error() {
+        let mut doc = doc_with(None);
+        doc.relative_path = "weird:path.md".into();
+        doc.sections = vec![SourceSection {
+            chunks: vec![chunk_with("body", 1)],
+            ..section_with(&["Intro"], None)
+        }];
+        let err = assign_canonical_ids(&mut doc).unwrap_err();
+        assert!(err.to_string().contains("relative_path"), "got: {err}");
     }
 
     // ── section-anchor layering ─────────────────────────────────────

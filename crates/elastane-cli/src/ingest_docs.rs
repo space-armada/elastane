@@ -22,7 +22,7 @@ use elastane_timeline::Timeline;
 use crate::instance;
 use crate::project_config;
 use crate::source_document::{
-    SourceChunk, SourceDocument, SourceSection, chunk_metadata, derive_canonical_id, frontmatter_passthrough,
+    SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata, frontmatter_passthrough,
     resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
@@ -650,6 +650,52 @@ pub(crate) fn assemble_doc_canonical_id(
 /// own system name when they populate the same shape.
 const MARKDOWN_SOURCE_SYSTEM: &str = "markdown";
 
+/// Chunk a Markdown body into the normalized section/chunk shape.
+///
+/// This is the shared chunking policy — heading-based sectioning
+/// ([`parse_sections`]), oversize paragraph splitting, token estimation, content
+/// hashing, and the `sub_chunk_total` that drives the canonical-ID
+/// disambiguator — factored out so no connector re-implements it. `enrich` maps
+/// a `(heading_path, raw sub-content)` pair to the final chunk body that gets
+/// persisted, embedded, and hashed; each caller supplies its own metadata-prefix
+/// policy (the Markdown path prepends a `[Document:]`/`[Section:]` header,
+/// connectors their own). Source-provided section IDs are a per-connector
+/// concern, so `source_section_id` is left `None` here. Chunk `canonical_id`s are
+/// also left empty: the caller assigns them with
+/// [`assign_canonical_ids`](crate::source_document::assign_canonical_ids) once
+/// the full document's identity fields are set.
+pub(crate) fn chunk_markdown_body(
+    body: &str,
+    max_tokens: usize,
+    enrich: impl Fn(&[String], &str) -> String,
+) -> Vec<SourceSection> {
+    let parsed = parse_sections(body, max_tokens);
+    let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
+    for (ordinal, section) in parsed.into_iter().enumerate() {
+        let sub_total = section.sub_contents.len();
+        let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
+        for sub in &section.sub_contents {
+            let enriched = enrich(&section.heading_hierarchy, sub);
+            let chunk_hash = hash_content(&enriched);
+            chunks.push(SourceChunk {
+                canonical_id: String::new(),
+                token_estimate: estimate_tokens(&enriched),
+                content_hash: chunk_hash,
+                sub_chunk_total: sub_total,
+                body: enriched,
+            });
+        }
+        sections.push(SourceSection {
+            heading_path: section.heading_hierarchy,
+            source_section_id: None,
+            ordinal,
+            content: section.raw_content,
+            chunks,
+        });
+    }
+    sections
+}
+
 /// Parse a Markdown document into the normalized [`SourceDocument`] shape.
 ///
 /// The origin tag comes from the resolved corpus `source_system` (flag or
@@ -690,31 +736,12 @@ fn build_source_document(
     }
     let resolved_system = source_system.unwrap_or(MARKDOWN_SOURCE_SYSTEM).to_string();
 
-    let parsed = parse_sections(body, max_tokens);
-
-    let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
-    for (ordinal, section) in parsed.into_iter().enumerate() {
-        let sub_total = section.sub_contents.len();
-        let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
-        for sub in &section.sub_contents {
-            let enriched = enrich_chunk(relative_path, frontmatter, &section.heading_hierarchy, sub);
-            let chunk_hash = hash_content(&enriched);
-            chunks.push(SourceChunk {
-                canonical_id: String::new(),
-                token_estimate: estimate_tokens(&enriched),
-                content_hash: chunk_hash,
-                sub_chunk_total: sub_total,
-                body: enriched,
-            });
-        }
-        sections.push(SourceSection {
-            heading_path: section.heading_hierarchy,
-            source_section_id: None,
-            ordinal,
-            content: section.raw_content,
-            chunks,
-        });
-    }
+    // The Markdown path's enrichment prepends the `[Document:]`/`[Status:]`/
+    // `[Section:]` prefix; the shared chunker owns sectioning, splitting,
+    // hashing, and token estimation.
+    let sections = chunk_markdown_body(body, max_tokens, |heading_path, sub| {
+        enrich_chunk(relative_path, frontmatter, heading_path, sub)
+    });
 
     let mut doc = SourceDocument {
         source_system: resolved_system,
@@ -725,29 +752,13 @@ fn build_source_document(
         source_dir: source_dir.to_string(),
         relative_path: relative_path_str,
         updated_at: None,
+        revision_id: None,
         content_hash: content_hash.to_string(),
         frontmatter: frontmatter_passthrough(frontmatter),
         sections,
     };
 
-    // Fill canonical IDs in a second pass: `derive_canonical_id` borrows the
-    // whole document, so IDs are computed up front and then assigned.
-    let ids: Vec<Vec<String>> = doc
-        .sections
-        .iter()
-        .map(|section| {
-            section
-                .chunks
-                .iter()
-                .map(|chunk| derive_canonical_id(&doc, section, chunk))
-                .collect::<CliResult<Vec<_>>>()
-        })
-        .collect::<CliResult<Vec<_>>>()?;
-    for (section, section_ids) in doc.sections.iter_mut().zip(ids) {
-        for (chunk, id) in section.chunks.iter_mut().zip(section_ids) {
-            chunk.canonical_id = id;
-        }
-    }
+    assign_canonical_ids(&mut doc)?;
 
     Ok(doc)
 }
