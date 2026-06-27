@@ -16,6 +16,8 @@ struct ProjectConfigFile {
     project: ProjectSection,
     #[serde(default)]
     ingest: IngestSection,
+    #[serde(default)]
+    connector: ConnectorSection,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -26,6 +28,48 @@ struct DefaultsSection {
 #[derive(Debug, Default, Deserialize)]
 struct IngestSection {
     source_system: Option<String>,
+}
+
+/// The `[connector]` section: how a connector run reaches its source system. All
+/// fields are optional here; CLI flags override them and required-at-runtime
+/// fields are validated at the point a connector consumes them.
+#[derive(Debug, Default, Deserialize)]
+struct ConnectorSection {
+    source_base_url: Option<String>,
+    source_collection: Option<String>,
+    instance: Option<String>,
+    credential_env: Option<String>,
+}
+
+/// The `[connector]` values parsed from `.elastane.toml`, before CLI overrides
+/// and defaults are layered on (see `connector_config`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConnectorFileConfig {
+    pub source_base_url: Option<String>,
+    pub source_collection: Option<String>,
+    pub instance: Option<String>,
+    pub credential_env: Option<String>,
+}
+
+/// Load the `[connector]` section from `.elastane.toml`. Returns all-`None` when
+/// the section is absent, so the caller layers CLI overrides and defaults on top.
+pub(crate) fn load_connector_config(path: &Path) -> CliResult<ConnectorFileConfig> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    Ok(ConnectorFileConfig {
+        source_base_url: raw.connector.source_base_url,
+        source_collection: raw.connector.source_collection,
+        instance: raw.connector.instance,
+        credential_env: raw.connector.credential_env,
+    })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -406,6 +450,42 @@ language = ["golang", "typescript"]
             selectors.get("language").unwrap(),
             &BTreeSet::from(["golang".to_string(), "typescript".to_string()])
         );
+    }
+
+    #[test]
+    fn parses_connector_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[connector]
+source_base_url = "https://wiki.example.com/w/api.php"
+source_collection = "ENG"
+instance = "local://team-db"
+credential_env = "MY_WIKI_TOKEN"
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_connector_config(&path).unwrap();
+        assert_eq!(
+            cfg.source_base_url.as_deref(),
+            Some("https://wiki.example.com/w/api.php")
+        );
+        assert_eq!(cfg.source_collection.as_deref(), Some("ENG"));
+        assert_eq!(cfg.instance.as_deref(), Some("local://team-db"));
+        assert_eq!(cfg.credential_env.as_deref(), Some("MY_WIKI_TOKEN"));
+    }
+
+    #[test]
+    fn connector_section_all_none_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(&path, "[project]\n").unwrap();
+
+        let cfg = load_connector_config(&path).unwrap();
+        assert_eq!(cfg, ConnectorFileConfig::default());
     }
 
     #[test]

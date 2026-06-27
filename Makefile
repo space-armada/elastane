@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process install-nextest help
+.PHONY: build build-rust bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
 
 build: build-rust ## Build all components
 
@@ -33,6 +33,9 @@ test-cli-compile-fail-overwrite: ## Regenerate trybuild .stderr snapshots (commi
 
 test-cli-multi-process: ## Run elastane-cli multi-process advisory-lock contention tests
 	cargo test -p elastane-cli --test multi_process_lock
+
+update-wiki-schema: ## Regenerate the committed wiki-ingest JSON Schema from its Rust types (commit the result)
+	UPDATE_WIKI_SCHEMA=overwrite cargo test -p elastane-cli --bin elastane wiki_ingest_json::tests::schema_matches_committed
 
 install-nextest: ## Install cargo-nextest (required for the e2e suite)
 	cargo install --locked cargo-nextest

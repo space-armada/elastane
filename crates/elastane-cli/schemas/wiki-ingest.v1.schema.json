@@ -1,0 +1,94 @@
+{
+  "$defs": {
+    "FromJsonDocument": {
+      "additionalProperties": false,
+      "description": "One normalized page from an out-of-tree connector.",
+      "properties": {
+        "body": {
+          "description": "The page rendered to Markdown. The shared chunker sections it by headings\nand splits oversized sections.",
+          "type": "string"
+        },
+        "frontmatter": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Non-identity metadata to carry through as queryable properties. Raw keys;\nthey are namespaced on the way in.",
+          "type": "object"
+        },
+        "revision_id": {
+          "default": null,
+          "description": "Source-reported revision/version marker, for staleness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_collection": {
+          "description": "Logical grouping within the system (a space, namespace, or notebook).",
+          "type": "string"
+        },
+        "source_page_id": {
+          "description": "Stable source page ID; the second keying field of the page-ID identity\nform. Required: a connector exists because its source exposes a stable ID.",
+          "type": "string"
+        },
+        "source_system": {
+          "description": "Origin system tag; the first keying field of the page-ID identity form.",
+          "type": "string"
+        },
+        "source_url": {
+          "default": null,
+          "description": "Human-facing URL for provenance. Metadata only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "description": "Page title. Metadata only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Source-reported last-modified marker, for staleness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "source_system",
+        "source_collection",
+        "source_page_id",
+        "body"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The stdin envelope: a version stamp plus the documents to ingest.",
+  "properties": {
+    "documents": {
+      "items": {
+        "$ref": "#/$defs/FromJsonDocument"
+      },
+      "type": "array"
+    },
+    "schema_version": {
+      "description": "Contract version. Validated directly from the raw JSON before\ndeserialization (so an unsupported version gives a clear error rather than\na confusing field mismatch), and kept here so the field is accepted under\n`deny_unknown_fields` and appears as a required property in the published\nschema.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "documents"
+  ],
+  "title": "FromJsonEnvelope",
+  "type": "object"
+}

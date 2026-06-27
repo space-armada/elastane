@@ -26,6 +26,8 @@ elastane-secret-scanner = { path = "../elastane-secret-scanner" }
 elastane-timeline = { path = "../elastane-timeline" }
 fs2 = "0.4"
 glob = "0.3"
+jsonschema.workspace = true
+schemars.workspace = true
 keyring.workspace = true
 rpassword.workspace = true
 pulldown-cmark = "0.12"
@@ -62,4 +64,13 @@ tempfile = "3"
 trybuild = { workspace = true }
 
 [features]
+# The default build ships the first connector. Operators who do not need it can
+# drop it with `--no-default-features` (re-enabling any others they want).
+default = ["connector-mediawiki"]
 test-fakes = ["elastane-inference/test-fakes"]
+
+# Per-connector gates: a build carries only the connectors it enables, so a
+# connector's source-specific API dependencies never bloat a build that omits it.
+# `connectors` is the umbrella that turns on every in-tree connector.
+connectors = ["connector-mediawiki"]
+connector-mediawiki = []

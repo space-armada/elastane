@@ -3,10 +3,12 @@
 //! A connector fetches pages from a source API, normalizes each into the shared
 //! [`SourceDocument`] shape, and hands it to the same in-process ingestion
 //! service the Markdown path uses — no second binary, no loopback HTTP, one
-//! credential path. This module defines only the interface and its output types;
-//! concrete connectors (MediaWiki first) implement the trait in later work, so
-//! the surface carries `#[allow(dead_code)]` until then — the same
-//! staged-scaffold pattern used elsewhere in the crate.
+//! credential path. This module defines the interface and its output types; each
+//! concrete connector is a submodule behind its own Cargo feature, so a build
+//! carries only the connectors it enables. The interface itself is always
+//! compiled; it carries `#[allow(dead_code)]` until a connector or the
+//! `--from-json` runner drives it — the same staged-scaffold pattern used
+//! elsewhere in the crate.
 #![allow(dead_code)]
 
 use async_trait::async_trait;
@@ -14,6 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
 use crate::source_document::SourceDocument;
+
+/// The MediaWiki connector — the first concrete implementation, behind the
+/// `connector-mediawiki` feature so it can be dropped from a build that does not
+/// need it. The implementation lands in later work; the slot establishes the
+/// per-connector feature-gating pattern.
+#[cfg(feature = "connector-mediawiki")]
+pub(crate) mod mediawiki;
 
 /// Opaque, connector-defined pagination/sync token.
 ///

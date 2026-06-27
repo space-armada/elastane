@@ -13,6 +13,23 @@ pub(crate) fn resolve_remote_credential(server_url: &str) -> Option<Credential> 
     resolve_credential(&normalized, env_val.as_deref(), keychain_get)
 }
 
+/// Resolve a source-system credential for a connector run.
+///
+/// A connector authenticates to its *source* wiki, not to an Elastane server, so
+/// the secret is a different token than `ELASTANE_API_KEY`. It still flows
+/// through the one audited path: the named environment variable first (the env
+/// var *name* is connector config, not a secret), then the OS keychain keyed by
+/// the normalized source URL. Returns `None` when neither is present, leaving the
+/// caller to decide whether the source needs authentication.
+// Consumed by the connectors that authenticate to a source system; kept ready
+// ahead of the first one, the same staged-scaffold pattern the interface uses.
+#[allow(dead_code)]
+pub(crate) fn resolve_connector_credential(source_url: &str, env_var_name: &str) -> Option<Credential> {
+    let env_val = std::env::var(env_var_name).ok();
+    let normalized = normalize_server_url(source_url);
+    resolve_credential(&normalized, env_val.as_deref(), keychain_get)
+}
+
 /// Store a credential in the system keychain, keyed by normalized server URL.
 pub(crate) fn keychain_store(server_url: &str, token: &str) -> Result<(), String> {
     let normalized = normalize_server_url(server_url);

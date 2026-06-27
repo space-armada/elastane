@@ -6,6 +6,7 @@
 
 mod backup_cmd;
 mod connect;
+mod connector_config;
 mod connectors;
 mod credential;
 mod crossref_cmd;
@@ -39,6 +40,7 @@ mod sync_check;
 mod sync_config;
 mod token_cmd;
 mod transport;
+mod wiki_ingest_json;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -297,6 +299,26 @@ enum Command {
         /// Process commits but skip memory storage.
         #[arg(long)]
         dry_run: bool,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(long)]
+        instance: Option<String>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ingest pages from an external wiki / knowledge-base system.
+    ///
+    /// In-tree connectors run as `elastane ingest-wiki <connector> ...`. The
+    /// `--from-json` hatch accepts the normalized ingest contract on stdin (or a
+    /// file) for out-of-tree or other-language connectors.
+    IngestWiki {
+        /// Read a normalized ingest envelope from a file, or `-` for stdin.
+        #[arg(long, value_name = "PATH")]
+        from_json: String,
 
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
@@ -952,6 +974,9 @@ enum CliError {
     #[error("ingest-commits failed: {reason}")]
     IngestCommits { reason: String },
 
+    #[error("ingest-wiki failed: {reason}")]
+    IngestWiki { reason: String },
+
     #[error("failed to run server: {reason}")]
     Server { reason: String },
 
@@ -1254,6 +1279,11 @@ fn run(cli: Cli) -> CliResult<()> {
                 json,
             )
         }
+        Command::IngestWiki {
+            from_json,
+            instance,
+            json,
+        } => cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), json),
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info {
@@ -3432,6 +3462,60 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
     runtime
         .block_on(connect::run_connect(project))
         .map_err(|e| CliError::Server { reason: e.to_string() })
+}
+
+/// Read a normalized ingest envelope (from a file, or `-` for stdin), validate it
+/// against the versioned contract, and report what passed.
+///
+/// Validation is the boundary this entry point owns: it confirms the version is
+/// supported, the payload matches the published schema, and every document
+/// normalizes into chunks with canonical IDs. Persistence into the ingestion
+/// service is handled by the connector runner, so this reports validated counts
+/// rather than claiming anything was stored.
+fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool) -> CliResult<()> {
+    let raw = if from_json == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| CliError::IngestWiki {
+            reason: format!("failed to read payload from stdin: {e}"),
+        })?;
+        buf
+    } else {
+        fs::read_to_string(from_json).map_err(|e| CliError::IngestWiki {
+            reason: format!("failed to read payload from `{from_json}`: {e}"),
+        })?
+    };
+
+    let docs = wiki_ingest_json::parse_from_json(&raw)?;
+
+    let document_count = docs.len();
+    let section_count: usize = docs.iter().map(|d| d.sections.len()).sum();
+    let chunk_count: usize = docs.iter().flat_map(|d| &d.sections).map(|s| s.chunks.len()).sum();
+
+    if json {
+        let report = serde_json::json!({
+            "validated": true,
+            "documents": document_count,
+            "sections": section_count,
+            "chunks": chunk_count,
+            "persisted": false,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| CliError::IngestWiki {
+                reason: format!("failed to serialize report: {e}"),
+            })?
+        );
+    } else {
+        println!(
+            "Validated {document_count} document(s), {section_count} section(s), {chunk_count} chunk(s); \
+            not persisted."
+        );
+        if let Some(inst) = instance {
+            println!("Target instance: {inst}");
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

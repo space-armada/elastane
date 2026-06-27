@@ -58,6 +58,11 @@ pub(crate) const ROOT_SECTION_ANCHOR: &str = "_root";
 /// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
 const SUB_CHUNK_HASH_LEN: usize = 8;
 
+/// Token budget a section may hold before the chunker splits it at paragraph
+/// boundaries. Shared so every document source — the Markdown path and the
+/// `--from-json` hatch — chunks against the same policy.
+pub(crate) const DEFAULT_CHUNK_MAX_TOKENS: usize = 800;
+
 /// Items per HTTP sub-batch when posting to `/memory/add-batch` in remote
 /// mode. Bounds wire payload size and gives the server a chance to release
 /// embedding-pass memory between batches without forcing the client to walk
@@ -936,7 +941,10 @@ fn save_doc_state(path: &Path, state: &DocState) -> CliResult<()> {
 }
 
 /// Compute SHA-256 hex digest of file content.
-fn hash_content(content: &str) -> String {
+///
+/// `pub(crate)` so alternate document sources (e.g. the `--from-json` hatch)
+/// stamp their whole-document content hash with the same policy ingestion uses.
+pub(crate) fn hash_content(content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
     format!("{:x}", hasher.finalize())
@@ -1147,7 +1155,7 @@ pub(crate) fn run(
             &frontmatter,
             body,
             hash,
-            800,
+            DEFAULT_CHUNK_MAX_TOKENS,
         )?;
         let doc_chunks: usize = doc.sections.iter().map(|s| s.chunks.len()).sum();
 
