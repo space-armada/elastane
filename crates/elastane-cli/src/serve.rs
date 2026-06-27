@@ -16,10 +16,10 @@ use axum::{Json, Router};
 #[cfg(test)]
 use elastane_core::TierHierarchy;
 use elastane_core::{
-    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, GraphExpansionConfig,
-    ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope, TierName, TierPolicy,
-    WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token, resolve_effective_policy,
-    resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
+    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ExtractionConfig,
+    GraphExpansionConfig, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope,
+    TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
+    resolve_effective_policy, resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
 };
 use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
@@ -30,32 +30,33 @@ use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
     AdminAllowlistRemoveResponse, AdminBackupChainRequest, AdminBackupChainResponse, AdminBackupRequest,
-    AdminBackupResponse, AdminGcLineageEmbeddingRequest, AdminGcLineageEmbeddingResponse, AdminGcLineageRequest,
-    AdminGcLineageResponse, AdminGcLineageRevertRequest, AdminGcLineageRevertResponse, AdminGcScanRequest,
-    AdminGcScanResponse, AdminGraphExpansionGetResponse, AdminGraphExpansionSetRequest, AdminGraphExpansionSetResponse,
-    AdminIdentityDeleteAttributeRequest, AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest,
-    AdminIdentityDeleteMapResponse, AdminIdentityListResponse, AdminIdentityMapAttributeRequest,
-    AdminIdentityMapAttributeResponse, AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest,
-    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
-    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
-    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
-    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
-    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
-    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
-    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
-    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, InsertEdgeRequest, InternalizeRequest,
-    InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
-    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
-    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest,
-    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminBackupResponse, AdminExtractionSetRequest, AdminExtractionSetResponse, AdminGcLineageEmbeddingRequest,
+    AdminGcLineageEmbeddingResponse, AdminGcLineageRequest, AdminGcLineageResponse, AdminGcLineageRevertRequest,
+    AdminGcLineageRevertResponse, AdminGcScanRequest, AdminGcScanResponse, AdminGraphExpansionGetResponse,
+    AdminGraphExpansionSetRequest, AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest,
+    AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
+    AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
+    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
+    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
+    AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
+    AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
+    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto,
+    AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto, DbBackupOutcomeDto, DroppedLineageEdgeDto,
+    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
+    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
+    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
+    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
+    LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
+    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest,
+    MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto,
+    OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse,
+    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -79,7 +80,12 @@ struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
-    extraction_provider: Option<Arc<dyn ExtractionProvider>>,
+    /// Live extraction (LLM) provider resolved at startup from `_registry.db`.
+    /// State-preserving: switching it only affects future extractions and makes
+    /// no claim about already-stored memories, so [`admin_extraction_set`]
+    /// hot-swaps it in place behind this `RwLock` rather than requiring a
+    /// restart.
+    extraction_provider: Arc<RwLock<Option<Arc<dyn ExtractionProvider>>>>,
     /// Whether the data plane requires bearer-token authentication.
     ///
     /// Derived via [`compute_auth_required`] from [`AppState::insecure`] and
@@ -543,10 +549,19 @@ pub(crate) fn build_extraction_provider(
     let Some(config) = config else {
         return Ok(None);
     };
+    Ok(Some(build_extraction_provider_from_config(&config)?))
+}
 
+/// Builds the live extraction provider from an explicit config, reading the
+/// configured `api_key_env` from the process environment. Failure here (an
+/// unknown provider or an unset key var) is what lets the admin mutator validate
+/// a configuration against the server's environment *before* committing it.
+pub(crate) fn build_extraction_provider_from_config(
+    config: &ExtractionConfig,
+) -> Result<Arc<dyn ExtractionProvider>, String> {
     #[cfg(feature = "test-fakes")]
     if config.provider == "fake" {
-        return Ok(Some(Arc::new(elastane_inference::FakeExtractionProvider)));
+        return Ok(Arc::new(elastane_inference::FakeExtractionProvider));
     }
 
     let api_key = std::env::var(&config.api_key_env)
@@ -560,7 +575,7 @@ pub(crate) fn build_extraction_provider(
         other => return Err(format!("unknown extraction provider: {other}")),
     };
 
-    Ok(Some(provider))
+    Ok(provider)
 }
 
 /// Builds the fact-resolution verifier from the same extraction config the
@@ -692,7 +707,7 @@ pub(crate) async fn router(
         manager: Arc::new(Mutex::new(manager)),
         sessions: Arc::new(RwLock::new(HashMap::new())),
         embedding_provider,
-        extraction_provider,
+        extraction_provider: Arc::new(RwLock::new(extraction_provider)),
         auth_required: Arc::new(AtomicBool::new(auth_required)),
         has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
         insecure,
@@ -1019,6 +1034,7 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
         .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
         .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
+        .route("/admin/extraction/set", post(admin_extraction_set))
         .route("/admin/gc/scan", post(admin_gc_scan))
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -1847,6 +1863,58 @@ async fn admin_graph_expansion_set(
         enabled: config.enabled,
         decay: config.decay,
         max_per_anchor: config.max_per_anchor,
+    }))
+}
+
+/// Replaces the per-instance extraction provider config and hot-swaps the live
+/// provider in one step (build-then-commit). Because the new provider is built
+/// against the server's environment *before* anything is written, a failed build
+/// (an unknown provider, or the configured `api_key_env` unset on the server)
+/// rejects the whole mutation: the registry and the live provider move together
+/// or not at all, with no rollback window and no transient mismatch.
+async fn admin_extraction_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminExtractionSetRequest>,
+) -> ApiResult<AdminExtractionSetResponse> {
+    if req.provider.trim().is_empty() || req.model.trim().is_empty() || req.api_key_env.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "provider, model, and api_key_env must all be non-empty".to_string(),
+        ));
+    }
+
+    let config = ExtractionConfig {
+        provider: req.provider,
+        model: req.model,
+        api_key_env: req.api_key_env,
+    };
+
+    // Build against the server's environment first. Nothing is persisted or
+    // swapped if this fails.
+    let provider = build_extraction_provider_from_config(&config).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    // Commit: persist the config, then swap the already-built live provider.
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.store_extraction_config(&config).map_err(map_core_error)?;
+    }
+    {
+        let mut guard = state.extraction_provider.write().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("extraction provider lock poisoned: {e}"),
+            )
+        })?;
+        *guard = Some(provider);
+    }
+
+    Ok(Json(AdminExtractionSetResponse {
+        provider: config.provider,
+        model: config.model,
+        api_key_env: config.api_key_env,
     }))
 }
 
@@ -3791,7 +3859,16 @@ async fn memory_add(
     // Run extraction and embedding BEFORE acquiring the database lock to
     // avoid holding a sync mutex across async await points.
     let mut extraction_result = if use_infer {
-        let provider = state.extraction_provider.as_ref().ok_or_else(|| {
+        let provider = {
+            let guard = state.extraction_provider.read().map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("extraction provider lock poisoned: {e}"),
+                )
+            })?;
+            guard.clone()
+        }
+        .ok_or_else(|| {
             (
                 StatusCode::BAD_REQUEST,
                 "extraction provider not configured; cannot use infer: true".to_string(),
@@ -4645,7 +4722,15 @@ async fn memory_config(
 
     let embedding_model = state.embedding_provider.as_ref().map(|p| p.model_id().to_owned());
 
-    let extraction_model = state.extraction_provider.as_ref().map(|_| "configured".to_owned());
+    let extraction_model = {
+        let guard = state.extraction_provider.read().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("extraction provider lock poisoned: {e}"),
+            )
+        })?;
+        guard.as_ref().map(|_| "configured".to_owned())
+    };
 
     let (active_layers, writable_layer, user) = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
@@ -4734,7 +4819,16 @@ async fn memory_summarize(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemorySummarizeRequest>,
 ) -> ApiResult<MemorySummarizeResponse> {
-    let extraction_provider = state.extraction_provider.as_ref().ok_or_else(|| {
+    let extraction_provider = {
+        let guard = state.extraction_provider.read().map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("extraction provider lock poisoned: {e}"),
+            )
+        })?;
+        guard.clone()
+    }
+    .ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "extraction provider not configured; cannot summarize".to_string(),
@@ -5399,6 +5493,7 @@ mod tests {
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
             .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
             .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
+            .route("/admin/extraction/set", post(admin_extraction_set))
             .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
@@ -5511,7 +5606,7 @@ mod tests {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
                     embedding_provider: None,
-                    extraction_provider,
+                    extraction_provider: Arc::new(RwLock::new(extraction_provider)),
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
                     insecure,
@@ -6648,6 +6743,170 @@ mod tests {
         assert!(
             ids.contains(&"fact-replication".to_string()),
             "hot-reload should make the gate live without a restart: {ids:?}"
+        );
+    }
+
+    // ── admin extraction set tests ───────────────────────────────────
+
+    /// RAII guard that sets an env var for the test's lifetime, restoring the
+    /// prior value on drop. Serializes against the crate's other env-mutating
+    /// tests via the shared transport lock so concurrent `cargo test` threads do
+    /// not race on the process environment.
+    struct ExtractionKeyGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        key: &'static str,
+        prior: Option<String>,
+    }
+
+    impl ExtractionKeyGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prior = std::env::var(key).ok();
+            unsafe { std::env::set_var(key, value) };
+            Self {
+                _lock: lock,
+                key,
+                prior,
+            }
+        }
+    }
+
+    impl Drop for ExtractionKeyGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    /// Reads the `/memory/config` endpoint's `extraction_model` field, which is
+    /// `Some("configured")` exactly when the live provider is set. Used to prove
+    /// the hot-swap took effect on the running server without a restart. Carries
+    /// the bearer token because seeding an admin token flips the data plane to
+    /// auth-required even under insecure mode.
+    fn extraction_model_status(base_url: &str, token: &str) -> Option<String> {
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{base_url}/memory/config"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "memory/config failed: {}", resp.text().unwrap());
+        let body: serde_json::Value = resp.json().unwrap();
+        body["extraction_model"].as_str().map(|s| s.to_owned())
+    }
+
+    #[test]
+    fn admin_extraction_set_hot_swaps_live_provider() {
+        let _guard = ExtractionKeyGuard::set("ELASTANE_EXTRACTION_SET_TEST_KEY", "sk-test-key");
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let token = store_admin_token(dir.path(), "admin@test");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // No extraction provider is configured at startup.
+        assert_eq!(extraction_model_status(&server.base_url, &token), None);
+
+        // Configure extraction on the running server.
+        let resp = client
+            .post(format!("{}/admin/extraction/set", server.base_url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "api_key_env": "ELASTANE_EXTRACTION_SET_TEST_KEY",
+            }))
+            .send()
+            .unwrap();
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(status, 200, "admin extraction set failed: {body}");
+        assert_eq!(body["provider"], "openai");
+        assert_eq!(body["model"], "gpt-4o-mini");
+        assert_eq!(body["api_key_env"], "ELASTANE_EXTRACTION_SET_TEST_KEY");
+
+        // Same server, no restart: the live provider is now configured.
+        assert_eq!(
+            extraction_model_status(&server.base_url, &token),
+            Some("configured".to_owned())
+        );
+
+        // The registry persisted the config alongside the live swap.
+        drop(server);
+        let registry_path = dir.path().join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        let cfg = registry.load_extraction_config().unwrap().expect("config stored");
+        assert_eq!(cfg.provider, "openai");
+        assert_eq!(cfg.model, "gpt-4o-mini");
+        assert_eq!(cfg.api_key_env, "ELASTANE_EXTRACTION_SET_TEST_KEY");
+    }
+
+    #[test]
+    fn admin_extraction_set_failed_build_rejects_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let token = store_admin_token(dir.path(), "admin@test");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // The named env var is unset on the server, so the provider build fails.
+        let resp = client
+            .post(format!("{}/admin/extraction/set", server.base_url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "provider": "openai",
+                "model": "gpt-4o-mini",
+                "api_key_env": "ELASTANE_EXTRACTION_DEFINITELY_UNSET_KEY",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "expected 400 on failed build: {}",
+            resp.text().unwrap()
+        );
+
+        // Build-then-commit: nothing was swapped, so the live provider is still none.
+        assert_eq!(extraction_model_status(&server.base_url, &token), None);
+
+        // And nothing was written to the registry.
+        drop(server);
+        let registry_path = dir.path().join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        assert!(registry.load_extraction_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn admin_extraction_set_rejects_empty_field() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let token = store_admin_token(dir.path(), "admin@test");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/admin/extraction/set", server.base_url))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "provider": "",
+                "model": "gpt-4o-mini",
+                "api_key_env": "SOME_KEY",
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "expected 400 on empty provider: {}",
+            resp.text().unwrap()
         );
     }
 
