@@ -1348,6 +1348,30 @@ pub struct AdminGraphExpansionSetResponse {
     pub max_per_anchor: usize,
 }
 
+/// Full replacement of the per-instance extraction (LLM) provider
+/// configuration. All three fields are required — unlike the partial
+/// graph-expansion update, an extraction provider is meaningless without a
+/// provider, a model, and the env var naming its API key. Because extraction
+/// is state-preserving, a running server hot-reloads the live provider in the
+/// same handler that writes this config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminExtractionSetRequest {
+    pub provider: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
+/// Effective extraction configuration after the replacement lands, echoed back
+/// so callers can confirm the persisted state without a follow-up read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminExtractionSetResponse {
+    pub provider: String,
+    pub model: String,
+    pub api_key_env: String,
+}
+
 /// One orphan-scan candidate carried over the wire. Mirrors
 /// `elastane_engine::gc::OrphanCandidate` so the admin endpoint can echo
 /// the firing-heuristic inputs without binding clients to the engine crate.

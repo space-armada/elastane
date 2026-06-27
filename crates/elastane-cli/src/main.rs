@@ -9,6 +9,7 @@ mod connect;
 mod credential;
 mod crossref_cmd;
 mod enrich_docs_cmd;
+mod extraction_cmd;
 mod gc_cmd;
 mod graph_cmd;
 mod graph_expansion_cmd;
@@ -527,6 +528,34 @@ enum DbAction {
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Configure the extraction (LLM) provider for a database.
+    ///
+    /// Local instances write the registry and apply at the next server start;
+    /// remote instances hot-swap the live provider without a restart.
+    Extraction {
+        /// Extraction provider backend (e.g. "openai").
+        provider: String,
+
+        /// Model identifier (e.g. "gpt-4o-mini").
+        model: String,
+
+        /// Name of the environment variable holding the API key.
+        #[arg(long)]
+        api_key_env: String,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
     },
 
     /// Backfill embedding_config_id on existing Memory nodes.
@@ -1248,6 +1277,21 @@ fn run(cli: Cli) -> CliResult<()> {
                 force,
                 json,
             } => cmd_db_embedding(&name, &provider, &model, dimensions, &api_key_env, force, json),
+            DbAction::Extraction {
+                provider,
+                model,
+                api_key_env,
+                instance,
+                project,
+                db_dir,
+            } => extraction_cmd::run_extraction(extraction_cmd::ExtractionArgs {
+                provider,
+                model,
+                api_key_env,
+                project,
+                instance,
+                db_dir,
+            }),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
             DbAction::MigrateStorage {
                 name,
