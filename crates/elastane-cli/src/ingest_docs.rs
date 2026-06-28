@@ -12,9 +12,9 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use elastane_core::LayerId;
 use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
-use elastane_engine::{DatabaseManager, EnsuredLayer};
+use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
@@ -795,7 +795,7 @@ fn chunk_metadata_string_props(
 /// The actor is the fixed `ingest-docs` label (node-attribution on the timeline)
 /// in both modes; the operator identity recorded as ingest-run provenance is
 /// resolved separately per mode (authenticated user remotely, OS user locally).
-fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
+pub(crate) fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
     let total_chunks: usize = prepared
         .iter()
         .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
@@ -1355,17 +1355,37 @@ fn emit_run_json_remote(
 // Local (direct-DB) ingestion path
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn run_local(
+/// Open handles and tallies returned by [`persist_documents_local`].
+///
+/// The live `manager`, `stack`, and `runtime` are handed back so a caller can
+/// keep working against the same open database — the Markdown path reuses them
+/// for inline `--infer` enrichment without reopening — and `results` carries the
+/// per-chunk responses (their canonical IDs scope that enrichment pass).
+pub(crate) struct LocalPersistResult {
+    pub manager: DatabaseManager,
+    pub stack: LayerStack,
+    pub runtime: tokio::runtime::Runtime,
+    pub layer_id: LayerId,
+    pub results: Vec<MemoryAddResponse>,
+    pub processed: usize,
+    pub chunk_count: usize,
+    pub already_ingested: usize,
+}
+
+/// Persist prepared documents through the in-process add-batch service: resolve
+/// (creating on first write) the writable layer, load the same secret-scan
+/// policy/context/allowlist a server would, scan, and persist.
+///
+/// This is the shared persistence core the Markdown ingest path and the wiki
+/// connector runner both build on, so neither re-implements layer resolution,
+/// secret scanning, or persistence. Sync-state bookkeeping (which files/pages
+/// have been seen) is the caller's concern — this core only writes memories.
+pub(crate) fn persist_documents_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    doc_state: &mut DocState,
-    state_path: &Path,
-    files_skipped: usize,
-    infer: bool,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<LocalPersistResult> {
     if !json {
         println!(
             "Note: local-mode ingestion does not generate embeddings. \
@@ -1471,6 +1491,40 @@ fn run_local(
         }
     }
 
+    Ok(LocalPersistResult {
+        manager,
+        stack,
+        runtime,
+        layer_id,
+        results,
+        processed,
+        chunk_count,
+        already_ingested,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_local(
+    db_dir: &Path,
+    prepared: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
+    doc_state: &mut DocState,
+    state_path: &Path,
+    files_skipped: usize,
+    infer: bool,
+    json: bool,
+) -> CliResult<()> {
+    let LocalPersistResult {
+        manager,
+        stack,
+        runtime,
+        layer_id,
+        results,
+        processed,
+        chunk_count,
+        already_ingested,
+    } = persist_documents_local(db_dir, prepared, ingestion_run, json)?;
+
     // The batch is all-or-nothing — any persist error early-returns above — so on
     // reaching here every document landed. Record each source hash so a later
     // catch-up run skips unchanged files.
@@ -1544,18 +1598,29 @@ fn run_local(
 // Remote (HTTP) ingestion path
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-async fn run_remote(
+/// Tallies returned by [`persist_documents_remote`].
+pub(crate) struct RemotePersistResult {
+    pub processed: usize,
+    pub chunk_count: usize,
+    pub already_ingested: usize,
+    pub sub_batches: usize,
+}
+
+/// Persist prepared documents through the server's `/memory/add-batch` endpoint,
+/// flattening chunks across documents and posting them in bounded sub-batches
+/// under one ingestion run.
+///
+/// The remote sibling of [`persist_documents_local`]: the shared persistence core
+/// the Markdown ingest path and the wiki connector runner both build on. Sync
+/// state is the caller's concern; this core only posts chunks.
+pub(crate) async fn persist_documents_remote(
     instance_str: &str,
     base_url: &str,
     config_path: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    doc_state: &mut DocState,
-    state_path: &Path,
-    files_skipped: usize,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<RemotePersistResult> {
     let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
     let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
 
@@ -1608,6 +1673,33 @@ async fn run_remote(
     if let Some(sid) = session_id.as_deref() {
         destroy_session(&transport, sid).await;
     }
+
+    Ok(RemotePersistResult {
+        processed: total_files,
+        chunk_count,
+        already_ingested,
+        sub_batches: sub_batches_sent,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_remote(
+    instance_str: &str,
+    base_url: &str,
+    config_path: &Path,
+    prepared: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
+    doc_state: &mut DocState,
+    state_path: &Path,
+    files_skipped: usize,
+    json: bool,
+) -> CliResult<()> {
+    let RemotePersistResult {
+        processed: total_files,
+        chunk_count,
+        already_ingested,
+        sub_batches: sub_batches_sent,
+    } = persist_documents_remote(instance_str, base_url, config_path, prepared, ingestion_run, json).await?;
 
     // All sub-batches succeeded (any HTTP error would have early-returned via
     // `?`), so persisting per-doc hashes reflects the actual server state.

@@ -24,6 +24,11 @@ use crate::source_document::SourceDocument;
 #[cfg(feature = "connector-mediawiki")]
 pub(crate) mod mediawiki;
 
+/// The connector runner: drives any [`Connector`] to collect normalized documents
+/// and persists them through the shared in-process ingestion service. Always
+/// compiled — it is connector-agnostic.
+pub(crate) mod runner;
+
 /// Opaque, connector-defined pagination/sync token.
 ///
 /// The driver treats it as a black box: it passes the value back into

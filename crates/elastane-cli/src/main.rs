@@ -3465,13 +3465,15 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
 }
 
 /// Read a normalized ingest envelope (from a file, or `-` for stdin), validate it
-/// against the versioned contract, and report what passed.
+/// against the versioned contract, and persist it through the shared ingestion
+/// service.
 ///
-/// Validation is the boundary this entry point owns: it confirms the version is
+/// The boundary this entry point owns is validation: it confirms the version is
 /// supported, the payload matches the published schema, and every document
-/// normalizes into chunks with canonical IDs. Persistence into the ingestion
-/// service is handled by the connector runner, so this reports validated counts
-/// rather than claiming anything was stored.
+/// normalizes into chunks with canonical IDs. The normalized documents are then
+/// handed to the connector runner, which resolves the target instance and
+/// persists them — inheriting secret scanning, layer resolution, and the upsert
+/// semantics that make a repeat run idempotent.
 fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool) -> CliResult<()> {
     let raw = if from_json == "-" {
         let mut buf = String::new();
@@ -3487,35 +3489,15 @@ fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool
 
     let docs = wiki_ingest_json::parse_from_json(&raw)?;
 
-    let document_count = docs.len();
-    let section_count: usize = docs.iter().map(|d| d.sections.len()).sum();
-    let chunk_count: usize = docs.iter().flat_map(|d| &d.sections).map(|s| s.chunks.len()).sum();
-
-    if json {
-        let report = serde_json::json!({
-            "validated": true,
-            "documents": document_count,
-            "sections": section_count,
-            "chunks": chunk_count,
-            "persisted": false,
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| CliError::IngestWiki {
-                reason: format!("failed to serialize report: {e}"),
-            })?
-        );
-    } else {
-        println!(
-            "Validated {document_count} document(s), {section_count} section(s), {chunk_count} chunk(s); \
-            not persisted."
-        );
-        if let Some(inst) = instance {
-            println!("Target instance: {inst}");
-        }
-    }
-
-    Ok(())
+    // No directory accompanies a stdin/file payload, so instance resolution falls
+    // back to the working-directory project config (then env / default).
+    let config_path = Path::new(".elastane.toml");
+    let argv_subset = vec![
+        "ingest-wiki".to_string(),
+        "--from-json".to_string(),
+        from_json.to_string(),
+    ];
+    connectors::runner::ingest_documents(&docs, instance, config_path, argv_subset, json)
 }
 
 #[allow(clippy::too_many_arguments)]
