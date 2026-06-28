@@ -10,8 +10,12 @@
 //! clock skew. Trust configuration is keyed by issuer so a single server can
 //! accept tokens from several issuers.
 //!
-//! The engine is not yet attached to the HTTP server's middleware stack; it is
-//! exercised directly by tests until the request path is wired to call it.
+//! The server's auth middleware calls this engine for any bearer token shaped
+//! like a JWT, producing the same [`AuthenticatedUser`](elastane_core::AuthenticatedUser)
+//! the static API-key path produces. The middleware uses a subset of the surface
+//! below; the builder helpers and constants are exercised by the engine's own
+//! tests and the `elastane idp` config surface, so the module keeps a
+//! `dead_code` allow rather than annotating each test-only helper.
 #![allow(dead_code)]
 
 mod claims;
@@ -20,11 +24,11 @@ mod jwks;
 mod validate;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
-// The engine's public surface. Nothing consumes it until the request path is
-// wired to call the validator, so the re-exports are allowed to be unused for
-// now; the `allow` comes off once the middleware imports them.
+// The engine's public surface. A handful of the re-exports below are consumed
+// only by tests or the config surface, so the unused-import allows stay; the
+// validator itself is now imported by the request middleware.
 #[allow(unused_imports)]
 pub use config::{
     AttributeClaim, DEFAULT_LEEWAY_SECS, IdentityClaim, IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule,
@@ -32,7 +36,6 @@ pub use config::{
 };
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
-#[allow(unused_imports)]
 pub use validate::OidcValidator;
 
 use thiserror::Error;
