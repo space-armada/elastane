@@ -314,13 +314,22 @@ enum Command {
     ///
     /// In-tree connectors run as `elastane ingest-wiki <connector> ...`. The
     /// `--from-json` hatch accepts the normalized ingest contract on stdin (or a
-    /// file) for out-of-tree or other-language connectors.
+    /// file) for out-of-tree or other-language connectors. Supply exactly one of
+    /// the two.
     IngestWiki {
-        /// Read a normalized ingest envelope from a file, or `-` for stdin.
-        #[arg(long, value_name = "PATH")]
-        from_json: String,
+        /// In-tree connector to run (e.g. `mediawiki`). Omit when using
+        /// `--from-json`.
+        #[cfg(feature = "connector-mediawiki")]
+        #[command(subcommand)]
+        connector: Option<WikiConnector>,
 
-        /// Instance URI override (e.g. local://slug, https://host:port).
+        /// Read a normalized ingest envelope from a file, or `-` for stdin.
+        /// The out-of-tree escape hatch; do not combine with a connector.
+        #[arg(long, value_name = "PATH")]
+        from_json: Option<String>,
+
+        /// Instance URI override for the `--from-json` hatch
+        /// (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
 
@@ -456,6 +465,53 @@ enum Command {
     SecretRules {
         #[command(subcommand)]
         action: secret_rules_cmd::SecretRulesAction,
+    },
+}
+
+/// In-tree wiki connectors, each selected as `elastane ingest-wiki <connector>`.
+/// A connector fetches and normalizes pages; identity, secret scanning, and
+/// persistence are inherited from the shared ingestion service.
+#[cfg(feature = "connector-mediawiki")]
+#[derive(Debug, Subcommand)]
+enum WikiConnector {
+    /// Ingest pages from a MediaWiki instance via its Action API.
+    Mediawiki {
+        /// Re-fetch and re-ingest every page (idempotent under deterministic IDs).
+        #[arg(long)]
+        bulk: bool,
+
+        /// Fetch only pages new or changed since the last run, using XDG sync
+        /// state. A wiped cache falls back to a full re-list.
+        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        catch_up: bool,
+
+        /// List what would be ingested without fetching bodies or writing anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// MediaWiki `api.php` endpoint (overrides `[connector].source_base_url`).
+        #[arg(long, value_name = "URL")]
+        source_base_url: Option<String>,
+
+        /// Logical collection label recorded on every page
+        /// (overrides `[connector].source_collection`).
+        #[arg(long, value_name = "NAME")]
+        source_collection: Option<String>,
+
+        /// Name of the environment variable holding the source token
+        /// (overrides `[connector].credential_env`). The name is config; the
+        /// secret lives only in the environment or the OS keychain.
+        #[arg(long, value_name = "ENV_VAR")]
+        credential_env: Option<String>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(long)]
+        instance: Option<String>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1280,10 +1336,18 @@ fn run(cli: Cli) -> CliResult<()> {
             )
         }
         Command::IngestWiki {
+            #[cfg(feature = "connector-mediawiki")]
+            connector,
             from_json,
             instance,
             json,
-        } => cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), json),
+        } => cmd_ingest_wiki(
+            #[cfg(feature = "connector-mediawiki")]
+            connector,
+            from_json,
+            instance,
+            json,
+        ),
         Command::Db { action } => match action {
             DbAction::Create { name, tiers, template } => cmd_db_create(&name, tiers.as_deref(), &template),
             DbAction::Info {
@@ -3462,6 +3526,170 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
     runtime
         .block_on(connect::run_connect(project))
         .map_err(|e| CliError::Server { reason: e.to_string() })
+}
+
+/// Dispatch a `ingest-wiki` invocation to an in-tree connector or the
+/// `--from-json` hatch, requiring exactly one of the two.
+fn cmd_ingest_wiki(
+    #[cfg(feature = "connector-mediawiki")] connector: Option<WikiConnector>,
+    from_json: Option<String>,
+    instance: Option<String>,
+    json: bool,
+) -> CliResult<()> {
+    #[cfg(feature = "connector-mediawiki")]
+    if let Some(connector) = connector {
+        if from_json.is_some() {
+            return Err(CliError::IngestWiki {
+                reason: "pass either a connector subcommand or --from-json, not both".to_string(),
+            });
+        }
+        return match connector {
+            // `bulk` is the default and is implied by `!catch_up`, so it carries no
+            // value of its own beyond satisfying the required-mode flag pair.
+            WikiConnector::Mediawiki {
+                bulk: _,
+                catch_up,
+                dry_run,
+                source_base_url,
+                source_collection,
+                credential_env,
+                instance,
+                json,
+            } => cmd_ingest_wiki_mediawiki(MediawikiRun {
+                catch_up,
+                dry_run,
+                source_base_url,
+                source_collection,
+                credential_env,
+                instance,
+                json,
+            }),
+        };
+    }
+
+    let from_json = from_json.ok_or_else(|| CliError::IngestWiki {
+        reason: "provide a connector subcommand (e.g. `mediawiki`) or --from-json".to_string(),
+    })?;
+    cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), json)
+}
+
+/// Resolved arguments for one MediaWiki connector run.
+#[cfg(feature = "connector-mediawiki")]
+struct MediawikiRun {
+    catch_up: bool,
+    dry_run: bool,
+    source_base_url: Option<String>,
+    source_collection: Option<String>,
+    credential_env: Option<String>,
+    instance: Option<String>,
+    json: bool,
+}
+
+/// Run the MediaWiki connector: list pages, decide which to fetch (bulk re-list
+/// or incremental catch-up against XDG sync state), fetch and persist them
+/// through the shared ingestion service, then record the refreshed sync state.
+///
+/// Sync state lives under the per-instance XDG cache directory and is written
+/// only after a successful ingest, so a connector failure never corrupts it; a
+/// wiped cache falls back to a full re-list that the deterministic page-ID
+/// identity keeps idempotent.
+#[cfg(feature = "connector-mediawiki")]
+fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
+    use crate::connectors::Connector;
+    use crate::connectors::runner::SyncMode;
+
+    let config_path = Path::new(".elastane.toml");
+    let overrides = connector_config::ConnectorOverrides {
+        source_base_url: run.source_base_url,
+        source_collection: run.source_collection,
+        instance: run.instance,
+        credential_env: run.credential_env,
+    };
+    let cfg = connector_config::ConnectorConfig::resolve(overrides, config_path)?;
+    let connector = connectors::mediawiki::MediaWikiConnector::from_config(&cfg)?;
+
+    // Resolve the target instance once so the state path and the persistence
+    // step key off the same string.
+    let instance_str = match cfg.instance.as_deref() {
+        Some(inst) => inst.to_string(),
+        None => transport::resolve_instance(Some(config_path))?,
+    };
+
+    let mode = if run.catch_up {
+        SyncMode::CatchUp
+    } else {
+        SyncMode::Bulk
+    };
+
+    let state_dir = instance::ensure_remote_state_dir(&instance_str).map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to prepare connector state cache: {e}"),
+    })?;
+    let collection = cfg.source_collection.clone().unwrap_or_default();
+    let state_path = state_dir.join(connectors::state::connector_state_filename(
+        connector.source_system(),
+        &collection,
+    ));
+
+    let prev_state = match mode {
+        SyncMode::CatchUp => connectors::state::load_connector_state(&state_path),
+        SyncMode::Bulk => connectors::state::ConnectorState::default(),
+    };
+
+    // List (cheap) and plan on a fetch runtime; the persistence core makes its own
+    // runtime, so this one must be dropped before persisting.
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+    let (planned, next_state) = connectors::runner::plan_fetches(&summaries, mode, &prev_state);
+
+    if run.dry_run {
+        drop(runtime);
+        return connectors::runner::report_dry_run(&planned, summaries.len(), run.json);
+    }
+
+    if planned.is_empty() {
+        drop(runtime);
+        // Nothing changed, but the refreshed baseline (e.g. pages dropped at the
+        // source) is still worth recording.
+        connectors::state::save_connector_state(&state_path, &next_state)?;
+        if run.json {
+            print_json_report(&serde_json::json!({
+                "persisted": true,
+                "documents": 0,
+                "chunks": 0,
+                "already_ingested": 0,
+            }))?;
+        } else {
+            println!("No changed pages to ingest ({} listed).", summaries.len());
+        }
+        return Ok(());
+    }
+
+    let docs = runtime.block_on(connectors::runner::fetch_planned(&connector, &planned))?;
+    drop(runtime);
+
+    let argv_subset = vec![
+        "ingest-wiki".to_string(),
+        "mediawiki".to_string(),
+        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
+    ];
+    connectors::runner::ingest_documents(&docs, Some(&instance_str), config_path, argv_subset, run.json)?;
+
+    // Persist sync state only after the ingest succeeded.
+    connectors::state::save_connector_state(&state_path, &next_state)
+}
+
+/// Print a JSON value to stdout with the unstable-report formatting.
+#[cfg(feature = "connector-mediawiki")]
+fn print_json_report(report: &serde_json::Value) -> CliResult<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(report).map_err(|e| CliError::IngestWiki {
+            reason: format!("failed to serialize ingest report: {e}"),
+        })?
+    );
+    Ok(())
 }
 
 /// Read a normalized ingest envelope (from a file, or `-` for stdin), validate it

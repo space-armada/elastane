@@ -29,6 +29,10 @@ pub(crate) mod mediawiki;
 /// compiled — it is connector-agnostic.
 pub(crate) mod runner;
 
+/// Disposable per-connector sync state (cursor/revision cache) under the XDG
+/// cache, the optimization that lets catch-up skip unchanged pages.
+pub(crate) mod state;
+
 /// Opaque, connector-defined pagination/sync token.
 ///
 /// The driver treats it as a black box: it passes the value back into

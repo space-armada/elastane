@@ -8,47 +8,141 @@
 //! canonical-ID construction, secret scanning, layer resolution, and persistence
 //! are all inherited rather than re-implemented.
 //!
-//! The two halves are kept separate on purpose. [`collect_documents`] is
-//! connector-generic (it drives the trait, not any one source), and
+//! The halves are kept separate on purpose. Listing, fetch planning, and fetching
+//! are connector-generic (they drive the trait, not any one source);
 //! [`ingest_documents`] is document-generic (it persists any normalized batch,
-//! whether it came from a live connector or the `--from-json` escape hatch).
-//! Catch-up/staleness and dry-run modes are layered on top of these in later
-//! work; this module does the full bulk fetch-and-persist.
+//! whether it came from a live connector or the `--from-json` escape hatch). The
+//! mode-aware glue — bulk vs catch-up staleness ([`plan_fetches`]) and the dry-run
+//! preview ([`report_dry_run`]) — composes those pieces.
 
 use std::path::Path;
 
 use elastane_protocol::IngestionRunMeta;
 
-use super::{Connector, Cursor};
+use super::state::ConnectorState;
+use super::{Connector, Cursor, PageSummary};
 use crate::CliResult;
 use crate::ingest_docs::{self, LocalPersistResult, RemotePersistResult};
 use crate::source_document::SourceDocument;
 use crate::transport::{self, ResolvedInstance};
 
-/// Walk a connector to completion, returning every page normalized into a
-/// [`SourceDocument`] in listing order.
+/// Whether a connector run re-fetches every page or only those changed since the
+/// last run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    /// Fetch and re-ingest every listed page. Idempotent under deterministic IDs.
+    Bulk,
+    /// Fetch only pages that are new or whose revision marker changed.
+    CatchUp,
+}
+
+/// Walk a connector's listing to exhaustion, returning every page summary in
+/// listing order without fetching any body.
 ///
-/// Listing pages from a `None` cursor to exhaustion (`next_cursor == None`) and
-/// fetching each summary's full page is the bulk re-list every run performs:
-/// it is idempotent under the deterministic page-ID identity, so a repeat run
-/// re-derives the same canonical IDs and the ingestion service upserts them in
-/// place. Skipping unchanged pages by revision marker is a later optimization,
-/// not a correctness requirement.
-pub(crate) async fn collect_documents(connector: &dyn Connector) -> CliResult<Vec<SourceDocument>> {
-    let mut documents: Vec<SourceDocument> = Vec::new();
+/// Listing from a `None` cursor until `next_cursor == None` is the cheap,
+/// metadata-only half of a run: it carries enough per-page version information
+/// (revision/updated markers) to decide which pages actually need their full body
+/// re-fetched.
+pub(crate) async fn list_all_summaries(connector: &dyn Connector) -> CliResult<Vec<PageSummary>> {
+    let mut summaries: Vec<PageSummary> = Vec::new();
     let mut cursor: Option<Cursor> = None;
     loop {
-        let listing = connector.list_pages(cursor).await?;
-        for summary in &listing.pages {
-            let doc = connector.fetch_page(&summary.source_page_id).await?;
-            documents.push(doc);
-        }
+        let mut listing = connector.list_pages(cursor).await?;
+        summaries.append(&mut listing.pages);
         match listing.next_cursor {
             Some(next) => cursor = Some(next),
             None => break,
         }
     }
+    Ok(summaries)
+}
+
+/// The staleness marker for a page: its source `revision_id` when present, else
+/// its `updated_at`. `None` means the source exposes neither, so the page can
+/// never be proven fresh and is always (re)fetched.
+fn staleness_marker(summary: &PageSummary) -> Option<&str> {
+    summary.revision_id.as_deref().or(summary.updated_at.as_deref())
+}
+
+/// Decide which listed pages to fetch and compute the next sync state.
+///
+/// Pure and synchronous, so the policy is unit-testable without a live source.
+/// Bulk fetches every page. Catch-up fetches a page when it is new or its marker
+/// differs from the stored one, and always fetches a page whose source exposes no
+/// marker. The returned state is rebuilt from the *current* listing, so a page
+/// deleted at the source drops out of state naturally.
+pub(crate) fn plan_fetches(
+    summaries: &[PageSummary],
+    mode: SyncMode,
+    prev: &ConnectorState,
+) -> (Vec<PageSummary>, ConnectorState) {
+    let mut to_fetch: Vec<PageSummary> = Vec::new();
+    let mut next = ConnectorState::default();
+    for summary in summaries {
+        let marker = staleness_marker(summary);
+        let needs_fetch = match (mode, marker) {
+            // Bulk re-fetches everything; a markerless page can never be skipped.
+            (SyncMode::Bulk, _) | (SyncMode::CatchUp, None) => true,
+            // Catch-up skips a page only when its marker matches the stored one.
+            (SyncMode::CatchUp, Some(m)) => prev.pages.get(&summary.source_page_id).map(String::as_str) != Some(m),
+        };
+        if needs_fetch {
+            to_fetch.push(summary.clone());
+        }
+        // Carry a baseline forward for every page the source can version; a
+        // markerless page stays absent so it is re-fetched next run too.
+        if let Some(m) = marker {
+            next.pages.insert(summary.source_page_id.clone(), m.to_string());
+        }
+    }
+    (to_fetch, next)
+}
+
+/// Fetch and normalize the full body of each planned page, in listing order.
+pub(crate) async fn fetch_planned(
+    connector: &dyn Connector,
+    planned: &[PageSummary],
+) -> CliResult<Vec<SourceDocument>> {
+    let mut documents: Vec<SourceDocument> = Vec::with_capacity(planned.len());
+    for summary in planned {
+        documents.push(connector.fetch_page(&summary.source_page_id).await?);
+    }
     Ok(documents)
+}
+
+/// Report what a run *would* ingest without fetching bodies, persisting, or
+/// writing sync state.
+pub(crate) fn report_dry_run(planned: &[PageSummary], total_listed: usize, json: bool) -> CliResult<()> {
+    if json {
+        let pages: Vec<serde_json::Value> = planned
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "source_page_id": p.source_page_id,
+                    "title": p.title,
+                    "revision_id": p.revision_id,
+                })
+            })
+            .collect();
+        let report = serde_json::json!({
+            "dry_run": true,
+            "listed": total_listed,
+            "to_ingest": planned.len(),
+            "pages": pages,
+        });
+        print_json(&report)
+    } else {
+        println!(
+            "Dry run: {} of {} listed page(s) would be ingested.",
+            planned.len(),
+            total_listed
+        );
+        for p in planned {
+            let title = p.title.as_deref().unwrap_or("(untitled)");
+            println!("  - {title} [{}]", p.source_page_id);
+        }
+        Ok(())
+    }
 }
 
 /// Persist already-normalized documents to the resolved target instance, reusing
@@ -171,12 +265,32 @@ mod tests {
         }
     }
 
-    /// A connector that pages through a fixed set of page IDs and returns a
-    /// one-section document per page. Page-keyed identity means a repeat run
-    /// re-derives the same canonical IDs.
+    /// A connector that pages through a fixed set of pages, each an `(id,
+    /// revision)` pair, and returns a one-section document per page. Page-keyed
+    /// identity means a repeat run re-derives the same canonical IDs; the optional
+    /// revision marker drives catch-up staleness.
     struct FakeConnector {
         page_size: usize,
-        page_ids: Vec<String>,
+        pages: Vec<(String, Option<String>)>,
+    }
+
+    impl FakeConnector {
+        /// Build a connector whose pages carry no revision marker (always-fetch).
+        fn unversioned(page_size: usize, ids: &[&str]) -> Self {
+            Self {
+                page_size,
+                pages: ids.iter().map(|id| ((*id).to_string(), None)).collect(),
+            }
+        }
+    }
+
+    fn summary(id: &str, revision: Option<&str>) -> PageSummary {
+        PageSummary {
+            source_page_id: id.to_string(),
+            title: Some(format!("Page {id}")),
+            updated_at: None,
+            revision_id: revision.map(str::to_string),
+        }
     }
 
     #[async_trait]
@@ -190,16 +304,11 @@ mod tests {
                 Some(Cursor(c)) => c.parse().expect("fake cursor is a numeric offset"),
                 None => 0,
             };
-            let end = (start + self.page_size).min(self.page_ids.len());
-            let next_cursor = (end < self.page_ids.len()).then(|| Cursor(end.to_string()));
-            let pages = self.page_ids[start..end]
+            let end = (start + self.page_size).min(self.pages.len());
+            let next_cursor = (end < self.pages.len()).then(|| Cursor(end.to_string()));
+            let pages = self.pages[start..end]
                 .iter()
-                .map(|id| PageSummary {
-                    source_page_id: id.clone(),
-                    title: None,
-                    updated_at: None,
-                    revision_id: None,
-                })
+                .map(|(id, rev)| summary(id, rev.as_deref()))
                 .collect();
             Ok(PageListing { pages, next_cursor })
         }
@@ -238,15 +347,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_documents_walks_and_fetches_every_page() {
-        let connector = FakeConnector {
-            page_size: 2,
-            page_ids: vec!["1".into(), "2".into(), "3".into(), "4".into(), "5".into()],
-        };
+    async fn list_then_fetch_walks_every_page() {
+        let connector = FakeConnector::unversioned(2, &["1", "2", "3", "4", "5"]);
         let connector: Box<dyn Connector> = Box::new(connector);
 
-        let docs = collect_documents(connector.as_ref()).await.unwrap();
+        let summaries = list_all_summaries(connector.as_ref()).await.unwrap();
+        let listed: Vec<&str> = summaries.iter().map(|s| s.source_page_id.as_str()).collect();
+        assert_eq!(listed, ["1", "2", "3", "4", "5"]);
 
+        let docs = fetch_planned(connector.as_ref(), &summaries).await.unwrap();
         let ids: Vec<&str> = docs.iter().map(|d| d.source_page_id.as_deref().unwrap()).collect();
         assert_eq!(ids, ["1", "2", "3", "4", "5"]);
         // Every page normalized to a document carrying page-ID-form chunk identity.
@@ -254,6 +363,119 @@ mod tests {
             let cid = &doc.sections[0].chunks[0].canonical_id;
             assert!(cid.starts_with("ingest:doc:fake:"), "unexpected id: {cid}");
         }
+    }
+
+    #[test]
+    fn bulk_plan_fetches_every_page_regardless_of_state() {
+        let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2".into());
+
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::Bulk, &prev);
+
+        // Bulk ignores the stored markers and re-fetches both, but still records
+        // the current markers as the next baseline.
+        assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
+        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2"));
+    }
+
+    #[test]
+    fn catch_up_skips_unchanged_and_fetches_new_and_changed() {
+        // Page 1 unchanged, page 2 bumped, page 3 new.
+        let summaries = vec![
+            summary("1", Some("r1")),
+            summary("2", Some("r2-new")),
+            summary("3", Some("r3")),
+        ];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2-old".into());
+
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+
+        assert_eq!(fetched_ids(&to_fetch), ["2", "3"]);
+        // Next state reflects the current listing for every page, changed or not.
+        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
+        assert_eq!(next.pages.get("3").map(String::as_str), Some("r3"));
+    }
+
+    #[test]
+    fn catch_up_with_empty_state_fetches_all() {
+        // The cache-wipe case: no prior state means every page reads as new.
+        let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
+        let (to_fetch, _next) = plan_fetches(&summaries, SyncMode::CatchUp, &ConnectorState::default());
+        assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
+    }
+
+    #[test]
+    fn catch_up_always_fetches_markerless_pages() {
+        // A source that exposes no revision/updated marker can never be proven
+        // fresh, so the page is fetched every run and never recorded in state.
+        let summaries = vec![summary("1", None)];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "stale".into());
+
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+        assert_eq!(fetched_ids(&to_fetch), ["1"]);
+        assert!(next.pages.is_empty(), "markerless page must not be recorded");
+    }
+
+    #[test]
+    fn next_state_drops_pages_no_longer_listed() {
+        // Page 2 disappeared at the source; it must fall out of the carried state.
+        let summaries = vec![summary("1", Some("r1"))];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2".into());
+
+        let (_to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+        assert_eq!(next.pages.keys().cloned().collect::<Vec<_>>(), ["1"]);
+    }
+
+    #[test]
+    fn dry_run_report_writes_nothing() {
+        // The dry-run report is pure output: it touches no filesystem state.
+        let planned = vec![summary("1", Some("r1"))];
+        report_dry_run(&planned, 3, true).unwrap();
+        report_dry_run(&planned, 3, false).unwrap();
+    }
+
+    #[test]
+    fn catch_up_across_runs_via_persisted_state() {
+        use crate::connectors::state::{load_connector_state, save_connector_state};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wiki-fake-main.json");
+
+        // Run 1: empty state -> fetch all, then persist the refreshed baseline.
+        let listing = vec![summary("1", Some("r1")), summary("2", Some("r1"))];
+        let prev = load_connector_state(&path);
+        let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
+        assert_eq!(fetched_ids(&planned), ["1", "2"]);
+        save_connector_state(&path, &next).unwrap();
+
+        // Run 2: identical listing -> nothing changed, nothing to fetch.
+        let prev = load_connector_state(&path);
+        let (planned, _next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
+        assert!(planned.is_empty(), "unchanged pages must not be re-fetched");
+
+        // Run 3: page 2 bumped -> only page 2 re-fetched.
+        let bumped = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
+        assert_eq!(fetched_ids(&planned), ["2"]);
+
+        // A wiped cache falls back to a full re-list with no correctness loss.
+        std::fs::remove_file(&path).unwrap();
+        let prev = load_connector_state(&path);
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
+        assert_eq!(fetched_ids(&planned), ["1", "2"]);
+    }
+
+    fn fetched_ids(planned: &[PageSummary]) -> Vec<&str> {
+        planned.iter().map(|s| s.source_page_id.as_str()).collect()
     }
 
     #[test]
@@ -265,12 +487,14 @@ mod tests {
         // persistence core can re-open it through `open_existing`.
         crate::transport::ensure_database_exists(tmp.path()).unwrap();
 
-        let connector = FakeConnector {
-            page_size: 2,
-            page_ids: vec!["1".into(), "2".into(), "3".into()],
-        };
+        let connector = FakeConnector::unversioned(2, &["1", "2", "3"]);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let docs = rt.block_on(collect_documents(&connector)).unwrap();
+        let docs = rt
+            .block_on(async {
+                let summaries = list_all_summaries(&connector).await?;
+                fetch_planned(&connector, &summaries).await
+            })
+            .unwrap();
         drop(rt);
         assert_eq!(docs.len(), 3);
 
