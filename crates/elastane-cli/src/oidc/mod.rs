@@ -14,6 +14,7 @@
 //! exercised directly by tests until the request path is wired to call it.
 #![allow(dead_code)]
 
+mod claims;
 mod config;
 mod jwks;
 mod validate;
@@ -25,7 +26,10 @@ mod test_support;
 // wired to call the validator, so the re-exports are allowed to be unused for
 // now; the `allow` comes off once the middleware imports them.
 #[allow(unused_imports)]
-pub use config::{DEFAULT_LEEWAY_SECS, IssuerConfig, KeySource, OidcConfig, is_asymmetric};
+pub use config::{
+    AttributeClaim, DEFAULT_LEEWAY_SECS, IdentityClaim, IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule,
+    is_asymmetric,
+};
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
 #[allow(unused_imports)]
@@ -68,4 +72,9 @@ pub enum OidcError {
     /// No claim usable as an identity was present in the token.
     #[error("token carries no usable identity claim")]
     MissingIdentity,
+
+    /// The identity claim is `email` but the token's `email_verified` is not
+    /// `true`.
+    #[error("token's email is not verified")]
+    EmailNotVerified,
 }

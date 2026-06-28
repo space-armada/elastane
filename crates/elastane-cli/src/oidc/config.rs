@@ -6,10 +6,106 @@
 
 use std::collections::BTreeMap;
 
+use elastane_core::PrincipalType;
 use jsonwebtoken::Algorithm;
 
 /// Default clock skew, in seconds, tolerated for `exp`/`nbf`/`iat`.
 pub const DEFAULT_LEEWAY_SECS: u64 = 60;
+
+/// Which claim becomes [`AuthenticatedUser`](elastane_core::AuthenticatedUser)'s
+/// identity, and how the value is stored.
+///
+/// The choice bundles the claim name, the verified-email requirement, and whether
+/// the stored identity is issuer-qualified, so an invalid combination (e.g. an
+/// unqualified `sub`, which collides across issuers) cannot be expressed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentityClaim {
+    /// `email`; requires `email_verified == true`; stored as-is because `email`
+    /// is globally namespaced.
+    Email,
+    /// `sub`; stored issuer-qualified as `{iss}#{sub}` since a subject is unique
+    /// only within its issuer.
+    Subject,
+    /// `preferred_username`; stored issuer-qualified for the same reason as
+    /// [`Subject`](IdentityClaim::Subject).
+    PreferredUsername,
+}
+
+impl IdentityClaim {
+    /// The JWT claim name this identity choice reads.
+    pub fn claim_name(&self) -> &'static str {
+        match self {
+            IdentityClaim::Email => "email",
+            IdentityClaim::Subject => "sub",
+            IdentityClaim::PreferredUsername => "preferred_username",
+        }
+    }
+
+    /// Whether the claim is globally namespaced (stored as-is) rather than unique
+    /// only within its issuer (stored issuer-qualified).
+    pub fn is_global(&self) -> bool {
+        matches!(self, IdentityClaim::Email)
+    }
+}
+
+/// A claim/value marker that elevates `principal_type`.
+///
+/// Rules are evaluated in configured order and the first match wins; a token that
+/// matches no rule defaults to [`PrincipalType::Interactive`]. `Admin` and
+/// `Service` are therefore opt-in: an OIDC token can never reach the `/admin/*`
+/// plane unless an operator configures a rule for it.
+#[derive(Debug, Clone)]
+pub struct PrincipalTypeRule {
+    /// The claim to inspect (e.g. `roles`).
+    pub claim: String,
+    /// The value that, when present in the claim, selects `principal_type`
+    /// (e.g. `elastane-admin`).
+    pub value: String,
+    /// The principal type assigned when the claim contains `value`.
+    pub principal_type: PrincipalType,
+}
+
+impl PrincipalTypeRule {
+    /// Construct a rule mapping `claim` containing `value` to `principal_type`.
+    pub fn new(claim: impl Into<String>, value: impl Into<String>, principal_type: PrincipalType) -> Self {
+        Self {
+            claim: claim.into(),
+            value: value.into(),
+            principal_type,
+        }
+    }
+}
+
+/// An allow-listed claim copied into
+/// [`AuthenticatedUser`](elastane_core::AuthenticatedUser)'s attributes.
+///
+/// The stored attribute key is the claim name, so an existing
+/// `identity map-attribute groups team` mapping keeps working unchanged.
+#[derive(Debug, Clone)]
+pub struct AttributeClaim {
+    /// The claim name to extract; also the attribute key under which values are
+    /// stored.
+    pub claim: String,
+    /// When set, each string value of the claim is split on this delimiter
+    /// (covering space-delimited `scope` and comma-delimited custom claims).
+    pub delimiter: Option<String>,
+}
+
+impl AttributeClaim {
+    /// Allow-list a claim with no value splitting.
+    pub fn new(claim: impl Into<String>) -> Self {
+        Self {
+            claim: claim.into(),
+            delimiter: None,
+        }
+    }
+
+    /// Split this claim's string values on `delimiter`.
+    pub fn with_delimiter(mut self, delimiter: impl Into<String>) -> Self {
+        self.delimiter = Some(delimiter.into());
+        self
+    }
+}
 
 /// Where an issuer's signing keys come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +140,14 @@ pub struct IssuerConfig {
     pub allowed_algorithms: Vec<Algorithm>,
     /// Clock skew, in seconds, tolerated when checking `exp`/`nbf`/`iat`.
     pub leeway_secs: u64,
+    /// Which claim becomes the identity, and how it is stored.
+    pub identity_claim: IdentityClaim,
+    /// Ordered rules mapping a claim/value marker to a `principal_type`. Empty by
+    /// default, so every token from this issuer is `Interactive`.
+    pub principal_type_rules: Vec<PrincipalTypeRule>,
+    /// Allow-listed claims copied into the user's attributes. Empty by default,
+    /// so no claim drives the attribute → selector pipeline unless permitted.
+    pub attribute_claims: Vec<AttributeClaim>,
 }
 
 impl IssuerConfig {
@@ -58,6 +162,9 @@ impl IssuerConfig {
             audience_required: true,
             allowed_algorithms: vec![Algorithm::RS256],
             leeway_secs: DEFAULT_LEEWAY_SECS,
+            identity_claim: IdentityClaim::Email,
+            principal_type_rules: Vec::new(),
+            attribute_claims: Vec::new(),
         }
     }
 
@@ -82,6 +189,24 @@ impl IssuerConfig {
     /// Set the tolerated clock skew in seconds.
     pub fn with_leeway_secs(mut self, leeway_secs: u64) -> Self {
         self.leeway_secs = leeway_secs;
+        self
+    }
+
+    /// Choose which claim becomes the identity.
+    pub fn with_identity_claim(mut self, identity_claim: IdentityClaim) -> Self {
+        self.identity_claim = identity_claim;
+        self
+    }
+
+    /// Replace the principal-type elevation rules.
+    pub fn with_principal_type_rules(mut self, rules: impl IntoIterator<Item = PrincipalTypeRule>) -> Self {
+        self.principal_type_rules = rules.into_iter().collect();
+        self
+    }
+
+    /// Replace the attribute claim allow-list.
+    pub fn with_attribute_claims(mut self, claims: impl IntoIterator<Item = AttributeClaim>) -> Self {
+        self.attribute_claims = claims.into_iter().collect();
         self
     }
 

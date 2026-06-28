@@ -1,28 +1,26 @@
 //! Token validation: from a bearer string to an [`AuthenticatedUser`].
 
-use std::collections::HashMap;
-
 use base64::Engine;
-use elastane_core::{AuthenticatedUser, PrincipalType, now_epoch_secs};
+use elastane_core::{AuthenticatedUser, now_epoch_secs};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
 
 use super::OidcError;
+use super::claims;
 use super::config::{IssuerConfig, OidcConfig, is_asymmetric};
 use super::jwks::{JwksCache, JwksFetcher};
 
-/// Claims deserialized from a validated token. Only the fields needed to derive
-/// a baseline identity are captured; registered claims like `exp`/`aud`/`nbf`
-/// are validated by the JWT library independently of this struct. Configurable
-/// claim → identity / principal / attribute extraction is layered on separately.
+/// Claims deserialized from a validated token. `iat` is kept typed for the
+/// future-skew check; the full payload is retained so the per-issuer mapping
+/// rules can read arbitrary identity / principal / attribute claims. Registered
+/// claims like `exp`/`aud`/`nbf`/`iss` are validated by the JWT library
+/// independently of this struct.
 #[derive(Debug, Deserialize)]
 struct Claims {
     #[serde(default)]
-    sub: Option<String>,
-    #[serde(default)]
     iat: Option<i64>,
-    #[serde(default)]
-    email: Option<String>,
+    #[serde(flatten)]
+    all: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Just enough of the payload to read the (still unverified) `iss`, so the
@@ -88,15 +86,17 @@ impl OidcValidator {
             }
         }
 
-        // Baseline identity: prefer `email`, fall back to `sub`. Configurable
-        // identity selection and verified-email enforcement are added with the
-        // claim-mapping rules.
-        let identity = claims.email.or(claims.sub).ok_or(OidcError::MissingIdentity)?;
+        // Apply the issuer's claim-mapping rules: select and qualify the identity
+        // (verified-email required for `email`), derive `principal_type` from its
+        // markers, and copy the allow-listed claims into attributes.
+        let identity = claims::extract_identity(cfg, &claims.all)?;
+        let principal_type = claims::derive_principal_type(cfg, &claims.all);
+        let attributes = claims::extract_attributes(cfg, &claims.all);
 
         Ok(AuthenticatedUser {
             identity,
-            principal_type: PrincipalType::Interactive,
-            attributes: HashMap::new(),
+            principal_type,
+            attributes,
         })
     }
 }
@@ -142,12 +142,13 @@ fn unverified_issuer(token: &str) -> Result<String, OidcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oidc::config::KeySource;
+    use crate::oidc::config::{AttributeClaim, IdentityClaim, KeySource, PrincipalTypeRule};
     use crate::oidc::jwks::JwksFetcher;
     use crate::oidc::test_support::{
         AUDIENCE, ISSUER, KID, base_claims, encode_alg_none, encode_hs256, encode_rs256, jwks_json, now_secs,
     };
     use async_trait::async_trait;
+    use elastane_core::PrincipalType;
     use jsonwebtoken::jwk::JwkSet;
 
     struct StaticFetcher {
@@ -194,13 +195,138 @@ mod tests {
         assert!(user.attributes.is_empty());
     }
 
+    // ── Identity claim ────────────────────────────────────────────
+
     #[tokio::test]
-    async fn identity_falls_back_to_sub_without_email() {
+    async fn unverified_email_is_rejected() {
         let mut claims = base_claims();
-        claims.as_object_mut().unwrap().remove("email");
+        claims["email_verified"] = serde_json::json!(false);
+        let token = encode_rs256(&claims, Some(KID));
+        assert!(matches!(validate(&token).await, Err(OidcError::EmailNotVerified)));
+    }
+
+    #[tokio::test]
+    async fn missing_email_verified_is_rejected() {
+        let mut claims = base_claims();
+        claims.as_object_mut().unwrap().remove("email_verified");
+        let token = encode_rs256(&claims, Some(KID));
+        assert!(matches!(validate(&token).await, Err(OidcError::EmailNotVerified)));
+    }
+
+    #[tokio::test]
+    async fn subject_identity_is_issuer_qualified() {
+        let cfg = issuer_cfg().with_identity_claim(IdentityClaim::Subject);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let token = encode_rs256(&base_claims(), Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(user.identity, "https://idp.example.com#alice");
+    }
+
+    #[tokio::test]
+    async fn preferred_username_identity_is_issuer_qualified() {
+        let cfg = issuer_cfg().with_identity_claim(IdentityClaim::PreferredUsername);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let mut claims = base_claims();
+        claims["preferred_username"] = serde_json::json!("alice-pu");
+        let token = encode_rs256(&claims, Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(user.identity, "https://idp.example.com#alice-pu");
+    }
+
+    // ── Principal type ────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn admin_elevation_is_opt_in() {
+        // The token carries the admin role, but no issuer rule maps it, so the
+        // principal stays Interactive.
+        let mut claims = base_claims();
+        claims["roles"] = serde_json::json!(["elastane-admin"]);
         let token = encode_rs256(&claims, Some(KID));
         let user = validate(&token).await.expect("valid token");
-        assert_eq!(user.identity, "alice");
+        assert_eq!(user.principal_type, PrincipalType::Interactive);
+    }
+
+    #[tokio::test]
+    async fn configured_admin_rule_elevates() {
+        let cfg = issuer_cfg().with_principal_type_rules([PrincipalTypeRule::new(
+            "roles",
+            "elastane-admin",
+            PrincipalType::Admin,
+        )]);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let mut claims = base_claims();
+        claims["roles"] = serde_json::json!(["member", "elastane-admin"]);
+        let token = encode_rs256(&claims, Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(user.principal_type, PrincipalType::Admin);
+    }
+
+    #[tokio::test]
+    async fn configured_service_marker_sets_service() {
+        // A marker is matched by membership, the same shape as the admin `roles`
+        // rule: the claim is an array (or scalar) whose values are compared whole.
+        let cfg = issuer_cfg().with_principal_type_rules([PrincipalTypeRule::new(
+            "roles",
+            "service-account",
+            PrincipalType::Service,
+        )]);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let mut claims = base_claims();
+        claims["roles"] = serde_json::json!(["service-account"]);
+        let token = encode_rs256(&claims, Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(user.principal_type, PrincipalType::Service);
+    }
+
+    // ── Attributes ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn allow_listed_group_claim_populates_attributes() {
+        let cfg = issuer_cfg().with_attribute_claims([AttributeClaim::new("groups")]);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let mut claims = base_claims();
+        claims["groups"] = serde_json::json!(["infra", "search"]);
+        claims["department"] = serde_json::json!("eng");
+        let token = encode_rs256(&claims, Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(
+            user.attributes.get("groups").unwrap(),
+            &vec!["infra".to_string(), "search".to_string()]
+        );
+        // A claim that is not allow-listed is never copied.
+        assert!(!user.attributes.contains_key("department"));
+    }
+
+    #[tokio::test]
+    async fn delimited_scope_claim_is_split() {
+        let cfg = issuer_cfg().with_attribute_claims([AttributeClaim::new("scope").with_delimiter(" ")]);
+        let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
+        let mut claims = base_claims();
+        claims["scope"] = serde_json::json!("read write");
+        let token = encode_rs256(&claims, Some(KID));
+        let user = validator
+            .validate(&token, &StaticFetcher::new())
+            .await
+            .expect("valid token");
+        assert_eq!(
+            user.attributes.get("scope").unwrap(),
+            &vec!["read".to_string(), "write".to_string()]
+        );
     }
 
     // ── Algorithm hardening ───────────────────────────────────────

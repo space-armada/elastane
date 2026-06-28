@@ -67,8 +67,8 @@ pub fn now_secs() -> i64 {
     elastane_core::now_epoch_secs()
 }
 
-/// A complete, valid claim set: configured issuer/audience, an `email` and
-/// `sub`, and timestamps that pass within the default skew.
+/// A complete, valid claim set: configured issuer/audience, a verified `email`
+/// and a `sub`, and timestamps that pass within the default skew.
 pub fn base_claims() -> serde_json::Value {
     let now = now_secs();
     serde_json::json!({
@@ -76,6 +76,7 @@ pub fn base_claims() -> serde_json::Value {
         "aud": AUDIENCE,
         "sub": "alice",
         "email": "alice@corp.example.com",
+        "email_verified": true,
         "iat": now,
         "nbf": now - 10,
         "exp": now + 3600,
