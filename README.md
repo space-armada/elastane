@@ -66,6 +66,7 @@ Architecture:
 Operations:
 
 - [Setting up remote ingestion](docs/operations/remote-ingestion-setup.md)
+- [Ingesting an external wiki](docs/operations/wiki-connector-setup.md)
 - [Migrating to a new embedding model](docs/operations/embedding-migration.md)
 - [Migrating to deterministic ingest IDs](docs/operations/migrate-to-deterministic-ids.md)
 

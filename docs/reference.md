@@ -58,6 +58,25 @@ languages = ["golang", "typescript"]
 Each context entry must have either `language` (single) or `languages` (list),
 not both.
 
+#### Connector run settings
+
+`elastane ingest-wiki` reads its run configuration from a `[connector]`
+section — where the source is and which instance receives the result, not
+secrets:
+
+```toml
+[connector]
+source_base_url = "https://wiki.example.com/w/api.php"
+source_collection = "engineering"
+instance = "https://elastane.corp.example.com"
+credential_env = "WIKI_TOKEN"
+```
+
+`credential_env` names the environment variable holding the source token (the
+name is config; the token is not). It defaults to `ELASTANE_CONNECTOR_TOKEN`.
+Each field has a matching CLI flag that overrides it for a single run. See
+[operations/wiki-connector-setup.md](operations/wiki-connector-setup.md).
+
 ### Instance resolution
 
 The instance URI is resolved in this order:
@@ -91,6 +110,8 @@ the data it operates on:
 | `connect` | Local-or-remote |
 | `ingest-docs` | Local-or-remote |
 | `ingest-commits` | Local-or-remote |
+| `ingest-wiki mediawiki` | Local-or-remote |
+| `ingest-wiki --from-json` | Local-or-remote |
 | `sync` | Local-only |
 | `migrate` | Local-only |
 | `migrate-tier` | Local-only |
@@ -238,6 +259,40 @@ elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--in
 The repo identity (origin URL or `--repo-name` override) is the namespace
 segment of every commit's deterministic canonical ID; keep it stable across
 machines so re-ingestion deduplicates correctly.
+
+### elastane ingest-wiki
+
+Ingest pages from an external wiki / knowledge-base system. In-tree connectors
+run as `elastane ingest-wiki <connector> ...`; the `--from-json` hatch accepts
+the normalized ingest contract for out-of-tree connectors. Supply exactly one
+of the two.
+
+```
+elastane ingest-wiki mediawiki --bulk|--catch-up [--dry-run] [--source-base-url URL] [--source-collection NAME] [--credential-env ENV_VAR] [--instance URI] [--json]
+elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--bulk` | Re-fetch and re-ingest every page (idempotent under deterministic IDs) |
+| `--catch-up` | Fetch only pages new or changed since the last run, using XDG sync state; mutually exclusive with `--bulk` |
+| `--dry-run` | List what would be ingested without fetching bodies or writing |
+| `--source-base-url` | MediaWiki `api.php` endpoint (overrides `[connector].source_base_url`) |
+| `--source-collection` | Logical collection label recorded on every page (overrides `[connector].source_collection`) |
+| `--credential-env` | Name of the environment variable holding the source token (overrides `[connector].credential_env`, default `ELASTANE_CONNECTOR_TOKEN`). The name is config; the secret lives in the environment or OS keychain |
+| `--from-json` | Read a normalized ingest envelope from a file, or `-` for stdin; the out-of-tree escape hatch. Do not combine with a connector |
+| `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--json` | Emit a structured (unstable) JSON result instead of text |
+
+Connector run settings (source URL, collection, target instance, credential
+env-var name) come from the `[connector]` section of `.elastane.toml`; each
+has a matching flag override with **flag > config > default** precedence. As
+with `ingest-docs`, a `local://` target writes nodes without embeddings and an
+`http(s)://` target embeds server-side. The `--from-json` payload is validated
+against a versioned JSON Schema (`schema_version`) and rejected loudly on an
+unknown version. See
+[operations/wiki-connector-setup.md](operations/wiki-connector-setup.md) for
+the end-to-end flow.
 
 ### elastane sync
 

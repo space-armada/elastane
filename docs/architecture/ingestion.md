@@ -1,14 +1,16 @@
 # Ingestion
 
 Ingestion is the path that turns external source material — markdown
-documents and git history — into Memory nodes in a layer. Two CLI commands
-drive it: `elastane ingest-docs` for markdown and `elastane ingest-commits`
-for git. They share the same underlying machinery: deterministic canonical
-IDs, upsert semantics, per-instance catch-up state, and (in remote mode)
-invocation provenance via `IngestionRun` nodes.
+documents, git history, and external wiki pages — into Memory nodes in a
+layer. The CLI commands that drive it are `elastane ingest-docs` for markdown,
+`elastane ingest-commits` for git, and `elastane ingest-wiki` for external
+wiki connectors. They share the same underlying machinery: deterministic
+canonical IDs, upsert semantics, per-instance catch-up state, and (in remote
+mode) invocation provenance via `IngestionRun` nodes.
 
 The operations runbooks
-[remote-ingestion-setup.md](../operations/remote-ingestion-setup.md) and
+[remote-ingestion-setup.md](../operations/remote-ingestion-setup.md),
+[wiki-connector-setup.md](../operations/wiki-connector-setup.md), and
 [migrate-to-deterministic-ids.md](../operations/migrate-to-deterministic-ids.md)
 cover the operator-facing how-tos. This document is the explanation of how
 the pieces fit together.
