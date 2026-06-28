@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 axum.workspace = true
 axum-prometheus.workspace = true
 clap = { version = "4", features = ["derive"] }
@@ -28,6 +29,7 @@ fs2 = "0.4"
 glob = "0.3"
 htmd = { version = "0.5", optional = true }
 jsonschema.workspace = true
+jsonwebtoken.workspace = true
 schemars.workspace = true
 keyring.workspace = true
 rpassword.workspace = true

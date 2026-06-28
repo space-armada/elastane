@@ -1,0 +1,71 @@
+//! Server-side OIDC/JWT validation engine.
+//!
+//! This module verifies OIDC-issued JSON Web Tokens and turns a valid one into
+//! an [`elastane_core::AuthenticatedUser`], the same value the static API-key
+//! path produces. It performs hardened validation: signing keys are fetched from
+//! the issuer (JWKS, optionally via OIDC discovery) over a redirect-disabled
+//! client, the token's algorithm is restricted to the issuer's asymmetric
+//! allow-list (`none` and HMAC are rejected to close the algorithm-confusion
+//! attack), and `iss`/`aud`/`exp`/`nbf`/`iat` are enforced within a configured
+//! clock skew. Trust configuration is keyed by issuer so a single server can
+//! accept tokens from several issuers.
+//!
+//! The engine is not yet attached to the HTTP server's middleware stack; it is
+//! exercised directly by tests until the request path is wired to call it.
+#![allow(dead_code)]
+
+mod config;
+mod jwks;
+mod validate;
+
+#[cfg(test)]
+mod test_support;
+
+// The engine's public surface. Nothing consumes it until the request path is
+// wired to call the validator, so the re-exports are allowed to be unused for
+// now; the `allow` comes off once the middleware imports them.
+#[allow(unused_imports)]
+pub use config::{DEFAULT_LEEWAY_SECS, IssuerConfig, KeySource, OidcConfig, is_asymmetric};
+#[allow(unused_imports)]
+pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
+#[allow(unused_imports)]
+pub use validate::OidcValidator;
+
+use thiserror::Error;
+
+/// A failure encountered while validating an OIDC/JWT bearer token.
+#[derive(Debug, Error)]
+pub enum OidcError {
+    /// The token is not a well-formed JWT (bad structure, undecodable header,
+    /// or an algorithm the JWT library does not recognize such as `none`).
+    #[error("malformed token: {0}")]
+    MalformedToken(String),
+
+    /// The token's `iss` does not match any configured issuer.
+    #[error("untrusted issuer: {0}")]
+    UntrustedIssuer(String),
+
+    /// The token's algorithm is not on the issuer's asymmetric allow-list.
+    #[error("disallowed signing algorithm: {0:?}")]
+    DisallowedAlgorithm(jsonwebtoken::Algorithm),
+
+    /// No signing key matched the token's key id, even after a key refresh.
+    #[error("no signing key matches key id {0:?}")]
+    UnknownKeyId(Option<String>),
+
+    /// Fetching or parsing the issuer's signing keys failed.
+    #[error("signing key resolution failed: {0}")]
+    KeyResolution(String),
+
+    /// Signature or registered-claim (`iss`/`aud`/`exp`/`nbf`) validation failed.
+    #[error("token validation failed: {0}")]
+    Validation(String),
+
+    /// The token's `iat` is further in the future than the allowed clock skew.
+    #[error("token issued in the future beyond the allowed clock skew")]
+    IssuedInFuture,
+
+    /// No claim usable as an identity was present in the token.
+    #[error("token carries no usable identity claim")]
+    MissingIdentity,
+}
