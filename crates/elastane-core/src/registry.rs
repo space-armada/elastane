@@ -74,6 +74,30 @@ pub struct OidcIssuerRecord {
     pub principal_type_rules: Vec<OidcPrincipalTypeRuleRecord>,
     /// Allow-listed attribute claims.
     pub attribute_claims: Vec<OidcAttributeClaimRecord>,
+    /// Hard maximum accepted token lifetime, in seconds. When set, the validator
+    /// rejects a token whose `exp - iat` exceeds this bound, capping the exposure
+    /// window even if the IdP issues long-lived tokens. `None` means no cap.
+    pub max_token_lifetime_secs: Option<u64>,
+}
+
+/// A revoked-token denylist entry persisted in the registry.
+///
+/// Bounded to revoked-but-not-yet-expired `jti`s: an entry is reclaimed once
+/// `expires_at` passes, since the token's own `exp` rejects it thereafter. Keyed
+/// by `(issuer, jti)` so the same `jti` minted by two issuers stays independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcJtiRevocationRecord {
+    /// The issuer (`iss`) that minted the revoked token.
+    pub issuer: String,
+    /// The token's `jti` claim.
+    pub jti: String,
+    /// Epoch seconds after which the entry may be garbage-collected; should be
+    /// at least the revoked token's `exp` so the denylist covers its whole life.
+    pub expires_at: i64,
+    /// Epoch seconds the revocation was recorded.
+    pub revoked_at: i64,
+    /// Operator-supplied note explaining the revocation; may be empty.
+    pub reason: String,
 }
 
 /// Extraction (LLM) provider configuration stored in the registry.
@@ -1558,13 +1582,24 @@ impl LayerRegistry {
         params.insert("p8".to_owned(), Value::String(rules_json.into()));
         params.insert("p9".to_owned(), Value::String(attrs_json.into()));
         params.insert("p10".to_owned(), Value::Int64(created_at));
+        // Sentinel `-1` encodes "no cap"; oidc_issuer_from_row maps -1 (and a
+        // missing column on a pre-87.1 record) back to `None`.
+        params.insert(
+            "p11".to_owned(),
+            Value::Int64(
+                record
+                    .max_token_lifetime_secs
+                    .map(|s| s as i64)
+                    .unwrap_or(NO_EXPIRY_SENTINEL),
+            ),
+        );
 
         session.execute_with_params(
             "INSERT (:_OidcIssuerEntry {\
                 issuer: $p0, key_source_kind: $p1, key_source_url: $p2, \
                 audiences_json: $p3, audience_required: $p4, algorithms_json: $p5, \
                 leeway_secs: $p6, identity_claim: $p7, principal_type_rules_json: $p8, \
-                attribute_claims_json: $p9, created_at: $p10\
+                attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11\
              })",
             params,
         )?;
@@ -1613,6 +1648,96 @@ impl LayerRegistry {
 
         Ok(!result.is_empty())
     }
+
+    // ── OIDC jti revocation denylist operations ──────────────────
+
+    /// Revokes a token by its `(issuer, jti)`. Upserts: an existing entry for the
+    /// same pair is replaced. Expired entries are pruned first so the denylist
+    /// stays bounded to revoked-but-not-yet-expired tokens without a background
+    /// task. `expires_at` should be at least the token's `exp`.
+    pub fn revoke_jti(&self, issuer: &str, jti: &str, expires_at: i64, reason: &str) -> Result<()> {
+        let now = crate::auth::now_epoch_secs();
+        self.gc_expired_jti(now)?;
+
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(issuer.into()));
+        delete_params.insert("p1".to_owned(), Value::String(jti.into()));
+        session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry WHERE n.issuer = $p0 AND n.jti = $p1) DELETE n",
+            delete_params,
+        )?;
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+        params.insert("p1".to_owned(), Value::String(jti.into()));
+        params.insert("p2".to_owned(), Value::Int64(expires_at));
+        params.insert("p3".to_owned(), Value::Int64(now));
+        params.insert("p4".to_owned(), Value::String(reason.into()));
+
+        session.execute_with_params(
+            "INSERT (:_OidcJtiDenylistEntry {\
+                issuer: $p0, jti: $p1, expires_at: $p2, revoked_at: $p3, reason: $p4\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Returns true if `(issuer, jti)` is on the active denylist. An entry whose
+    /// `expires_at` has passed is not considered active (the token's own `exp`
+    /// rejects it anyway), so a not-yet-pruned row never blocks.
+    pub fn is_jti_revoked(&self, issuer: &str, jti: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+        params.insert("p1".to_owned(), Value::String(jti.into()));
+        params.insert("p2".to_owned(), Value::Int64(crate::auth::now_epoch_secs()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry \
+             WHERE n.issuer = $p0 AND n.jti = $p1 AND n.expires_at > $p2) \
+             RETURN n.jti",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
+
+    /// Lists every active (not-yet-expired) revocation, ordered by `expires_at`.
+    pub fn list_jti_revocations(&self) -> Result<Vec<OidcJtiRevocationRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(crate::auth::now_epoch_secs()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_OidcJtiDenylistEntry WHERE n.expires_at > $p0) \
+                 RETURN {OIDC_JTI_RETURN_COLUMNS} ORDER BY n.expires_at"
+            ),
+            params,
+        )?;
+
+        Ok(result.rows().iter().map(|row| oidc_jti_from_row(row)).collect())
+    }
+
+    /// Deletes revocation entries whose `expires_at` is at or before `now`.
+    /// Returns the number removed. Called before each [`revoke_jti`] so the
+    /// denylist stays bounded.
+    pub fn gc_expired_jti(&self, now: i64) -> Result<usize> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(now));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcJtiDenylistEntry WHERE n.expires_at <= $p0) DELETE n RETURN n.jti",
+            params,
+        )?;
+
+        Ok(result.rows().len())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -1642,7 +1767,10 @@ const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_
 /// Columns returned by OIDC issuer queries, in fixed order.
 const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_source_url, n.audiences_json, \
      n.audience_required, n.algorithms_json, n.leeway_secs, n.identity_claim, \
-     n.principal_type_rules_json, n.attribute_claims_json";
+     n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs";
+
+/// Columns returned by OIDC jti-revocation queries, in fixed order.
+const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
 
 /// Columns returned by allowlist queries, in fixed order.
 const ALLOWLIST_RETURN_COLUMNS: &str =
@@ -1723,6 +1851,12 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
     let identity_claim = value_as_str(&row[7]).unwrap_or_default().to_string();
     let principal_type_rules = parse_oidc_json_vec(value_as_str(&row[8]), &issuer)?;
     let attribute_claims = parse_oidc_json_vec(value_as_str(&row[9]), &issuer)?;
+    // Backward-compatible: a pre-87.1 record has no column here, and the `-1`
+    // sentinel means "no cap"; both map to `None`.
+    let max_token_lifetime_secs = match row.get(10) {
+        Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
 
     Ok(OidcIssuerRecord {
         issuer,
@@ -1735,7 +1869,33 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
         identity_claim,
         principal_type_rules,
         attribute_claims,
+        max_token_lifetime_secs,
     })
+}
+
+/// Reconstructs an [`OidcJtiRevocationRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`OIDC_JTI_RETURN_COLUMNS`].
+fn oidc_jti_from_row(row: &[Value]) -> OidcJtiRevocationRecord {
+    let issuer = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let jti = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let expires_at = match &row[2] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let revoked_at = match &row[3] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let reason = value_as_str(&row[4]).unwrap_or_default().to_string();
+
+    OidcJtiRevocationRecord {
+        issuer,
+        jti,
+        expires_at,
+        revoked_at,
+        reason,
+    }
 }
 
 /// Reconstructs a [`LayerRegistration`] from a query result row.
@@ -3439,6 +3599,7 @@ mod tests {
                     delimiter: Some(" ".to_string()),
                 },
             ],
+            max_token_lifetime_secs: Some(3600),
         }
     }
 
@@ -3517,6 +3678,7 @@ mod tests {
             identity_claim: "sub".to_string(),
             principal_type_rules: Vec::new(),
             attribute_claims: Vec::new(),
+            max_token_lifetime_secs: None,
         };
         reg.store_oidc_issuer(&record).unwrap();
 
@@ -3526,5 +3688,83 @@ mod tests {
         assert!(loaded.principal_type_rules.is_empty());
         assert!(loaded.attribute_claims.is_empty());
         assert!(!loaded.audience_required);
+        assert!(loaded.max_token_lifetime_secs.is_none());
+    }
+
+    #[test]
+    fn oidc_issuer_round_trip_preserves_max_lifetime() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded.max_token_lifetime_secs, Some(3600));
+    }
+
+    // ── OIDC jti revocation denylist ─────────────────────────────
+
+    #[test]
+    fn revoke_jti_then_is_revoked() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "tok-1", future, "compromised")
+            .unwrap();
+
+        assert!(reg.is_jti_revoked("https://idp.example.com", "tok-1").unwrap());
+        assert!(!reg.is_jti_revoked("https://idp.example.com", "tok-2").unwrap());
+    }
+
+    #[test]
+    fn jti_revocation_is_issuer_qualified() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://a.example.com", "shared-jti", future, "")
+            .unwrap();
+
+        assert!(reg.is_jti_revoked("https://a.example.com", "shared-jti").unwrap());
+        // The same jti minted by a different issuer is independent.
+        assert!(!reg.is_jti_revoked("https://b.example.com", "shared-jti").unwrap());
+    }
+
+    #[test]
+    fn revoke_jti_upserts() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "tok-1", future, "first")
+            .unwrap();
+        reg.revoke_jti("https://idp.example.com", "tok-1", future + 100, "second")
+            .unwrap();
+
+        let active = reg.list_jti_revocations().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].reason, "second");
+        assert_eq!(active[0].expires_at, future + 100);
+    }
+
+    #[test]
+    fn expired_jti_is_not_active_and_gc_reclaims_it() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let past = crate::auth::now_epoch_secs() - 10;
+        // revoke_jti prunes before inserting, so a past-expiry row lands in the
+        // table but is already inactive.
+        reg.revoke_jti("https://idp.example.com", "stale", past, "").unwrap();
+
+        // An expired entry never counts as revoked and never lists as active.
+        assert!(!reg.is_jti_revoked("https://idp.example.com", "stale").unwrap());
+        assert!(reg.list_jti_revocations().unwrap().is_empty());
+
+        // GC reclaims the lingering row.
+        let now = crate::auth::now_epoch_secs();
+        assert_eq!(reg.gc_expired_jti(now).unwrap(), 1);
+    }
+
+    #[test]
+    fn gc_expired_jti_keeps_active_entries() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let future = crate::auth::now_epoch_secs() + 3600;
+        reg.revoke_jti("https://idp.example.com", "live", future, "").unwrap();
+
+        let now = crate::auth::now_epoch_secs();
+        assert_eq!(reg.gc_expired_jti(now).unwrap(), 0);
+        assert!(reg.is_jti_revoked("https://idp.example.com", "live").unwrap());
     }
 }

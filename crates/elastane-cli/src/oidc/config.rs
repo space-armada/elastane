@@ -150,6 +150,10 @@ pub struct IssuerConfig {
     /// Allow-listed claims copied into the user's attributes. Empty by default,
     /// so no claim drives the attribute → selector pipeline unless permitted.
     pub attribute_claims: Vec<AttributeClaim>,
+    /// Hard maximum accepted token lifetime, in seconds. When set, a token whose
+    /// `exp - iat` exceeds this bound is rejected, capping the exposure window
+    /// even if the issuer mints long-lived tokens. `None` (default) means no cap.
+    pub max_token_lifetime_secs: Option<u64>,
 }
 
 impl IssuerConfig {
@@ -167,6 +171,7 @@ impl IssuerConfig {
             identity_claim: IdentityClaim::Email,
             principal_type_rules: Vec::new(),
             attribute_claims: Vec::new(),
+            max_token_lifetime_secs: None,
         }
     }
 
@@ -209,6 +214,12 @@ impl IssuerConfig {
     /// Replace the attribute claim allow-list.
     pub fn with_attribute_claims(mut self, claims: impl IntoIterator<Item = AttributeClaim>) -> Self {
         self.attribute_claims = claims.into_iter().collect();
+        self
+    }
+
+    /// Set the hard maximum accepted token lifetime, in seconds.
+    pub fn with_max_token_lifetime_secs(mut self, max: Option<u64>) -> Self {
+        self.max_token_lifetime_secs = max;
         self
     }
 
@@ -306,6 +317,12 @@ impl IssuerConfig {
             })
             .collect();
 
+        if record.max_token_lifetime_secs == Some(0) {
+            return Err(invalid(
+                "max_token_lifetime_secs must be greater than zero (omit it for no cap)".to_string(),
+            ));
+        }
+
         Ok(IssuerConfig {
             issuer: record.issuer.clone(),
             key_source,
@@ -316,6 +333,7 @@ impl IssuerConfig {
             identity_claim,
             principal_type_rules,
             attribute_claims,
+            max_token_lifetime_secs: record.max_token_lifetime_secs,
         })
     }
 
@@ -359,6 +377,7 @@ impl IssuerConfig {
                     delimiter: claim.delimiter.clone(),
                 })
                 .collect(),
+            max_token_lifetime_secs: self.max_token_lifetime_secs,
         }
     }
 }
@@ -567,6 +586,7 @@ mod tests {
             AttributeClaim::new("groups"),
             AttributeClaim::new("scope").with_delimiter(" "),
         ])
+        .with_max_token_lifetime_secs(Some(900))
     }
 
     #[test]
@@ -587,6 +607,15 @@ mod tests {
         assert_eq!(rebuilt.principal_type_rules[0].principal_type, PrincipalType::Admin);
         assert_eq!(rebuilt.attribute_claims.len(), 2);
         assert_eq!(rebuilt.attribute_claims[1].delimiter.as_deref(), Some(" "));
+        assert_eq!(rebuilt.max_token_lifetime_secs, Some(900));
+    }
+
+    #[test]
+    fn from_record_rejects_zero_max_lifetime() {
+        let mut record = full_config().to_record();
+        record.max_token_lifetime_secs = Some(0);
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("max_token_lifetime_secs"));
     }
 
     #[test]

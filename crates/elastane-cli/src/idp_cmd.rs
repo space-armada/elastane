@@ -5,7 +5,8 @@ use clap::{Subcommand, ValueEnum};
 use elastane_core::OidcIssuerRecord;
 use elastane_protocol::{
     AdminIdpDeleteRequest, AdminIdpDeleteResponse, AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse,
-    AdminIdpSetRequest, AdminIdpSetResponse, IdpAttributeClaimDto, IdpIssuerDto, IdpPrincipalTypeRuleDto,
+    AdminIdpRevocationsResponse, AdminIdpRevokeRequest, AdminIdpRevokeResponse, AdminIdpSetRequest,
+    AdminIdpSetResponse, IdpAttributeClaimDto, IdpIssuerDto, IdpPrincipalTypeRuleDto, IdpRevocationDto,
 };
 
 use crate::oidc::IssuerConfig;
@@ -94,6 +95,11 @@ pub(crate) enum IdpAction {
         /// `groups` or `scope:` with a space delimiter.
         #[arg(long = "attribute-claim")]
         attribute_claims: Vec<String>,
+
+        /// Hard maximum accepted token lifetime, in seconds. A token whose
+        /// `exp - iat` exceeds this is rejected. Omit for no cap.
+        #[arg(long)]
+        max_token_lifetime_secs: Option<u64>,
     },
 
     /// Show one issuer's trust configuration.
@@ -129,6 +135,37 @@ pub(crate) enum IdpAction {
         /// The issuer to remove.
         issuer: String,
     },
+
+    /// Revoke a still-valid token by its `jti`, adding it to the denylist.
+    Revoke {
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        #[arg(short, long)]
+        instance: Option<String>,
+        /// The issuer (`iss`) that minted the token.
+        issuer: String,
+        /// The token's `jti` claim.
+        jti: String,
+        /// Epoch seconds after which the denylist entry may be reclaimed; pass
+        /// the token's `exp`. Defaults to the issuer's max lifetime (or 24h).
+        #[arg(long)]
+        expires_at: Option<i64>,
+        /// Optional note recorded with the revocation.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// List active (not-yet-expired) token revocations.
+    Revocations {
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -158,6 +195,7 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
             identity_claim,
             principal_type_rules,
             attribute_claims,
+            max_token_lifetime_secs,
         } => {
             let dto = build_issuer_dto(
                 issuer,
@@ -170,6 +208,7 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
                 identity_claim,
                 &principal_type_rules,
                 &attribute_claims,
+                max_token_lifetime_secs,
             )?;
             if let Some(dir) = db_dir {
                 return cmd_set_local(&dir, dto);
@@ -220,6 +259,40 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
                 AdminTarget::Remote(transport) => cmd_delete_remote(&transport, &issuer).await,
             }
         }
+        IdpAction::Revoke {
+            db_dir,
+            project,
+            instance,
+            issuer,
+            jti,
+            expires_at,
+            reason,
+        } => {
+            if let Some(dir) = db_dir {
+                return cmd_revoke_local(&dir, &issuer, &jti, expires_at, reason.as_deref());
+            }
+            match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+                AdminTarget::Local { db_dir } => {
+                    cmd_revoke_local(&db_dir, &issuer, &jti, expires_at, reason.as_deref())
+                }
+                AdminTarget::Remote(transport) => {
+                    cmd_revoke_remote(&transport, &issuer, &jti, expires_at, reason.as_deref()).await
+                }
+            }
+        }
+        IdpAction::Revocations {
+            db_dir,
+            project,
+            instance,
+        } => {
+            if let Some(dir) = db_dir {
+                return cmd_revocations_local(&dir);
+            }
+            match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+                AdminTarget::Local { db_dir } => cmd_revocations_local(&db_dir),
+                AdminTarget::Remote(transport) => cmd_revocations_remote(&transport).await,
+            }
+        }
     }
 }
 
@@ -239,6 +312,7 @@ fn build_issuer_dto(
     identity_claim: IdentityClaimArg,
     principal_type_rules: &[String],
     attribute_claims: &[String],
+    max_token_lifetime_secs: Option<u64>,
 ) -> CliResult<IdpIssuerDto> {
     if issuer.trim().is_empty() {
         return Err(CliError::Validation {
@@ -287,6 +361,7 @@ fn build_issuer_dto(
         identity_claim: identity_claim.as_claim().to_string(),
         principal_type_rules,
         attribute_claims,
+        max_token_lifetime_secs,
     })
 }
 
@@ -391,6 +466,55 @@ fn cmd_delete_local(db_dir: &Path, issuer: &str) -> CliResult<()> {
     report_delete(deleted, issuer)
 }
 
+/// Default retention when `expires_at` is omitted: the issuer's configured max
+/// lifetime if set, else 24h. Over-estimating only delays GC.
+const DEFAULT_REVOCATION_TTL_SECS: i64 = 24 * 60 * 60;
+
+fn resolve_revocation_expiry(registry: &elastane_core::LayerRegistry, issuer: &str, expires_at: Option<i64>) -> i64 {
+    match expires_at {
+        Some(at) => at,
+        None => {
+            let max = registry
+                .load_oidc_issuer(issuer)
+                .ok()
+                .flatten()
+                .and_then(|r| r.max_token_lifetime_secs)
+                .map(|s| s as i64)
+                .unwrap_or(DEFAULT_REVOCATION_TTL_SECS);
+            elastane_core::now_epoch_secs() + max
+        }
+    }
+}
+
+fn cmd_revoke_local(
+    db_dir: &Path,
+    issuer: &str,
+    jti: &str,
+    expires_at: Option<i64>,
+    reason: Option<&str>,
+) -> CliResult<()> {
+    let manager = open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+    let resolved = resolve_revocation_expiry(registry, issuer, expires_at);
+    registry
+        .revoke_jti(issuer, jti, resolved, reason.unwrap_or_default())
+        .map_err(CliError::Core)?;
+    report_revoked(issuer, jti, resolved);
+    Ok(())
+}
+
+fn cmd_revocations_local(db_dir: &Path) -> CliResult<()> {
+    let manager = open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+    let revocations = registry.list_jti_revocations().map_err(CliError::Core)?;
+    print_revocation_list(revocations.into_iter().map(IdpRevocationDto::from));
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Remote handlers (admin API over HTTP)
 // ---------------------------------------------------------------------------
@@ -445,6 +569,40 @@ async fn cmd_delete_remote(transport: &Transport, issuer: &str) -> CliResult<()>
     report_delete(response.deleted, issuer)
 }
 
+async fn cmd_revoke_remote(
+    transport: &Transport,
+    issuer: &str,
+    jti: &str,
+    expires_at: Option<i64>,
+    reason: Option<&str>,
+) -> CliResult<()> {
+    let request = AdminIdpRevokeRequest {
+        issuer: issuer.to_string(),
+        jti: jti.to_string(),
+        expires_at,
+        reason: reason.map(str::to_string),
+    };
+    let body = post_json(transport, "/admin/idp/revoke", &request, None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminIdpRevokeResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin idp-revoke response: {e}"),
+    })?;
+    report_revoked(&response.issuer, &response.jti, response.expires_at);
+    Ok(())
+}
+
+async fn cmd_revocations_remote(transport: &Transport) -> CliResult<()> {
+    let body = post_json(transport, "/admin/idp/revocations", &serde_json::json!({}), None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminIdpRevocationsResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin idp-revocations response: {e}"),
+    })?;
+    print_revocation_list(response.revocations.into_iter());
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Shared rendering helpers
 // ---------------------------------------------------------------------------
@@ -463,6 +621,10 @@ fn print_issuer(dto: &IdpIssuerDto) {
     );
     println!("Algorithms:    {}", dto.algorithms.join(", "));
     println!("Leeway:        {}s", dto.leeway_secs);
+    match dto.max_token_lifetime_secs {
+        Some(s) => println!("Max lifetime:  {s}s"),
+        None => println!("Max lifetime:  <none>"),
+    }
     println!("Identity claim: {}", dto.identity_claim);
     if dto.principal_type_rules.is_empty() {
         println!("Principal rules: <none> (all tokens are interactive)");
@@ -494,6 +656,20 @@ fn print_issuer_list(issuers: impl Iterator<Item = IdpIssuerDto>) {
             dto.key_source_kind,
             dto.algorithms.join(","),
             dto.identity_claim
+        );
+    }
+}
+
+fn report_revoked(issuer: &str, jti: &str, expires_at: i64) {
+    println!("Revoked jti `{jti}` for issuer `{issuer}` (denylisted until epoch {expires_at}).");
+}
+
+fn print_revocation_list(revocations: impl Iterator<Item = IdpRevocationDto>) {
+    println!("{:<40} {:<24} {:<12} REASON", "ISSUER", "JTI", "EXPIRES_AT");
+    for dto in revocations {
+        println!(
+            "{:<40} {:<24} {:<12} {}",
+            dto.issuer, dto.jti, dto.expires_at, dto.reason
         );
     }
 }
@@ -595,6 +771,7 @@ mod tests {
             IdentityClaimArg::Email,
             &["roles=elastane-admin:admin".to_string()],
             &["groups".to_string(), "scope: ".to_string()],
+            Some(3600),
         )
         .unwrap()
     }
@@ -643,6 +820,48 @@ mod tests {
     }
 
     #[test]
+    fn local_set_persists_max_lifetime() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        cmd_set_local(dir.path(), sample_dto("https://idp.example.com")).unwrap();
+
+        let hierarchy = serve::load_locked_hierarchy(dir.path()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+        let registry = manager.registry().unwrap();
+        let stored = registry
+            .load_oidc_issuer("https://idp.example.com")
+            .unwrap()
+            .expect("issuer stored");
+        assert_eq!(stored.max_token_lifetime_secs, Some(3600));
+    }
+
+    #[test]
+    fn local_revoke_writes_denylist_row() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        let future = elastane_core::now_epoch_secs() + 3600;
+        cmd_revoke_local(
+            dir.path(),
+            "https://idp.example.com",
+            "tok-1",
+            Some(future),
+            Some("compromised"),
+        )
+        .unwrap();
+
+        let hierarchy = serve::load_locked_hierarchy(dir.path()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+        let registry = manager.registry().unwrap();
+        assert!(registry.is_jti_revoked("https://idp.example.com", "tok-1").unwrap());
+        let active = registry.list_jti_revocations().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].jti, "tok-1");
+        assert_eq!(active[0].reason, "compromised");
+    }
+
+    #[test]
     fn local_set_rejects_invalid_config() {
         let dir = tempfile::tempdir().unwrap();
         seed_db(dir.path());
@@ -685,6 +904,40 @@ mod tests {
         cmd_delete_remote(&transport, "https://idp.example.com").await.unwrap();
         let list = fetch_list(&transport).await;
         assert!(list.issuers.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_revoke_then_revocations_round_trip() {
+        let _env = EnvOverride::new();
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = build_remote_transport(server.base_url.clone(), Some(bearer));
+
+        let future = elastane_core::now_epoch_secs() + 3600;
+        cmd_revoke_remote(
+            &transport,
+            "https://idp.example.com",
+            "tok-9",
+            Some(future),
+            Some("leak"),
+        )
+        .await
+        .unwrap();
+
+        // Exercise the print path and confirm the entry lists.
+        cmd_revocations_remote(&transport).await.unwrap();
+
+        let body = post_json(&transport, "/admin/idp/revocations", &serde_json::json!({}), None)
+            .await
+            .unwrap();
+        let response: AdminIdpRevocationsResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.revocations.len(), 1);
+        assert_eq!(response.revocations[0].jti, "tok-9");
+        assert_eq!(response.revocations[0].expires_at, future);
+        assert_eq!(response.revocations[0].reason, "leak");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -773,6 +1026,7 @@ mod tests {
             IdentityClaimArg::Email,
             &[],
             &[],
+            None,
         )
         .unwrap_err();
         let CliError::Validation { reason } = err else {
@@ -794,6 +1048,7 @@ mod tests {
             IdentityClaimArg::Email,
             &[],
             &[],
+            None,
         )
         .unwrap();
         assert_eq!(dto.algorithms, vec!["RS256".to_string()]);

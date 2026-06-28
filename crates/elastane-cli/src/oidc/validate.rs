@@ -10,17 +10,42 @@ use super::claims;
 use super::config::{IssuerConfig, OidcConfig, is_asymmetric};
 use super::jwks::{JwksCache, JwksFetcher};
 
-/// Claims deserialized from a validated token. `iat` is kept typed for the
-/// future-skew check; the full payload is retained so the per-issuer mapping
-/// rules can read arbitrary identity / principal / attribute claims. Registered
-/// claims like `exp`/`aud`/`nbf`/`iss` are validated by the JWT library
-/// independently of this struct.
+/// Claims deserialized from a validated token. `iat`/`exp` are kept typed for
+/// the future-skew and lifetime checks, and `jti` for the revocation-denylist
+/// lookup; the full payload is retained so the per-issuer mapping rules can read
+/// arbitrary identity / principal / attribute claims. Registered claims like
+/// `exp`/`aud`/`nbf`/`iss` are validated by the JWT library independently of
+/// this struct.
 #[derive(Debug, Deserialize)]
 struct Claims {
     #[serde(default)]
     iat: Option<i64>,
+    #[serde(default)]
+    exp: Option<i64>,
+    #[serde(default)]
+    jti: Option<String>,
     #[serde(flatten)]
     all: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A lookup against the revoked-token denylist, consulted per request for a
+/// token that carries a `jti`. Injected like [`JwksFetcher`] so the validator
+/// stays free of registry/storage concerns and remains unit-testable.
+pub trait JtiDenylist: Send + Sync {
+    /// Returns `true` if `(issuer, jti)` is on the active revocation denylist.
+    /// An `Err` is treated by the validator as a reason to reject the token
+    /// (fail closed), never to admit it.
+    fn is_revoked(&self, issuer: &str, jti: &str) -> Result<bool, OidcError>;
+}
+
+/// A denylist that revokes nothing. Used where no registry is wired (the
+/// validator's own tests) and where revocation does not apply.
+pub struct NoRevocations;
+
+impl JtiDenylist for NoRevocations {
+    fn is_revoked(&self, _issuer: &str, _jti: &str) -> Result<bool, OidcError> {
+        Ok(false)
+    }
 }
 
 /// Just enough of the payload to read the (still unverified) `iss`, so the
@@ -59,8 +84,14 @@ impl OidcValidator {
     /// closes the algorithm-confusion attack); resolve the signing key by `kid`
     /// (refreshing on an unknown id); verify the signature and `iss`/`aud`/
     /// `exp`/`nbf`; enforce `iat` is not beyond the allowed skew into the future;
-    /// then derive a baseline identity.
-    pub async fn validate(&self, token: &str, fetcher: &dyn JwksFetcher) -> Result<AuthenticatedUser, OidcError> {
+    /// reject a token whose lifetime exceeds the issuer's cap or whose `jti` is
+    /// on the revocation denylist; then derive a baseline identity.
+    pub async fn validate(
+        &self,
+        token: &str,
+        fetcher: &dyn JwksFetcher,
+        denylist: &dyn JtiDenylist,
+    ) -> Result<AuthenticatedUser, OidcError> {
         let issuer = unverified_issuer(token)?;
         let cfg = self.config.get(&issuer).ok_or(OidcError::UntrustedIssuer(issuer))?;
 
@@ -83,6 +114,26 @@ impl OidcValidator {
         if let Some(iat) = claims.iat {
             if iat > now_epoch_secs() + cfg.leeway_secs as i64 {
                 return Err(OidcError::IssuedInFuture);
+            }
+        }
+
+        // Hard-max accepted lifetime (defense-in-depth on the short-lived-token
+        // posture): cap `exp - iat`. Proving the bound needs `iat`; without it
+        // the token's lifetime is unknowable, so reject when a cap is set.
+        if let Some(max) = cfg.max_token_lifetime_secs {
+            let iat = claims.iat.ok_or(OidcError::LifetimeUnverifiable)?;
+            let exp = claims.exp.ok_or(OidcError::LifetimeUnverifiable)?;
+            if exp.saturating_sub(iat) > max as i64 {
+                return Err(OidcError::LifetimeExceeded);
+            }
+        }
+
+        // Emergency revocation: a token carrying a `jti` is rejected if that
+        // `jti` is on the issuer's denylist. Tokens without a `jti` cannot be
+        // revoked by lookup and rely on the short-lived-token posture.
+        if let Some(jti) = claims.jti.as_deref() {
+            if denylist.is_revoked(&cfg.issuer, jti)? {
+                return Err(OidcError::Revoked);
             }
         }
 
@@ -183,7 +234,7 @@ mod tests {
     }
 
     async fn validate(token: &str) -> Result<AuthenticatedUser, OidcError> {
-        validator().validate(token, &StaticFetcher::new()).await
+        validator().validate(token, &StaticFetcher::new(), &NoRevocations).await
     }
 
     #[tokio::test]
@@ -219,7 +270,7 @@ mod tests {
         let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
         let token = encode_rs256(&base_claims(), Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(user.identity, "https://idp.example.com#alice");
@@ -233,7 +284,7 @@ mod tests {
         claims["preferred_username"] = serde_json::json!("alice-pu");
         let token = encode_rs256(&claims, Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(user.identity, "https://idp.example.com#alice-pu");
@@ -264,7 +315,7 @@ mod tests {
         claims["roles"] = serde_json::json!(["member", "elastane-admin"]);
         let token = encode_rs256(&claims, Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(user.principal_type, PrincipalType::Admin);
@@ -284,7 +335,7 @@ mod tests {
         claims["roles"] = serde_json::json!(["service-account"]);
         let token = encode_rs256(&claims, Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(user.principal_type, PrincipalType::Service);
@@ -301,7 +352,7 @@ mod tests {
         claims["department"] = serde_json::json!("eng");
         let token = encode_rs256(&claims, Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(
@@ -320,7 +371,7 @@ mod tests {
         claims["scope"] = serde_json::json!("read write");
         let token = encode_rs256(&claims, Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(
@@ -352,7 +403,7 @@ mod tests {
         let cfg = issuer_cfg().with_algorithms(vec![Algorithm::ES256]);
         let validator = OidcValidator::new(OidcConfig::from_iter([cfg]));
         let token = encode_rs256(&base_claims(), Some(KID));
-        let result = validator.validate(&token, &StaticFetcher::new()).await;
+        let result = validator.validate(&token, &StaticFetcher::new(), &NoRevocations).await;
         assert!(matches!(result, Err(OidcError::DisallowedAlgorithm(Algorithm::RS256))));
     }
 
@@ -379,7 +430,7 @@ mod tests {
         let validator = OidcValidator::new(OidcConfig::from_iter([primary, other]));
         let token = encode_rs256(&base_claims(), Some(KID));
         let user = validator
-            .validate(&token, &StaticFetcher::new())
+            .validate(&token, &StaticFetcher::new(), &NoRevocations)
             .await
             .expect("valid token");
         assert_eq!(user.identity, "alice@corp.example.com");
@@ -437,6 +488,132 @@ mod tests {
         assert!(validate(&token).await.is_ok());
     }
 
+    // ── Hard-max accepted lifetime ────────────────────────────────
+
+    fn validator_with(cfg: IssuerConfig) -> OidcValidator {
+        OidcValidator::new(OidcConfig::from_iter([cfg]))
+    }
+
+    #[tokio::test]
+    async fn lifetime_within_max_is_accepted() {
+        // base_claims spans 3600s; a 7200s cap admits it.
+        let v = validator_with(issuer_cfg().with_max_token_lifetime_secs(Some(7200)));
+        let token = encode_rs256(&base_claims(), Some(KID));
+        assert!(v.validate(&token, &StaticFetcher::new(), &NoRevocations).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn lifetime_over_max_is_rejected() {
+        // base_claims spans 3600s; a 1800s cap rejects it.
+        let v = validator_with(issuer_cfg().with_max_token_lifetime_secs(Some(1800)));
+        let token = encode_rs256(&base_claims(), Some(KID));
+        let result = v.validate(&token, &StaticFetcher::new(), &NoRevocations).await;
+        assert!(matches!(result, Err(OidcError::LifetimeExceeded)));
+    }
+
+    #[tokio::test]
+    async fn missing_iat_with_max_is_rejected() {
+        let v = validator_with(issuer_cfg().with_max_token_lifetime_secs(Some(7200)));
+        let mut claims = base_claims();
+        claims.as_object_mut().unwrap().remove("iat");
+        let token = encode_rs256(&claims, Some(KID));
+        let result = v.validate(&token, &StaticFetcher::new(), &NoRevocations).await;
+        assert!(matches!(result, Err(OidcError::LifetimeUnverifiable)));
+    }
+
+    #[tokio::test]
+    async fn missing_iat_without_max_is_accepted() {
+        // No cap configured, so a missing `iat` is fine.
+        let mut claims = base_claims();
+        claims.as_object_mut().unwrap().remove("iat");
+        let token = encode_rs256(&claims, Some(KID));
+        assert!(validate(&token).await.is_ok());
+    }
+
+    // ── Revocation denylist ───────────────────────────────────────
+
+    struct StubDenylist {
+        revoked: Option<(String, String)>,
+        error: bool,
+    }
+
+    impl StubDenylist {
+        fn empty() -> Self {
+            Self {
+                revoked: None,
+                error: false,
+            }
+        }
+        fn revoking(issuer: &str, jti: &str) -> Self {
+            Self {
+                revoked: Some((issuer.to_string(), jti.to_string())),
+                error: false,
+            }
+        }
+        fn failing() -> Self {
+            Self {
+                revoked: None,
+                error: true,
+            }
+        }
+    }
+
+    impl JtiDenylist for StubDenylist {
+        fn is_revoked(&self, issuer: &str, jti: &str) -> Result<bool, OidcError> {
+            if self.error {
+                return Err(OidcError::RevocationUnavailable("backend down".to_string()));
+            }
+            Ok(self.revoked.as_ref().is_some_and(|(i, j)| i == issuer && j == jti))
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_jti_is_rejected() {
+        let mut claims = base_claims();
+        claims["jti"] = serde_json::json!("tok-1");
+        let token = encode_rs256(&claims, Some(KID));
+        let denylist = StubDenylist::revoking(ISSUER, "tok-1");
+        let result = validator().validate(&token, &StaticFetcher::new(), &denylist).await;
+        assert!(matches!(result, Err(OidcError::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn unrevoked_jti_is_accepted() {
+        let mut claims = base_claims();
+        claims["jti"] = serde_json::json!("tok-2");
+        let token = encode_rs256(&claims, Some(KID));
+        let denylist = StubDenylist::revoking(ISSUER, "tok-1");
+        assert!(
+            validator()
+                .validate(&token, &StaticFetcher::new(), &denylist)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn denylist_error_fails_closed() {
+        let mut claims = base_claims();
+        claims["jti"] = serde_json::json!("tok-1");
+        let token = encode_rs256(&claims, Some(KID));
+        let result = validator()
+            .validate(&token, &StaticFetcher::new(), &StubDenylist::failing())
+            .await;
+        assert!(matches!(result, Err(OidcError::RevocationUnavailable(_))));
+    }
+
+    #[tokio::test]
+    async fn token_without_jti_skips_denylist() {
+        // base_claims carries no `jti`; even a failing denylist is never consulted.
+        let token = encode_rs256(&base_claims(), Some(KID));
+        assert!(
+            validator()
+                .validate(&token, &StaticFetcher::new(), &StubDenylist::failing())
+                .await
+                .is_ok()
+        );
+    }
+
     // ── Audience ──────────────────────────────────────────────────
 
     #[tokio::test]
@@ -464,7 +641,12 @@ mod tests {
         let mut claims = base_claims();
         claims.as_object_mut().unwrap().remove("aud");
         let token = encode_rs256(&claims, Some(KID));
-        assert!(validator.validate(&token, &StaticFetcher::new()).await.is_ok());
+        assert!(
+            validator
+                .validate(&token, &StaticFetcher::new(), &NoRevocations)
+                .await
+                .is_ok()
+        );
     }
 
     // ── Signature ─────────────────────────────────────────────────

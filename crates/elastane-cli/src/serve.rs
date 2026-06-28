@@ -37,16 +37,17 @@ use elastane_protocol::{
     AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
     AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
     AdminIdentityMapRequest, AdminIdentityMapResponse, AdminIdpDeleteRequest, AdminIdpDeleteResponse,
-    AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse, AdminIdpSetRequest, AdminIdpSetResponse,
-    AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
-    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
-    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest,
-    AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse,
-    AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto,
-    CanonicalIdsResponse, ChainRoundDto, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
-    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
-    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
-    IdpIssuerDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
+    AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse, AdminIdpRevocationsResponse, AdminIdpRevokeRequest,
+    AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse, AdminPolicyDeleteRequest,
+    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
+    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
+    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
+    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
+    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
     LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
     LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
     ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
@@ -64,7 +65,7 @@ use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
 use tracing::{debug, info, warn};
 
-use crate::oidc::{HttpJwksFetcher, IssuerConfig, JwksFetcher, OidcConfig, OidcValidator};
+use crate::oidc::{HttpJwksFetcher, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -195,6 +196,34 @@ fn build_oidc_runtime(registry: &LayerRegistry) -> Option<OidcRuntime> {
         validator: Arc::new(OidcValidator::new(config)),
         fetcher: Arc::new(fetcher),
     })
+}
+
+/// Adapts the registry's `jti` revocation denylist to the validator's
+/// [`JtiDenylist`] contract. Constructed per request from the shared manager so
+/// the lookup always reflects the live denylist (revocations take effect without
+/// a restart, unlike the issuer trust config snapshot).
+///
+/// Fails closed: a poisoned mutex or registry error is surfaced as
+/// [`OidcError::RevocationUnavailable`], which the validator turns into a
+/// rejection rather than admitting a token on an unknown revocation state. A
+/// database with no registry revokes nothing.
+struct RegistryDenylist {
+    manager: Arc<Mutex<DatabaseManager>>,
+}
+
+impl JtiDenylist for RegistryDenylist {
+    fn is_revoked(&self, issuer: &str, jti: &str) -> Result<bool, crate::oidc::OidcError> {
+        let manager = self
+            .manager
+            .lock()
+            .map_err(|_| crate::oidc::OidcError::RevocationUnavailable("manager mutex poisoned".to_string()))?;
+        match manager.registry() {
+            Some(registry) => registry
+                .is_jti_revoked(issuer, jti)
+                .map_err(|e| crate::oidc::OidcError::RevocationUnavailable(e.to_string())),
+            None => Ok(false),
+        }
+    }
 }
 
 /// Default backup-chain root for a slug when `--backup-dir` is omitted: a
@@ -913,7 +942,10 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
     // validation is rejected outright rather than retried against the registry.
     if let Some(oidc) = &state.oidc {
         if looks_like_jwt(token) {
-            return match oidc.validator.validate(token, oidc.fetcher.as_ref()).await {
+            let denylist = RegistryDenylist {
+                manager: state.manager.clone(),
+            };
+            return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
                 Ok(user) => {
                     request.extensions_mut().insert(user);
                     Ok(())
@@ -1085,7 +1117,10 @@ async fn admin_auth_middleware(
     // token never falls through to the static lookup.
     if let Some(oidc) = &state.oidc {
         if looks_like_jwt(&token) {
-            return match oidc.validator.validate(&token, oidc.fetcher.as_ref()).await {
+            let denylist = RegistryDenylist {
+                manager: state.manager.clone(),
+            };
+            return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
                 Ok(user) => {
                     if !user.principal_type.is_admin() {
                         return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
@@ -1152,6 +1187,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/idp/get", post(admin_idp_get))
         .route("/admin/idp/list", post(admin_idp_list))
         .route("/admin/idp/delete", post(admin_idp_delete))
+        .route("/admin/idp/revoke", post(admin_idp_revoke))
+        .route("/admin/idp/revocations", post(admin_idp_revocations))
         .route("/admin/allowlist/add", post(admin_allowlist_add))
         .route("/admin/allowlist/remove", post(admin_allowlist_remove))
         .route("/admin/allowlist/list", post(admin_allowlist_list))
@@ -1765,6 +1802,74 @@ async fn admin_idp_delete(
     };
 
     Ok(Json(AdminIdpDeleteResponse { deleted }))
+}
+
+/// Fallback retention for a `jti` revocation when the request omits `expires_at`
+/// and the issuer configures no maximum lifetime. The denylist row is reclaimed
+/// after this window; the revoked token's own `exp` rejects it regardless, so an
+/// over-estimate only delays GC, never weakens revocation.
+const DEFAULT_REVOCATION_TTL_SECS: i64 = 24 * 60 * 60;
+
+async fn admin_idp_revoke(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpRevokeRequest>,
+) -> ApiResult<AdminIdpRevokeResponse> {
+    let issuer = req.issuer.trim();
+    let jti = req.jti.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+    if jti.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "jti must not be empty".to_string()));
+    }
+    let reason = req.reason.unwrap_or_default();
+
+    let expires_at = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+
+        let expires_at = match req.expires_at {
+            Some(at) => at,
+            None => {
+                // Default the retention window to the issuer's configured maximum
+                // lifetime when set, else the fixed fallback.
+                let max = registry
+                    .load_oidc_issuer(issuer)
+                    .map_err(map_core_error)?
+                    .and_then(|r| r.max_token_lifetime_secs)
+                    .map(|s| s as i64)
+                    .unwrap_or(DEFAULT_REVOCATION_TTL_SECS);
+                elastane_core::now_epoch_secs() + max
+            }
+        };
+
+        registry
+            .revoke_jti(issuer, jti, expires_at, &reason)
+            .map_err(map_core_error)?;
+        expires_at
+    };
+
+    Ok(Json(AdminIdpRevokeResponse {
+        issuer: issuer.to_string(),
+        jti: jti.to_string(),
+        expires_at,
+    }))
+}
+
+async fn admin_idp_revocations(State(state): State<AppState>) -> ApiResult<AdminIdpRevocationsResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let revocations = registry
+        .list_jti_revocations()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(IdpRevocationDto::from)
+        .collect();
+    Ok(Json(AdminIdpRevocationsResponse { revocations }))
 }
 
 // ---------------------------------------------------------------------------
@@ -5731,6 +5836,8 @@ mod tests {
             .route("/admin/idp/get", post(admin_idp_get))
             .route("/admin/idp/list", post(admin_idp_list))
             .route("/admin/idp/delete", post(admin_idp_delete))
+            .route("/admin/idp/revoke", post(admin_idp_revoke))
+            .route("/admin/idp/revocations", post(admin_idp_revocations))
             .route("/admin/allowlist/add", post(admin_allowlist_add))
             .route("/admin/allowlist/remove", post(admin_allowlist_remove))
             .route("/admin/allowlist/list", post(admin_allowlist_list))
@@ -11043,6 +11150,164 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    /// Mint an RS256 token overriding `iss`/`aud`, carrying a `jti`, and
+    /// optionally adjusting the `iat`/`exp` span (seconds from now).
+    fn mint_jwt_with_jti(issuer: &str, audience: &str, jti: &str, span_secs: Option<(i64, i64)>) -> String {
+        let mut claims = crate::oidc::test_support::base_claims();
+        claims["iss"] = serde_json::json!(issuer);
+        claims["aud"] = serde_json::json!(audience);
+        claims["jti"] = serde_json::json!(jti);
+        if let Some((iat_delta, exp_delta)) = span_secs {
+            let now = elastane_core::now_epoch_secs();
+            claims["iat"] = serde_json::json!(now + iat_delta);
+            claims["nbf"] = serde_json::json!(now + iat_delta - 10);
+            claims["exp"] = serde_json::json!(now + exp_delta);
+        }
+        crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+    }
+
+    #[test]
+    fn oidc_jwt_with_revoked_jti_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            store_issuer_trust(registry, &setup_issuer);
+            // Revoke the jti the rejected token below will carry; the denylist is
+            // read live, so this takes effect for the running server.
+            let future = elastane_core::now_epoch_secs() + 3600;
+            registry
+                .revoke_jti(&setup_issuer, "revoked-1", future, "compromised")
+                .unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+
+        let revoked = mint_jwt_with_jti(&issuer, "elastane", "revoked-1", None);
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {revoked}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A token with an unrevoked jti still authenticates.
+        let live = mint_jwt_with_jti(&issuer, "elastane", "live-1", None);
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {live}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn oidc_jwt_over_max_lifetime_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            // Cap accepted lifetime at 60s.
+            let cfg = crate::oidc::IssuerConfig::new(
+                &setup_issuer,
+                crate::oidc::KeySource::Discovery(format!("{setup_issuer}/.well-known/openid-configuration")),
+            )
+            .with_audiences(["elastane"])
+            .with_max_token_lifetime_secs(Some(60));
+            registry.store_oidc_issuer(&cfg.to_record()).unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+
+        // 3600s lifetime exceeds the 60s cap.
+        let long = mint_jwt_with_jti(&issuer, "elastane", "long-1", Some((0, 3600)));
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {long}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A 30s-lifetime token is within the cap.
+        let short = mint_jwt_with_jti(&issuer, "elastane", "short-1", Some((0, 30)));
+        let resp = client
+            .post(format!("{}/_whoami", server.base_url))
+            .header("Authorization", format!("Bearer {short}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn oidc_admin_jwt_with_revoked_jti_is_rejected() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            // Issuer elevates `roles: elastane-admin` to Admin so the JWT can
+            // reach the admin plane.
+            let cfg = crate::oidc::IssuerConfig::new(
+                &setup_issuer,
+                crate::oidc::KeySource::Discovery(format!("{setup_issuer}/.well-known/openid-configuration")),
+            )
+            .with_audiences(["elastane"])
+            .with_principal_type_rules([crate::oidc::PrincipalTypeRule::new(
+                "roles",
+                "elastane-admin",
+                PrincipalType::Admin,
+            )]);
+            registry.store_oidc_issuer(&cfg.to_record()).unwrap();
+
+            let future = elastane_core::now_epoch_secs() + 3600;
+            registry.revoke_jti(&setup_issuer, "admin-revoked", future, "").unwrap();
+        });
+
+        let mint_admin = |jti: &str| {
+            let mut claims = crate::oidc::test_support::base_claims();
+            claims["iss"] = serde_json::json!(issuer);
+            claims["aud"] = serde_json::json!("elastane");
+            claims["jti"] = serde_json::json!(jti);
+            claims["roles"] = serde_json::json!(["elastane-admin"]);
+            crate::oidc::test_support::encode_rs256(&claims, Some(crate::oidc::test_support::KID))
+        };
+
+        let client = reqwest::blocking::Client::new();
+
+        // The revoked admin token is rejected on the admin plane.
+        let resp = client
+            .post(format!("{}/admin/idp/list", server.base_url))
+            .header("Authorization", format!("Bearer {}", mint_admin("admin-revoked")))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+
+        // A fresh admin token reaches the admin plane.
+        let resp = client
+            .post(format!("{}/admin/idp/list", server.base_url))
+            .header("Authorization", format!("Bearer {}", mint_admin("admin-live")))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
 
     // ── Admin middleware tests ────────────────────────────────────────

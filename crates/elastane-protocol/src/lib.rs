@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
     ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, ProjectActivationConfig,
-    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
+    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion,
+    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
+    VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -1228,6 +1229,9 @@ pub struct IdpIssuerDto {
     pub principal_type_rules: Vec<IdpPrincipalTypeRuleDto>,
     #[serde(default)]
     pub attribute_claims: Vec<IdpAttributeClaimDto>,
+    /// Hard maximum accepted token lifetime in seconds; `None` means no cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_token_lifetime_secs: Option<u64>,
 }
 
 /// Sets (upserts) one issuer's trust configuration. The body is the issuer
@@ -1302,6 +1306,7 @@ impl From<OidcIssuerRecord> for IdpIssuerDto {
                     delimiter: c.delimiter,
                 })
                 .collect(),
+            max_token_lifetime_secs: r.max_token_lifetime_secs,
         }
     }
 }
@@ -1334,6 +1339,58 @@ impl From<IdpIssuerDto> for OidcIssuerRecord {
                     delimiter: c.delimiter,
                 })
                 .collect(),
+            max_token_lifetime_secs: d.max_token_lifetime_secs,
+        }
+    }
+}
+
+/// Revokes a still-valid token by its `jti`. `expires_at` (epoch seconds) bounds
+/// how long the denylist entry is retained; absent, the server defaults it to the
+/// issuer's configured maximum lifetime, falling back to a fixed cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevokeRequest {
+    pub issuer: String,
+    pub jti: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevokeResponse {
+    pub issuer: String,
+    pub jti: String,
+    pub expires_at: i64,
+}
+
+/// Wire shape for one active revocation-denylist entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpRevocationDto {
+    pub issuer: String,
+    pub jti: String,
+    pub expires_at: i64,
+    pub revoked_at: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpRevocationsResponse {
+    pub revocations: Vec<IdpRevocationDto>,
+}
+
+impl From<OidcJtiRevocationRecord> for IdpRevocationDto {
+    fn from(r: OidcJtiRevocationRecord) -> Self {
+        Self {
+            issuer: r.issuer,
+            jti: r.jti,
+            expires_at: r.expires_at,
+            revoked_at: r.revoked_at,
+            reason: r.reason,
         }
     }
 }

@@ -36,7 +36,8 @@ pub use config::{
 };
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
-pub use validate::OidcValidator;
+#[allow(unused_imports)]
+pub use validate::{JtiDenylist, NoRevocations, OidcValidator};
 
 use thiserror::Error;
 
@@ -86,4 +87,23 @@ pub enum OidcError {
     /// audience while required, unknown identity/principal-type, etc.).
     #[error("invalid issuer trust config for `{issuer}`: {reason}")]
     InvalidConfig { issuer: String, reason: String },
+
+    /// The token's `jti` is on the issuer's revocation denylist.
+    #[error("token has been revoked")]
+    Revoked,
+
+    /// The revocation denylist could not be consulted; the token is rejected
+    /// (fail closed) rather than admitted on an unverifiable revocation state.
+    #[error("revocation status unavailable: {0}")]
+    RevocationUnavailable(String),
+
+    /// The token's lifetime (`exp - iat`) exceeds the issuer's configured
+    /// hard-maximum accepted lifetime.
+    #[error("token lifetime exceeds the issuer's maximum accepted lifetime")]
+    LifetimeExceeded,
+
+    /// The issuer caps token lifetime but the token lacks an `iat` claim, so its
+    /// lifetime cannot be proven within the bound.
+    #[error("token lifetime cannot be verified: missing `iat` claim")]
+    LifetimeUnverifiable,
 }
