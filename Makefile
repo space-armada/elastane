@@ -1,4 +1,4 @@
-.PHONY: build build-rust bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
+.PHONY: build build-rust build-cli-no-connectors bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-tracing fix fix-rust test test-rust test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
 
 build: build-rust ## Build all components
 
@@ -12,6 +12,9 @@ test: test-rust ## Run tests for all components
 
 build-rust: ## Build Rust workspace
 	cargo build --workspace
+
+build-cli-no-connectors: ## Build elastane-cli with no connectors to verify per-connector feature gating
+	cargo build -p elastane-cli --no-default-features
 
 fmt-rust: ## Format Rust code using rustfmt
 	cargo fmt --all
