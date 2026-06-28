@@ -31,7 +31,8 @@ pub use policy::{
 };
 pub use registry::{
     AllowlistRecord, AllowlistScope, AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig,
-    IdentityMapping, LayerRegistry, allowlist_scope_applies, compile_in_scope_allowlist,
+    IdentityMapping, LayerRegistry, OidcAttributeClaimRecord, OidcIssuerRecord, OidcPrincipalTypeRuleRecord,
+    allowlist_scope_applies, compile_in_scope_allowlist,
 };
 pub use templates::StarterTemplate;
 pub use types::{

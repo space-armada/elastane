@@ -36,27 +36,29 @@ use elastane_protocol::{
     AdminGraphExpansionSetRequest, AdminGraphExpansionSetResponse, AdminIdentityDeleteAttributeRequest,
     AdminIdentityDeleteAttributeResponse, AdminIdentityDeleteMapRequest, AdminIdentityDeleteMapResponse,
     AdminIdentityListResponse, AdminIdentityMapAttributeRequest, AdminIdentityMapAttributeResponse,
-    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
-    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry, AdminPolicyListResponse,
-    AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest,
-    AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse, AdminTokenListResponse,
-    AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto,
-    AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto, DbBackupOutcomeDto, DroppedLineageEdgeDto,
-    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
-    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
-    IdentityMappingDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
-    LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
-    MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest,
-    MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto,
-    OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminIdentityMapRequest, AdminIdentityMapResponse, AdminIdpDeleteRequest, AdminIdpDeleteResponse,
+    AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse, AdminIdpSetRequest, AdminIdpSetResponse,
+    AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
+    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
+    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest,
+    AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse,
+    AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto,
+    CanonicalIdsResponse, ChainRoundDto, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
+    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
+    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
+    IdpIssuerDto, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
+    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
+    PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -1026,6 +1028,10 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/policy/get", post(admin_policy_get))
         .route("/admin/policy/list", post(admin_policy_list))
         .route("/admin/policy/delete", post(admin_policy_delete))
+        .route("/admin/idp/set", post(admin_idp_set))
+        .route("/admin/idp/get", post(admin_idp_get))
+        .route("/admin/idp/list", post(admin_idp_list))
+        .route("/admin/idp/delete", post(admin_idp_delete))
         .route("/admin/allowlist/add", post(admin_allowlist_add))
         .route("/admin/allowlist/remove", post(admin_allowlist_remove))
         .route("/admin/allowlist/list", post(admin_allowlist_list))
@@ -1555,6 +1561,90 @@ async fn admin_policy_delete(
     };
 
     Ok(Json(AdminPolicyDeleteResponse { deleted }))
+}
+
+// ---------------------------------------------------------------------------
+// Admin — OIDC issuer trust config (idp)
+// ---------------------------------------------------------------------------
+
+async fn admin_idp_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpSetRequest>,
+) -> ApiResult<AdminIdpSetResponse> {
+    if req.issuer.issuer.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+    let record: elastane_core::OidcIssuerRecord = req.issuer.into();
+    // Validate the record can become a usable IssuerConfig before storing, so a
+    // config that could never validate a token is rejected at the boundary.
+    crate::oidc::IssuerConfig::from_record(&record).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.store_oidc_issuer(&record).map_err(map_core_error)?;
+    }
+
+    Ok(Json(AdminIdpSetResponse { issuer: record.into() }))
+}
+
+async fn admin_idp_get(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpGetRequest>,
+) -> ApiResult<AdminIdpGetResponse> {
+    let issuer = req.issuer.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+
+    let record = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.load_oidc_issuer(issuer).map_err(map_core_error)?
+    };
+
+    match record {
+        Some(record) => Ok(Json(AdminIdpGetResponse { issuer: record.into() })),
+        None => Err((StatusCode::NOT_FOUND, format!("no trust config for issuer `{issuer}`"))),
+    }
+}
+
+async fn admin_idp_list(State(state): State<AppState>) -> ApiResult<AdminIdpListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let issuers = registry
+        .list_oidc_issuers()
+        .map_err(map_core_error)?
+        .into_iter()
+        .map(IdpIssuerDto::from)
+        .collect();
+    Ok(Json(AdminIdpListResponse { issuers }))
+}
+
+async fn admin_idp_delete(
+    State(state): State<AppState>,
+    Json(req): Json<AdminIdpDeleteRequest>,
+) -> ApiResult<AdminIdpDeleteResponse> {
+    let issuer = req.issuer.trim();
+    if issuer.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "issuer must not be empty".to_string()));
+    }
+
+    let deleted = {
+        let manager = lock_manager(&state)?;
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        registry.delete_oidc_issuer(issuer).map_err(map_core_error)?
+    };
+
+    Ok(Json(AdminIdpDeleteResponse { deleted }))
 }
 
 // ---------------------------------------------------------------------------
@@ -5500,6 +5590,10 @@ mod tests {
             .route("/admin/policy/get", post(admin_policy_get))
             .route("/admin/policy/list", post(admin_policy_list))
             .route("/admin/policy/delete", post(admin_policy_delete))
+            .route("/admin/idp/set", post(admin_idp_set))
+            .route("/admin/idp/get", post(admin_idp_get))
+            .route("/admin/idp/list", post(admin_idp_list))
+            .route("/admin/idp/delete", post(admin_idp_delete))
             .route("/admin/allowlist/add", post(admin_allowlist_add))
             .route("/admin/allowlist/remove", post(admin_allowlist_remove))
             .route("/admin/allowlist/list", post(admin_allowlist_list))

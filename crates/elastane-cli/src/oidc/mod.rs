@@ -28,7 +28,7 @@ mod test_support;
 #[allow(unused_imports)]
 pub use config::{
     AttributeClaim, DEFAULT_LEEWAY_SECS, IdentityClaim, IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule,
-    is_asymmetric,
+    algorithm_name, is_asymmetric, parse_algorithm,
 };
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
@@ -77,4 +77,10 @@ pub enum OidcError {
     /// `true`.
     #[error("token's email is not verified")]
     EmailNotVerified,
+
+    /// A persisted trust-config record could not be turned into a usable
+    /// [`IssuerConfig`] (unknown algorithm, symmetric algorithm, missing
+    /// audience while required, unknown identity/principal-type, etc.).
+    #[error("invalid issuer trust config for `{issuer}`: {reason}")]
+    InvalidConfig { issuer: String, reason: String },
 }

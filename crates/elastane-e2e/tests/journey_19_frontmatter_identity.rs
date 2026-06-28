@@ -100,7 +100,10 @@ fn page_id_keyed_export_survives_move_without_orphaning() {
     doc_tree(
         &docs,
         &[
-            ("keyed.md", "---\nid: 12345\n---\n\n# Onboarding\n\nStable onboarding content."),
+            (
+                "keyed.md",
+                "---\nid: 12345\n---\n\n# Onboarding\n\nStable onboarding content.",
+            ),
             ("keep.md", "# Keep\n\nUnrelated content."),
         ],
     );

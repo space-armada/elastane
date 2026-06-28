@@ -102,6 +102,10 @@ pub enum Error {
     #[error("invalid allowlist scope `{value}`; expected `instance`, `layer:<id>`, or `canonical_id:<id>`")]
     InvalidAllowlistScope { value: String },
 
+    /// A persisted OIDC issuer trust-config record could not be decoded.
+    #[error("invalid OIDC issuer record for `{issuer}`: {reason}")]
+    InvalidOidcIssuerRecord { issuer: String, reason: String },
+
     /// An allowlist regex pattern failed to compile.
     #[error("allowlist regex pattern failed to compile: {source}")]
     AllowlistPatternCompile {

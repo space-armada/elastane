@@ -17,6 +17,7 @@ mod graph_cmd;
 mod graph_expansion_cmd;
 mod hooks;
 mod identity_cmd;
+mod idp_cmd;
 mod ingest_commits;
 mod ingest_docs;
 mod init;
@@ -430,6 +431,12 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy_cmd::PolicyAction,
+    },
+
+    /// Manage OIDC issuer trust configuration.
+    Idp {
+        #[command(subcommand)]
+        action: idp_cmd::IdpAction,
     },
 
     /// Read-only memory inspection commands.
@@ -1552,6 +1559,7 @@ fn run(cli: Cli) -> CliResult<()> {
         },
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
+        Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),

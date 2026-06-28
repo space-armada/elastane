@@ -6,8 +6,10 @@
 
 use std::collections::BTreeMap;
 
-use elastane_core::PrincipalType;
+use elastane_core::{OidcAttributeClaimRecord, OidcIssuerRecord, OidcPrincipalTypeRuleRecord, PrincipalType};
 use jsonwebtoken::Algorithm;
+
+use super::OidcError;
 
 /// Default clock skew, in seconds, tolerated for `exp`/`nbf`/`iat`.
 pub const DEFAULT_LEEWAY_SECS: u64 = 60;
@@ -216,6 +218,190 @@ impl IssuerConfig {
     pub fn algorithms_are_asymmetric(&self) -> bool {
         !self.allowed_algorithms.is_empty() && self.allowed_algorithms.iter().copied().all(is_asymmetric)
     }
+
+    /// Builds a validated [`IssuerConfig`] from a persisted
+    /// [`OidcIssuerRecord`].
+    ///
+    /// This is the gate between durable storage and the validator: it parses the
+    /// stringly-typed record (algorithm names, identity-claim, principal types)
+    /// and enforces the same secure-by-default invariants a hand-built config
+    /// must satisfy, so a record that could never validate a token is rejected
+    /// here rather than silently accepted.
+    pub fn from_record(record: &OidcIssuerRecord) -> Result<Self, OidcError> {
+        let invalid = |reason: String| OidcError::InvalidConfig {
+            issuer: record.issuer.clone(),
+            reason,
+        };
+
+        if record.issuer.trim().is_empty() {
+            return Err(invalid("issuer must not be empty".to_string()));
+        }
+        if record.key_source_url.trim().is_empty() {
+            return Err(invalid("key source URL must not be empty".to_string()));
+        }
+
+        let key_source = match record.key_source_kind.as_str() {
+            "discovery" => KeySource::Discovery(record.key_source_url.clone()),
+            "jwks" => KeySource::Jwks(record.key_source_url.clone()),
+            other => return Err(invalid(format!("unknown key source kind `{other}`"))),
+        };
+
+        let identity_claim = match record.identity_claim.as_str() {
+            "email" => IdentityClaim::Email,
+            "sub" => IdentityClaim::Subject,
+            "preferred_username" => IdentityClaim::PreferredUsername,
+            other => return Err(invalid(format!("unknown identity claim `{other}`"))),
+        };
+
+        let allowed_algorithms = record
+            .algorithms
+            .iter()
+            .map(|name| parse_algorithm(name).ok_or_else(|| invalid(format!("unknown signing algorithm `{name}`"))))
+            .collect::<Result<Vec<_>, _>>()?;
+        if allowed_algorithms.is_empty() {
+            return Err(invalid("at least one signing algorithm is required".to_string()));
+        }
+        if !allowed_algorithms.iter().copied().all(is_asymmetric) {
+            return Err(invalid(
+                "only asymmetric signing algorithms are allowed (HMAC/none are rejected)".to_string(),
+            ));
+        }
+
+        if record.audience_required && record.audiences.iter().all(|a| a.trim().is_empty()) {
+            return Err(invalid(
+                "audience_required is set but no audience is configured".to_string(),
+            ));
+        }
+
+        let principal_type_rules = record
+            .principal_type_rules
+            .iter()
+            .map(|rule| {
+                let principal_type = rule
+                    .principal_type
+                    .parse::<PrincipalType>()
+                    .map_err(|_| invalid(format!("unknown principal type `{}`", rule.principal_type)))?;
+                if principal_type == PrincipalType::EngineAutonomous {
+                    return Err(invalid(
+                        "principal type `engine-autonomous` cannot be assigned from a token".to_string(),
+                    ));
+                }
+                Ok(PrincipalTypeRule::new(
+                    rule.claim.clone(),
+                    rule.value.clone(),
+                    principal_type,
+                ))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let attribute_claims = record
+            .attribute_claims
+            .iter()
+            .map(|claim| {
+                let mut ac = AttributeClaim::new(claim.claim.clone());
+                if let Some(delimiter) = &claim.delimiter {
+                    ac = ac.with_delimiter(delimiter.clone());
+                }
+                ac
+            })
+            .collect();
+
+        Ok(IssuerConfig {
+            issuer: record.issuer.clone(),
+            key_source,
+            audiences: record.audiences.clone(),
+            audience_required: record.audience_required,
+            allowed_algorithms,
+            leeway_secs: record.leeway_secs,
+            identity_claim,
+            principal_type_rules,
+            attribute_claims,
+        })
+    }
+
+    /// Produces the durable [`OidcIssuerRecord`] form of this config, the inverse
+    /// of [`from_record`](IssuerConfig::from_record).
+    pub fn to_record(&self) -> OidcIssuerRecord {
+        let (key_source_kind, key_source_url) = match &self.key_source {
+            KeySource::Discovery(url) => ("discovery", url.clone()),
+            KeySource::Jwks(url) => ("jwks", url.clone()),
+        };
+
+        OidcIssuerRecord {
+            issuer: self.issuer.clone(),
+            key_source_kind: key_source_kind.to_string(),
+            key_source_url,
+            audiences: self.audiences.clone(),
+            audience_required: self.audience_required,
+            algorithms: self
+                .allowed_algorithms
+                .iter()
+                .copied()
+                .map(algorithm_name)
+                .map(str::to_string)
+                .collect(),
+            leeway_secs: self.leeway_secs,
+            identity_claim: self.identity_claim.claim_name().to_string(),
+            principal_type_rules: self
+                .principal_type_rules
+                .iter()
+                .map(|rule| OidcPrincipalTypeRuleRecord {
+                    claim: rule.claim.clone(),
+                    value: rule.value.clone(),
+                    principal_type: rule.principal_type.to_string(),
+                })
+                .collect(),
+            attribute_claims: self
+                .attribute_claims
+                .iter()
+                .map(|claim| OidcAttributeClaimRecord {
+                    claim: claim.claim.clone(),
+                    delimiter: claim.delimiter.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The canonical wire name for an algorithm (e.g. `"RS256"`). Exhaustive on
+/// purpose: a new JWT algorithm forces a deliberate name here.
+pub fn algorithm_name(alg: Algorithm) -> &'static str {
+    use Algorithm::*;
+    match alg {
+        HS256 => "HS256",
+        HS384 => "HS384",
+        HS512 => "HS512",
+        RS256 => "RS256",
+        RS384 => "RS384",
+        RS512 => "RS512",
+        ES256 => "ES256",
+        ES384 => "ES384",
+        PS256 => "PS256",
+        PS384 => "PS384",
+        PS512 => "PS512",
+        EdDSA => "EdDSA",
+    }
+}
+
+/// Parses an algorithm name produced by [`algorithm_name`]; `None` for an
+/// unrecognized name.
+pub fn parse_algorithm(name: &str) -> Option<Algorithm> {
+    use Algorithm::*;
+    match name {
+        "HS256" => Some(HS256),
+        "HS384" => Some(HS384),
+        "HS512" => Some(HS512),
+        "RS256" => Some(RS256),
+        "RS384" => Some(RS384),
+        "RS512" => Some(RS512),
+        "ES256" => Some(ES256),
+        "ES384" => Some(ES384),
+        "PS256" => Some(PS256),
+        "PS384" => Some(PS384),
+        "PS512" => Some(PS512),
+        "EdDSA" => Some(EdDSA),
+        _ => None,
+    }
 }
 
 /// Whether `alg` is an asymmetric (public-key) signature algorithm. Symmetric
@@ -365,5 +551,99 @@ mod tests {
         config.insert(cfg("https://a.example.com").with_leeway_secs(5));
         assert_eq!(config.len(), 1);
         assert_eq!(config.get("https://a.example.com").unwrap().leeway_secs, 5);
+    }
+
+    fn full_config() -> IssuerConfig {
+        IssuerConfig::new(
+            "https://idp.example.com",
+            KeySource::Discovery("https://idp.example.com/.well-known/openid-configuration".to_string()),
+        )
+        .with_audiences(["elastane"])
+        .with_algorithms(vec![Algorithm::RS256, Algorithm::ES256])
+        .with_leeway_secs(120)
+        .with_identity_claim(IdentityClaim::Subject)
+        .with_principal_type_rules([PrincipalTypeRule::new("roles", "elastane-admin", PrincipalType::Admin)])
+        .with_attribute_claims([
+            AttributeClaim::new("groups"),
+            AttributeClaim::new("scope").with_delimiter(" "),
+        ])
+    }
+
+    #[test]
+    fn record_round_trip_preserves_config() {
+        let original = full_config();
+        let record = original.to_record();
+        let rebuilt = IssuerConfig::from_record(&record).unwrap();
+
+        assert_eq!(rebuilt.issuer, original.issuer);
+        assert_eq!(rebuilt.key_source, original.key_source);
+        assert_eq!(rebuilt.audiences, original.audiences);
+        assert_eq!(rebuilt.audience_required, original.audience_required);
+        assert_eq!(rebuilt.allowed_algorithms, original.allowed_algorithms);
+        assert_eq!(rebuilt.leeway_secs, original.leeway_secs);
+        assert_eq!(rebuilt.identity_claim, original.identity_claim);
+        assert_eq!(rebuilt.principal_type_rules.len(), 1);
+        assert_eq!(rebuilt.principal_type_rules[0].claim, "roles");
+        assert_eq!(rebuilt.principal_type_rules[0].principal_type, PrincipalType::Admin);
+        assert_eq!(rebuilt.attribute_claims.len(), 2);
+        assert_eq!(rebuilt.attribute_claims[1].delimiter.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn from_record_rejects_hmac_algorithm() {
+        let mut record = full_config().to_record();
+        record.algorithms = vec!["HS256".to_string()];
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(matches!(err, OidcError::InvalidConfig { .. }));
+        assert!(err.to_string().contains("asymmetric"));
+    }
+
+    #[test]
+    fn from_record_rejects_unknown_algorithm() {
+        let mut record = full_config().to_record();
+        record.algorithms = vec!["RS256".to_string(), "BOGUS".to_string()];
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("unknown signing algorithm"));
+    }
+
+    #[test]
+    fn from_record_rejects_audience_required_without_audiences() {
+        let mut record = full_config().to_record();
+        record.audience_required = true;
+        record.audiences = Vec::new();
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("no audience"));
+    }
+
+    #[test]
+    fn from_record_allows_no_audiences_when_not_required() {
+        let mut record = full_config().to_record();
+        record.audience_required = false;
+        record.audiences = Vec::new();
+        IssuerConfig::from_record(&record).unwrap();
+    }
+
+    #[test]
+    fn from_record_rejects_engine_autonomous_rule() {
+        let mut record = full_config().to_record();
+        record.principal_type_rules[0].principal_type = "engine-autonomous".to_string();
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("engine-autonomous"));
+    }
+
+    #[test]
+    fn from_record_rejects_unknown_identity_claim() {
+        let mut record = full_config().to_record();
+        record.identity_claim = "username".to_string();
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("unknown identity claim"));
+    }
+
+    #[test]
+    fn from_record_rejects_empty_key_source_url() {
+        let mut record = full_config().to_record();
+        record.key_source_url = String::new();
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("key source URL"));
     }
 }

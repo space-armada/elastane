@@ -27,6 +27,55 @@ pub struct AttributeMapping {
     pub selector_key: String,
 }
 
+/// A principal-type elevation rule within an OIDC issuer trust config.
+///
+/// The `principal_type` is the canonical string form (e.g. `interactive`,
+/// `service`, `admin`); the CLI/server side validates and parses it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OidcPrincipalTypeRuleRecord {
+    pub claim: String,
+    pub value: String,
+    pub principal_type: String,
+}
+
+/// An allow-listed claim copied into the user's attributes, within an OIDC
+/// issuer trust config.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OidcAttributeClaimRecord {
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+}
+
+/// Per-issuer OIDC trust configuration persisted in the registry.
+///
+/// The nested collections are JSON-encoded into string columns when stored, so
+/// this carries only std/serde types — the `jsonwebtoken::Algorithm` and
+/// `PrincipalType` parsing lives with the validator that consumes the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcIssuerRecord {
+    /// The expected `iss` claim value; also this record's key.
+    pub issuer: String,
+    /// `"discovery"` or `"jwks"`.
+    pub key_source_kind: String,
+    /// The OIDC discovery document or direct JWKS URL.
+    pub key_source_url: String,
+    /// Accepted `aud` values.
+    pub audiences: Vec<String>,
+    /// Whether an `aud` claim is required.
+    pub audience_required: bool,
+    /// Accepted signing-algorithm names (e.g. `"RS256"`).
+    pub algorithms: Vec<String>,
+    /// Tolerated clock skew, in seconds.
+    pub leeway_secs: u64,
+    /// Which claim becomes the identity (`"email"` / `"sub"` / `"preferred_username"`).
+    pub identity_claim: String,
+    /// Ordered principal-type elevation rules.
+    pub principal_type_rules: Vec<OidcPrincipalTypeRuleRecord>,
+    /// Allow-listed attribute claims.
+    pub attribute_claims: Vec<OidcAttributeClaimRecord>,
+}
+
 /// Extraction (LLM) provider configuration stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractionConfig {
@@ -1476,6 +1525,94 @@ impl LayerRegistry {
 
         Ok(!result.is_empty())
     }
+
+    // ── OIDC issuer trust config operations ──────────────────────
+
+    /// Stores per-issuer OIDC trust configuration. Upserts on issuer.
+    pub fn store_oidc_issuer(&self, record: &OidcIssuerRecord) -> Result<()> {
+        let session = self.db.session();
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("p0".to_owned(), Value::String(record.issuer.as_str().into()));
+        session.execute_with_params(
+            "MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) DELETE n",
+            delete_params,
+        )?;
+
+        let audiences_json = serde_json::to_string(&record.audiences).expect("Vec<String> serialization cannot fail");
+        let algorithms_json = serde_json::to_string(&record.algorithms).expect("Vec<String> serialization cannot fail");
+        let rules_json = serde_json::to_string(&record.principal_type_rules).expect("rule serialization cannot fail");
+        let attrs_json =
+            serde_json::to_string(&record.attribute_claims).expect("attribute-claim serialization cannot fail");
+        let created_at = crate::auth::now_epoch_secs();
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(record.issuer.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(record.key_source_kind.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(record.key_source_url.as_str().into()));
+        params.insert("p3".to_owned(), Value::String(audiences_json.into()));
+        params.insert("p4".to_owned(), Value::Int64(i64::from(record.audience_required)));
+        params.insert("p5".to_owned(), Value::String(algorithms_json.into()));
+        params.insert("p6".to_owned(), Value::Int64(record.leeway_secs as i64));
+        params.insert("p7".to_owned(), Value::String(record.identity_claim.as_str().into()));
+        params.insert("p8".to_owned(), Value::String(rules_json.into()));
+        params.insert("p9".to_owned(), Value::String(attrs_json.into()));
+        params.insert("p10".to_owned(), Value::Int64(created_at));
+
+        session.execute_with_params(
+            "INSERT (:_OidcIssuerEntry {\
+                issuer: $p0, key_source_kind: $p1, key_source_url: $p2, \
+                audiences_json: $p3, audience_required: $p4, algorithms_json: $p5, \
+                leeway_secs: $p6, identity_claim: $p7, principal_type_rules_json: $p8, \
+                attribute_claims_json: $p9, created_at: $p10\
+             })",
+            params,
+        )?;
+
+        Ok(())
+    }
+
+    /// Loads the OIDC trust configuration for a single issuer.
+    pub fn load_oidc_issuer(&self, issuer: &str) -> Result<Option<OidcIssuerRecord>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+
+        let result = session.execute_with_params(
+            &format!("MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) RETURN {OIDC_ISSUER_RETURN_COLUMNS}"),
+            params,
+        )?;
+
+        match result.rows().first() {
+            Some(row) => Ok(Some(oidc_issuer_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Lists all OIDC issuer trust configurations.
+    pub fn list_oidc_issuers(&self) -> Result<Vec<OidcIssuerRecord>> {
+        let session = self.db.session();
+        let result = session.execute(&format!(
+            "MATCH (n:_OidcIssuerEntry) RETURN {OIDC_ISSUER_RETURN_COLUMNS} ORDER BY n.issuer"
+        ))?;
+
+        result.rows().iter().map(|row| oidc_issuer_from_row(row)).collect()
+    }
+
+    /// Deletes the OIDC trust configuration for an issuer. Returns true if it existed.
+    pub fn delete_oidc_issuer(&self, issuer: &str) -> Result<bool> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(issuer.into()));
+
+        let result = session.execute_with_params(
+            "MATCH (n:_OidcIssuerEntry WHERE n.issuer = $p0) \
+             DELETE n RETURN n.issuer",
+            params,
+        )?;
+
+        Ok(!result.is_empty())
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────
@@ -1501,6 +1638,11 @@ const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, 
 
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
+
+/// Columns returned by OIDC issuer queries, in fixed order.
+const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_source_url, n.audiences_json, \
+     n.audience_required, n.algorithms_json, n.leeway_secs, n.identity_claim, \
+     n.principal_type_rules_json, n.attribute_claims_json";
 
 /// Columns returned by allowlist queries, in fixed order.
 const ALLOWLIST_RETURN_COLUMNS: &str =
@@ -1549,6 +1691,50 @@ fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
         activate_scope,
         read_scope,
         write_scope,
+    })
+}
+
+/// Parses a JSON-array column into a `Vec`, treating an empty/missing column as
+/// an empty vector and a decode failure as a corrupt record.
+fn parse_oidc_json_vec<T: serde::de::DeserializeOwned>(value: Option<&str>, issuer: &str) -> Result<Vec<T>> {
+    match value {
+        Some(s) if !s.is_empty() => serde_json::from_str(s).map_err(|e| Error::InvalidOidcIssuerRecord {
+            issuer: issuer.to_string(),
+            reason: e.to_string(),
+        }),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Reconstructs an [`OidcIssuerRecord`] from a query result row.
+///
+/// Expects columns in the order defined by [`OIDC_ISSUER_RETURN_COLUMNS`].
+fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
+    let issuer = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let key_source_kind = value_as_str(&row[1]).unwrap_or_default().to_string();
+    let key_source_url = value_as_str(&row[2]).unwrap_or_default().to_string();
+    let audiences = parse_oidc_json_vec(value_as_str(&row[3]), &issuer)?;
+    let audience_required = matches!(&row[4], Value::Int64(n) if *n != 0);
+    let algorithms = parse_oidc_json_vec(value_as_str(&row[5]), &issuer)?;
+    let leeway_secs = match &row[6] {
+        Value::Int64(n) if *n >= 0 => *n as u64,
+        _ => 0,
+    };
+    let identity_claim = value_as_str(&row[7]).unwrap_or_default().to_string();
+    let principal_type_rules = parse_oidc_json_vec(value_as_str(&row[8]), &issuer)?;
+    let attribute_claims = parse_oidc_json_vec(value_as_str(&row[9]), &issuer)?;
+
+    Ok(OidcIssuerRecord {
+        issuer,
+        key_source_kind,
+        key_source_url,
+        audiences,
+        audience_required,
+        algorithms,
+        leeway_secs,
+        identity_claim,
+        principal_type_rules,
+        attribute_claims,
     })
 }
 
@@ -3224,5 +3410,121 @@ mod tests {
     fn delete_tier_policy_returns_false_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
         assert!(!reg.delete_tier_policy(&TierName::new("nonexistent").unwrap()).unwrap());
+    }
+
+    // ── OIDC issuer trust config ─────────────────────────────────
+
+    fn make_oidc_record(issuer: &str) -> OidcIssuerRecord {
+        OidcIssuerRecord {
+            issuer: issuer.to_string(),
+            key_source_kind: "discovery".to_string(),
+            key_source_url: format!("{issuer}/.well-known/openid-configuration"),
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: vec!["RS256".to_string()],
+            leeway_secs: 60,
+            identity_claim: "email".to_string(),
+            principal_type_rules: vec![OidcPrincipalTypeRuleRecord {
+                claim: "roles".to_string(),
+                value: "elastane-admin".to_string(),
+                principal_type: "admin".to_string(),
+            }],
+            attribute_claims: vec![
+                OidcAttributeClaimRecord {
+                    claim: "groups".to_string(),
+                    delimiter: None,
+                },
+                OidcAttributeClaimRecord {
+                    claim: "scope".to_string(),
+                    delimiter: Some(" ".to_string()),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn store_and_load_oidc_issuer_round_trip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+    }
+
+    #[test]
+    fn store_oidc_issuer_upsert_replaces() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://idp.example.com"))
+            .unwrap();
+
+        let mut updated = make_oidc_record("https://idp.example.com");
+        updated.leeway_secs = 5;
+        updated.audiences = vec!["elastane".to_string(), "elastane-admin".to_string()];
+        reg.store_oidc_issuer(&updated).unwrap();
+
+        let all = reg.list_oidc_issuers().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].leeway_secs, 5);
+        assert_eq!(
+            all[0].audiences,
+            vec!["elastane".to_string(), "elastane-admin".to_string()]
+        );
+    }
+
+    #[test]
+    fn load_oidc_issuer_returns_none_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        assert!(reg.load_oidc_issuer("https://unknown.example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn list_oidc_issuers_returns_all_sorted() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://b.example.com"))
+            .unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://a.example.com"))
+            .unwrap();
+
+        let all = reg.list_oidc_issuers().unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].issuer, "https://a.example.com");
+        assert_eq!(all[1].issuer, "https://b.example.com");
+    }
+
+    #[test]
+    fn delete_oidc_issuer_removes_and_reports() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://idp.example.com"))
+            .unwrap();
+
+        assert!(reg.delete_oidc_issuer("https://idp.example.com").unwrap());
+        assert!(reg.load_oidc_issuer("https://idp.example.com").unwrap().is_none());
+        assert!(!reg.delete_oidc_issuer("https://idp.example.com").unwrap());
+    }
+
+    #[test]
+    fn oidc_issuer_preserves_empty_collections_and_delimiters() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = OidcIssuerRecord {
+            issuer: "https://minimal.example.com".to_string(),
+            key_source_kind: "jwks".to_string(),
+            key_source_url: "https://minimal.example.com/jwks".to_string(),
+            audiences: Vec::new(),
+            audience_required: false,
+            algorithms: vec!["ES256".to_string()],
+            leeway_secs: 0,
+            identity_claim: "sub".to_string(),
+            principal_type_rules: Vec::new(),
+            attribute_claims: Vec::new(),
+        };
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://minimal.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert!(loaded.audiences.is_empty());
+        assert!(loaded.principal_type_rules.is_empty());
+        assert!(loaded.attribute_claims.is_empty());
+        assert!(!loaded.audience_required);
     }
 }

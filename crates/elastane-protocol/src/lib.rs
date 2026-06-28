@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, PathLanguageContext, PerLayerFusion,
-    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
-    VectorQuery,
+    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, OidcAttributeClaimRecord,
+    OidcIssuerRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, ProjectActivationConfig,
+    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -1183,6 +1183,159 @@ pub struct AdminPolicyDeleteRequest {
 #[serde(deny_unknown_fields)]
 pub struct AdminPolicyDeleteResponse {
     pub deleted: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Admin API — OIDC issuer trust config (idp) management DTOs
+// ---------------------------------------------------------------------------
+
+/// A principal-type elevation rule on the wire. `principal_type` is the
+/// canonical lowercase string (`interactive` / `service` / `admin`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpPrincipalTypeRuleDto {
+    pub claim: String,
+    pub value: String,
+    pub principal_type: String,
+}
+
+/// An allow-listed attribute claim on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpAttributeClaimDto {
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+}
+
+/// Wire shape for one issuer's trust configuration. `key_source_kind` is
+/// `"discovery"` or `"jwks"`; `identity_claim` is `"email"` / `"sub"` /
+/// `"preferred_username"`; `algorithms` are the canonical names (`"RS256"`, …).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdpIssuerDto {
+    pub issuer: String,
+    pub key_source_kind: String,
+    pub key_source_url: String,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    pub audience_required: bool,
+    #[serde(default)]
+    pub algorithms: Vec<String>,
+    pub leeway_secs: u64,
+    pub identity_claim: String,
+    #[serde(default)]
+    pub principal_type_rules: Vec<IdpPrincipalTypeRuleDto>,
+    #[serde(default)]
+    pub attribute_claims: Vec<IdpAttributeClaimDto>,
+}
+
+/// Sets (upserts) one issuer's trust configuration. The body is the issuer
+/// definition itself, flattened onto the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminIdpSetRequest {
+    #[serde(flatten)]
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpSetResponse {
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpGetRequest {
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpGetResponse {
+    pub issuer: IdpIssuerDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpListResponse {
+    pub issuers: Vec<IdpIssuerDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpDeleteRequest {
+    pub issuer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminIdpDeleteResponse {
+    pub deleted: bool,
+}
+
+impl From<OidcIssuerRecord> for IdpIssuerDto {
+    fn from(r: OidcIssuerRecord) -> Self {
+        Self {
+            issuer: r.issuer,
+            key_source_kind: r.key_source_kind,
+            key_source_url: r.key_source_url,
+            audiences: r.audiences,
+            audience_required: r.audience_required,
+            algorithms: r.algorithms,
+            leeway_secs: r.leeway_secs,
+            identity_claim: r.identity_claim,
+            principal_type_rules: r
+                .principal_type_rules
+                .into_iter()
+                .map(|rule| IdpPrincipalTypeRuleDto {
+                    claim: rule.claim,
+                    value: rule.value,
+                    principal_type: rule.principal_type,
+                })
+                .collect(),
+            attribute_claims: r
+                .attribute_claims
+                .into_iter()
+                .map(|c| IdpAttributeClaimDto {
+                    claim: c.claim,
+                    delimiter: c.delimiter,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<IdpIssuerDto> for OidcIssuerRecord {
+    fn from(d: IdpIssuerDto) -> Self {
+        Self {
+            issuer: d.issuer,
+            key_source_kind: d.key_source_kind,
+            key_source_url: d.key_source_url,
+            audiences: d.audiences,
+            audience_required: d.audience_required,
+            algorithms: d.algorithms,
+            leeway_secs: d.leeway_secs,
+            identity_claim: d.identity_claim,
+            principal_type_rules: d
+                .principal_type_rules
+                .into_iter()
+                .map(|rule| OidcPrincipalTypeRuleRecord {
+                    claim: rule.claim,
+                    value: rule.value,
+                    principal_type: rule.principal_type,
+                })
+                .collect(),
+            attribute_claims: d
+                .attribute_claims
+                .into_iter()
+                .map(|c| OidcAttributeClaimRecord {
+                    claim: c.claim,
+                    delimiter: c.delimiter,
+                })
+                .collect(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
