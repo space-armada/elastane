@@ -9,9 +9,13 @@ Elastane's access control model is per-tier, not per-identity:
 
 - **Authentication is required by default.**
   `elastane serve` requires a valid `Authorization: Bearer <token>` header
-  unless the operator passes `--insecure` at startup. In the no-tokens window
-  without `--insecure`, every data-plane request returns 401; the admin plane
-  remains reachable so the `ELASTANE_BOOTSTRAP_TOKEN` →
+  unless the operator passes `--insecure` at startup. Two bearer-token
+  mechanisms are accepted side by side: static API keys and OIDC-issued JWTs
+  (or opaque tokens validated by introspection). Both produce the same
+  `AuthenticatedUser`, so a deployment can run either alone or both at once —
+  see [OIDC / JWT authentication path](#oidc--jwt-authentication-path). In the
+  no-tokens window without `--insecure`, every data-plane request returns 401;
+  the admin plane remains reachable so the `ELASTANE_BOOTSTRAP_TOKEN` →
   `/admin/token/create` chain still bootstraps the first token. Under
   `--insecure`, the data plane allows unauthenticated requests for the
   `auth_with_insecure_opt_out` set only — the `always_auth` set (destroy-class
@@ -64,6 +68,114 @@ An incoming HTTP request passes through three stages:
    the resolved own-tier layer does not exist yet, the write creates it rather
    than failing — see [First-write layer provisioning](#first-write-layer-provisioning).
 
+### OIDC / JWT authentication path
+
+Stage 1 above (`auth_middleware`) accepts either a static API key or an
+OIDC-issued token, and both paths end at the same `AuthenticatedUser`. The
+difference is how the token is verified before that struct is built.
+
+- **Token-shape selection.** `auth_middleware` (sharing
+  `validate_bearer_and_attach` in `elastane-cli`'s `serve.rs`) inspects the
+  bearer token. `looks_like_jwt` returns true for a three-segment string whose
+  JWT header decodes; when any OIDC issuer is configured, such a token is
+  validated as a JWT. Otherwise the token is hashed and looked up as a static
+  API key. If the static lookup fails and an introspection-mode issuer is
+  configured, the token is tried via introspection. Static keys carry no dots,
+  so they never collide with the JWT path — the two mechanisms coexist without
+  ambiguity.
+
+- **Local JWT validation.** `OidcValidator::validate` (in `elastane-cli`'s
+  `oidc/validate.rs`) matches the token's `iss` to a configured issuer and
+  rejects untrusted issuers. It enforces an asymmetric-only algorithm
+  allow-list — `alg: none` and HMAC are rejected, closing the
+  algorithm-confusion attack where an attacker HMAC-signs a token using the
+  issuer's public key as the shared secret. The signing key is resolved from
+  the JWKS cache (`JwksCache`): keys are fetched via OIDC discovery, matched by
+  `kid`, cached with background refresh, and re-fetched once on an unknown
+  `kid` to absorb key rotation. The JWKS HTTP client disables redirect
+  following as SSRF hardening. The validator then verifies the signature and
+  the `iss` / `aud` / `exp` / `nbf` claims, checks `iat` against the allowed
+  clock skew, enforces the per-issuer maximum-lifetime cap, and checks the
+  `jti` denylist.
+
+- **Opaque-token introspection.** For issuers configured in introspection
+  mode, `OidcValidator::introspect` validates the token by calling the
+  configured RFC 7662 endpoint instead of verifying a signature locally.
+  Positive responses are cached with a TTL bounded by the token's `exp` and a
+  configured maximum, so the IdP round trip is not paid on every request.
+  Revocation is delegated to the IdP, which reports current token state on each
+  call. The introspection client credentials are resolved from an environment
+  variable or the system keychain and are never stored as plaintext on disk.
+
+- **Same contract.** Both JWT paths derive the identity, `principal_type`, and
+  `attributes` through the per-issuer claim-mapping rules (`extract_identity`,
+  `derive_principal_type`, `extract_attributes` in `elastane-cli`'s
+  `oidc/claims.rs`) and return the same `AuthenticatedUser` a static key
+  produces. Session creation, scope resolution, and write authorization are
+  unchanged. The one observable difference: JWT claims populate `attributes`
+  (e.g. `groups`), which activates the attribute→selector resolution described
+  under [Identity selector resolution](#identity-selector-resolution) — the
+  pipeline static API keys leave inert because they populate only `identity`.
+
+- **Claim-mapping defaults.** The identity claim defaults to `email` and
+  requires `email_verified = true`; `sub` and `preferred_username` are
+  selectable alternatives and are stored issuer-qualified (`{iss}#{value}`)
+  because they are unique only within their issuer. `principal_type` defaults
+  to `Interactive`; `Admin` elevation is opt-in per issuer, so an OIDC token
+  can never reach the `/admin/*` plane unless an admin claim rule is explicitly
+  configured. Only allow-listed claims populate `attributes`, which keeps an
+  unanticipated claim from silently activating layers.
+
+#### Trust configuration
+
+Per-issuer trust config — allowed issuers, expected audience, JWKS/discovery
+URL, the audience-required toggle, identity-claim choice, attribute allow-list,
+principal-type rules, validation mode, and maximum accepted lifetime — lives in
+`_registry.db` and is managed through the admin plane and the
+`elastane idp {set,get,list,delete}` commands. This mirrors how token, identity,
+and tier-policy state are stored: it travels with database backups and needs no
+separate config file. The config is read at startup and held read-only for the
+server's lifetime, so a restart picks up changes.
+
+### Revocation and token lifetime
+
+Self-contained JWTs cannot be revoked by a registry lookup the way static keys
+can, so the committed posture is **short-lived tokens**: for locally-verified
+JWTs, revocation latency equals the token lifetime, and deployments configure
+their IdP to issue minutes-scale access tokens. Three mechanisms harden this:
+
+- **Maximum accepted lifetime.** Each issuer may set a hard-max bound; the
+  validator rejects any token whose `exp - iat` exceeds it, capping the exposure
+  window even when an IdP mints long-lived tokens. The check requires the `iat`
+  claim.
+
+- **`jti` denylist.** An admin can revoke a specific still-valid token by its
+  `jti`. The validator checks a denylist in `_registry.db` (the
+  `_OidcJtiDenylistEntry` nodes) — the same per-request registry lookup static
+  keys already use. The denylist is bounded to revoked-but-not-yet-expired
+  entries, garbage-collected once past `exp`, and requires the `jti` claim to be
+  present. It is managed via the admin endpoint `/admin/idp/revoke` (listed by
+  `/admin/idp/revocations`) and the `elastane idp revoke <issuer> <jti>` /
+  `elastane idp revocations` CLI.
+
+- **Introspection delegates revocation.** Introspection-mode issuers report
+  current token state on every call (within the cache TTL), so they need no
+  denylist; revocation is the IdP's responsibility.
+
+### Client credential resolution (`elastane connect`)
+
+The static `ELASTANE_API_KEY` / keychain chain (`resolve_credential`) remains
+the zero-config default and is the path service and CI principals use. To
+interoperate with the short-lived-token posture, `elastane connect` also
+supports a configured **credential command** — set via the
+`ELASTANE_CREDENTIAL_COMMAND` environment variable or
+`[defaults] credential_command` in `.elastane.toml`. When set, `connect` runs
+the command to fetch a token and re-resolves it on token expiry or an HTTP 401,
+retrying the request once with the freshly minted token (`CredentialRefresher`
+in `elastane-cli`'s `credential.rs`, wired into the remote transport's
+401-retry path). This keeps interactive sessions alive across short token
+lifetimes without embedding an OAuth client in `connect`.
+
 ### Key types
 
 | Type | Crate | File | Purpose |
@@ -75,6 +187,11 @@ An incoming HTTP request passes through three stages:
 | `SessionState`      | elastane-cli  | `src/serve.rs` | Pre-computed writable layer and activation |
 | `TierPolicy`        | elastane-core | `src/policy.rs` | Per-tier `activate_scope` / `read_scope` / `write_scope` |
 | `_TierPolicyEntry`  | elastane-core | registry | Persisted policy node in `_registry.db` |
+| `OidcValidator`     | elastane-cli  | `src/oidc/validate.rs` | Validates OIDC tokens (local JWT or introspection) into `AuthenticatedUser` |
+| `OidcConfig` / `IssuerConfig` | elastane-cli | `src/oidc/config.rs` | In-memory per-issuer trust config (keyed by issuer) |
+| `JwksCache`         | elastane-cli  | `src/oidc/jwks.rs` | Cached, kid-matched JWKS with rotation refresh |
+| `_OidcIssuerEntry`  | elastane-core | registry | Persisted per-issuer trust config in `_registry.db` |
+| `_OidcJtiDenylistEntry` | elastane-core | registry | Revoked-but-not-yet-expired `jti` entries in `_registry.db` |
 
 ### Key functions
 
@@ -91,6 +208,11 @@ An incoming HTTP request passes through three stages:
 | `resolve_effective_policy` | elastane-core | `src/policy.rs` | Returns explicit policy if set, else computes defaults from tier position + auth state |
 | `hash_token` | elastane-core | `src/auth.rs` | SHA-256 hex digest for token storage/lookup |
 | `resolve_credential` | elastane-core | `src/auth.rs` | Client-side credential resolution (env var + keychain) |
+| `looks_like_jwt` | elastane-cli | `src/serve.rs` | Token-shape test selecting the JWT vs static-key path |
+| `OidcValidator::validate` | elastane-cli | `src/oidc/validate.rs` | Local JWT signature + claim verification |
+| `OidcValidator::introspect` | elastane-cli | `src/oidc/validate.rs` | RFC 7662 introspection for opaque tokens (cached) |
+| `extract_identity` / `derive_principal_type` / `extract_attributes` | elastane-cli | `src/oidc/claims.rs` | Map verified claims into `AuthenticatedUser` |
+| `resolve_credential_command` / `CredentialRefresher::fetch` | elastane-cli | `src/credential.rs` | Resolve and run the `connect` credential command on expiry/401 |
 
 ### Identity selector resolution
 
