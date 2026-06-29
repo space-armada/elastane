@@ -32,6 +32,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::Value;
 
+use super::{Cursor, PageListing, PageSummary};
 use crate::connector_config::ConnectorConfig;
 use crate::credential::resolve_connector_credential;
 use crate::{CliError, CliResult};
@@ -43,6 +44,15 @@ const SOURCE_SYSTEM: &str = "confluence";
 /// How many results to request per CQL search round trip. The endpoint's cursor
 /// drives further pages, so this only bounds one response.
 const DEFAULT_SEARCH_LIMIT: &str = "50";
+
+/// Search `expand` fields requested when listing a space. The version number is
+/// the per-page staleness marker the runner compares to skip unchanged bodies.
+const EXPAND_FIELDS: &str = "content.version";
+
+/// One day in seconds — the catch-up window's overlap. CQL `lastmodified` is
+/// date-granular and timezone-sensitive, so the window starts a full day before
+/// the last sync to avoid missing edits near the boundary.
+const ONE_DAY_SECS: u64 = 86_400;
 
 // ---------------------------------------------------------------------------
 // HTTP seam
@@ -186,6 +196,19 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
     async fn fetch_page_raw(&self, page_id: &str) -> CliResult<Value> {
         self.call(&page_path(page_id), page_params()).await
     }
+
+    /// List one page of the connector's space via CQL search, resuming from
+    /// `cursor` when supplied. With `since` unset the listing is the full space
+    /// (the disposable-cache fallback and orphan-prune sweep); with `since` set it
+    /// is the routine catch-up window (`lastmodified >= since`), which touches only
+    /// recently-changed pages. Either way each summary carries the page's version
+    /// number so the runner can skip unchanged bodies. The returned cursor drives
+    /// the next call; it is `None` once the result set is exhausted.
+    async fn list_space_pages(&self, since: Option<&str>, cursor: Option<&str>) -> CliResult<PageListing> {
+        let cql = cql_for_space(&self.source_collection, since);
+        let value = self.call(SEARCH_PATH, list_search_params(&cql, cursor)).await?;
+        parse_search_listing(&value)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +239,27 @@ fn search_params(cql: &str, cursor: Option<&str>) -> Vec<(String, String)> {
     if let Some(cursor) = cursor {
         params.push(("cursor".to_string(), cursor.to_string()));
     }
+    params
+}
+
+/// The CQL listing a space's pages. Without `since` it matches every page in the
+/// space; with `since` it narrows to pages modified on or after that date for the
+/// routine catch-up window. The space key is quoted so a personal-space key
+/// (e.g. `~user`) or one with spaces still parses.
+fn cql_for_space(space_key: &str, since: Option<&str>) -> String {
+    let mut cql = format!("space = \"{space_key}\" AND type = page");
+    if let Some(since) = since {
+        cql.push_str(&format!(" AND lastmodified >= \"{since}\""));
+    }
+    cql
+}
+
+/// Build the space-listing search query: the base search params plus the `expand`
+/// that carries each result's version number (the staleness marker). Layered over
+/// [`search_params`] so the limit/cursor shaping stays in one place.
+fn list_search_params(cql: &str, cursor: Option<&str>) -> Vec<(String, String)> {
+    let mut params = search_params(cql, cursor);
+    params.push(("expand".to_string(), EXPAND_FIELDS.to_string()));
     params
 }
 
@@ -268,6 +312,150 @@ fn check_api_error(value: &Value) -> CliResult<()> {
         });
     }
     Ok(())
+}
+
+/// Turn a v1 search response into a [`PageListing`]: each `results` entry becomes
+/// a [`PageSummary`], and the `_links.next` cursor (when present) drives the next
+/// page. An absent or empty result set is a valid (exhausted) listing.
+fn parse_search_listing(value: &Value) -> CliResult<PageListing> {
+    let pages = match value.get("results") {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(search_result_to_summary)
+            .collect::<CliResult<Vec<_>>>()?,
+        _ => Vec::new(),
+    };
+    Ok(PageListing {
+        pages,
+        next_cursor: next_cursor_from_links(value),
+    })
+}
+
+/// Read one search result into a [`PageSummary`]. The content id is the keying
+/// field; its absence is a malformed response. The version number is the staleness
+/// marker, and the result's `lastModified` rides along as the fallback marker. The
+/// title prefers the content's own title, falling back to the result's.
+fn search_result_to_summary(result: &Value) -> CliResult<PageSummary> {
+    let content = result.get("content");
+    let source_page_id = content
+        .and_then(|c| id_string(c.get("id")))
+        .ok_or_else(|| CliError::IngestWiki {
+            reason: "Confluence search result is missing a content id".to_string(),
+        })?;
+    let title = content
+        .and_then(|c| c.get("title"))
+        .or_else(|| result.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let revision_id = content.and_then(|c| id_string(c.pointer("/version/number")));
+    let updated_at = result.get("lastModified").and_then(|v| v.as_str()).map(str::to_string);
+    Ok(PageSummary {
+        source_page_id,
+        title,
+        updated_at,
+        revision_id,
+    })
+}
+
+/// Extract the next-page cursor from the response's `_links.next` URL. Confluence
+/// returns the resume point as a relative URL carrying a `cursor` query parameter;
+/// `None` once the link is absent (listing exhausted). The decoded token is stored
+/// raw so the next request re-encodes it once rather than double-encoding.
+fn next_cursor_from_links(value: &Value) -> Option<Cursor> {
+    let next = value.pointer("/_links/next")?.as_str()?;
+    query_param(next, "cursor").map(Cursor)
+}
+
+/// A page or revision id as a string, from either the numeric form Confluence
+/// returns for a version number or the string form it returns for a content id.
+/// Empty or other types read as absent.
+fn id_string(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Pull one query parameter's value out of a URL (or bare query string),
+/// percent-decoding it. Returns the first match, or `None` when the key is absent.
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or(url);
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+/// Decode an `application/x-www-form-urlencoded` value: `%XX` byte escapes and
+/// `+` for space. A malformed `%` escape is passed through verbatim. Kept local so
+/// the connector pulls in no URL-decoding dependency.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                match (hi, lo) {
+                    (Some(hi), Some(lo)) => {
+                        out.push((hi * 16 + lo) as u8);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------------------
+// Catch-up window (pure)
+// ---------------------------------------------------------------------------
+
+/// The CQL `lastmodified` window start for a catch-up run: the civil (UTC) date a
+/// full day before the last successful sync, so the date-granular, timezone-
+/// sensitive filter never skips an edit made near the boundary. The connector is
+/// handed the result; it never reads the clock itself.
+fn catch_up_window_start(last_sync_epoch_secs: u64) -> String {
+    civil_date_utc(last_sync_epoch_secs.saturating_sub(ONE_DAY_SECS))
+}
+
+/// Format a Unix timestamp as a `YYYY-MM-DD` UTC date for use in a CQL
+/// `lastmodified` comparison.
+fn civil_date_utc(epoch_secs: u64) -> String {
+    let (y, m, d) = civil_from_days((epoch_secs / ONE_DAY_SECS) as i64);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Convert days since the Unix epoch into a `(year, month, day)` civil date.
+/// Howard Hinnant's well-known constant-time algorithm; avoids a date-library
+/// dependency for the single conversion the catch-up window needs.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// A short, single-line slice of a response body for error messages, so a large
@@ -453,5 +641,154 @@ mod tests {
         };
         let err = err.to_string();
         assert!(err.contains("email"), "got: {err}");
+    }
+
+    #[test]
+    fn cql_lists_a_space_without_a_window() {
+        assert_eq!(cql_for_space("ENG", None), r#"space = "ENG" AND type = page"#);
+    }
+
+    #[test]
+    fn cql_adds_the_lastmodified_window() {
+        assert_eq!(
+            cql_for_space("ENG", Some("2026-06-13")),
+            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#
+        );
+    }
+
+    #[test]
+    fn list_params_carry_cql_limit_expand_and_cursor() {
+        let params = list_search_params(r#"space = "ENG" AND type = page"#, Some("cur-2"));
+        assert!(params.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
+        assert!(params.contains(&("limit".to_string(), DEFAULT_SEARCH_LIMIT.to_string())));
+        assert!(params.contains(&("expand".to_string(), EXPAND_FIELDS.to_string())));
+        assert!(params.contains(&("cursor".to_string(), "cur-2".to_string())));
+
+        // No cursor on the first request.
+        let first = list_search_params("cql", None);
+        assert!(!first.iter().any(|(k, _)| k == "cursor"));
+    }
+
+    fn search_result(id: &str, title: &str, version: u64, last_modified: &str) -> Value {
+        json!({
+            "content": {"id": id, "type": "page", "title": title, "version": {"number": version}},
+            "title": title,
+            "lastModified": last_modified,
+        })
+    }
+
+    #[tokio::test]
+    async fn list_space_pages_walks_every_page_via_cursor() {
+        let (connector, api) = connector(vec![
+            json!({
+                "results": [
+                    search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z"),
+                    search_result("102", "Banana", 5, "2026-01-02T00:00:00.000Z"),
+                ],
+                "_links": {"next": "/rest/api/search?cql=space&cursor=page-2&limit=50"},
+            }),
+            json!({
+                "results": [search_result("103", "Cherry", 1, "2026-01-03T00:00:00.000Z")],
+                "_links": {},
+            }),
+        ]);
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut summaries: Vec<PageSummary> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let listing = connector.list_space_pages(None, cursor.as_deref()).await.unwrap();
+            for page in listing.pages {
+                seen.push(page.source_page_id.clone());
+                summaries.push(page);
+            }
+            match listing.next_cursor {
+                Some(Cursor(next)) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        assert_eq!(seen, ["101", "102", "103"]);
+        // Listing metadata rides through for the runner's staleness decisions.
+        assert_eq!(summaries[0].title.as_deref(), Some("Apple"));
+        assert_eq!(summaries[0].revision_id.as_deref(), Some("3"));
+        assert_eq!(summaries[0].updated_at.as_deref(), Some("2026-01-01T00:00:00.000Z"));
+
+        // First request targets the space-listing CQL with no cursor; the second
+        // replays the cursor parsed from `_links.next`.
+        let captured = api.captured();
+        let (path, first) = &captured[0];
+        assert_eq!(path, "/rest/api/search");
+        assert!(first.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
+        assert!(!first.iter().any(|(k, _)| k == "cursor"));
+        let (_, second) = &captured[1];
+        assert!(second.contains(&("cursor".to_string(), "page-2".to_string())));
+    }
+
+    #[tokio::test]
+    async fn list_space_pages_windows_catch_up_with_since() {
+        let (connector, api) = connector(vec![json!({"results": [], "_links": {}})]);
+
+        connector.list_space_pages(Some("2026-06-13"), None).await.unwrap();
+
+        let (_, query) = &api.captured()[0];
+        assert!(query.contains(&(
+            "cql".to_string(),
+            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#.to_string()
+        )));
+    }
+
+    #[test]
+    fn summary_falls_back_to_result_title_and_reports_markers() {
+        // The content carries no title of its own; the result's title is used.
+        let result = json!({
+            "content": {"id": "55", "version": {"number": 9}},
+            "title": "Outer Title",
+            "lastModified": "2026-02-02T00:00:00.000Z",
+        });
+        let summary = search_result_to_summary(&result).unwrap();
+        assert_eq!(summary.source_page_id, "55");
+        assert_eq!(summary.title.as_deref(), Some("Outer Title"));
+        assert_eq!(summary.revision_id.as_deref(), Some("9"));
+        assert_eq!(summary.updated_at.as_deref(), Some("2026-02-02T00:00:00.000Z"));
+    }
+
+    #[test]
+    fn summary_without_a_content_id_is_an_error() {
+        let result = json!({"content": {"title": "No id"}, "title": "No id"});
+        assert!(search_result_to_summary(&result).is_err());
+    }
+
+    #[test]
+    fn next_cursor_extracted_from_links_else_none() {
+        let with_next = json!({"_links": {"next": "/rest/api/search?cql=x&cursor=abc123&limit=50"}});
+        assert_eq!(next_cursor_from_links(&with_next), Some(Cursor("abc123".to_string())));
+
+        // Exhausted listing: no `next` link.
+        let exhausted = json!({"_links": {}});
+        assert_eq!(next_cursor_from_links(&exhausted), None);
+    }
+
+    #[test]
+    fn cursor_is_percent_decoded_so_it_round_trips() {
+        // A cursor carrying reserved characters comes back percent-encoded in the
+        // URL; decoding it keeps the next request from double-encoding.
+        let links = json!({"_links": {"next": "/rest/api/search?cursor=a%2Bb%2Fc%3D&limit=50"}});
+        assert_eq!(next_cursor_from_links(&links), Some(Cursor("a+b/c=".to_string())));
+    }
+
+    #[test]
+    fn civil_date_formats_known_epochs() {
+        assert_eq!(civil_date_utc(0), "1970-01-01");
+        // 1700000000 = 2023-11-14T22:13:20Z.
+        assert_eq!(civil_date_utc(1_700_000_000), "2023-11-14");
+    }
+
+    #[test]
+    fn window_start_backs_off_a_full_day() {
+        // One day before 2023-11-14.
+        assert_eq!(catch_up_window_start(1_700_000_000), "2023-11-13");
+        // A near-zero last sync saturates rather than underflowing.
+        assert_eq!(catch_up_window_start(0), "1970-01-01");
     }
 }

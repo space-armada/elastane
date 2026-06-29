@@ -3652,7 +3652,10 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         reason: format!("failed to create tokio runtime: {e}"),
     })?;
     let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
-    let (planned, next_state) = connectors::runner::plan_fetches(&summaries, mode, &prev_state);
+    // MediaWiki lists its whole source every run, so the listing is complete and
+    // the next state is rebuilt from it (a page gone from the source drops out).
+    let (planned, next_state) =
+        connectors::runner::plan_fetches(&summaries, mode, &prev_state, connectors::runner::StatePolicy::Rebuild);
 
     if run.dry_run {
         drop(runtime);

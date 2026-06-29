@@ -36,6 +36,25 @@ pub(crate) enum SyncMode {
     CatchUp,
 }
 
+/// How [`plan_fetches`] folds the current listing into the next sync state.
+///
+/// The distinction turns on whether the listing is *complete* — does it cover
+/// every page that currently exists at the source?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatePolicy {
+    /// Rebuild the next state from this listing alone. Correct only for a
+    /// complete listing (a full re-list, or a source listed in its entirety
+    /// every run): a page absent from the listing is a deletion and rightly
+    /// drops out of state.
+    Rebuild,
+    /// Merge this listing onto the previous state, updating the pages it carries
+    /// and preserving the rest. Correct for a *partial* listing — a windowed
+    /// catch-up that only returns recently-changed pages — where an absent page
+    /// means "outside the window", not "deleted". Retirement is handled solely
+    /// by the full-sweep prune, never by a windowed catch-up.
+    Merge,
+}
+
 /// Walk a connector's listing to exhaustion, returning every page summary in
 /// listing order without fetching any body.
 ///
@@ -69,15 +88,22 @@ fn staleness_marker(summary: &PageSummary) -> Option<&str> {
 /// Pure and synchronous, so the policy is unit-testable without a live source.
 /// Bulk fetches every page. Catch-up fetches a page when it is new or its marker
 /// differs from the stored one, and always fetches a page whose source exposes no
-/// marker. The returned state is rebuilt from the *current* listing, so a page
-/// deleted at the source drops out of state naturally.
+/// marker. [`StatePolicy`] decides how the next state is folded from this listing:
+/// [`StatePolicy::Rebuild`] starts empty so a page absent from a complete listing
+/// drops out (a deletion), while [`StatePolicy::Merge`] starts from `prev` so a
+/// page absent from a *partial* (windowed) listing is preserved. `last_sync` is
+/// owned by the caller, which stamps it after a successful run.
 pub(crate) fn plan_fetches(
     summaries: &[PageSummary],
     mode: SyncMode,
     prev: &ConnectorState,
+    policy: StatePolicy,
 ) -> (Vec<PageSummary>, ConnectorState) {
     let mut to_fetch: Vec<PageSummary> = Vec::new();
-    let mut next = ConnectorState::default();
+    let mut next = match policy {
+        StatePolicy::Rebuild => ConnectorState::default(),
+        StatePolicy::Merge => prev.clone(),
+    };
     for summary in summaries {
         let marker = staleness_marker(summary);
         let needs_fetch = match (mode, marker) {
@@ -372,7 +398,7 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::Bulk, &prev);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
 
         // Bulk ignores the stored markers and re-fetches both, but still records
         // the current markers as the next baseline.
@@ -393,7 +419,7 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2-old".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
 
         assert_eq!(fetched_ids(&to_fetch), ["2", "3"]);
         // Next state reflects the current listing for every page, changed or not.
@@ -406,7 +432,12 @@ mod tests {
     fn catch_up_with_empty_state_fetches_all() {
         // The cache-wipe case: no prior state means every page reads as new.
         let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
-        let (to_fetch, _next) = plan_fetches(&summaries, SyncMode::CatchUp, &ConnectorState::default());
+        let (to_fetch, _next) = plan_fetches(
+            &summaries,
+            SyncMode::CatchUp,
+            &ConnectorState::default(),
+            StatePolicy::Rebuild,
+        );
         assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
     }
 
@@ -418,7 +449,7 @@ mod tests {
         let mut prev = ConnectorState::default();
         prev.pages.insert("1".into(), "stale".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(fetched_ids(&to_fetch), ["1"]);
         assert!(next.pages.is_empty(), "markerless page must not be recorded");
     }
@@ -431,8 +462,58 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2".into());
 
-        let (_to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
+        let (_to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(next.pages.keys().cloned().collect::<Vec<_>>(), ["1"]);
+    }
+
+    #[test]
+    fn merge_preserves_pages_outside_a_windowed_listing() {
+        // A windowed catch-up lists only the recently-changed page 2; pages 1 and
+        // 3 are unchanged and outside the window. Merge must keep their markers
+        // rather than read their absence as a deletion.
+        let windowed = vec![summary("2", Some("r2-new"))];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2-old".into());
+        prev.pages.insert("3".into(), "r3".into());
+
+        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &prev, StatePolicy::Merge);
+
+        // Only the page in the window, whose marker changed, is fetched.
+        assert_eq!(fetched_ids(&to_fetch), ["2"]);
+        // The window page advances; the out-of-window pages are preserved.
+        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
+        assert_eq!(next.pages.get("3").map(String::as_str), Some("r3"));
+    }
+
+    #[test]
+    fn merge_skips_an_unchanged_page_inside_the_window() {
+        // A page can fall inside the lastmodified window yet be unchanged (date
+        // granularity, overlap). Its matching marker means no re-fetch.
+        let windowed = vec![summary("2", Some("r2"))];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2".into());
+
+        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &prev, StatePolicy::Merge);
+
+        assert!(to_fetch.is_empty(), "unchanged in-window page must not be re-fetched");
+        // State is unchanged: the window page kept its marker, page 1 preserved.
+        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2"));
+    }
+
+    #[test]
+    fn merge_carries_prior_last_sync_forward() {
+        // Merge clones the prior state, so the caller's `last_sync` survives a run
+        // that the caller has not yet restamped.
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.last_sync = Some(1_700_000_000);
+
+        let (_to_fetch, next) = plan_fetches(&[], SyncMode::CatchUp, &prev, StatePolicy::Merge);
+        assert_eq!(next.last_sync, Some(1_700_000_000));
     }
 
     #[test]
@@ -453,24 +534,24 @@ mod tests {
         // Run 1: empty state -> fetch all, then persist the refreshed baseline.
         let listing = vec![summary("1", Some("r1")), summary("2", Some("r1"))];
         let prev = load_connector_state(&path);
-        let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
+        let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(fetched_ids(&planned), ["1", "2"]);
         save_connector_state(&path, &next).unwrap();
 
         // Run 2: identical listing -> nothing changed, nothing to fetch.
         let prev = load_connector_state(&path);
-        let (planned, _next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
+        let (planned, _next) = plan_fetches(&listing, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert!(planned.is_empty(), "unchanged pages must not be re-fetched");
 
         // Run 3: page 2 bumped -> only page 2 re-fetched.
         let bumped = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
-        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(fetched_ids(&planned), ["2"]);
 
         // A wiped cache falls back to a full re-list with no correctness loss.
         std::fs::remove_file(&path).unwrap();
         let prev = load_connector_state(&path);
-        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(fetched_ids(&planned), ["1", "2"]);
     }
 

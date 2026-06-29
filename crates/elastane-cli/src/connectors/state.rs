@@ -19,11 +19,19 @@ use serde::{Deserialize, Serialize};
 use crate::{CliError, CliResult};
 
 /// Persisted per-connector/per-collection sync state.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ConnectorState {
     /// `source_page_id` -> last-seen revision marker (the page's `revision_id`
     /// when the source reports one, else its `updated_at`).
     pub pages: BTreeMap<String, String>,
+    /// Epoch seconds of the last successful sync, recorded by connectors that
+    /// drive a time-windowed catch-up (Confluence's CQL `lastmodified` filter).
+    /// The window start is derived from this with a fixed overlap, so it is only
+    /// ever an optimization: losing it falls back to a full re-list. Connectors
+    /// that list their whole source every run (MediaWiki) leave it `None`.
+    /// `serde(default)` keeps state files written before this field loadable.
+    #[serde(default)]
+    pub last_sync: Option<u64>,
 }
 
 /// Filename for a connector's sync state inside the per-instance cache directory.
@@ -142,9 +150,23 @@ mod tests {
         let mut state = ConnectorState::default();
         state.pages.insert("1".to_string(), "rev-100".to_string());
         state.pages.insert("2".to_string(), "rev-200".to_string());
+        state.last_sync = Some(1_700_000_000);
 
         save_connector_state(&path, &state).unwrap();
         assert_eq!(load_connector_state(&path), state);
+    }
+
+    #[test]
+    fn load_state_without_last_sync_defaults_to_none() {
+        // A state file written before `last_sync` existed must still load, with
+        // the new field defaulting to `None` (a full re-list, no narrowing).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wiki-confluence-eng.json");
+        std::fs::write(&path, r#"{"pages":{"1":"rev-100"}}"#).unwrap();
+
+        let state = load_connector_state(&path);
+        assert_eq!(state.pages.get("1").map(String::as_str), Some("rev-100"));
+        assert_eq!(state.last_sync, None);
     }
 
     #[test]
