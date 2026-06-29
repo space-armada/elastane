@@ -318,11 +318,7 @@ mod tests {
     }
 
     fn build_remote_transport(base_url: String, bearer_token: Option<String>) -> Transport {
-        Transport::Remote {
-            client: reqwest::Client::new(),
-            base_url,
-            bearer_token,
-        }
+        Transport::remote_static(base_url, bearer_token)
     }
 
     #[test]

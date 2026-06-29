@@ -23,6 +23,7 @@ struct ProjectConfigFile {
 #[derive(Debug, Default, Deserialize)]
 struct DefaultsSection {
     instance: Option<String>,
+    credential_command: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -107,6 +108,25 @@ pub(crate) fn load_project_defaults(path: &Path) -> CliResult<Option<String>> {
     })?;
 
     Ok(raw.defaults.instance)
+}
+
+/// Load the `[defaults].credential_command` value from `.elastane.toml`, if present.
+///
+/// The command line names how `elastane connect` mints a bearer token; it is
+/// configuration, not a secret, so it travels with the project config alongside
+/// `instance`.
+pub(crate) fn load_credential_command(path: &Path) -> CliResult<Option<String>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    Ok(raw.defaults.credential_command)
 }
 
 /// Load the `[ingest].source_system` value from `.elastane.toml`, if present.
@@ -363,6 +383,40 @@ instance = "local://my-team-db"
 
         let instance = load_project_defaults(&path).unwrap();
         assert_eq!(instance, None);
+    }
+
+    #[test]
+    fn parses_defaults_credential_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[defaults]
+credential_command = "corp-idp-cli token --aud elastane"
+"#,
+        )
+        .unwrap();
+
+        let command = load_credential_command(&path).unwrap();
+        assert_eq!(command, Some("corp-idp-cli token --aud elastane".to_string()));
+    }
+
+    #[test]
+    fn credential_command_is_none_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".elastane.toml");
+        fs::write(
+            &path,
+            r#"
+[defaults]
+instance = "local://my-db"
+"#,
+        )
+        .unwrap();
+
+        let command = load_credential_command(&path).unwrap();
+        assert_eq!(command, None);
     }
 
     #[test]

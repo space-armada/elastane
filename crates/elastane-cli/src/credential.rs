@@ -1,7 +1,14 @@
 use elastane_core::auth::{Credential, resolve_credential};
 
+use crate::CliResult;
+
 const SERVICE_NAME: &str = "elastane";
 const ENV_VAR_NAME: &str = "ELASTANE_API_KEY";
+
+/// Env var naming the shell command `elastane connect` runs to mint a bearer
+/// token. The value is a command line (config, not a secret), so it may also
+/// live in `.elastane.toml` — see [`crate::project_config::load_credential_command`].
+const CREDENTIAL_COMMAND_ENV: &str = "ELASTANE_CREDENTIAL_COMMAND";
 
 /// Resolve a credential for a remote server URL.
 ///
@@ -42,6 +49,74 @@ pub(crate) fn resolve_introspection_secret(endpoint: &str, env_var_name: &str) -
     let normalized = normalize_server_url(endpoint);
     match resolve_credential(&normalized, env_val.as_deref(), keychain_get)? {
         Credential::BearerToken(secret) => Some(secret),
+    }
+}
+
+/// Resolve the credential command `elastane connect` runs to mint a token.
+///
+/// The command line is configuration, not a secret, so it follows the same
+/// env → `.elastane.toml` → none chain the instance setting uses: the
+/// `ELASTANE_CREDENTIAL_COMMAND` env var wins, then `[defaults] credential_command`
+/// from the project config. Returns `None` (and the static `ELASTANE_API_KEY` /
+/// keychain chain remains the zero-config default) when neither is set.
+pub(crate) fn resolve_credential_command(project_config_path: Option<&std::path::Path>) -> CliResult<Option<String>> {
+    if let Ok(val) = std::env::var(CREDENTIAL_COMMAND_ENV) {
+        if !val.is_empty() {
+            return Ok(Some(val));
+        }
+    }
+    if let Some(path) = project_config_path {
+        if let Some(cmd) = crate::project_config::load_credential_command(path)? {
+            return Ok(Some(cmd));
+        }
+    }
+    Ok(None)
+}
+
+/// Runs a configured shell command to fetch a fresh bearer token.
+///
+/// `elastane connect` holds one of these for the lifetime of a session when a
+/// credential command is configured, re-running it when the server rejects the
+/// current token with a 401 so short-lived IdP tokens stay usable without an
+/// embedded OAuth client.
+#[derive(Clone)]
+pub(crate) struct CredentialRefresher {
+    command: String,
+}
+
+impl CredentialRefresher {
+    pub(crate) fn new(command: String) -> Self {
+        Self { command }
+    }
+
+    /// Run the command via `sh -c`, returning its trimmed stdout as the token.
+    ///
+    /// The command is executed on a blocking thread (the workspace `tokio` has
+    /// no `process` feature). A non-zero exit, a spawn failure, or empty output
+    /// is an error; the token itself is never logged.
+    pub(crate) async fn fetch(&self) -> Result<String, String> {
+        let command = self.command.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&command)
+                .stdin(std::process::Stdio::null())
+                .output()
+        })
+        .await
+        .map_err(|e| format!("credential command task panicked: {e}"))?
+        .map_err(|e| format!("failed to run credential command: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("credential command failed: {}", stderr.trim()));
+        }
+
+        let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if token.is_empty() {
+            return Err("credential command produced no token on stdout".to_string());
+        }
+        Ok(token)
     }
 }
 
@@ -92,5 +167,84 @@ mod tests {
     #[test]
     fn normalize_strips_multiple_trailing_slashes() {
         assert_eq!(normalize_server_url("https://example.com///"), "https://example.com");
+    }
+
+    #[tokio::test]
+    async fn refresher_returns_trimmed_stdout() {
+        let refresher = CredentialRefresher::new("printf 'tok123\\n'".to_string());
+        let token = refresher.fetch().await.unwrap();
+        assert_eq!(token, "tok123");
+    }
+
+    #[tokio::test]
+    async fn refresher_errors_on_nonzero_exit() {
+        let refresher = CredentialRefresher::new("echo boom >&2; exit 1".to_string());
+        let err = refresher.fetch().await.unwrap_err();
+        assert!(err.contains("credential command failed"), "got {err}");
+        assert!(err.contains("boom"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn refresher_errors_on_empty_output() {
+        let refresher = CredentialRefresher::new("true".to_string());
+        let err = refresher.fetch().await.unwrap_err();
+        assert!(err.contains("no token"), "got {err}");
+    }
+
+    #[test]
+    fn resolve_credential_command_env_wins_over_config() {
+        let _lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original = std::env::var(CREDENTIAL_COMMAND_ENV).ok();
+        unsafe { std::env::set_var(CREDENTIAL_COMMAND_ENV, "from-env") };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".elastane.toml");
+        std::fs::write(&config_path, "[defaults]\ncredential_command = \"from-config\"\n").unwrap();
+
+        let resolved = resolve_credential_command(Some(&config_path)).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-env"));
+
+        match original {
+            Some(val) => unsafe { std::env::set_var(CREDENTIAL_COMMAND_ENV, val) },
+            None => unsafe { std::env::remove_var(CREDENTIAL_COMMAND_ENV) },
+        }
+    }
+
+    #[test]
+    fn resolve_credential_command_falls_back_to_config() {
+        let _lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original = std::env::var(CREDENTIAL_COMMAND_ENV).ok();
+        unsafe { std::env::remove_var(CREDENTIAL_COMMAND_ENV) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(".elastane.toml");
+        std::fs::write(&config_path, "[defaults]\ncredential_command = \"from-config\"\n").unwrap();
+
+        let resolved = resolve_credential_command(Some(&config_path)).unwrap();
+        assert_eq!(resolved.as_deref(), Some("from-config"));
+
+        if let Some(val) = original {
+            unsafe { std::env::set_var(CREDENTIAL_COMMAND_ENV, val) };
+        }
+    }
+
+    #[test]
+    fn resolve_credential_command_none_when_unset() {
+        let _lock = crate::transport::test_support::TRANSPORT_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let original = std::env::var(CREDENTIAL_COMMAND_ENV).ok();
+        unsafe { std::env::remove_var(CREDENTIAL_COMMAND_ENV) };
+
+        let resolved = resolve_credential_command(None).unwrap();
+        assert_eq!(resolved, None);
+
+        if let Some(val) = original {
+            unsafe { std::env::set_var(CREDENTIAL_COMMAND_ENV, val) };
+        }
     }
 }

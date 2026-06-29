@@ -10991,6 +10991,51 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 401);
     }
 
+    #[tokio::test]
+    async fn connect_refreshes_credential_on_401_and_retries() {
+        use crate::credential::CredentialRefresher;
+        use crate::transport::Transport;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let valid_token = store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // The transport starts with a stale token (the server answers 401) but
+        // carries a credential command that prints the valid token. The first
+        // request 401s, the command re-mints, and the retry succeeds — the
+        // session survives an expired/rejected token.
+        let refresher = CredentialRefresher::new(format!("printf %s '{valid_token}'"));
+        let transport = Transport::Remote {
+            client: reqwest::Client::new(),
+            base_url: server.base_url.clone(),
+            bearer_token: tokio::sync::Mutex::new(Some("stale-token".to_string())),
+            refresher: Some(refresher),
+        };
+
+        let result = crate::transport::post_json(&transport, "/session/create", &serde_json::json!({}), None).await;
+        assert!(result.is_ok(), "expected refresh+retry to succeed, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn connect_without_refresher_surfaces_401() {
+        use crate::transport::Transport;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        store_test_token(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // No credential command configured: a rejected token surfaces as an
+        // error rather than being retried.
+        let transport = Transport::remote_static(server.base_url.clone(), Some("stale-token".to_string()));
+        let result = crate::transport::post_json(&transport, "/session/create", &serde_json::json!({}), None).await;
+        let err = result.unwrap_err();
+        assert!(err.contains("401"), "expected the 401 to surface, got {err}");
+    }
+
     // ── OIDC/JWT coexistence (mock IdP) ───────────────────────────────
 
     /// A throwaway HTTP server standing in for an OIDC identity provider: it

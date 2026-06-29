@@ -68,8 +68,30 @@ pub(crate) enum Transport {
     Remote {
         client: reqwest::Client,
         base_url: String,
-        bearer_token: Option<String>,
+        /// The bearer token sent on each request. Interior-mutable so the 401
+        /// refresh path can swap in a freshly-minted token mid-session without
+        /// rebuilding the transport.
+        bearer_token: tokio::sync::Mutex<Option<String>>,
+        /// When set, `post_json` re-runs this command and retries once on a 401,
+        /// keeping interactive sessions alive across short-lived IdP tokens.
+        refresher: Option<crate::credential::CredentialRefresher>,
     },
+}
+
+impl Transport {
+    /// Build a remote transport carrying a static bearer token and no refresh
+    /// hook. The interactive `connect` path constructs `Transport::Remote`
+    /// directly so it can attach a [`crate::credential::CredentialRefresher`];
+    /// one-shot commands use this helper.
+    #[cfg(test)]
+    pub(crate) fn remote_static(base_url: String, bearer_token: Option<String>) -> Self {
+        Transport::Remote {
+            client: reqwest::Client::new(),
+            base_url,
+            bearer_token: tokio::sync::Mutex::new(bearer_token),
+            refresher: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -289,28 +311,51 @@ pub(crate) async fn post_json(
             client,
             base_url,
             bearer_token,
+            refresher,
         } => {
             let url = format!("{base_url}{path}");
+            let payload = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
 
-            let mut request = client.post(&url).header(http::header::CONTENT_TYPE, "application/json");
+            // Build and send a request carrying the supplied token. Borrows are
+            // only held while the request is constructed; the returned future
+            // owns the parsed URL, headers, and body.
+            let send = |token: Option<String>| {
+                let mut request = client.post(&url).header(http::header::CONTENT_TYPE, "application/json");
+                if let Some(t) = &token {
+                    request = request.header(http::header::AUTHORIZATION, format!("Bearer {t}"));
+                }
+                if let Some(sid) = session_id {
+                    request = request.header("x-elastane-session", sid);
+                }
+                request.body(payload.clone()).send()
+            };
 
-            if let Some(token) = bearer_token {
-                request = request.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
-            }
-
-            if let Some(sid) = session_id {
-                request = request.header("x-elastane-session", sid);
-            }
-
-            let response = request
-                .json(body)
-                .send()
-                .await
-                .map_err(|e| format!("request failed: {e}"))?;
-
+            // Snapshot the current token without holding the lock across the send.
+            let token = bearer_token.lock().await.clone();
+            let response = send(token).await.map_err(|e| format!("request failed: {e}"))?;
             let status = response.status();
-            let body = response.bytes().await.map_err(|e| format!("read response body: {e}"))?;
 
+            // On a 401, a configured credential command re-mints the token and
+            // the request is retried once, so an expired or revoked token does
+            // not end an interactive session.
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                if let Some(refresher) = refresher {
+                    let new_token = refresher.fetch().await?;
+                    *bearer_token.lock().await = Some(new_token.clone());
+                    let retry = send(Some(new_token))
+                        .await
+                        .map_err(|e| format!("request failed: {e}"))?;
+                    let retry_status = retry.status();
+                    let retry_body = retry.bytes().await.map_err(|e| format!("read response body: {e}"))?;
+                    if !retry_status.is_success() {
+                        let text = String::from_utf8_lossy(&retry_body);
+                        return Err(format!("server returned {retry_status}: {text}"));
+                    }
+                    return Ok(retry_body);
+                }
+            }
+
+            let body = response.bytes().await.map_err(|e| format!("read response body: {e}"))?;
             if !status.is_success() {
                 let text = String::from_utf8_lossy(&body);
                 return Err(format!("server returned {status}: {text}"));
@@ -426,17 +471,35 @@ pub(crate) async fn connect_transport_with_instance(
         }
         ResolvedInstance::Remote { base_url } => {
             info!(base_url = %base_url, "connecting to remote instance");
-            let credential = crate::credential::resolve_remote_credential(&base_url);
-            let bearer_token = credential.map(|c| match c {
+
+            // A configured credential command both refreshes the token on a 401
+            // and seeds the initial token when no static credential is present.
+            let refresher = crate::credential::resolve_credential_command(project_config_path)?
+                .map(crate::credential::CredentialRefresher::new);
+
+            let static_token = crate::credential::resolve_remote_credential(&base_url).map(|c| match c {
                 elastane_core::Credential::BearerToken(t) => t,
             });
-            if bearer_token.is_some() {
-                debug!(base_url = %base_url, "using stored credential");
-            }
+
+            let bearer_token = match (static_token, &refresher) {
+                (Some(token), _) => {
+                    debug!(base_url = %base_url, "using stored credential");
+                    Some(token)
+                }
+                (None, Some(refresher)) => {
+                    debug!(base_url = %base_url, "minting initial credential via credential command");
+                    Some(refresher.fetch().await.map_err(|reason| CliError::Server {
+                        reason: format!("failed to obtain initial credential: {reason}"),
+                    })?)
+                }
+                (None, None) => None,
+            };
+
             Transport::Remote {
                 client: reqwest::Client::new(),
                 base_url,
-                bearer_token,
+                bearer_token: tokio::sync::Mutex::new(bearer_token),
+                refresher,
             }
         }
     };
@@ -512,7 +575,10 @@ pub(crate) async fn connect_admin_transport(
             Ok(AdminTarget::Remote(Transport::Remote {
                 client: reqwest::Client::new(),
                 base_url,
-                bearer_token,
+                bearer_token: tokio::sync::Mutex::new(bearer_token),
+                // Admin commands are one-shot and rely on the static API-key /
+                // bootstrap-token chain, so no credential-command refresh here.
+                refresher: None,
             }))
         }
     }
@@ -696,7 +762,7 @@ instance = "local://from-config"
         match target {
             AdminTarget::Remote(Transport::Remote {
                 base_url, bearer_token, ..
-            }) => (base_url, bearer_token),
+            }) => (base_url, bearer_token.into_inner()),
             AdminTarget::Remote(_) => panic!("AdminTarget::Remote must hold Transport::Remote"),
             AdminTarget::Local { .. } => panic!("expected AdminTarget::Remote, got Local"),
         }
