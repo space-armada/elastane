@@ -30,6 +30,10 @@
 
 use async_trait::async_trait;
 use base64::Engine;
+use htmd::element_handler::Handlers;
+use htmd::{Element, HtmlToMarkdown};
+use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 use serde_json::Value;
 
 use super::{Cursor, PageListing, PageSummary};
@@ -471,6 +475,500 @@ fn snippet(body: &str) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Storage-format normalization (pure)
+// ---------------------------------------------------------------------------
+//
+// Confluence stores a page as storage-format XHTML: standard tags plus a
+// Confluence vocabulary in the `ac:`/`ri:` namespaces (macros, links, page
+// references), `<![CDATA[…]]>` code bodies, and undeclared HTML entities. The
+// `html5ever`-based `htmd` converter handles the generic XHTML well — GFM tables,
+// fenced code with a language from a `language-*` class — but it parses *HTML*, so
+// on raw storage it turns CDATA into a bogus comment and is blind to the macro
+// vocabulary. Normalization is therefore two passes: first an XML-aware rewrite
+// that maps known macros to plain HTML and degrades unknown macros to a visible
+// placeholder, then `htmd` over the cleaned HTML.
+
+/// The synthetic element an unrecognized macro is rewritten to. A dedicated
+/// [`HtmlToMarkdown`] handler turns it into the visible, unescaped placeholder, so
+/// the macro name survives into the body and search rather than being silently
+/// dropped.
+const PLACEHOLDER_TAG: &str = "macro-placeholder";
+
+/// Macro names rendered as a fenced code block. `noformat` has no language.
+const CODE_MACROS: &[&str] = &["code", "noformat"];
+
+/// Normalize a storage-format XHTML body into the Markdown string the shared
+/// chunker consumes. `base_url` and `space_key` are the context internal page and
+/// Jira links need to build URLs.
+pub(crate) fn storage_to_markdown(xhtml: &str, base_url: &str, space_key: &str) -> CliResult<String> {
+    let html = rewrite_storage_to_html(xhtml, base_url, space_key)?;
+    run_htmd(&html)
+}
+
+/// Rewrite storage-format XHTML to clean HTML: the Confluence macro vocabulary is
+/// transformed (handlers below) and everything else passes through. A malformed
+/// body fails loudly rather than producing a half-converted page; skipping one bad
+/// page over a whole-space sync is the runner's concern.
+fn rewrite_storage_to_html(xhtml: &str, base_url: &str, space_key: &str) -> CliResult<String> {
+    let mut reader = Reader::from_str(xhtml);
+    let mut writer = Writer::new(Vec::new());
+    rewrite_until(&mut reader, &mut writer, None, base_url, space_key)?;
+    String::from_utf8(writer.into_inner()).map_err(|e| CliError::IngestWiki {
+        reason: format!("rewritten Confluence storage HTML was not valid UTF-8: {e}"),
+    })
+}
+
+/// Stream events, transforming the Confluence vocabulary and passing standard
+/// XHTML through, until EOF or — when `stop` is set — the matching end tag (which
+/// is consumed). Nested same-name wrappers never reach `stop` prematurely because
+/// every macro is entered through a handler that consumes its own subtree.
+fn rewrite_until(
+    reader: &mut Reader<&[u8]>,
+    writer: &mut Writer<Vec<u8>>,
+    stop: Option<&[u8]>,
+    base_url: &str,
+    space_key: &str,
+) -> CliResult<()> {
+    loop {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Eof => {
+                if stop.is_some() {
+                    return Err(malformed("unexpected end of body inside a Confluence element"));
+                }
+                return Ok(());
+            }
+            Event::End(e) => {
+                if stop == Some(e.name().as_ref()) {
+                    return Ok(());
+                }
+                writer.write_event(Event::End(e)).map_err(xml_err)?;
+            }
+            Event::Start(e) => handle_element(reader, writer, e, false, base_url, space_key)?,
+            Event::Empty(e) => handle_element(reader, writer, e, true, base_url, space_key)?,
+            Event::Text(t) => writer.write_event(Event::Text(t)).map_err(xml_err)?,
+            Event::CData(c) => {
+                // Outside a code body, CDATA is just text; emit it html-escaped so
+                // html5ever reads character data rather than markup.
+                let raw = String::from_utf8_lossy(&c.into_inner()).into_owned();
+                write_raw(writer, &escape_text(&raw));
+            }
+            // Pass entity/character references (`&nbsp;`, `&amp;`) through verbatim;
+            // html5ever resolves the HTML-named ones in the generic pass.
+            Event::GeneralRef(r) => writer.write_event(Event::GeneralRef(r)).map_err(xml_err)?,
+            // Comments, declarations, PIs, and doctypes carry no page content.
+            _ => {}
+        }
+    }
+}
+
+/// Transform one element. Known macros are rewritten; any other `ac:`/`ri:`
+/// wrapper is unwrapped (kept content, dropped tag); standard XHTML passes through.
+fn handle_element<'i>(
+    reader: &mut Reader<&'i [u8]>,
+    writer: &mut Writer<Vec<u8>>,
+    e: BytesStart<'i>,
+    empty: bool,
+    base_url: &str,
+    space_key: &str,
+) -> CliResult<()> {
+    let name = e.name().as_ref().to_vec();
+    match name.as_slice() {
+        b"ac:structured-macro" => {
+            let macro_name = attr(&e, b"ac:name").unwrap_or_default();
+            if empty {
+                // A bodyless structured macro (toc, children, …) carries nothing to
+                // convert; name it so the loss stays visible.
+                write_placeholder(writer, &macro_name);
+            } else if CODE_MACROS.contains(&macro_name.as_str()) {
+                let (lang, body) = read_code_macro(reader)?;
+                write_code_block(writer, lang.as_deref(), &body);
+            } else if let Some(label) = panel_label(&macro_name) {
+                write_panel(reader, writer, label, base_url, space_key)?;
+            } else if macro_name == "jira" {
+                let key = read_named_param(reader, "key")?;
+                write_jira(writer, base_url, key.as_deref());
+            } else {
+                write_placeholder(writer, &macro_name);
+                reader.read_to_end(e.name()).map_err(xml_err)?;
+            }
+        }
+        b"ac:link" => {
+            if !empty {
+                write_link(reader, writer, base_url, space_key)?;
+            }
+        }
+        n if n.starts_with(b"ac:") || n.starts_with(b"ri:") => {
+            // Any other Confluence wrapper (ac:image, stray ri:*): drop the tag but
+            // keep its inner content so no visible prose is lost.
+            if !empty {
+                rewrite_until(reader, writer, Some(name.as_slice()), base_url, space_key)?;
+            }
+        }
+        _ => {
+            // Standard XHTML: pass through. Children stream on as their own events
+            // (a macro nested in a table cell is still transformed) and the matching
+            // end tag passes through in the End arm.
+            let event = if empty { Event::Empty(e) } else { Event::Start(e) };
+            writer.write_event(event).map_err(xml_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read a `code`/`noformat` macro's subtree, returning its language parameter (when
+/// present and non-empty) and its plain-text body. The body is CDATA in practice;
+/// text is accepted too for resilience.
+fn read_code_macro(reader: &mut Reader<&[u8]>) -> CliResult<(Option<String>, String)> {
+    #[derive(PartialEq)]
+    enum Cap {
+        None,
+        Lang,
+        Body,
+    }
+    let mut cap = Cap::None;
+    let mut lang: Option<String> = None;
+    let mut body = String::new();
+    loop {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Start(e) => match e.name().as_ref() {
+                b"ac:parameter" => {
+                    cap = if attr(&e, b"ac:name").as_deref() == Some("language") {
+                        Cap::Lang
+                    } else {
+                        Cap::None
+                    };
+                }
+                b"ac:plain-text-body" => cap = Cap::Body,
+                _ => {}
+            },
+            Event::End(e) => match e.name().as_ref() {
+                b"ac:structured-macro" => break,
+                b"ac:parameter" | b"ac:plain-text-body" => cap = Cap::None,
+                _ => {}
+            },
+            Event::Text(t) => match cap {
+                Cap::Lang => lang = Some(text_value(&t).trim().to_string()),
+                Cap::Body => body.push_str(&text_value(&t)),
+                Cap::None => {}
+            },
+            Event::CData(c) if cap == Cap::Body => {
+                body.push_str(&String::from_utf8_lossy(&c.into_inner()));
+            }
+            // A non-CDATA code body splits entities into their own events.
+            Event::GeneralRef(r) if cap == Cap::Body => body.push_str(&general_ref_text(&r)),
+            Event::Eof => return Err(malformed("unterminated code macro")),
+            _ => {}
+        }
+    }
+    Ok((lang.filter(|l| !l.is_empty()), body))
+}
+
+/// Read a structured macro's subtree and return the value of the named
+/// `ac:parameter` (e.g. a Jira macro's `key`), if present.
+fn read_named_param(reader: &mut Reader<&[u8]>, param: &str) -> CliResult<Option<String>> {
+    let mut capturing = false;
+    let mut value: Option<String> = None;
+    loop {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Start(e) if e.name().as_ref() == b"ac:parameter" => {
+                capturing = attr(&e, b"ac:name").as_deref() == Some(param);
+            }
+            Event::End(e) => match e.name().as_ref() {
+                b"ac:structured-macro" => break,
+                b"ac:parameter" => capturing = false,
+                _ => {}
+            },
+            Event::Text(t) if capturing => value = Some(text_value(&t).trim().to_string()),
+            Event::CData(c) if capturing => {
+                value = Some(String::from_utf8_lossy(&c.into_inner()).trim().to_string());
+            }
+            Event::Eof => return Err(malformed("unterminated macro")),
+            _ => {}
+        }
+    }
+    Ok(value.filter(|v| !v.is_empty()))
+}
+
+/// Emit a panel macro as a blockquote led by a bold type label, then transform the
+/// `ac:rich-text-body` inner content recursively so a code block or table inside
+/// the panel still converts. Parameter children (e.g. a panel title) are skipped.
+fn write_panel(
+    reader: &mut Reader<&[u8]>,
+    writer: &mut Writer<Vec<u8>>,
+    label: &str,
+    base_url: &str,
+    space_key: &str,
+) -> CliResult<()> {
+    write_raw(writer, "<blockquote><strong>");
+    write_raw(writer, &escape_text(label));
+    write_raw(writer, ":</strong> ");
+    loop {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Start(e) => match e.name().as_ref() {
+                b"ac:rich-text-body" => {
+                    rewrite_until(reader, writer, Some(b"ac:rich-text-body"), base_url, space_key)?;
+                }
+                // A parameter or any other child carries no body prose for the quote.
+                _ => {
+                    reader.read_to_end(e.name()).map_err(xml_err)?;
+                }
+            },
+            Event::End(e) if e.name().as_ref() == b"ac:structured-macro" => break,
+            Event::Eof => return Err(malformed("unterminated panel macro")),
+            _ => {}
+        }
+    }
+    write_raw(writer, "</blockquote>");
+    Ok(())
+}
+
+/// Emit an `ac:link` to another page as an `<a>` to a best-effort display URL. The
+/// link text is the explicit link body, falling back to the target title; the
+/// space is the link's own `ri:space-key` when set, else the run's space.
+fn write_link(
+    reader: &mut Reader<&[u8]>,
+    writer: &mut Writer<Vec<u8>>,
+    base_url: &str,
+    space_key: &str,
+) -> CliResult<()> {
+    let mut title: Option<String> = None;
+    let mut space_override: Option<String> = None;
+    let mut body = String::new();
+    let mut capturing = false;
+    loop {
+        match reader.read_event().map_err(xml_err)? {
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                b"ri:page" => {
+                    title = attr(&e, b"ri:content-title");
+                    space_override = attr(&e, b"ri:space-key");
+                }
+                b"ac:link-body" | b"ac:plain-text-link-body" => capturing = true,
+                _ => {}
+            },
+            Event::End(e) => match e.name().as_ref() {
+                b"ac:link" => break,
+                b"ac:link-body" | b"ac:plain-text-link-body" => capturing = false,
+                _ => {}
+            },
+            Event::Text(t) if capturing => body.push_str(&text_value(&t)),
+            Event::CData(c) if capturing => body.push_str(&String::from_utf8_lossy(&c.into_inner())),
+            Event::GeneralRef(r) if capturing => body.push_str(&general_ref_text(&r)),
+            Event::Eof => return Err(malformed("unterminated link")),
+            _ => {}
+        }
+    }
+    let text = if body.trim().is_empty() {
+        title.clone().unwrap_or_default()
+    } else {
+        body
+    };
+    match title {
+        Some(t) if !t.is_empty() => {
+            let space = space_override.unwrap_or_else(|| space_key.to_string());
+            let url = display_url(base_url, &space, &t);
+            write_raw(
+                writer,
+                &format!("<a href=\"{}\">{}</a>", escape_attr(&url), escape_text(&text)),
+            );
+        }
+        // No resolvable page reference: keep the visible text rather than drop it.
+        _ => write_raw(writer, &escape_text(&text)),
+    }
+    Ok(())
+}
+
+/// Emit a Jira-issue macro as a link to the issue when the wiki base is the classic
+/// `{site}.atlassian.net` form (Jira shares the host), else as inline code carrying
+/// the key so the reference is never lost.
+fn write_jira(writer: &mut Writer<Vec<u8>>, base_url: &str, key: Option<&str>) {
+    let Some(key) = key.filter(|k| !k.is_empty()) else {
+        return;
+    };
+    match classic_site(base_url) {
+        Some(site) => write_raw(
+            writer,
+            &format!(
+                "<a href=\"https://{}.atlassian.net/browse/{}\">{}</a>",
+                site,
+                escape_attr(key),
+                escape_text(key)
+            ),
+        ),
+        None => write_raw(writer, &format!("<code>{}</code>", escape_text(key))),
+    }
+}
+
+/// Emit the placeholder element an unrecognized macro degrades to.
+fn write_placeholder(writer: &mut Writer<Vec<u8>>, macro_name: &str) {
+    let name = if macro_name.is_empty() { "unknown" } else { macro_name };
+    write_raw(
+        writer,
+        &format!("<{PLACEHOLDER_TAG} name=\"{}\"></{PLACEHOLDER_TAG}>", escape_attr(name)),
+    );
+}
+
+/// Emit a fenced-code-ready `<pre><code>`; the language rides as a `language-*`
+/// class so `htmd` carries it onto the fence.
+fn write_code_block(writer: &mut Writer<Vec<u8>>, lang: Option<&str>, body: &str) {
+    write_raw(writer, "<pre><code");
+    if let Some(lang) = lang {
+        write_raw(writer, &format!(" class=\"language-{}\"", escape_attr(lang)));
+    }
+    write_raw(writer, ">");
+    write_raw(writer, &escape_text(body));
+    write_raw(writer, "</code></pre>");
+}
+
+/// Run the generic HTML→Markdown pass, with the placeholder handler that renders an
+/// unknown macro as a visible, unescaped blockquote line.
+fn run_htmd(html: &str) -> CliResult<String> {
+    let converter = HtmlToMarkdown::builder()
+        .add_handler(vec![PLACEHOLDER_TAG], |_: &dyn Handlers, el: Element| {
+            let name = el
+                .attrs
+                .iter()
+                .find(|a| a.name.local.as_ref() == "name")
+                .map(|a| a.value.to_string())
+                .unwrap_or_default();
+            Some(format!("\n\n> [Confluence macro: {name}]\n\n").into())
+        })
+        .build();
+    converter.convert(html).map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to convert Confluence storage to Markdown: {e}"),
+    })
+}
+
+/// The human label for a panel macro, or `None` when the macro is not a panel.
+fn panel_label(macro_name: &str) -> Option<&'static str> {
+    match macro_name {
+        "info" => Some("Info"),
+        "note" => Some("Note"),
+        "warning" => Some("Warning"),
+        "tip" => Some("Tip"),
+        "panel" => Some("Panel"),
+        _ => None,
+    }
+}
+
+/// The `{site}` of a classic `https://{site}.atlassian.net/wiki…` base, or `None`
+/// for a scoped base (`api.atlassian.com`) where the Jira host is not derivable.
+fn classic_site(base_url: &str) -> Option<String> {
+    let after = base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))?;
+    let host = after.split('/').next()?;
+    let site = host.strip_suffix(".atlassian.net")?;
+    if site.is_empty() || site.contains('.') {
+        return None;
+    }
+    Some(site.to_string())
+}
+
+/// Build a best-effort Confluence display URL for a page referenced by title.
+/// Title-based (the `/display/` permalink), so it resolves the current page but
+/// would break on a later rename — a connector-context cost the macro form imposes.
+fn display_url(base_url: &str, space: &str, title: &str) -> String {
+    format!(
+        "{}/display/{}/{}",
+        base_url.trim_end_matches('/'),
+        encode_path_segment(space),
+        encode_path_segment(title)
+    )
+}
+
+/// Encode a string for a Confluence `/display/` path segment: spaces become `+`
+/// and other non-unreserved bytes are percent-encoded.
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch == ' ' {
+            out.push('+');
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            for b in ch.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+/// Decode a text event's character data. Entity references arrive as their own
+/// [`Event::GeneralRef`] events (see [`general_ref_text`]), so a text event never
+/// carries an entity to expand here.
+fn text_value(t: &BytesText) -> String {
+    t.decode()
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(t.as_ref()).into_owned())
+}
+
+/// Resolve a general/character reference event to its text: a numeric reference to
+/// its character, a predefined entity to its character, and any other named entity
+/// (e.g. `&nbsp;`) to a sensible literal so nothing is lost.
+fn general_ref_text(r: &BytesRef) -> String {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return ch.to_string();
+    }
+    let name = r.decode().map(|c| c.into_owned()).unwrap_or_default();
+    match name.as_str() {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        "nbsp" => "\u{00A0}".to_string(),
+        other => format!("&{other};"),
+    }
+}
+
+/// Read one attribute's value off a start tag by its full (namespaced) key, e.g.
+/// `ac:name` or `ri:content-title`. Falls back to the raw bytes when value
+/// normalization hits an undeclared entity rather than dropping the attribute.
+fn attr(e: &BytesStart, key: &[u8]) -> Option<String> {
+    e.attributes().with_checks(false).flatten().find_map(|a| {
+        if a.key.as_ref() != key {
+            return None;
+        }
+        let value = a
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map(|v| v.into_owned())
+            .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+        Some(value)
+    })
+}
+
+/// Append raw bytes to the rewrite buffer (already-formed HTML fragments).
+fn write_raw(writer: &mut Writer<Vec<u8>>, html: &str) {
+    writer.get_mut().extend_from_slice(html.as_bytes());
+}
+
+/// Escape text content for HTML so the generic pass reads it as character data.
+fn escape_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Escape an attribute value (text escapes plus the double quote).
+fn escape_attr(s: &str) -> String {
+    escape_text(s).replace('"', "&quot;")
+}
+
+/// A parse/serialize failure in the storage rewrite.
+fn xml_err<E: std::fmt::Display>(e: E) -> CliError {
+    CliError::IngestWiki {
+        reason: format!("failed to parse Confluence storage format: {e}"),
+    }
+}
+
+/// A structurally-malformed storage body (e.g. an unterminated macro).
+fn malformed(detail: &str) -> CliError {
+    CliError::IngestWiki {
+        reason: format!("malformed Confluence storage format: {detail}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -790,5 +1288,202 @@ mod tests {
         assert_eq!(catch_up_window_start(1_700_000_000), "2023-11-13");
         // A near-zero last sync saturates rather than underflowing.
         assert_eq!(catch_up_window_start(0), "1970-01-01");
+    }
+
+    // ── storage-format normalization ────────────────────────────────
+
+    /// A classic wiki base; Jira shares its host, so Jira macros link to it.
+    const BASE: &str = "https://acme.atlassian.net/wiki";
+
+    /// Normalize against the classic base and the `ENG` space.
+    fn md(xhtml: &str) -> String {
+        storage_to_markdown(xhtml, BASE, "ENG").unwrap()
+    }
+
+    #[test]
+    fn code_macro_becomes_a_language_fence() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="code">"#,
+            r#"<ac:parameter ac:name="language">python</ac:parameter>"#,
+            r#"<ac:plain-text-body><![CDATA[print("hi")]]></ac:plain-text-body>"#,
+            "</ac:structured-macro>"
+        ));
+        assert!(out.contains("```python"), "no language fence: {out}");
+        assert!(out.contains(r#"print("hi")"#), "lost code body: {out}");
+    }
+
+    #[test]
+    fn noformat_macro_becomes_a_plain_fence() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="noformat">"#,
+            r#"<ac:plain-text-body><![CDATA[just text]]></ac:plain-text-body>"#,
+            "</ac:structured-macro>"
+        ));
+        assert!(out.contains("```"), "no fence: {out}");
+        assert!(out.contains("just text"), "lost body: {out}");
+        assert!(!out.contains("language-"), "unexpected language class: {out}");
+    }
+
+    #[test]
+    fn cdata_code_body_survives_with_special_chars() {
+        // The CDATA carries markup-looking text; it must round-trip verbatim, proving
+        // CDATA is neither dropped nor re-interpreted as HTML.
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="code">"#,
+            r#"<ac:parameter ac:name="language">html</ac:parameter>"#,
+            r#"<ac:plain-text-body><![CDATA[<div>&amp;</div>]]></ac:plain-text-body>"#,
+            "</ac:structured-macro>"
+        ));
+        assert!(out.contains("<div>&amp;</div>"), "CDATA body corrupted: {out}");
+    }
+
+    #[test]
+    fn panel_becomes_a_labeled_blockquote() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="warning">"#,
+            r#"<ac:rich-text-body><p>Back up first.</p></ac:rich-text-body>"#,
+            "</ac:structured-macro>"
+        ));
+        assert!(out.contains("**Warning:**"), "missing panel label: {out}");
+        assert!(out.contains("Back up first."), "lost panel body: {out}");
+        assert!(out.trim_start().starts_with('>'), "not a blockquote: {out}");
+    }
+
+    #[test]
+    fn code_nested_in_a_panel_still_fences() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="info"><ac:rich-text-body>"#,
+            r#"<ac:structured-macro ac:name="code">"#,
+            r#"<ac:parameter ac:name="language">rust</ac:parameter>"#,
+            r#"<ac:plain-text-body><![CDATA[let x = 1;]]></ac:plain-text-body>"#,
+            "</ac:structured-macro>",
+            "</ac:rich-text-body></ac:structured-macro>"
+        ));
+        assert!(out.contains("**Info:**"), "missing panel label: {out}");
+        assert!(out.contains("```rust"), "nested fence lost its language: {out}");
+        assert!(out.contains("let x = 1;"), "nested code body lost: {out}");
+    }
+
+    #[test]
+    fn internal_page_link_becomes_a_display_url() {
+        let out = md(concat!(
+            r#"<ac:link><ri:page ri:content-title="Setup Guide" />"#,
+            r#"<ac:plain-text-link-body><![CDATA[See here]]></ac:plain-text-link-body></ac:link>"#
+        ));
+        assert!(
+            out.contains("[See here](https://acme.atlassian.net/wiki/display/ENG/Setup+Guide)"),
+            "unexpected link: {out}"
+        );
+    }
+
+    #[test]
+    fn link_space_key_overrides_the_run_space() {
+        let out = md(concat!(
+            r#"<ac:link><ri:page ri:space-key="OTHER" ri:content-title="Other Page" />"#,
+            r#"<ac:link-body>elsewhere</ac:link-body></ac:link>"#
+        ));
+        assert!(
+            out.contains("display/OTHER/Other+Page"),
+            "space override ignored: {out}"
+        );
+        assert!(out.contains("[elsewhere]("), "lost link text: {out}");
+    }
+
+    #[test]
+    fn link_without_a_body_falls_back_to_the_title() {
+        let out = md(r#"<ac:link><ri:page ri:content-title="Just Title" /></ac:link>"#);
+        assert!(
+            out.contains("[Just Title](https://acme.atlassian.net/wiki/display/ENG/Just+Title)"),
+            "title fallback missing: {out}"
+        );
+    }
+
+    #[test]
+    fn jira_macro_links_on_a_classic_base() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="jira">"#,
+            r#"<ac:parameter ac:name="key">PROJ-123</ac:parameter></ac:structured-macro>"#
+        ));
+        assert!(
+            out.contains("[PROJ-123](https://acme.atlassian.net/browse/PROJ-123)"),
+            "jira issue did not link: {out}"
+        );
+    }
+
+    #[test]
+    fn jira_macro_degrades_to_code_on_a_scoped_base() {
+        // A scoped base hides the site, so the Jira host is not derivable; the key is
+        // kept as inline code rather than guessed at.
+        let scoped = "https://api.atlassian.com/ex/confluence/abc-123/wiki";
+        let out = storage_to_markdown(
+            concat!(
+                r#"<ac:structured-macro ac:name="jira">"#,
+                r#"<ac:parameter ac:name="key">PROJ-9</ac:parameter></ac:structured-macro>"#
+            ),
+            scoped,
+            "ENG",
+        )
+        .unwrap();
+        assert!(out.contains("`PROJ-9`"), "key not preserved as code: {out}");
+        assert!(!out.contains("browse"), "guessed a Jira URL: {out}");
+    }
+
+    #[test]
+    fn unknown_macro_becomes_a_named_placeholder() {
+        let out = md(concat!(
+            r#"<ac:structured-macro ac:name="chart">"#,
+            r#"<ac:parameter ac:name="type">pie</ac:parameter></ac:structured-macro>"#
+        ));
+        assert!(
+            out.contains("> [Confluence macro: chart]"),
+            "missing/garbled placeholder: {out}"
+        );
+    }
+
+    #[test]
+    fn table_becomes_a_gfm_table() {
+        let out = md(concat!(
+            "<table><tbody>",
+            "<tr><th>Name</th><th>Role</th></tr>",
+            "<tr><td>Ada</td><td>Eng</td></tr>",
+            "</tbody></table>"
+        ));
+        // htmd pads cells for alignment, so match on content rather than spacing.
+        assert!(out.contains("| Name") && out.contains("| Role"), "no header row: {out}");
+        assert!(out.contains("---"), "no separator row: {out}");
+        assert!(out.contains("| Ada") && out.contains("| Eng"), "no data row: {out}");
+    }
+
+    #[test]
+    fn entities_survive_the_rewrite() {
+        let out = md("<p>Tom &amp; Jerry&nbsp;run</p>");
+        assert!(out.contains("Tom & Jerry"), "entity lost: {out:?}");
+        assert!(out.contains("run"), "text after nbsp lost: {out:?}");
+    }
+
+    #[test]
+    fn malformed_storage_fails_loudly() {
+        // Mismatched end tag: a genuine structural error, not a recoverable one.
+        let err = storage_to_markdown("<p><strong>hi</p>", BASE, "ENG").unwrap_err();
+        assert!(
+            err.to_string().contains("Confluence storage format"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn normalization_is_byte_stable() {
+        // A mixed document must convert identically on a later run so the content
+        // hash and canonical IDs the chunker derives stay deterministic.
+        let doc = concat!(
+            "<h2>Setup</h2><p>Intro &amp; notes.</p>",
+            r#"<ac:structured-macro ac:name="info"><ac:rich-text-body><p>Heads up.</p></ac:rich-text-body></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[ls -la]]></ac:plain-text-body></ac:structured-macro>"#,
+            "<table><tbody><tr><th>A</th></tr><tr><td>1</td></tr></tbody></table>",
+            r#"<ac:structured-macro ac:name="chart"></ac:structured-macro>"#
+        );
+        let first = md(doc);
+        let second = md(doc);
+        assert_eq!(first, second);
     }
 }

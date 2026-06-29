@@ -1247,6 +1247,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "pulldown-cmark",
+ "quick-xml",
  "regex",
  "reqwest 0.12.28",
  "rpassword",
@@ -3272,6 +3273,15 @@ dependencies = [
  "wasi",
  "web-sys",
  "winapi",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.40.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2474bd2e5029e7ccb6abb2ba48cf2383a333851dedf495901544281590c7da7f"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
