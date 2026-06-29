@@ -32,6 +32,7 @@ pub(crate) struct ConnectorOverrides {
     pub source_collection: Option<String>,
     pub instance: Option<String>,
     pub credential_env: Option<String>,
+    pub email: Option<String>,
 }
 
 /// Resolved connector configuration after layering flags over config over
@@ -44,6 +45,10 @@ pub(crate) struct ConnectorConfig {
     pub source_collection: Option<String>,
     pub instance: Option<String>,
     pub credential_env: String,
+    /// Non-secret account identity a credentialed connector pairs with its token
+    /// (e.g. the Atlassian account email for basic auth). Optional because not
+    /// every connector needs it; the consuming connector validates it when it does.
+    pub email: Option<String>,
 }
 
 impl ConnectorConfig {
@@ -63,6 +68,7 @@ impl ConnectorConfig {
             instance: first_nonempty(overrides.instance, file.instance),
             credential_env: first_nonempty(overrides.credential_env, file.credential_env)
                 .unwrap_or_else(|| DEFAULT_CREDENTIAL_ENV.to_string()),
+            email: first_nonempty(overrides.email, file.email),
         })
     }
 }
@@ -131,6 +137,34 @@ credential_env = "CONFIG_TOKEN"
         let cfg = ConnectorConfig::resolve(overrides, &path).unwrap();
         assert_eq!(cfg.source_collection.as_deref(), Some("ENG"));
         assert_eq!(cfg.credential_env, DEFAULT_CREDENTIAL_ENV);
+    }
+
+    #[test]
+    fn email_resolves_flag_over_config() {
+        let (_dir, path) = write_config(
+            r#"
+[connector]
+email = "config@example.com"
+"#,
+        );
+        // No flag: config wins.
+        let cfg = ConnectorConfig::resolve(ConnectorOverrides::default(), &path).unwrap();
+        assert_eq!(cfg.email.as_deref(), Some("config@example.com"));
+
+        // Flag wins over config.
+        let overrides = ConnectorOverrides {
+            email: Some("flag@example.com".to_string()),
+            ..Default::default()
+        };
+        let cfg = ConnectorConfig::resolve(overrides, &path).unwrap();
+        assert_eq!(cfg.email.as_deref(), Some("flag@example.com"));
+    }
+
+    #[test]
+    fn email_absent_resolves_to_none() {
+        let (_dir, path) = write_config("[project]\n");
+        let cfg = ConnectorConfig::resolve(ConnectorOverrides::default(), &path).unwrap();
+        assert_eq!(cfg.email, None);
     }
 
     #[test]

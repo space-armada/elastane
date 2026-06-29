@@ -3613,6 +3613,8 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         source_collection: run.source_collection,
         instance: run.instance,
         credential_env: run.credential_env,
+        // The MediaWiki connector does not use a paired account email.
+        email: None,
     };
     let cfg = connector_config::ConnectorConfig::resolve(overrides, config_path)?;
     let connector = connectors::mediawiki::MediaWikiConnector::from_config(&cfg)?;

@@ -40,6 +40,7 @@ struct ConnectorSection {
     source_collection: Option<String>,
     instance: Option<String>,
     credential_env: Option<String>,
+    email: Option<String>,
 }
 
 /// The `[connector]` values parsed from `.elastane.toml`, before CLI overrides
@@ -50,6 +51,10 @@ pub(crate) struct ConnectorFileConfig {
     pub source_collection: Option<String>,
     pub instance: Option<String>,
     pub credential_env: Option<String>,
+    /// Non-secret account identity a credentialed connector pairs with its token
+    /// (e.g. the Atlassian account email for basic auth). The email is config, not
+    /// a secret; the token still lives only in the environment or OS keychain.
+    pub email: Option<String>,
 }
 
 /// Load the `[connector]` section from `.elastane.toml`. Returns all-`None` when
@@ -70,6 +75,7 @@ pub(crate) fn load_connector_config(path: &Path) -> CliResult<ConnectorFileConfi
         source_collection: raw.connector.source_collection,
         instance: raw.connector.instance,
         credential_env: raw.connector.credential_env,
+        email: raw.connector.email,
     })
 }
 
@@ -518,6 +524,7 @@ source_base_url = "https://wiki.example.com/w/api.php"
 source_collection = "ENG"
 instance = "local://team-db"
 credential_env = "MY_WIKI_TOKEN"
+email = "ingest@example.com"
 "#,
         )
         .unwrap();
@@ -530,6 +537,7 @@ credential_env = "MY_WIKI_TOKEN"
         assert_eq!(cfg.source_collection.as_deref(), Some("ENG"));
         assert_eq!(cfg.instance.as_deref(), Some("local://team-db"));
         assert_eq!(cfg.credential_env.as_deref(), Some("MY_WIKI_TOKEN"));
+        assert_eq!(cfg.email.as_deref(), Some("ingest@example.com"));
     }
 
     #[test]

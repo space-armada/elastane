@@ -67,15 +67,18 @@ tempfile = "3"
 trybuild = { workspace = true }
 
 [features]
-# The default build ships the first connector. Operators who do not need it can
-# drop it with `--no-default-features` (re-enabling any others they want).
-default = ["connector-mediawiki"]
+# The default build ships the in-tree connectors. Operators who do not need them
+# can drop them with `--no-default-features` (re-enabling any they want).
+default = ["connector-mediawiki", "connector-confluence"]
 test-fakes = ["elastane-inference/test-fakes"]
 
 # Per-connector gates: a build carries only the connectors it enables, so a
 # connector's source-specific API dependencies never bloat a build that omits it.
 # `connectors` is the umbrella that turns on every in-tree connector.
-connectors = ["connector-mediawiki"]
+connectors = ["connector-mediawiki", "connector-confluence"]
 # The MediaWiki connector renders source HTML to Markdown via `htmd`, pulled only
 # when this connector is enabled so a build that omits it carries no HTML parser.
 connector-mediawiki = ["dep:htmd"]
+# The Confluence connector authenticates to Atlassian Cloud and reaches its REST
+# surface with dependencies the crate already carries (reqwest, base64, serde_json).
+connector-confluence = []

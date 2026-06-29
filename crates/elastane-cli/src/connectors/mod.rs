@@ -24,6 +24,13 @@ use crate::source_document::SourceDocument;
 #[cfg(feature = "connector-mediawiki")]
 pub(crate) mod mediawiki;
 
+/// The Confluence connector — the second concrete implementation, behind the
+/// `connector-confluence` feature so it can be dropped from a build that does not
+/// need it. The module currently carries its auth and REST client foundation;
+/// listing, normalization, and the `Connector` trait impl land in later work.
+#[cfg(feature = "connector-confluence")]
+pub(crate) mod confluence;
+
 /// The connector runner: drives any [`Connector`] to collect normalized documents
 /// and persists them through the shared in-process ingestion service. Always
 /// compiled — it is connector-agnostic.
