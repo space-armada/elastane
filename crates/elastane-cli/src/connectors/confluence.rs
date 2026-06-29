@@ -36,9 +36,13 @@ use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
 use serde_json::Value;
 
-use super::{Cursor, PageListing, PageSummary};
+use std::collections::BTreeMap;
+
+use super::{Connector, Cursor, PageListing, PageSummary};
 use crate::connector_config::ConnectorConfig;
 use crate::credential::resolve_connector_credential;
+use crate::ingest_docs;
+use crate::source_document::{SourceDocument, assign_canonical_ids};
 use crate::{CliError, CliResult};
 
 /// Origin-system tag for Confluence pages and the first keying field of the
@@ -177,11 +181,6 @@ impl ConfluenceConnector<HttpConfluenceApi> {
 }
 
 impl<A: ConfluenceApi> ConfluenceConnector<A> {
-    /// The origin-system tag this connector stamps on every page.
-    fn source_system(&self) -> &str {
-        SOURCE_SYSTEM
-    }
-
     /// Issue one authenticated GET and reject a Confluence error envelope loudly so
     /// a source failure never masquerades as an empty result.
     async fn call(&self, path: &str, query: Vec<(String, String)>) -> CliResult<Value> {
@@ -201,6 +200,14 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
         self.call(&page_path(page_id), page_params()).await
     }
 
+    /// Fetch a page's ancestor chain via the v2 ancestors endpoint. The endpoint
+    /// returns only ids (no titles), which is exactly the move/rename-stable signal
+    /// the hierarchy breadcrumb needs; a human-readable breadcrumb is recoverable
+    /// downstream by joining these ids against each ancestor's own ingested title.
+    async fn fetch_ancestors_raw(&self, page_id: &str) -> CliResult<Value> {
+        self.call(&ancestors_path(page_id), Vec::new()).await
+    }
+
     /// List one page of the connector's space via CQL search, resuming from
     /// `cursor` when supplied. With `since` unset the listing is the full space
     /// (the disposable-cache fallback and orphan-prune sweep); with `since` set it
@@ -212,6 +219,82 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
         let cql = cql_for_space(&self.source_collection, since);
         let value = self.call(SEARCH_PATH, list_search_params(&cql, cursor)).await?;
         parse_search_listing(&value)
+    }
+
+    /// Map one fetched v2 page (plus its ancestor-id chain) into the normalized
+    /// [`SourceDocument`] shape, with canonical IDs assigned.
+    ///
+    /// Identity is the move/rename-stable content id (the page-ID identity form), so
+    /// the path-form fields stay empty. The space key, numeric space id, parent id,
+    /// and ancestor breadcrumb ride as `frontmatter.*` metadata — queryable on every
+    /// chunk, never part of identity. The storage body is converted to Markdown
+    /// first, then the shared chunker owns sectioning, splitting, and hashing.
+    fn normalize(&self, page_id: &str, page: &Value, ancestor_ids: Vec<String>) -> CliResult<SourceDocument> {
+        let xhtml = page
+            .pointer("/body/storage/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let markdown = storage_to_markdown(xhtml, &self.base_url, &self.source_collection)?;
+        let content_hash = ingest_docs::hash_content(&markdown);
+        let sections = ingest_docs::chunk_markdown_body(&markdown, ingest_docs::DEFAULT_CHUNK_MAX_TOKENS, |_, sub| {
+            sub.to_string()
+        });
+
+        let mut frontmatter: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(space_id) = id_string(page.get("spaceId")) {
+            frontmatter.insert("frontmatter.space_id".to_string(), Value::String(space_id));
+        }
+        if let Some(parent_id) = id_string(page.get("parentId")) {
+            frontmatter.insert("frontmatter.parent_id".to_string(), Value::String(parent_id));
+        }
+        if !ancestor_ids.is_empty() {
+            frontmatter.insert(
+                "frontmatter.ancestor_ids".to_string(),
+                Value::Array(ancestor_ids.into_iter().map(Value::String).collect()),
+            );
+        }
+
+        let mut doc = SourceDocument {
+            source_system: SOURCE_SYSTEM.to_string(),
+            source_collection: self.source_collection.clone(),
+            source_page_id: Some(page_id.to_string()),
+            source_url: page_url(page, &self.base_url, &self.source_collection),
+            title: page.get("title").and_then(|v| v.as_str()).map(str::to_string),
+            // Page-ID identity form: the path-form fields stay empty.
+            source_dir: String::new(),
+            relative_path: String::new(),
+            updated_at: page
+                .pointer("/version/createdAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            revision_id: id_string(page.pointer("/version/number")),
+            content_hash,
+            frontmatter,
+            sections,
+        };
+        assign_canonical_ids(&mut doc)?;
+        Ok(doc)
+    }
+}
+
+#[async_trait]
+impl<A: ConfluenceApi> Connector for ConfluenceConnector<A> {
+    fn source_system(&self) -> &str {
+        SOURCE_SYSTEM
+    }
+
+    async fn list_pages(&self, cursor: Option<Cursor>) -> CliResult<PageListing> {
+        // A full space list every run: the always-correct, idempotent re-list. The
+        // incremental CQL `lastmodified` window stays available on `list_space_pages`
+        // for the catch-up path that lands with the CLI dispatch.
+        self.list_space_pages(None, cursor.as_ref().map(|c| c.0.as_str())).await
+    }
+
+    async fn fetch_page(&self, page_id: &str) -> CliResult<SourceDocument> {
+        let page = self.fetch_page_raw(page_id).await?;
+        let ancestors = self.fetch_ancestors_raw(page_id).await?;
+        let ancestor_ids = parse_ancestor_ids(&ancestors);
+        self.normalize(page_id, &page, ancestor_ids)
     }
 }
 
@@ -231,6 +314,12 @@ fn page_path(page_id: &str) -> String {
 /// as references (idempotent, unlike rendered `view`) for later normalization.
 fn page_params() -> Vec<(String, String)> {
     vec![("body-format".to_string(), "storage".to_string())]
+}
+
+/// The v2 ancestors path for one content ID, relative to the wiki base. The
+/// endpoint returns the ancestor chain as ids only.
+fn ancestors_path(page_id: &str) -> String {
+    format!("/api/v2/pages/{page_id}/ancestors")
 }
 
 /// Build the v1 search query: a CQL expression, a page-size limit, and the cursor
@@ -359,6 +448,37 @@ fn search_result_to_summary(result: &Value) -> CliResult<PageSummary> {
         updated_at,
         revision_id,
     })
+}
+
+/// Read the ancestor-id chain from a v2 ancestors response (`results[].id`),
+/// preserving the endpoint's order so the breadcrumb runs root-to-parent. An
+/// absent or empty result set is a valid (root-page) empty chain.
+fn parse_ancestor_ids(value: &Value) -> Vec<String> {
+    match value.get("results") {
+        Some(Value::Array(arr)) => arr.iter().filter_map(|a| id_string(a.get("id"))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Build the page's human-facing URL. The v2 response carries the site base and a
+/// `webui` permalink in `_links`; the site base matters because a scoped token's
+/// configured base is the non-human `api.atlassian.com` host. Falls back to joining
+/// the configured base with `webui`, then to the title-based display URL.
+fn page_url(page: &Value, base_url: &str, space_key: &str) -> Option<String> {
+    let links = page.get("_links");
+    let webui = links.and_then(|l| l.get("webui")).and_then(|v| v.as_str());
+    if let Some(webui) = webui {
+        let site = links
+            .and_then(|l| l.get("base"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        return Some(match site {
+            Some(site) => join_url(site, webui),
+            None => join_url(base_url, webui),
+        });
+    }
+    let title = page.get("title").and_then(|v| v.as_str())?;
+    Some(display_url(base_url, space_key, title))
 }
 
 /// Extract the next-page cursor from the response's `_links.next` URL. Confluence
@@ -1288,6 +1408,150 @@ mod tests {
         assert_eq!(catch_up_window_start(1_700_000_000), "2023-11-13");
         // A near-zero last sync saturates rather than underflowing.
         assert_eq!(catch_up_window_start(0), "1970-01-01");
+    }
+
+    // ── page → SourceDocument mapping ───────────────────────────────
+
+    /// A v2 page-fetch response. `spaceId`/`parentId` are numeric like the live
+    /// API; `id_string` coerces them. A `None` parent omits the field (a root page).
+    fn page_response(id: &str, title: &str, parent_id: Option<u64>, body: &str) -> Value {
+        let mut page = json!({
+            "id": id,
+            "title": title,
+            "spaceId": 789,
+            "version": {"number": 4, "createdAt": "2026-03-03T10:00:00.000Z"},
+            "body": {"storage": {"value": body}},
+            "_links": {
+                "base": "https://acme.atlassian.net/wiki",
+                "webui": format!("/spaces/ENG/pages/{id}/{title}"),
+            },
+        });
+        if let Some(pid) = parent_id {
+            page["parentId"] = json!(pid);
+        }
+        page
+    }
+
+    /// A v2 ancestors response: ids only, root-to-parent order.
+    fn ancestors_response(ids: &[u64]) -> Value {
+        json!({"results": ids.iter().map(|id| json!({"id": id, "type": "page"})).collect::<Vec<_>>()})
+    }
+
+    fn canonical_ids(doc: &SourceDocument) -> Vec<String> {
+        doc.sections
+            .iter()
+            .flat_map(|s| s.chunks.iter().map(|c| c.canonical_id.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn fetch_page_normalizes_into_source_document() {
+        let (connector, _) = connector(vec![
+            page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install the agent.</p>"),
+            ancestors_response(&[12, 456]),
+        ]);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+
+        assert_eq!(doc.source_system, "confluence");
+        assert_eq!(doc.source_collection, "ENG");
+        assert_eq!(doc.source_page_id.as_deref(), Some("101"));
+        assert_eq!(doc.title.as_deref(), Some("Setup"));
+        // The human URL is built from the response site base + webui permalink.
+        assert_eq!(
+            doc.source_url.as_deref(),
+            Some("https://acme.atlassian.net/wiki/spaces/ENG/pages/101/Setup")
+        );
+        assert_eq!(doc.updated_at.as_deref(), Some("2026-03-03T10:00:00.000Z"));
+        assert_eq!(doc.revision_id.as_deref(), Some("4"));
+        // Hierarchy and space ride as metadata, never identity.
+        assert_eq!(doc.frontmatter["frontmatter.space_id"], json!("789"));
+        assert_eq!(doc.frontmatter["frontmatter.parent_id"], json!("456"));
+        assert_eq!(doc.frontmatter["frontmatter.ancestor_ids"], json!(["12", "456"]));
+        // Identity is the content-id page form.
+        for id in canonical_ids(&doc) {
+            assert!(id.starts_with("ingest:doc:confluence:101:"), "unexpected id: {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_page_targets_v2_page_then_ancestors() {
+        let (connector, api) = connector(vec![
+            page_response("101", "Setup", Some(456), "<p>Body.</p>"),
+            ancestors_response(&[456]),
+        ]);
+
+        connector.fetch_page("101").await.unwrap();
+
+        let captured = api.captured();
+        assert_eq!(captured[0].0, "/api/v2/pages/101");
+        assert!(
+            captured[0]
+                .1
+                .contains(&("body-format".to_string(), "storage".to_string()))
+        );
+        assert_eq!(captured[1].0, "/api/v2/pages/101/ancestors");
+    }
+
+    #[tokio::test]
+    async fn fetch_page_normalizes_storage_macros_in_body() {
+        let body = "<ac:structured-macro ac:name=\"code\">\
+            <ac:parameter ac:name=\"language\">rust</ac:parameter>\
+            <ac:plain-text-body><![CDATA[fn main() {}]]></ac:plain-text-body>\
+            </ac:structured-macro>";
+        let (connector, _) = connector(vec![page_response("101", "Setup", None, body), ancestors_response(&[])]);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+        let rendered: String = doc
+            .sections
+            .iter()
+            .flat_map(|s| s.chunks.iter().map(|c| c.body.clone()))
+            .collect();
+        assert!(rendered.contains("```rust"), "code macro not fenced: {rendered}");
+        assert!(rendered.contains("fn main()"), "code body lost: {rendered}");
+    }
+
+    #[tokio::test]
+    async fn root_page_omits_parent_and_ancestor_metadata() {
+        let (connector, _) = connector(vec![
+            page_response("101", "Home", None, "<p>Top of the space.</p>"),
+            ancestors_response(&[]),
+        ]);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+        assert!(!doc.frontmatter.contains_key("frontmatter.parent_id"));
+        assert!(!doc.frontmatter.contains_key("frontmatter.ancestor_ids"));
+        // The space id is always present.
+        assert_eq!(doc.frontmatter["frontmatter.space_id"], json!("789"));
+    }
+
+    #[tokio::test]
+    async fn repeat_fetch_yields_identical_canonical_ids() {
+        let (connector, _) = connector(vec![
+            page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install.</p>"),
+            ancestors_response(&[456]),
+            page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install.</p>"),
+            ancestors_response(&[456]),
+        ]);
+
+        let first = connector.fetch_page("101").await.unwrap();
+        let second = connector.fetch_page("101").await.unwrap();
+        assert_eq!(canonical_ids(&first), canonical_ids(&second));
+    }
+
+    #[tokio::test]
+    async fn list_pages_full_lists_the_space() {
+        let (connector, api) = connector(vec![json!({
+            "results": [search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z")],
+            "_links": {},
+        })]);
+
+        let listing = connector.list_pages(None).await.unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(listing.pages[0].source_page_id, "101");
+        // The trait listing uses the unwindowed full-space CQL (no lastmodified).
+        let (_, query) = &api.captured()[0];
+        assert!(query.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
     }
 
     // ── storage-format normalization ────────────────────────────────
