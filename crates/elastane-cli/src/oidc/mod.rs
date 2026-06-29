@@ -20,6 +20,7 @@
 
 mod claims;
 mod config;
+mod introspect;
 mod jwks;
 mod validate;
 
@@ -31,9 +32,11 @@ pub(crate) mod test_support;
 // validator itself is now imported by the request middleware.
 #[allow(unused_imports)]
 pub use config::{
-    AttributeClaim, DEFAULT_LEEWAY_SECS, IdentityClaim, IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule,
-    algorithm_name, is_asymmetric, parse_algorithm,
+    AttributeClaim, DEFAULT_INTROSPECTION_CACHE_MAX_SECS, DEFAULT_LEEWAY_SECS, IdentityClaim, IntrospectionConfig,
+    IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule, algorithm_name, is_asymmetric, parse_algorithm,
 };
+#[allow(unused_imports)]
+pub use introspect::{HttpTokenIntrospector, IntrospectionCache, IntrospectionResponse, TokenIntrospector};
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
 #[allow(unused_imports)]
@@ -106,4 +109,14 @@ pub enum OidcError {
     /// lifetime cannot be proven within the bound.
     #[error("token lifetime cannot be verified: missing `iat` claim")]
     LifetimeUnverifiable,
+
+    /// An RFC 7662 introspection call could not be completed (network, HTTP, auth,
+    /// or response-parse failure). Treated as a rejection (fail closed) rather than
+    /// admitting a token whose state could not be confirmed.
+    #[error("token introspection failed: {0}")]
+    IntrospectionFailed(String),
+
+    /// No introspection-mode issuer reported the token as `active`.
+    #[error("token is not active per introspection")]
+    IntrospectionInactive,
 }

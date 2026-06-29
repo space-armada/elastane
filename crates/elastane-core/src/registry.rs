@@ -77,7 +77,28 @@ pub struct OidcIssuerRecord {
     /// Hard maximum accepted token lifetime, in seconds. When set, the validator
     /// rejects a token whose `exp - iat` exceeds this bound, capping the exposure
     /// window even if the IdP issues long-lived tokens. `None` means no cap.
+    /// Applies to local-JWT validation only; introspection delegates validity to
+    /// the IdP.
     pub max_token_lifetime_secs: Option<u64>,
+    /// How this issuer's tokens are validated: `"local_jwt"` (default — verify the
+    /// JWT signature against `key_source`) or `"introspection"` (delegate to the
+    /// IdP's RFC 7662 endpoint). An older record without this column reads back as
+    /// `"local_jwt"`.
+    pub validation_mode: String,
+    /// RFC 7662 introspection endpoint URL. Meaningful only when `validation_mode`
+    /// is `"introspection"`; empty otherwise.
+    pub introspection_endpoint: String,
+    /// Client identifier the resource server presents to the introspection
+    /// endpoint. An identifier, not a secret, so it lives in config.
+    pub introspection_client_id: Option<String>,
+    /// Name of the environment variable holding the introspection client secret.
+    /// The *name* is config; the secret itself is never stored plaintext on disk
+    /// and is resolved from the environment or keychain at request time.
+    pub introspection_client_secret_env: Option<String>,
+    /// Upper bound, in seconds, on how long an introspection response is cached.
+    /// The effective TTL is the lesser of this and the token's remaining `exp`.
+    /// `None` means the engine default applies.
+    pub introspection_cache_max_secs: Option<u64>,
 }
 
 /// A revoked-token denylist entry persisted in the registry.
@@ -1593,13 +1614,45 @@ impl LayerRegistry {
                     .unwrap_or(NO_EXPIRY_SENTINEL),
             ),
         );
+        params.insert("p12".to_owned(), Value::String(record.validation_mode.as_str().into()));
+        params.insert(
+            "p13".to_owned(),
+            Value::String(record.introspection_endpoint.as_str().into()),
+        );
+        params.insert(
+            "p14".to_owned(),
+            Value::String(record.introspection_client_id.clone().unwrap_or_default().into()),
+        );
+        params.insert(
+            "p15".to_owned(),
+            Value::String(
+                record
+                    .introspection_client_secret_env
+                    .clone()
+                    .unwrap_or_default()
+                    .into(),
+            ),
+        );
+        // Sentinel `-1` encodes "use the engine default"; oidc_issuer_from_row maps
+        // -1 (and a missing column on an older record) back to `None`.
+        params.insert(
+            "p16".to_owned(),
+            Value::Int64(
+                record
+                    .introspection_cache_max_secs
+                    .map(|s| s as i64)
+                    .unwrap_or(NO_EXPIRY_SENTINEL),
+            ),
+        );
 
         session.execute_with_params(
             "INSERT (:_OidcIssuerEntry {\
                 issuer: $p0, key_source_kind: $p1, key_source_url: $p2, \
                 audiences_json: $p3, audience_required: $p4, algorithms_json: $p5, \
                 leeway_secs: $p6, identity_claim: $p7, principal_type_rules_json: $p8, \
-                attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11\
+                attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11, \
+                validation_mode: $p12, introspection_endpoint: $p13, introspection_client_id: $p14, \
+                introspection_client_secret_env: $p15, introspection_cache_max_secs: $p16\
              })",
             params,
         )?;
@@ -1767,7 +1820,9 @@ const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_
 /// Columns returned by OIDC issuer queries, in fixed order.
 const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_source_url, n.audiences_json, \
      n.audience_required, n.algorithms_json, n.leeway_secs, n.identity_claim, \
-     n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs";
+     n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs, \
+     n.validation_mode, n.introspection_endpoint, n.introspection_client_id, \
+     n.introspection_client_secret_env, n.introspection_cache_max_secs";
 
 /// Columns returned by OIDC jti-revocation queries, in fixed order.
 const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
@@ -1851,9 +1906,24 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
     let identity_claim = value_as_str(&row[7]).unwrap_or_default().to_string();
     let principal_type_rules = parse_oidc_json_vec(value_as_str(&row[8]), &issuer)?;
     let attribute_claims = parse_oidc_json_vec(value_as_str(&row[9]), &issuer)?;
-    // Backward-compatible: a pre-87.1 record has no column here, and the `-1`
+    // Backward-compatible: an older record has no column here, and the `-1`
     // sentinel means "no cap"; both map to `None`.
     let max_token_lifetime_secs = match row.get(10) {
+        Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    };
+    // Introspection columns are absent on records written before introspection
+    // support, in which case the issuer is local-JWT and the fields are empty.
+    let validation_mode = match row.get(11) {
+        Some(Value::String(s)) if !s.is_empty() => s.to_string(),
+        _ => "local_jwt".to_string(),
+    };
+    let introspection_endpoint = value_as_str(row.get(12).unwrap_or(&Value::Null))
+        .unwrap_or_default()
+        .to_string();
+    let introspection_client_id = non_empty_string(row.get(13));
+    let introspection_client_secret_env = non_empty_string(row.get(14));
+    let introspection_cache_max_secs = match row.get(15) {
         Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
         _ => None,
     };
@@ -1870,7 +1940,22 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
         principal_type_rules,
         attribute_claims,
         max_token_lifetime_secs,
+        validation_mode,
+        introspection_endpoint,
+        introspection_client_id,
+        introspection_client_secret_env,
+        introspection_cache_max_secs,
     })
+}
+
+/// Reads a non-empty `String` column, returning `None` for an absent, empty, or
+/// non-string value. Used for optional introspection fields stored as `""` when
+/// unset.
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 /// Reconstructs an [`OidcJtiRevocationRecord`] from a query result row.
@@ -3600,6 +3685,35 @@ mod tests {
                 },
             ],
             max_token_lifetime_secs: Some(3600),
+            validation_mode: "local_jwt".to_string(),
+            introspection_endpoint: String::new(),
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+        }
+    }
+
+    fn make_oidc_introspection_record(issuer: &str) -> OidcIssuerRecord {
+        OidcIssuerRecord {
+            issuer: issuer.to_string(),
+            key_source_kind: String::new(),
+            key_source_url: String::new(),
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: Vec::new(),
+            leeway_secs: 60,
+            identity_claim: "email".to_string(),
+            principal_type_rules: Vec::new(),
+            attribute_claims: vec![OidcAttributeClaimRecord {
+                claim: "scope".to_string(),
+                delimiter: Some(" ".to_string()),
+            }],
+            max_token_lifetime_secs: None,
+            validation_mode: "introspection".to_string(),
+            introspection_endpoint: format!("{issuer}/oauth2/introspect"),
+            introspection_client_id: Some("elastane-rs".to_string()),
+            introspection_client_secret_env: Some("ELASTANE_INTROSPECT_SECRET".to_string()),
+            introspection_cache_max_secs: Some(30),
         }
     }
 
@@ -3679,6 +3793,11 @@ mod tests {
             principal_type_rules: Vec::new(),
             attribute_claims: Vec::new(),
             max_token_lifetime_secs: None,
+            validation_mode: "local_jwt".to_string(),
+            introspection_endpoint: String::new(),
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
         };
         reg.store_oidc_issuer(&record).unwrap();
 
@@ -3698,6 +3817,42 @@ mod tests {
         reg.store_oidc_issuer(&record).unwrap();
         let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
         assert_eq!(loaded.max_token_lifetime_secs, Some(3600));
+    }
+
+    #[test]
+    fn oidc_issuer_round_trip_preserves_introspection_config() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_introspection_record("https://opaque.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://opaque.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(loaded.validation_mode, "introspection");
+        assert_eq!(
+            loaded.introspection_endpoint,
+            "https://opaque.example.com/oauth2/introspect"
+        );
+        assert_eq!(loaded.introspection_client_id.as_deref(), Some("elastane-rs"));
+        assert_eq!(
+            loaded.introspection_client_secret_env.as_deref(),
+            Some("ELASTANE_INTROSPECT_SECRET")
+        );
+        assert_eq!(loaded.introspection_cache_max_secs, Some(30));
+    }
+
+    #[test]
+    fn oidc_issuer_local_jwt_defaults_when_introspection_absent() {
+        // A local-JWT record carries no introspection fields; they round-trip as
+        // the local-JWT default rather than leaking an empty introspection mode.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let record = make_oidc_record("https://idp.example.com");
+        reg.store_oidc_issuer(&record).unwrap();
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded.validation_mode, "local_jwt");
+        assert!(loaded.introspection_endpoint.is_empty());
+        assert!(loaded.introspection_client_id.is_none());
+        assert!(loaded.introspection_client_secret_env.is_none());
+        assert!(loaded.introspection_cache_max_secs.is_none());
     }
 
     // ── OIDC jti revocation denylist ─────────────────────────────

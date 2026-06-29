@@ -30,6 +30,21 @@ pub(crate) fn resolve_connector_credential(source_url: &str, env_var_name: &str)
     resolve_credential(&normalized, env_val.as_deref(), keychain_get)
 }
 
+/// Resolve the client secret an RFC 7662 introspection call presents to the IdP.
+///
+/// The secret follows the project's secret-handling rule: never plaintext on
+/// disk. Only the env var *name* is config; the value comes from that named
+/// environment variable first, then the OS keychain keyed by the (normalized)
+/// introspection endpoint. Returns `None` when neither holds a value, leaving the
+/// caller to decide whether the endpoint requires authentication.
+pub(crate) fn resolve_introspection_secret(endpoint: &str, env_var_name: &str) -> Option<String> {
+    let env_val = std::env::var(env_var_name).ok();
+    let normalized = normalize_server_url(endpoint);
+    match resolve_credential(&normalized, env_val.as_deref(), keychain_get)? {
+        Credential::BearerToken(secret) => Some(secret),
+    }
+}
+
 /// Store a credential in the system keychain, keyed by normalized server URL.
 pub(crate) fn keychain_store(server_url: &str, token: &str) -> Result<(), String> {
     let normalized = normalize_server_url(server_url);

@@ -65,7 +65,10 @@ use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
 use tracing::{debug, info, warn};
 
-use crate::oidc::{HttpJwksFetcher, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator};
+use crate::oidc::{
+    HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
+    TokenIntrospector,
+};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -150,6 +153,10 @@ struct AppState {
 struct OidcRuntime {
     validator: Arc<OidcValidator>,
     fetcher: Arc<dyn JwksFetcher>,
+    /// RFC 7662 introspection client, present only when at least one issuer is
+    /// configured for introspection. `None` for JWT-only deployments, so the
+    /// opaque-token path is never taken there.
+    introspector: Option<Arc<dyn TokenIntrospector>>,
 }
 
 /// Builds the OIDC validation runtime from the issuer trust config persisted in
@@ -191,10 +198,26 @@ fn build_oidc_runtime(registry: &LayerRegistry) -> Option<OidcRuntime> {
         }
     };
 
+    // Build the introspection client only when an issuer needs it. A build failure
+    // disables the opaque-token path but leaves JWT validation intact, matching the
+    // JWKS-fetcher fallback above.
+    let introspector: Option<Arc<dyn TokenIntrospector>> = if config.has_introspection() {
+        match HttpTokenIntrospector::new() {
+            Ok(introspector) => Some(Arc::new(introspector)),
+            Err(e) => {
+                warn!(error = %e, "failed to build introspection HTTP client; introspection-mode issuers disabled");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     info!(issuers = config.len(), "OIDC/JWT authentication enabled");
     Some(OidcRuntime {
         validator: Arc::new(OidcValidator::new(config)),
         fetcher: Arc::new(fetcher),
+        introspector,
     })
 }
 
@@ -968,18 +991,33 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
         }
     };
 
-    match record {
-        Some(rec) => {
-            let user = AuthenticatedUser {
-                identity: rec.identity,
-                principal_type: rec.principal_type,
-                attributes: HashMap::new(),
-            };
-            request.extensions_mut().insert(user);
-            Ok(())
-        }
-        None => Err(locked_or_generic_unauthorized(state, "invalid or revoked token")),
+    if let Some(rec) = record {
+        let user = AuthenticatedUser {
+            identity: rec.identity,
+            principal_type: rec.principal_type,
+            attributes: HashMap::new(),
+        };
+        request.extensions_mut().insert(user);
+        return Ok(());
     }
+
+    // Not a JWT and not a known static key: it may be an opaque token an
+    // introspection-mode issuer can validate. Static keys are matched above first,
+    // so a real API key is never sent to an IdP. Tried only when an introspector is
+    // configured, so JWT-only / static-only deployments are unaffected.
+    if let Some(oidc) = &state.oidc {
+        if let Some(introspector) = &oidc.introspector {
+            match oidc.validator.introspect(token, introspector.as_ref()).await {
+                Ok(user) => {
+                    request.extensions_mut().insert(user);
+                    return Ok(());
+                }
+                Err(e) => debug!(error = %e, "OIDC introspection failed"),
+            }
+        }
+    }
+
+    Err(locked_or_generic_unauthorized(state, "invalid or revoked token"))
 }
 
 /// Whether a bearer token is shaped like a JWT and should take the OIDC path

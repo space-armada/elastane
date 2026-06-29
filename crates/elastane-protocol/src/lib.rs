@@ -1232,6 +1232,34 @@ pub struct IdpIssuerDto {
     /// Hard maximum accepted token lifetime in seconds; `None` means no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_token_lifetime_secs: Option<u64>,
+    /// Validation mode: `"local_jwt"` (default) or `"introspection"`. Omitted on
+    /// the wire when local so older peers round-trip unchanged.
+    #[serde(default = "default_validation_mode", skip_serializing_if = "is_local_jwt")]
+    pub validation_mode: String,
+    /// RFC 7662 introspection endpoint URL; empty unless `validation_mode` is
+    /// `"introspection"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub introspection_endpoint: String,
+    /// Client identifier presented to the introspection endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_client_id: Option<String>,
+    /// Name of the environment variable holding the introspection client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_client_secret_env: Option<String>,
+    /// Upper bound, in seconds, on caching of introspection responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection_cache_max_secs: Option<u64>,
+}
+
+/// Default `validation_mode` for a DTO deserialized from a peer that predates
+/// introspection support.
+fn default_validation_mode() -> String {
+    "local_jwt".to_string()
+}
+
+/// Whether the mode is the local-JWT default, used to omit it on the wire.
+fn is_local_jwt(mode: &str) -> bool {
+    mode == "local_jwt"
 }
 
 /// Sets (upserts) one issuer's trust configuration. The body is the issuer
@@ -1307,6 +1335,11 @@ impl From<OidcIssuerRecord> for IdpIssuerDto {
                 })
                 .collect(),
             max_token_lifetime_secs: r.max_token_lifetime_secs,
+            validation_mode: r.validation_mode,
+            introspection_endpoint: r.introspection_endpoint,
+            introspection_client_id: r.introspection_client_id,
+            introspection_client_secret_env: r.introspection_client_secret_env,
+            introspection_cache_max_secs: r.introspection_cache_max_secs,
         }
     }
 }
@@ -1340,6 +1373,11 @@ impl From<IdpIssuerDto> for OidcIssuerRecord {
                 })
                 .collect(),
             max_token_lifetime_secs: d.max_token_lifetime_secs,
+            validation_mode: d.validation_mode,
+            introspection_endpoint: d.introspection_endpoint,
+            introspection_client_id: d.introspection_client_id,
+            introspection_client_secret_env: d.introspection_client_secret_env,
+            introspection_cache_max_secs: d.introspection_cache_max_secs,
         }
     }
 }

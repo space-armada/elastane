@@ -59,12 +59,30 @@ pub(crate) enum IdpAction {
         issuer: String,
 
         /// OIDC discovery document URL (`.../.well-known/openid-configuration`).
-        #[arg(long, conflicts_with = "jwks_url")]
+        #[arg(long, conflicts_with_all = ["jwks_url", "introspection_url"])]
         discovery_url: Option<String>,
 
         /// Direct JWKS document URL.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "introspection_url")]
         jwks_url: Option<String>,
+
+        /// RFC 7662 introspection endpoint URL. Selects introspection validation
+        /// for opaque tokens instead of local JWT signature verification.
+        #[arg(long)]
+        introspection_url: Option<String>,
+
+        /// Client identifier presented to the introspection endpoint (HTTP Basic).
+        #[arg(long, requires = "introspection_url")]
+        introspection_client_id: Option<String>,
+
+        /// Name of the environment variable holding the introspection client
+        /// secret. The secret itself is never stored on disk.
+        #[arg(long, requires = "introspection_url")]
+        introspection_client_secret_env: Option<String>,
+
+        /// Upper bound, in seconds, on caching an introspection response.
+        #[arg(long, requires = "introspection_url")]
+        introspection_cache_max_secs: Option<u64>,
 
         /// Accepted `aud` value (repeatable).
         #[arg(long = "audience")]
@@ -188,6 +206,10 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
             issuer,
             discovery_url,
             jwks_url,
+            introspection_url,
+            introspection_client_id,
+            introspection_client_secret_env,
+            introspection_cache_max_secs,
             audiences,
             no_audience_required,
             algorithms,
@@ -197,19 +219,23 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
             attribute_claims,
             max_token_lifetime_secs,
         } => {
-            let dto = build_issuer_dto(
+            let dto = build_issuer_dto(BuildIssuerArgs {
                 issuer,
                 discovery_url,
                 jwks_url,
+                introspection_url,
+                introspection_client_id,
+                introspection_client_secret_env,
+                introspection_cache_max_secs,
                 audiences,
-                !no_audience_required,
+                audience_required: !no_audience_required,
                 algorithms,
                 leeway_secs,
                 identity_claim,
-                &principal_type_rules,
-                &attribute_claims,
+                principal_type_rules: &principal_type_rules,
+                attribute_claims: &attribute_claims,
                 max_token_lifetime_secs,
-            )?;
+            })?;
             if let Some(dir) = db_dir {
                 return cmd_set_local(&dir, dto);
             }
@@ -300,69 +326,106 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-fn build_issuer_dto(
+/// Inputs to [`build_issuer_dto`], grouped to keep the call site readable as the
+/// `idp set` surface grew a key-source mode plus the introspection knobs.
+struct BuildIssuerArgs<'a> {
     issuer: String,
     discovery_url: Option<String>,
     jwks_url: Option<String>,
+    introspection_url: Option<String>,
+    introspection_client_id: Option<String>,
+    introspection_client_secret_env: Option<String>,
+    introspection_cache_max_secs: Option<u64>,
     audiences: Vec<String>,
     audience_required: bool,
     algorithms: Vec<String>,
     leeway_secs: u64,
     identity_claim: IdentityClaimArg,
-    principal_type_rules: &[String],
-    attribute_claims: &[String],
+    principal_type_rules: &'a [String],
+    attribute_claims: &'a [String],
     max_token_lifetime_secs: Option<u64>,
-) -> CliResult<IdpIssuerDto> {
-    if issuer.trim().is_empty() {
+}
+
+fn build_issuer_dto(args: BuildIssuerArgs<'_>) -> CliResult<IdpIssuerDto> {
+    if args.issuer.trim().is_empty() {
         return Err(CliError::Validation {
             reason: "issuer must not be empty".to_string(),
         });
     }
 
-    let (key_source_kind, key_source_url) = match (discovery_url, jwks_url) {
-        (Some(url), None) => ("discovery".to_string(), url),
-        (None, Some(url)) => ("jwks".to_string(), url),
-        (None, None) => {
-            return Err(CliError::Validation {
-                reason: "one of --discovery-url or --jwks-url is required".to_string(),
-            });
-        }
-        (Some(_), Some(_)) => {
-            return Err(CliError::Validation {
-                reason: "--discovery-url and --jwks-url are mutually exclusive".to_string(),
-            });
-        }
-    };
-
-    let algorithms = if algorithms.is_empty() {
-        vec!["RS256".to_string()]
+    // Introspection mode and local-JWT mode are mutually exclusive key sources;
+    // clap rejects combining the flags, so only one of the three can be set here.
+    let introspection = args.introspection_url.is_some();
+    let (key_source_kind, key_source_url, validation_mode, algorithms) =
+        match (args.introspection_url.clone(), args.discovery_url, args.jwks_url) {
+            (Some(_), None, None) => (String::new(), String::new(), "introspection".to_string(), Vec::new()),
+            (None, Some(url), None) => (
+                "discovery".to_string(),
+                url,
+                "local_jwt".to_string(),
+                default_algorithms(args.algorithms),
+            ),
+            (None, None, Some(url)) => (
+                "jwks".to_string(),
+                url,
+                "local_jwt".to_string(),
+                default_algorithms(args.algorithms),
+            ),
+            (None, None, None) => {
+                return Err(CliError::Validation {
+                    reason: "one of --discovery-url, --jwks-url, or --introspection-url is required".to_string(),
+                });
+            }
+            _ => {
+                return Err(CliError::Validation {
+                    reason: "--discovery-url, --jwks-url, and --introspection-url are mutually exclusive".to_string(),
+                });
+            }
+        };
+    let introspection_endpoint = if introspection {
+        args.introspection_url.unwrap_or_default()
     } else {
-        algorithms
+        String::new()
     };
 
-    let principal_type_rules = principal_type_rules
+    let principal_type_rules = args
+        .principal_type_rules
         .iter()
         .map(|s| parse_principal_type_rule(s))
         .collect::<CliResult<Vec<_>>>()?;
-    let attribute_claims = attribute_claims
+    let attribute_claims = args
+        .attribute_claims
         .iter()
         .map(|s| parse_attribute_claim(s))
         .collect::<CliResult<Vec<_>>>()?;
 
     Ok(IdpIssuerDto {
-        issuer,
+        issuer: args.issuer,
         key_source_kind,
         key_source_url,
-        audiences,
-        audience_required,
+        audiences: args.audiences,
+        audience_required: args.audience_required,
         algorithms,
-        leeway_secs,
-        identity_claim: identity_claim.as_claim().to_string(),
+        leeway_secs: args.leeway_secs,
+        identity_claim: args.identity_claim.as_claim().to_string(),
         principal_type_rules,
         attribute_claims,
-        max_token_lifetime_secs,
+        max_token_lifetime_secs: args.max_token_lifetime_secs,
+        validation_mode,
+        introspection_endpoint,
+        introspection_client_id: args.introspection_client_id,
+        introspection_client_secret_env: args.introspection_client_secret_env,
+        introspection_cache_max_secs: args.introspection_cache_max_secs,
     })
+}
+
+/// Default the local-JWT algorithm allow-list to RS256 when none is given.
+fn default_algorithms(algorithms: Vec<String>) -> Vec<String> {
+    if algorithms.is_empty() {
+        vec!["RS256".to_string()]
+    } else {
+        algorithms
+    }
 }
 
 fn parse_principal_type_rule(raw: &str) -> CliResult<IdpPrincipalTypeRuleDto> {
@@ -609,7 +672,23 @@ async fn cmd_revocations_remote(transport: &Transport) -> CliResult<()> {
 
 fn print_issuer(dto: &IdpIssuerDto) {
     println!("Issuer:        {}", dto.issuer);
-    println!("Key source:    {} {}", dto.key_source_kind, dto.key_source_url);
+    if dto.validation_mode == "introspection" {
+        println!("Validation:    introspection (RFC 7662)");
+        println!("Introspect:    {}", dto.introspection_endpoint);
+        match (&dto.introspection_client_id, &dto.introspection_client_secret_env) {
+            (Some(id), Some(env)) => println!("Client:        {id} (secret from ${env})"),
+            (Some(id), None) => println!("Client:        {id}"),
+            _ => {}
+        }
+        match dto.introspection_cache_max_secs {
+            Some(s) => println!("Cache max:     {s}s"),
+            None => println!("Cache max:     default"),
+        }
+    } else {
+        println!("Validation:    local JWT");
+        println!("Key source:    {} {}", dto.key_source_kind, dto.key_source_url);
+        println!("Algorithms:    {}", dto.algorithms.join(", "));
+    }
     println!(
         "Audiences:     {} (required: {})",
         if dto.audiences.is_empty() {
@@ -619,7 +698,6 @@ fn print_issuer(dto: &IdpIssuerDto) {
         },
         dto.audience_required
     );
-    println!("Algorithms:    {}", dto.algorithms.join(", "));
     println!("Leeway:        {}s", dto.leeway_secs);
     match dto.max_token_lifetime_secs {
         Some(s) => println!("Max lifetime:  {s}s"),
@@ -760,19 +838,44 @@ mod tests {
     }
 
     fn sample_dto(issuer: &str) -> IdpIssuerDto {
-        build_issuer_dto(
-            issuer.to_string(),
-            Some(format!("{issuer}/.well-known/openid-configuration")),
-            None,
-            vec!["elastane".to_string()],
-            true,
-            vec!["RS256".to_string()],
-            60,
-            IdentityClaimArg::Email,
-            &["roles=elastane-admin:admin".to_string()],
-            &["groups".to_string(), "scope: ".to_string()],
-            Some(3600),
-        )
+        build_issuer_dto(BuildIssuerArgs {
+            issuer: issuer.to_string(),
+            discovery_url: Some(format!("{issuer}/.well-known/openid-configuration")),
+            jwks_url: None,
+            introspection_url: None,
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: vec!["RS256".to_string()],
+            leeway_secs: 60,
+            identity_claim: IdentityClaimArg::Email,
+            principal_type_rules: &["roles=elastane-admin:admin".to_string()],
+            attribute_claims: &["groups".to_string(), "scope: ".to_string()],
+            max_token_lifetime_secs: Some(3600),
+        })
+        .unwrap()
+    }
+
+    fn introspection_dto(issuer: &str) -> IdpIssuerDto {
+        build_issuer_dto(BuildIssuerArgs {
+            issuer: issuer.to_string(),
+            discovery_url: None,
+            jwks_url: None,
+            introspection_url: Some(format!("{issuer}/oauth2/introspect")),
+            introspection_client_id: Some("elastane-rs".to_string()),
+            introspection_client_secret_env: Some("ELASTANE_INTROSPECT_SECRET".to_string()),
+            introspection_cache_max_secs: Some(30),
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: Vec::new(),
+            leeway_secs: 60,
+            identity_claim: IdentityClaimArg::Email,
+            principal_type_rules: &[],
+            attribute_claims: &["scope: ".to_string()],
+            max_token_lifetime_secs: None,
+        })
         .unwrap()
     }
 
@@ -1013,46 +1116,86 @@ mod tests {
         );
     }
 
+    fn minimal_args(issuer: &str) -> BuildIssuerArgs<'static> {
+        BuildIssuerArgs {
+            issuer: issuer.to_string(),
+            discovery_url: None,
+            jwks_url: None,
+            introspection_url: None,
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+            audiences: vec!["elastane".to_string()],
+            audience_required: true,
+            algorithms: vec![],
+            leeway_secs: 60,
+            identity_claim: IdentityClaimArg::Email,
+            principal_type_rules: &[],
+            attribute_claims: &[],
+            max_token_lifetime_secs: None,
+        }
+    }
+
     #[test]
     fn build_dto_requires_a_key_source() {
-        let err = build_issuer_dto(
-            "https://idp.example.com".to_string(),
-            None,
-            None,
-            vec![],
-            true,
-            vec![],
-            60,
-            IdentityClaimArg::Email,
-            &[],
-            &[],
-            None,
-        )
-        .unwrap_err();
+        let err = build_issuer_dto(minimal_args("https://idp.example.com")).unwrap_err();
         let CliError::Validation { reason } = err else {
             panic!("expected Validation error");
         };
-        assert!(reason.contains("discovery-url or --jwks-url"));
+        assert!(reason.contains("--introspection-url"));
     }
 
     #[test]
     fn build_dto_defaults_algorithms_to_rs256() {
-        let dto = build_issuer_dto(
-            "https://idp.example.com".to_string(),
-            None,
-            Some("https://idp.example.com/jwks".to_string()),
-            vec!["elastane".to_string()],
-            true,
-            vec![],
-            60,
-            IdentityClaimArg::Email,
-            &[],
-            &[],
-            None,
-        )
+        let dto = build_issuer_dto(BuildIssuerArgs {
+            jwks_url: Some("https://idp.example.com/jwks".to_string()),
+            ..minimal_args("https://idp.example.com")
+        })
         .unwrap();
         assert_eq!(dto.algorithms, vec!["RS256".to_string()]);
         assert_eq!(dto.key_source_kind, "jwks");
+        assert_eq!(dto.validation_mode, "local_jwt");
+    }
+
+    #[test]
+    fn build_dto_introspection_sets_mode_and_fields() {
+        let dto = introspection_dto("https://opaque.example.com");
+        assert_eq!(dto.validation_mode, "introspection");
+        assert_eq!(
+            dto.introspection_endpoint,
+            "https://opaque.example.com/oauth2/introspect"
+        );
+        assert_eq!(dto.introspection_client_id.as_deref(), Some("elastane-rs"));
+        assert_eq!(
+            dto.introspection_client_secret_env.as_deref(),
+            Some("ELASTANE_INTROSPECT_SECRET")
+        );
+        assert_eq!(dto.introspection_cache_max_secs, Some(30));
+        // Local-JWT key source and algorithms are left empty under introspection.
+        assert!(dto.key_source_url.is_empty());
+        assert!(dto.algorithms.is_empty());
+    }
+
+    #[test]
+    fn local_set_persists_introspection_issuer() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        cmd_set_local(dir.path(), introspection_dto("https://opaque.example.com")).unwrap();
+
+        let hierarchy = serve::load_locked_hierarchy(dir.path()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+        let registry = manager.registry().unwrap();
+        let stored = registry
+            .load_oidc_issuer("https://opaque.example.com")
+            .unwrap()
+            .expect("issuer stored");
+        assert_eq!(stored.validation_mode, "introspection");
+        assert_eq!(
+            stored.introspection_endpoint,
+            "https://opaque.example.com/oauth2/introspect"
+        );
+        assert_eq!(stored.introspection_cache_max_secs, Some(30));
     }
 
     #[test]
