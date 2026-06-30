@@ -315,7 +315,7 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
     /// denied — recorded as [`SpaceRestrictionStatus::NotAvailable`] rather than
     /// failing the run. The operator-facing surface for this lands with the CLI
     /// subcommand; the capability is exercised in unit tests today.
-    async fn fetch_space_restriction_status(&self, space_id: &str) -> SpaceRestrictionStatus {
+    pub(crate) async fn fetch_space_restriction_status(&self, space_id: &str) -> SpaceRestrictionStatus {
         match self.get_with_retry(&space_restriction_path(space_id), Vec::new()).await {
             Ok(value) => SpaceRestrictionStatus::Available {
                 restricted: space_is_restricted(&value),
@@ -344,6 +344,29 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
         let cql = cql_for_space(&self.source_collection, since);
         let value = self.call(SEARCH_PATH, list_search_params(&cql, cursor)).await?;
         parse_search_listing(&value)
+    }
+
+    /// Page the space listing to exhaustion, returning every summary in listing
+    /// order. With `since` unset this is the full-space re-list; with `since` set it
+    /// is the incremental catch-up window (`lastmodified >= since`), which touches
+    /// only recently-changed pages. The generic [`runner::list_all_summaries`] drives
+    /// the trait's unwindowed [`Connector::list_pages`]; the windowed walk is
+    /// Confluence-specific (the CQL filter), so it lives here rather than changing
+    /// the connector interface.
+    ///
+    /// [`runner::list_all_summaries`]: crate::connectors::runner::list_all_summaries
+    pub(crate) async fn list_window_summaries(&self, since: Option<&str>) -> CliResult<Vec<PageSummary>> {
+        let mut summaries: Vec<PageSummary> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut listing = self.list_space_pages(since, cursor.as_deref()).await?;
+            summaries.append(&mut listing.pages);
+            match listing.next_cursor {
+                Some(Cursor(next)) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(summaries)
     }
 
     /// Map one fetched v2 page (plus its ancestor-id chain) into the normalized
@@ -826,7 +849,7 @@ fn percent_decode(s: &str) -> String {
 /// full day before the last successful sync, so the date-granular, timezone-
 /// sensitive filter never skips an edit made near the boundary. The connector is
 /// handed the result; it never reads the clock itself.
-fn catch_up_window_start(last_sync_epoch_secs: u64) -> String {
+pub(crate) fn catch_up_window_start(last_sync_epoch_secs: u64) -> String {
     civil_date_utc(last_sync_epoch_secs.saturating_sub(ONE_DAY_SECS))
 }
 
@@ -1946,6 +1969,46 @@ mod tests {
         assert!(query.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
     }
 
+    #[tokio::test]
+    async fn list_window_summaries_pages_the_full_space() {
+        let (connector, api) = connector(vec![
+            json!({
+                "results": [search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z")],
+                "_links": {"next": "/rest/api/search?cursor=page-2&limit=50"},
+            }),
+            json!({
+                "results": [search_result("102", "Banana", 5, "2026-01-02T00:00:00.000Z")],
+                "_links": {},
+            }),
+        ]);
+
+        let summaries = connector.list_window_summaries(None).await.unwrap();
+        let ids: Vec<&str> = summaries.iter().map(|s| s.source_page_id.as_str()).collect();
+        assert_eq!(ids, ["101", "102"]);
+
+        // First request uses the unwindowed full-space CQL with no cursor; the second
+        // replays the cursor parsed from `_links.next`.
+        let captured = api.captured();
+        let (_, first) = &captured[0];
+        assert!(first.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
+        assert!(!first.iter().any(|(k, _)| k == "cursor"));
+        let (_, second) = &captured[1];
+        assert!(second.contains(&("cursor".to_string(), "page-2".to_string())));
+    }
+
+    #[tokio::test]
+    async fn list_window_summaries_applies_the_lastmodified_window() {
+        let (connector, api) = connector(vec![json!({"results": [], "_links": {}})]);
+
+        connector.list_window_summaries(Some("2026-06-13")).await.unwrap();
+
+        let (_, query) = &api.captured()[0];
+        assert!(query.contains(&(
+            "cql".to_string(),
+            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#.to_string()
+        )));
+    }
+
     // ── restriction capture ─────────────────────────────────────────
 
     #[test]
@@ -2246,5 +2309,147 @@ mod tests {
         let first = md(doc);
         let second = md(doc);
         assert_eq!(first, second);
+    }
+
+    // ── end-to-end ingestion flow against a test space ──────────────
+
+    /// One full run's worth of fake responses for a three-page test space: the CQL
+    /// listing, then per-page `(page, ancestors, restrictions)` triples in listing
+    /// order. Page 101 is open, 102 is group-restricted, and 103's body 403s (it is
+    /// listed but no longer readable), so only its single error response is queued —
+    /// the resilient fetch never reaches its ancestors or restrictions.
+    fn test_space_responses() -> Vec<Result<Value, ConfluenceHttpError>> {
+        vec![
+            Ok(json!({
+                "results": [
+                    search_result("101", "Setup", 1, "2026-01-01T00:00:00.000Z"),
+                    search_result("102", "Secret", 1, "2026-01-02T00:00:00.000Z"),
+                    search_result("103", "Gone", 1, "2026-01-03T00:00:00.000Z"),
+                ],
+                "_links": {},
+            })),
+            Ok(page_response("101", "Setup", None, "<p>Install the agent.</p>")),
+            Ok(ancestors_response(&[])),
+            Ok(no_restrictions()),
+            Ok(page_response("102", "Secret", None, "<p>Confidential.</p>")),
+            Ok(ancestors_response(&[])),
+            Ok(group_restriction("read", &["eng-leads"])),
+            http_err(403),
+        ]
+    }
+
+    /// The full Confluence pipeline against a fake test space: list → plan → resilient
+    /// fetch → reconcile → local persist. Asserts the observable behavior end to end —
+    /// an inaccessible page is skipped and recorded (not pruned), restriction metadata
+    /// rides through, search links back to the source page, and a repeat run is a no-op
+    /// upsert rather than a duplicate. A plain (non-tokio) test: the persistence core
+    /// makes its own runtime, so it must not run inside another.
+    #[test]
+    fn end_to_end_ingests_a_test_space_with_restriction_and_skip() {
+        use elastane_protocol::IngestionRunMeta;
+
+        use crate::connectors::runner::{
+            StatePolicy, SyncMode, fetch_planned_resilient, list_all_summaries, plan_fetches, reconcile_skipped,
+        };
+        use crate::connectors::state::ConnectorState;
+
+        let tmp = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(tmp.path()).unwrap();
+
+        // Page 103 was ingested by a prior run, so prior state carries its marker.
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("103".to_string(), "rev-old".to_string());
+
+        let (connector, _) = connector_from(FakeConfluenceApi::from_results(test_space_responses()));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (report, next_state) = rt
+            .block_on(async {
+                let summaries = list_all_summaries(&connector).await?;
+                let (planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                let report = fetch_planned_resilient(&connector, &planned).await?;
+                reconcile_skipped(&prev, &mut next, &report.skipped);
+                Ok::<_, CliError>((report, next))
+            })
+            .unwrap();
+        drop(rt);
+
+        // The 403 page is skipped, the other two ingested; one carries a restriction.
+        let ids: Vec<&str> = report
+            .documents
+            .iter()
+            .map(|d| d.source_page_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, ["101", "102"]);
+        assert_eq!(report.skipped, ["103"]);
+        assert_eq!(report.restricted_pages, 1);
+
+        // The skipped, previously-ingested page is rolled back to its prior marker —
+        // recorded (so a later full-sweep prune does not read it as a deletion), never
+        // advanced as if its new body had been ingested.
+        assert_eq!(next_state.pages.get("103").map(String::as_str), Some("rev-old"));
+        assert_eq!(next_state.pages.get("101").map(String::as_str), Some("1"));
+
+        // Restriction metadata rides on the restricted page; the open page links back.
+        let restricted = report
+            .documents
+            .iter()
+            .find(|d| d.source_page_id.as_deref() == Some("102"))
+            .unwrap();
+        assert_eq!(restricted.frontmatter["frontmatter.restricted"], json!(true));
+        assert_eq!(
+            restricted.frontmatter["frontmatter.restriction_groups"],
+            json!(["eng-leads"])
+        );
+        let open = report
+            .documents
+            .iter()
+            .find(|d| d.source_page_id.as_deref() == Some("101"))
+            .unwrap();
+        assert_eq!(
+            open.source_url.as_deref(),
+            Some("https://acme.atlassian.net/wiki/spaces/ENG/pages/101/Setup")
+        );
+
+        let run = IngestionRunMeta {
+            run_uuid: uuid::Uuid::new_v4().to_string(),
+            source_repo_revision: None,
+            argv: vec!["ingest-wiki".to_string(), "confluence".to_string()],
+        };
+
+        // First run writes one Memory per ingested page.
+        let first = ingest_docs::persist_documents_local(tmp.path(), &report.documents, &run, true).unwrap();
+        assert_eq!(first.processed, 2);
+        let layer_id = first.layer_id.clone();
+        // Release the open manager (and its lock) before the second run.
+        drop(first);
+
+        // A repeat run re-derives the same deterministic IDs, so each page upserts in
+        // place rather than inserting a duplicate.
+        let replay = connector_from(FakeConfluenceApi::from_results(test_space_responses())).0;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let docs = rt
+            .block_on(async {
+                let summaries = list_all_summaries(&replay).await?;
+                let (planned, _next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                Ok::<_, CliError>(fetch_planned_resilient(&replay, &planned).await?.documents)
+            })
+            .unwrap();
+        drop(rt);
+        let second = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, true).unwrap();
+        assert_eq!(second.processed, 2);
+        drop(second);
+
+        // Exactly one Memory node per ingested page survives both runs.
+        let manager = crate::transport::open_existing(tmp.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(layer_id.as_str()).unwrap();
+        let page_nodes = layer
+            .list_canonical_ids()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.starts_with("ingest:doc:confluence:"))
+            .count();
+        assert_eq!(page_nodes, 2, "re-running must not duplicate page memories");
     }
 }

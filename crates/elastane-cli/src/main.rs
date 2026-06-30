@@ -319,9 +319,9 @@ enum Command {
     /// file) for out-of-tree or other-language connectors. Supply exactly one of
     /// the two.
     IngestWiki {
-        /// In-tree connector to run (e.g. `mediawiki`). Omit when using
-        /// `--from-json`.
-        #[cfg(feature = "connector-mediawiki")]
+        /// In-tree connector to run (e.g. `mediawiki`, `confluence`). Omit when
+        /// using `--from-json`.
+        #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
         #[command(subcommand)]
         connector: Option<WikiConnector>,
 
@@ -479,10 +479,11 @@ enum Command {
 /// In-tree wiki connectors, each selected as `elastane ingest-wiki <connector>`.
 /// A connector fetches and normalizes pages; identity, secret scanning, and
 /// persistence are inherited from the shared ingestion service.
-#[cfg(feature = "connector-mediawiki")]
+#[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
 #[derive(Debug, Subcommand)]
 enum WikiConnector {
     /// Ingest pages from a MediaWiki instance via its Action API.
+    #[cfg(feature = "connector-mediawiki")]
     Mediawiki {
         /// Re-fetch and re-ingest every page (idempotent under deterministic IDs).
         #[arg(long)]
@@ -511,6 +512,55 @@ enum WikiConnector {
         /// secret lives only in the environment or the OS keychain.
         #[arg(long, value_name = "ENV_VAR")]
         credential_env: Option<String>,
+
+        /// Instance URI override (e.g. local://slug, https://host:port).
+        #[arg(long)]
+        instance: Option<String>,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ingest pages from a Confluence Cloud space via its REST API.
+    #[cfg(feature = "connector-confluence")]
+    Confluence {
+        /// Re-fetch and re-ingest every page (idempotent under deterministic IDs).
+        #[arg(long)]
+        bulk: bool,
+
+        /// Fetch only pages changed since the last run, using the CQL
+        /// `lastmodified` window over XDG sync state. A wiped cache falls back to
+        /// a full re-list.
+        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        catch_up: bool,
+
+        /// List what would be ingested without fetching bodies or writing anything.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Wiki base URL (overrides `[connector].source_base_url`). Classic:
+        /// `https://your-site.atlassian.net/wiki`; scoped:
+        /// `https://api.atlassian.com/ex/confluence/{cloudId}/wiki`.
+        #[arg(long, value_name = "URL")]
+        source_base_url: Option<String>,
+
+        /// Space key to ingest, recorded on every page
+        /// (overrides `[connector].source_collection`).
+        #[arg(long, value_name = "SPACE_KEY")]
+        source_collection: Option<String>,
+
+        /// Name of the environment variable holding the API token
+        /// (overrides `[connector].credential_env`). The name is config; the
+        /// token lives only in the environment or the OS keychain.
+        #[arg(long, value_name = "ENV_VAR")]
+        credential_env: Option<String>,
+
+        /// Atlassian account email paired with the API token for basic auth
+        /// (overrides `[connector].email`). Non-secret identity, not the token.
+        #[arg(long, value_name = "EMAIL")]
+        email: Option<String>,
 
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
@@ -1347,13 +1397,13 @@ fn run(cli: Cli) -> CliResult<()> {
             )
         }
         Command::IngestWiki {
-            #[cfg(feature = "connector-mediawiki")]
+            #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
             connector,
             from_json,
             instance,
             json,
         } => cmd_ingest_wiki(
-            #[cfg(feature = "connector-mediawiki")]
+            #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
             connector,
             from_json,
             instance,
@@ -3543,12 +3593,12 @@ fn cmd_connect(project: Option<&Path>) -> CliResult<()> {
 /// Dispatch a `ingest-wiki` invocation to an in-tree connector or the
 /// `--from-json` hatch, requiring exactly one of the two.
 fn cmd_ingest_wiki(
-    #[cfg(feature = "connector-mediawiki")] connector: Option<WikiConnector>,
+    #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))] connector: Option<WikiConnector>,
     from_json: Option<String>,
     instance: Option<String>,
     json: bool,
 ) -> CliResult<()> {
-    #[cfg(feature = "connector-mediawiki")]
+    #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
     if let Some(connector) = connector {
         if from_json.is_some() {
             return Err(CliError::IngestWiki {
@@ -3558,6 +3608,7 @@ fn cmd_ingest_wiki(
         return match connector {
             // `bulk` is the default and is implied by `!catch_up`, so it carries no
             // value of its own beyond satisfying the required-mode flag pair.
+            #[cfg(feature = "connector-mediawiki")]
             WikiConnector::Mediawiki {
                 bulk: _,
                 catch_up,
@@ -3573,6 +3624,27 @@ fn cmd_ingest_wiki(
                 source_base_url,
                 source_collection,
                 credential_env,
+                instance,
+                json,
+            }),
+            #[cfg(feature = "connector-confluence")]
+            WikiConnector::Confluence {
+                bulk: _,
+                catch_up,
+                dry_run,
+                source_base_url,
+                source_collection,
+                credential_env,
+                email,
+                instance,
+                json,
+            } => cmd_ingest_wiki_confluence(ConfluenceRun {
+                catch_up,
+                dry_run,
+                source_base_url,
+                source_collection,
+                credential_env,
+                email,
                 instance,
                 json,
             }),
@@ -3697,8 +3769,200 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
     connectors::state::save_connector_state(&state_path, &next_state)
 }
 
+/// Resolved arguments for one Confluence connector run.
+#[cfg(feature = "connector-confluence")]
+struct ConfluenceRun {
+    catch_up: bool,
+    dry_run: bool,
+    source_base_url: Option<String>,
+    source_collection: Option<String>,
+    credential_env: Option<String>,
+    email: Option<String>,
+    instance: Option<String>,
+    json: bool,
+}
+
+/// Run the Confluence connector: list a space (full re-list, or an incremental CQL
+/// `lastmodified` window in catch-up), fetch the changed pages resiliently, surface
+/// access restrictions, persist through the shared ingestion service, and record the
+/// refreshed sync state.
+///
+/// Two behaviors set this apart from the MediaWiki path. A listed page whose body
+/// has become unreadable is skipped (not aborted on) and its ID is recorded so the
+/// orphan scan never mistakes lost read-access for a deletion. And the run surfaces
+/// the source's access restrictions loudly: per-page restricted counts plus the
+/// non-enforcement notice, and a best-effort space-level restriction read — ingested
+/// restricted content is not re-restricted by source ACLs, so the operator must
+/// choose the target tier deliberately. Sync state is written only after a successful
+/// ingest, so a failure never corrupts it.
+#[cfg(feature = "connector-confluence")]
+fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
+    use crate::connectors::Connector;
+    use crate::connectors::confluence::catch_up_window_start;
+    use crate::connectors::runner::{StatePolicy, SyncMode};
+
+    let config_path = Path::new(".elastane.toml");
+    let overrides = connector_config::ConnectorOverrides {
+        source_base_url: run.source_base_url,
+        source_collection: run.source_collection,
+        instance: run.instance,
+        credential_env: run.credential_env,
+        // Confluence basic auth pairs the API token with the account email.
+        email: run.email,
+    };
+    let cfg = connector_config::ConnectorConfig::resolve(overrides, config_path)?;
+    let connector = connectors::confluence::ConfluenceConnector::from_config(&cfg)?;
+
+    // Resolve the target instance once so the state path and the persistence
+    // step key off the same string.
+    let instance_str = match cfg.instance.as_deref() {
+        Some(inst) => inst.to_string(),
+        None => transport::resolve_instance(Some(config_path))?,
+    };
+
+    let mode = if run.catch_up {
+        SyncMode::CatchUp
+    } else {
+        SyncMode::Bulk
+    };
+
+    let state_dir = instance::ensure_remote_state_dir(&instance_str).map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to prepare connector state cache: {e}"),
+    })?;
+    let collection = cfg.source_collection.clone().unwrap_or_default();
+    let state_path = state_dir.join(connectors::state::connector_state_filename(
+        connector.source_system(),
+        &collection,
+    ));
+
+    let prev_state = match mode {
+        SyncMode::CatchUp => connectors::state::load_connector_state(&state_path),
+        SyncMode::Bulk => connectors::state::ConnectorState::default(),
+    };
+
+    // List (cheap) and plan on a fetch runtime; the persistence core makes its own
+    // runtime, so this one must be dropped before persisting.
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+
+    // Catch-up with a prior sync narrows the listing to the CQL `lastmodified`
+    // window and merges onto prior state (an out-of-window page is preserved, not
+    // pruned). A fresh or wiped cache, or a bulk run, lists the whole space and
+    // rebuilds state from it — the disposable-cache fallback that stays idempotent.
+    let (summaries, policy) = match (mode, prev_state.last_sync) {
+        (SyncMode::CatchUp, Some(last_sync)) => {
+            let since = catch_up_window_start(last_sync);
+            let summaries = runtime.block_on(connector.list_window_summaries(Some(&since)))?;
+            (summaries, StatePolicy::Merge)
+        }
+        _ => {
+            let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+            (summaries, StatePolicy::Rebuild)
+        }
+    };
+    let (planned, mut next_state) = connectors::runner::plan_fetches(&summaries, mode, &prev_state, policy);
+
+    if run.dry_run {
+        drop(runtime);
+        return connectors::runner::report_dry_run(&planned, summaries.len(), run.json);
+    }
+
+    // Fetch resiliently: a page that lost read access mid-run is skipped and
+    // recorded, never aborting the whole-space sync.
+    let report = runtime.block_on(connectors::runner::fetch_planned_resilient(&connector, &planned))?;
+
+    // Roll a skipped page back to its prior marker so its new body is never recorded
+    // as ingested and a known page stays recorded against a future deletion prune.
+    connectors::runner::reconcile_skipped(&prev_state, &mut next_state, &report.skipped);
+
+    // Best-effort space-level restriction read, surfaced once per run. The numeric
+    // space ID rides on every fetched page's metadata; with no fetched page there is
+    // nothing to key off, so the read is skipped.
+    if let Some(space_id) = space_id_from_documents(&report.documents) {
+        let status = runtime.block_on(connector.fetch_space_restriction_status(&space_id));
+        report_space_restriction(&status, run.json)?;
+    }
+    drop(runtime);
+
+    // Restricted-page count, the non-enforcement notice, and recorded skips.
+    connectors::runner::report_run_summary(&report, run.json)?;
+
+    let argv_subset = vec![
+        "ingest-wiki".to_string(),
+        "confluence".to_string(),
+        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
+    ];
+    connectors::runner::ingest_documents(
+        &report.documents,
+        Some(&instance_str),
+        config_path,
+        argv_subset,
+        run.json,
+    )?;
+
+    // Stamp the sync time the next catch-up windows from (the connector never reads
+    // the clock; the CLI does) and persist state only after the ingest succeeded.
+    next_state.last_sync = Some(now_epoch_secs());
+    connectors::state::save_connector_state(&state_path, &next_state)
+}
+
+/// The numeric Confluence space ID carried on the first fetched page's metadata, the
+/// coordinate the space-level restriction read keys off.
+#[cfg(feature = "connector-confluence")]
+fn space_id_from_documents(docs: &[source_document::SourceDocument]) -> Option<String> {
+    docs.iter().find_map(|doc| {
+        doc.frontmatter
+            .get("frontmatter.space_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    })
+}
+
+/// Surface the best-effort space-level restriction read. A space-admin token reads
+/// whether the space itself is restricted; a routine ingestion token is denied and
+/// the read is reported as unavailable rather than failing the run.
+#[cfg(feature = "connector-confluence")]
+fn report_space_restriction(status: &connectors::confluence::SpaceRestrictionStatus, json: bool) -> CliResult<()> {
+    use connectors::confluence::SpaceRestrictionStatus;
+    if json {
+        let value = match status {
+            SpaceRestrictionStatus::Available { restricted } => serde_json::json!({
+                "space_restriction": "available",
+                "space_restricted": restricted,
+            }),
+            SpaceRestrictionStatus::NotAvailable => serde_json::json!({
+                "space_restriction": "not_available",
+            }),
+        };
+        return print_json_report(&value);
+    }
+    match status {
+        SpaceRestrictionStatus::Available { restricted: true } => {
+            println!("Space-level restrictions are in force on this space.");
+        }
+        SpaceRestrictionStatus::Available { restricted: false } => {
+            println!("Space-level restrictions: none.");
+        }
+        SpaceRestrictionStatus::NotAvailable => {
+            println!("Space-level restrictions: not available (reading them requires space-admin).");
+        }
+    }
+    Ok(())
+}
+
+/// Current wall-clock time as whole seconds since the Unix epoch, for stamping the
+/// connector sync state. Saturates to `0` before the epoch.
+#[cfg(feature = "connector-confluence")]
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Print a JSON value to stdout with the unstable-report formatting.
-#[cfg(feature = "connector-mediawiki")]
+#[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
 fn print_json_report(report: &serde_json::Value) -> CliResult<()> {
     println!(
         "{}",
