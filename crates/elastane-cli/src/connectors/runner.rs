@@ -21,10 +21,10 @@ use elastane_protocol::IngestionRunMeta;
 
 use super::state::ConnectorState;
 use super::{Connector, Cursor, PageSummary};
-use crate::CliResult;
 use crate::ingest_docs::{self, LocalPersistResult, RemotePersistResult};
 use crate::source_document::SourceDocument;
 use crate::transport::{self, ResolvedInstance};
+use crate::{CliError, CliResult};
 
 /// Whether a connector run re-fetches every page or only those changed since the
 /// last run.
@@ -134,6 +134,119 @@ pub(crate) async fn fetch_planned(
         documents.push(connector.fetch_page(&summary.source_page_id).await?);
     }
     Ok(documents)
+}
+
+/// The outcome of a resilient fetch pass: the documents that fetched, the page IDs
+/// skipped because the connector could no longer read them, and how many fetched
+/// documents carry a source access restriction.
+#[derive(Debug)]
+pub(crate) struct FetchReport {
+    pub documents: Vec<SourceDocument>,
+    pub skipped: Vec<String>,
+    pub restricted_pages: usize,
+}
+
+/// Fetch each planned page, skipping (not aborting on) a page the connector can no
+/// longer read.
+///
+/// A listing is visibility-filtered, so a page that 401/403/404s on its body is the
+/// edge case — a mid-run restriction change or eventual consistency. Such a page is
+/// surfaced as [`CliError::IngestWikiInaccessible`]; this pass warns, records its
+/// ID, and continues, so one inaccessible page never aborts a whole-collection
+/// sync. Every other error (a transient failure that outlived the connector's
+/// retries, a malformed body) still propagates and aborts the run — and since sync
+/// state is written only after a successful run, that abort never corrupts state.
+pub(crate) async fn fetch_planned_resilient(
+    connector: &dyn Connector,
+    planned: &[PageSummary],
+) -> CliResult<FetchReport> {
+    let mut documents: Vec<SourceDocument> = Vec::with_capacity(planned.len());
+    let mut skipped: Vec<String> = Vec::new();
+    let mut restricted_pages = 0usize;
+    for summary in planned {
+        match connector.fetch_page(&summary.source_page_id).await {
+            Ok(doc) => {
+                if is_restricted(&doc) {
+                    restricted_pages += 1;
+                }
+                documents.push(doc);
+            }
+            Err(CliError::IngestWikiInaccessible { page_id, reason }) => {
+                eprintln!("warning: skipping inaccessible page {page_id}: {reason}");
+                skipped.push(page_id);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+    Ok(FetchReport {
+        documents,
+        skipped,
+        restricted_pages,
+    })
+}
+
+/// Whether a normalized document carries a source access-restriction marker.
+fn is_restricted(doc: &SourceDocument) -> bool {
+    doc.frontmatter
+        .get("frontmatter.restricted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reconcile the next sync state for pages skipped because they became unreadable.
+///
+/// [`plan_fetches`] already advanced each listed page's marker in `next`, including
+/// the ones the fetch pass then skipped. For a skipped page, restore its prior
+/// marker (so a marker mismatch re-fetches it once access returns) when one exists,
+/// else drop the advanced marker entirely. Either way the page is never advanced as
+/// if its new body had been ingested, and a known page stays recorded so a future
+/// full-sweep deletion prune does not mistake lost read-access for deletion.
+pub(crate) fn reconcile_skipped(prev: &ConnectorState, next: &mut ConnectorState, skipped: &[String]) {
+    for id in skipped {
+        match prev.pages.get(id) {
+            Some(prior) => {
+                next.pages.insert(id.clone(), prior.clone());
+            }
+            None => {
+                next.pages.remove(id);
+            }
+        }
+    }
+}
+
+/// Surface the restriction and skip outcomes of a run.
+///
+/// Restricted content is ingested but **not** re-restricted by source ACLs, so the
+/// operator must choose the target tier deliberately; the count plus that notice
+/// make the consequence explicit. Skipped pages are reported as recorded (not
+/// pruned). Emits nothing when a run had neither, to stay quiet on the common path.
+pub(crate) fn report_run_summary(report: &FetchReport, json: bool) -> CliResult<()> {
+    if report.restricted_pages == 0 && report.skipped.is_empty() {
+        return Ok(());
+    }
+    if json {
+        let summary = serde_json::json!({
+            "restricted_pages": report.restricted_pages,
+            "skipped_pages": report.skipped,
+            "restriction_enforcement": "none",
+        });
+        return print_json(&summary);
+    }
+    if report.restricted_pages > 0 {
+        println!(
+            "Ingested {} restricted page(s). Ingested restricted content is NOT re-restricted \
+             by source ACLs — choose the target tier deliberately.",
+            report.restricted_pages
+        );
+    }
+    if !report.skipped.is_empty() {
+        println!(
+            "Skipped {} inaccessible page(s), recorded so they are not pruned as deletions: {}",
+            report.skipped.len(),
+            report.skipped.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Report what a run *would* ingest without fetching bodies, persisting, or
@@ -298,6 +411,12 @@ mod tests {
     struct FakeConnector {
         page_size: usize,
         pages: Vec<(String, Option<String>)>,
+        /// IDs whose body fetch returns `IngestWikiInaccessible` (skipped).
+        inaccessible: Vec<String>,
+        /// IDs whose fetched document carries a restriction marker.
+        restricted: Vec<String>,
+        /// IDs whose body fetch returns a non-permission error (aborts the run).
+        hard_fail: Vec<String>,
     }
 
     impl FakeConnector {
@@ -306,7 +425,25 @@ mod tests {
             Self {
                 page_size,
                 pages: ids.iter().map(|id| ((*id).to_string(), None)).collect(),
+                inaccessible: Vec::new(),
+                restricted: Vec::new(),
+                hard_fail: Vec::new(),
             }
+        }
+
+        fn with_inaccessible(mut self, ids: &[&str]) -> Self {
+            self.inaccessible = ids.iter().map(|id| (*id).to_string()).collect();
+            self
+        }
+
+        fn with_restricted(mut self, ids: &[&str]) -> Self {
+            self.restricted = ids.iter().map(|id| (*id).to_string()).collect();
+            self
+        }
+
+        fn with_hard_fail(mut self, ids: &[&str]) -> Self {
+            self.hard_fail = ids.iter().map(|id| (*id).to_string()).collect();
+            self
         }
     }
 
@@ -340,6 +477,17 @@ mod tests {
         }
 
         async fn fetch_page(&self, page_id: &str) -> CliResult<SourceDocument> {
+            if self.inaccessible.iter().any(|id| id == page_id) {
+                return Err(CliError::IngestWikiInaccessible {
+                    page_id: page_id.to_string(),
+                    reason: "test: access denied".to_string(),
+                });
+            }
+            if self.hard_fail.iter().any(|id| id == page_id) {
+                return Err(CliError::IngestWiki {
+                    reason: format!("test: hard failure on {page_id}"),
+                });
+            }
             let body = format!("# Page {page_id}\n\nContent for page {page_id}.");
             let mut doc = SourceDocument {
                 source_system: self.source_system().to_string(),
@@ -367,6 +515,10 @@ mod tests {
                     }],
                 }],
             };
+            if self.restricted.iter().any(|id| id == page_id) {
+                doc.frontmatter
+                    .insert("frontmatter.restricted".to_string(), serde_json::Value::Bool(true));
+            }
             crate::source_document::assign_canonical_ids(&mut doc).unwrap();
             Ok(doc)
         }
@@ -557,6 +709,102 @@ mod tests {
 
     fn fetched_ids(planned: &[PageSummary]) -> Vec<&str> {
         planned.iter().map(|s| s.source_page_id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn resilient_fetch_skips_inaccessible_and_continues() {
+        // Page 2 lost read access mid-run; the run fetches 1 and 3 and records 2.
+        let connector = FakeConnector::unversioned(3, &["1", "2", "3"]).with_inaccessible(&["2"]);
+        let planned = list_all_summaries(&connector).await.unwrap();
+
+        let report = fetch_planned_resilient(&connector, &planned).await.unwrap();
+        let ids: Vec<&str> = report
+            .documents
+            .iter()
+            .map(|d| d.source_page_id.as_deref().unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "3"]);
+        assert_eq!(report.skipped, ["2"]);
+    }
+
+    #[tokio::test]
+    async fn resilient_fetch_aborts_on_non_permission_error() {
+        // A non-permission error is not a skip: it propagates and aborts the run.
+        let connector = FakeConnector::unversioned(3, &["1", "2", "3"]).with_hard_fail(&["2"]);
+        let planned = list_all_summaries(&connector).await.unwrap();
+
+        let err = fetch_planned_resilient(&connector, &planned).await.unwrap_err();
+        assert!(matches!(err, CliError::IngestWiki { .. }), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn resilient_fetch_counts_restricted_pages() {
+        let connector = FakeConnector::unversioned(3, &["1", "2", "3"]).with_restricted(&["1", "3"]);
+        let planned = list_all_summaries(&connector).await.unwrap();
+
+        let report = fetch_planned_resilient(&connector, &planned).await.unwrap();
+        assert_eq!(report.documents.len(), 3);
+        assert_eq!(report.restricted_pages, 2);
+        assert!(report.skipped.is_empty());
+    }
+
+    #[test]
+    fn reconcile_skipped_preserves_a_known_pages_prior_marker() {
+        // plan_fetches already advanced page 2 to its new listing marker; a skip
+        // must roll it back to the prior marker so the new body is never recorded
+        // as ingested, and a mismatch re-fetches it when access returns.
+        let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2-new"))];
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2-old".into());
+
+        let (_planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
+
+        reconcile_skipped(&prev, &mut next, &["2".to_string()]);
+        // Page 2 rolled back; page 1 untouched.
+        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-old"));
+        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
+    }
+
+    #[test]
+    fn reconcile_skipped_drops_a_never_seen_page() {
+        // A page first seen this run that is immediately inaccessible has no prior
+        // marker to keep, so its advanced marker is dropped (re-listed next run).
+        let summaries = vec![summary("9", Some("r9"))];
+        let (_planned, mut next) = plan_fetches(
+            &summaries,
+            SyncMode::Bulk,
+            &ConnectorState::default(),
+            StatePolicy::Rebuild,
+        );
+        assert_eq!(next.pages.get("9").map(String::as_str), Some("r9"));
+
+        reconcile_skipped(&ConnectorState::default(), &mut next, &["9".to_string()]);
+        assert!(!next.pages.contains_key("9"));
+    }
+
+    #[test]
+    fn run_summary_is_quiet_when_nothing_restricted_or_skipped() {
+        let report = FetchReport {
+            documents: vec![],
+            skipped: vec![],
+            restricted_pages: 0,
+        };
+        // Pure output: text and JSON both succeed without panicking.
+        report_run_summary(&report, false).unwrap();
+        report_run_summary(&report, true).unwrap();
+    }
+
+    #[test]
+    fn run_summary_reports_restricted_and_skipped() {
+        let report = FetchReport {
+            documents: vec![],
+            skipped: vec!["7".to_string()],
+            restricted_pages: 2,
+        };
+        report_run_summary(&report, false).unwrap();
+        report_run_summary(&report, true).unwrap();
     }
 
     #[test]

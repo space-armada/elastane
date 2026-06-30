@@ -1041,6 +1041,9 @@ enum CliError {
     #[error("ingest-wiki failed: {reason}")]
     IngestWiki { reason: String },
 
+    #[error("ingest-wiki page {page_id} is inaccessible: {reason}")]
+    IngestWikiInaccessible { page_id: String, reason: String },
+
     #[error("failed to run server: {reason}")]
     Server { reason: String },
 

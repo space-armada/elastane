@@ -36,7 +36,8 @@ use quick_xml::events::{BytesRef, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer, XmlVersion};
 use serde_json::Value;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use super::{Connector, Cursor, PageListing, PageSummary};
 use crate::connector_config::ConnectorConfig;
@@ -66,13 +67,23 @@ const ONE_DAY_SECS: u64 = 86_400;
 // HTTP seam
 // ---------------------------------------------------------------------------
 
+/// A failed Confluence HTTP request. `status` is the response's status code when
+/// the request completed — so a caller can tell a permission denial (401/403/404)
+/// from a transient server error (5xx/429) — or `None` for a transport/network
+/// failure that never reached a response (always retryable).
+pub(crate) struct ConfluenceHttpError {
+    pub status: Option<u16>,
+    pub reason: String,
+}
+
 /// One authenticated GET against the Confluence REST surface, behind a trait so
 /// tests can inject canned responses without a live site. `path` is relative to
 /// the wiki base (e.g. `/api/v2/pages/{id}` or `/rest/api/search`); `query`
-/// carries the endpoint's parameters.
+/// carries the endpoint's parameters. The error carries the HTTP status so the
+/// connector can classify and (where transient) retry.
 #[async_trait]
 pub(crate) trait ConfluenceApi: Send + Sync {
-    async fn get(&self, path: &str, query: Vec<(String, String)>) -> CliResult<Value>;
+    async fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, ConfluenceHttpError>;
 }
 
 /// The production [`ConfluenceApi`]: a reqwest client targeting one wiki base,
@@ -86,7 +97,7 @@ pub(crate) struct HttpConfluenceApi {
 
 #[async_trait]
 impl ConfluenceApi for HttpConfluenceApi {
-    async fn get(&self, path: &str, query: Vec<(String, String)>) -> CliResult<Value> {
+    async fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, ConfluenceHttpError> {
         let url = join_url(&self.base_url, path);
         let resp = self
             .client
@@ -98,7 +109,9 @@ impl ConfluenceApi for HttpConfluenceApi {
             .query(&query)
             .send()
             .await
-            .map_err(|e| CliError::IngestWiki {
+            // A transport failure never reached a response: no status, retryable.
+            .map_err(|e| ConfluenceHttpError {
+                status: None,
                 reason: format!("Confluence request to {path} failed: {e}"),
             })?;
         let status = resp.status();
@@ -106,17 +119,60 @@ impl ConfluenceApi for HttpConfluenceApi {
             // Confluence reports failures with proper status codes; surface the
             // body so the cause (bad CQL, auth, missing page) is visible.
             let body = resp.text().await.unwrap_or_default();
-            return Err(CliError::IngestWiki {
+            return Err(ConfluenceHttpError {
+                status: Some(status.as_u16()),
                 reason: format!(
                     "Confluence request to {path} returned HTTP {status}: {}",
                     snippet(&body)
                 ),
             });
         }
-        resp.json::<Value>().await.map_err(|e| CliError::IngestWiki {
+        resp.json::<Value>().await.map_err(|e| ConfluenceHttpError {
+            status: Some(status.as_u16()),
             reason: format!("Confluence response from {path} was not valid JSON: {e}"),
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Retry policy
+// ---------------------------------------------------------------------------
+
+/// Bounded retry-with-backoff for transient request failures. A rate-limited
+/// source API blips with 5xx/429 and momentary network errors; retrying those a
+/// few times with exponential backoff turns a flaky moment into a slow success
+/// rather than a failed run. Permission and other 4xx failures are never retried.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RetryPolicy {
+    /// Total attempts (the first try plus retries). `1` disables retrying.
+    max_attempts: u32,
+    /// Delay before the first retry; each subsequent retry doubles it.
+    base_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            base_delay: Duration::from_millis(500),
+        }
+    }
+}
+
+/// Whether an HTTP status (or its absence) is worth retrying: a transport failure
+/// (`None`), a 5xx server error, or a 429 rate-limit. Permission and other 4xx
+/// failures are deterministic and never retried.
+fn is_transient(status: Option<u16>) -> bool {
+    match status {
+        None | Some(429) => true,
+        Some(code) => (500..600).contains(&code),
+    }
+}
+
+/// Whether an HTTP status denies access to a page the listing surfaced (401, 403,
+/// or 404). The runner skips and records such a page rather than aborting the run.
+fn is_permission(status: Option<u16>) -> bool {
+    matches!(status, Some(401 | 403 | 404))
 }
 
 // ---------------------------------------------------------------------------
@@ -132,6 +188,8 @@ pub(crate) struct ConfluenceConnector<A: ConfluenceApi = HttpConfluenceApi> {
     /// Logical grouping recorded on every document; a Confluence run targets one
     /// collection (a space key) chosen by the operator.
     source_collection: String,
+    /// How transient request failures are retried before the call gives up.
+    retry: RetryPolicy,
 }
 
 impl ConfluenceConnector<HttpConfluenceApi> {
@@ -176,17 +234,43 @@ impl ConfluenceConnector<HttpConfluenceApi> {
             api,
             base_url,
             source_collection: cfg.source_collection.clone().unwrap_or_default(),
+            retry: RetryPolicy::default(),
         })
     }
 }
 
 impl<A: ConfluenceApi> ConfluenceConnector<A> {
-    /// Issue one authenticated GET and reject a Confluence error envelope loudly so
-    /// a source failure never masquerades as an empty result.
+    /// Issue one authenticated GET, retrying transient failures, and reject a
+    /// Confluence error envelope loudly so a source failure never masquerades as
+    /// an empty result. Every failure maps to a plain [`CliError::IngestWiki`];
+    /// the per-page body fetch ([`fetch_page_raw`]) uses its own classifying path.
     async fn call(&self, path: &str, query: Vec<(String, String)>) -> CliResult<Value> {
-        let value = self.api.get(path, query).await?;
+        let value = self
+            .get_with_retry(path, query)
+            .await
+            .map_err(|e| CliError::IngestWiki { reason: e.reason })?;
         check_api_error(&value)?;
         Ok(value)
+    }
+
+    /// Issue one GET through the seam, retrying transient failures (transport
+    /// errors, 5xx, 429) up to the configured attempt budget with exponential
+    /// backoff. A permission or other deterministic failure returns immediately.
+    async fn get_with_retry(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, ConfluenceHttpError> {
+        let mut attempt: u32 = 1;
+        loop {
+            match self.api.get(path, query.clone()).await {
+                Ok(value) => return Ok(value),
+                Err(err) => {
+                    if attempt >= self.retry.max_attempts || !is_transient(err.status) {
+                        return Err(err);
+                    }
+                    let delay = self.retry.base_delay * 2u32.saturating_pow(attempt - 1);
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     /// Run a CQL query via the v1 search endpoint, resuming from `cursor` when
@@ -195,9 +279,50 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
         self.call(SEARCH_PATH, search_params(cql, cursor)).await
     }
 
-    /// Fetch one page's storage-format body and version via the v2 page endpoint.
+    /// Fetch one page's storage-format body and version via the v2 page endpoint,
+    /// classifying a permission denial — a transport 401/403/404 or a 200 carrying
+    /// an error envelope with one of those statuses — as
+    /// [`CliError::IngestWikiInaccessible`]. v2 listings are visibility-filtered,
+    /// so a listed page that 401s on its body is the edge case (a mid-run
+    /// restriction change, eventual consistency); the runner skips and records it
+    /// rather than aborting the whole-space sync.
     async fn fetch_page_raw(&self, page_id: &str) -> CliResult<Value> {
-        self.call(&page_path(page_id), page_params()).await
+        let value = self
+            .get_with_retry(&page_path(page_id), page_params())
+            .await
+            .map_err(|e| page_fetch_error(page_id, e.status, e.reason))?;
+        // A 200-with-error-envelope can still carry a permission status.
+        if let Some((status, message)) = classify_api_error(&value) {
+            return Err(page_fetch_error(page_id, status, message));
+        }
+        Ok(value)
+    }
+
+    /// Read one page's direct access restrictions, best-effort: the body already
+    /// fetched, so restrictions are supplementary metadata. A permission or other
+    /// error reading them yields the unrestricted default rather than failing the
+    /// page (transient errors still retry inside [`call`]). This is the one extra
+    /// v1 call per page the restriction capture costs.
+    async fn fetch_restrictions(&self, page_id: &str) -> RestrictionMeta {
+        match self.call(&restriction_path(page_id), Vec::new()).await {
+            Ok(value) => parse_restrictions(&value),
+            Err(_) => RestrictionMeta::default(),
+        }
+    }
+
+    /// Read whether the connector's space carries its own restrictions. Reading
+    /// space restrictions requires space-admin, so a non-admin ingestion token is
+    /// denied — recorded as [`SpaceRestrictionStatus::NotAvailable`] rather than
+    /// failing the run. The operator-facing surface for this lands with the CLI
+    /// subcommand; the capability is exercised in unit tests today.
+    async fn fetch_space_restriction_status(&self, space_id: &str) -> SpaceRestrictionStatus {
+        match self.get_with_retry(&space_restriction_path(space_id), Vec::new()).await {
+            Ok(value) => SpaceRestrictionStatus::Available {
+                restricted: space_is_restricted(&value),
+            },
+            // Best-effort: a denied (or otherwise failed) read is unavailable, never fatal.
+            Err(_) => SpaceRestrictionStatus::NotAvailable,
+        }
     }
 
     /// Fetch a page's ancestor chain via the v2 ancestors endpoint. The endpoint
@@ -226,10 +351,17 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
     ///
     /// Identity is the move/rename-stable content id (the page-ID identity form), so
     /// the path-form fields stay empty. The space key, numeric space id, parent id,
-    /// and ancestor breadcrumb ride as `frontmatter.*` metadata — queryable on every
-    /// chunk, never part of identity. The storage body is converted to Markdown
-    /// first, then the shared chunker owns sectioning, splitting, and hashing.
-    fn normalize(&self, page_id: &str, page: &Value, ancestor_ids: Vec<String>) -> CliResult<SourceDocument> {
+    /// ancestor breadcrumb, and direct-restriction signal ride as `frontmatter.*`
+    /// metadata — queryable on every chunk, never part of identity. The storage body
+    /// is converted to Markdown first, then the shared chunker owns sectioning,
+    /// splitting, and hashing.
+    fn normalize(
+        &self,
+        page_id: &str,
+        page: &Value,
+        ancestor_ids: Vec<String>,
+        restrictions: &RestrictionMeta,
+    ) -> CliResult<SourceDocument> {
         let xhtml = page
             .pointer("/body/storage/value")
             .and_then(|v| v.as_str())
@@ -252,6 +384,28 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
                 "frontmatter.ancestor_ids".to_string(),
                 Value::Array(ancestor_ids.into_iter().map(Value::String).collect()),
             );
+        }
+        // Direct restrictions ride as metadata only when in force, so unrestricted
+        // pages stay clean. Group names are the coarse signal a future ACL proposal
+        // needs; individual user identities are deliberately never captured.
+        if restrictions.restricted {
+            frontmatter.insert("frontmatter.restricted".to_string(), Value::Bool(true));
+            frontmatter.insert(
+                "frontmatter.restriction_operations".to_string(),
+                Value::Array(
+                    restrictions
+                        .operations
+                        .iter()
+                        .map(|op| Value::String((*op).to_string()))
+                        .collect(),
+                ),
+            );
+            if !restrictions.groups.is_empty() {
+                frontmatter.insert(
+                    "frontmatter.restriction_groups".to_string(),
+                    Value::Array(restrictions.groups.iter().cloned().map(Value::String).collect()),
+                );
+            }
         }
 
         let mut doc = SourceDocument {
@@ -294,7 +448,8 @@ impl<A: ConfluenceApi> Connector for ConfluenceConnector<A> {
         let page = self.fetch_page_raw(page_id).await?;
         let ancestors = self.fetch_ancestors_raw(page_id).await?;
         let ancestor_ids = parse_ancestor_ids(&ancestors);
-        self.normalize(page_id, &page, ancestor_ids)
+        let restrictions = self.fetch_restrictions(page_id).await;
+        self.normalize(page_id, &page, ancestor_ids, &restrictions)
     }
 }
 
@@ -320,6 +475,19 @@ fn page_params() -> Vec<(String, String)> {
 /// endpoint returns the ancestor chain as ids only.
 fn ancestors_path(page_id: &str) -> String {
     format!("/api/v2/pages/{page_id}/ancestors")
+}
+
+/// The v1 per-page restriction path for one content ID, relative to the wiki base.
+/// v2 has no restriction surface, so direct restrictions cost this one extra v1
+/// call per page.
+fn restriction_path(page_id: &str) -> String {
+    format!("/rest/api/content/{page_id}/restriction")
+}
+
+/// The v2 space-restrictions path for one numeric space ID, relative to the wiki
+/// base. Reading it requires space-admin, so the call is best-effort.
+fn space_restriction_path(space_id: &str) -> String {
+    format!("/api/v2/spaces/{space_id}/restrictions")
 }
 
 /// Build the v1 search query: a CQL expression, a page-size limit, and the cursor
@@ -374,10 +542,13 @@ fn join_url(base: &str, path: &str) -> String {
 // Response shaping (pure)
 // ---------------------------------------------------------------------------
 
-/// Reject a Confluence error envelope loudly. The REST surface usually signals
-/// failure with an HTTP status (handled at the transport), but some endpoints and
-/// proxies return a 200 with an error body, so the payload is inspected too.
-fn check_api_error(value: &Value) -> CliResult<()> {
+/// Inspect a Confluence response for an error envelope, returning the status code
+/// it carries (when present) and a human-readable message — or `None` for a normal
+/// (non-error) response. The REST surface usually signals failure with an HTTP
+/// status (handled at the transport), but some endpoints and proxies return a 200
+/// with an error body, so the payload is inspected too; exposing the status lets
+/// the body-fetch path classify a permission denial the same way either arrives.
+fn classify_api_error(value: &Value) -> Option<(Option<u16>, String)> {
     // The v2/v1 array form: `{ "errors": [ { "title": "...", "status": 400 } ] }`.
     if let Some(errors) = value.get("errors").and_then(|v| v.as_array()) {
         if let Some(first) = errors.first() {
@@ -386,25 +557,45 @@ fn check_api_error(value: &Value) -> CliResult<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("no detail provided");
             let status = first.get("status").and_then(Value::as_i64);
-            return Err(CliError::IngestWiki {
-                reason: match status {
-                    Some(code) => format!("Confluence API error {code}: {title}"),
-                    None => format!("Confluence API error: {title}"),
-                },
-            });
+            let message = match status {
+                Some(code) => format!("Confluence API error {code}: {title}"),
+                None => format!("Confluence API error: {title}"),
+            };
+            return Some((status.and_then(|c| u16::try_from(c).ok()), message));
         }
     }
     // The legacy scalar form: `{ "statusCode": 401, "message": "..." }`.
     if let Some(message) = value.get("message").and_then(|v| v.as_str()) {
         let status = value.get("statusCode").and_then(Value::as_i64);
-        return Err(CliError::IngestWiki {
-            reason: match status {
-                Some(code) => format!("Confluence API error {code}: {message}"),
-                None => format!("Confluence API error: {message}"),
-            },
-        });
+        let message = match status {
+            Some(code) => format!("Confluence API error {code}: {message}"),
+            None => format!("Confluence API error: {message}"),
+        };
+        return Some((status.and_then(|c| u16::try_from(c).ok()), message));
     }
-    Ok(())
+    None
+}
+
+/// Reject a Confluence error envelope loudly, mapping any to [`CliError::IngestWiki`].
+fn check_api_error(value: &Value) -> CliResult<()> {
+    match classify_api_error(value) {
+        Some((_, message)) => Err(CliError::IngestWiki { reason: message }),
+        None => Ok(()),
+    }
+}
+
+/// Map a body-fetch failure to a CLI error: a permission denial (401/403/404)
+/// becomes the skippable [`CliError::IngestWikiInaccessible`]; anything else stays
+/// a plain [`CliError::IngestWiki`] that aborts the run.
+fn page_fetch_error(page_id: &str, status: Option<u16>, reason: String) -> CliError {
+    if is_permission(status) {
+        CliError::IngestWikiInaccessible {
+            page_id: page_id.to_string(),
+            reason,
+        }
+    } else {
+        CliError::IngestWiki { reason }
+    }
 }
 
 /// Turn a v1 search response into a [`PageListing`]: each `results` entry becomes
@@ -458,6 +649,86 @@ fn parse_ancestor_ids(value: &Value) -> Vec<String> {
         Some(Value::Array(arr)) => arr.iter().filter_map(|a| id_string(a.get("id"))).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Direct (not inherited) access restrictions captured for one page. Group names
+/// are the coarse signal a future ACL-mapping proposal needs; individual user
+/// identities are deliberately never captured, so no per-user PII is stored.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RestrictionMeta {
+    /// Whether any view/edit restriction (user or group) is in force.
+    restricted: bool,
+    /// The restricted operations as `"view"`/`"edit"`, in canonical order.
+    operations: Vec<&'static str>,
+    /// The restricted-to group names, sorted and deduplicated.
+    groups: Vec<String>,
+}
+
+/// Whether a Confluence space's own restrictions could be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SpaceRestrictionStatus {
+    /// The read succeeded; `restricted` reports whether the space carries any.
+    Available { restricted: bool },
+    /// The read was denied or failed — reading space restrictions needs
+    /// space-admin, so a routine ingestion token records this rather than failing.
+    NotAvailable,
+}
+
+/// Parse a v1 `content/{id}/restriction` response into the direct-restriction
+/// signal. Each `results[]` entry is one operation (`read`/`update`) with its
+/// `restrictions.user`/`restrictions.group` sets; an operation counts as
+/// restricting when it names any user or group. Group names are collected (sorted,
+/// deduplicated) and **user identities are ignored** so no PII is stored. The
+/// operation maps to the human verb (`read` → `view`, `update` → `edit`).
+fn parse_restrictions(value: &Value) -> RestrictionMeta {
+    let mut restricted_ops: BTreeSet<&'static str> = BTreeSet::new();
+    let mut groups: BTreeSet<String> = BTreeSet::new();
+    for entry in value.get("results").and_then(|v| v.as_array()).into_iter().flatten() {
+        let op = match entry.get("operation").and_then(|v| v.as_str()) {
+            Some("read") => "view",
+            Some("update") => "edit",
+            _ => continue,
+        };
+        let restrictions = entry.get("restrictions");
+        let group_names: Vec<String> = restrictions
+            .and_then(|r| r.pointer("/group/results"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|g| g.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let user_count = restrictions
+            .and_then(|r| r.pointer("/user/results"))
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if !group_names.is_empty() || user_count > 0 {
+            restricted_ops.insert(op);
+            groups.extend(group_names);
+        }
+    }
+    // Canonical operation order regardless of the source's result order.
+    let operations: Vec<&'static str> = ["view", "edit"]
+        .into_iter()
+        .filter(|op| restricted_ops.contains(op))
+        .collect();
+    RestrictionMeta {
+        restricted: !operations.is_empty(),
+        operations,
+        groups: groups.into_iter().collect(),
+    }
+}
+
+/// Whether a v2 space-restrictions response reports any restriction in force: a
+/// non-empty `results` set. Defensive — an absent or non-array body reads as
+/// unrestricted.
+fn space_is_restricted(value: &Value) -> bool {
+    value
+        .get("results")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| !arr.is_empty())
 }
 
 /// Build the page's human-facing URL. The v2 response carries the site base and a
@@ -1098,19 +1369,25 @@ mod tests {
 
     use super::*;
 
-    /// An in-memory [`ConfluenceApi`]: returns queued responses in order and
-    /// records every request's `(path, query)` for assertions. Cloning shares the
-    /// state, so a test keeps one handle after moving another into the connector.
+    /// An in-memory [`ConfluenceApi`]: returns queued results in order and records
+    /// every request's `(path, query)` for assertions. Cloning shares the state,
+    /// so a test keeps one handle after moving another into the connector. A
+    /// queued `Err` models a transport-level failure (status + reason), which the
+    /// success-only [`FakeConfluenceApi::new`] never produces.
     #[derive(Clone)]
     struct FakeConfluenceApi {
-        responses: Arc<Mutex<VecDeque<Value>>>,
+        responses: Arc<Mutex<VecDeque<Result<Value, ConfluenceHttpError>>>>,
         captured: Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>,
     }
 
     impl FakeConfluenceApi {
         fn new(responses: Vec<Value>) -> Self {
+            Self::from_results(responses.into_iter().map(Ok).collect())
+        }
+
+        fn from_results(results: Vec<Result<Value, ConfluenceHttpError>>) -> Self {
             Self {
-                responses: Arc::new(Mutex::new(responses.into())),
+                responses: Arc::new(Mutex::new(results.into())),
                 captured: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -1120,26 +1397,41 @@ mod tests {
         }
     }
 
+    /// A queued transport-level failure carrying an HTTP status.
+    fn http_err(status: u16) -> Result<Value, ConfluenceHttpError> {
+        Err(ConfluenceHttpError {
+            status: Some(status),
+            reason: format!("HTTP {status}"),
+        })
+    }
+
     #[async_trait]
     impl ConfluenceApi for FakeConfluenceApi {
-        async fn get(&self, path: &str, query: Vec<(String, String)>) -> CliResult<Value> {
+        async fn get(&self, path: &str, query: Vec<(String, String)>) -> Result<Value, ConfluenceHttpError> {
             self.captured.lock().unwrap().push((path.to_string(), query));
-            self.responses
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| CliError::IngestWiki {
+            self.responses.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(ConfluenceHttpError {
+                    status: None,
                     reason: "fake API has no response queued".to_string(),
                 })
+            })
         }
     }
 
     fn connector(responses: Vec<Value>) -> (ConfluenceConnector<FakeConfluenceApi>, FakeConfluenceApi) {
-        let api = FakeConfluenceApi::new(responses);
+        connector_from(FakeConfluenceApi::new(responses))
+    }
+
+    fn connector_from(api: FakeConfluenceApi) -> (ConfluenceConnector<FakeConfluenceApi>, FakeConfluenceApi) {
         let connector = ConfluenceConnector {
             api: api.clone(),
             base_url: "https://acme.atlassian.net/wiki".to_string(),
             source_collection: "ENG".to_string(),
+            // Zero backoff so retry tests do not actually sleep.
+            retry: RetryPolicy {
+                max_attempts: 3,
+                base_delay: Duration::ZERO,
+            },
         };
         (connector, api)
     }
@@ -1227,6 +1519,76 @@ mod tests {
         let err = connector.fetch_page_raw("42").await.unwrap_err().to_string();
         assert!(err.contains("401"), "got: {err}");
         assert!(err.contains("Unauthorized"), "got: {err}");
+    }
+
+    #[test]
+    fn transient_statuses_are_5xx_429_and_transport() {
+        assert!(is_transient(None), "a transport failure is retryable");
+        assert!(is_transient(Some(429)), "rate-limit is retryable");
+        assert!(is_transient(Some(500)));
+        assert!(is_transient(Some(503)));
+        assert!(!is_transient(Some(404)), "a 404 is not retryable");
+        assert!(!is_transient(Some(401)));
+        assert!(!is_transient(Some(200)));
+    }
+
+    #[test]
+    fn permission_statuses_are_401_403_404() {
+        assert!(is_permission(Some(401)));
+        assert!(is_permission(Some(403)));
+        assert!(is_permission(Some(404)));
+        assert!(!is_permission(Some(500)));
+        assert!(!is_permission(Some(429)));
+        assert!(!is_permission(None));
+    }
+
+    #[tokio::test]
+    async fn get_with_retry_recovers_from_a_transient_blip() {
+        // Two 503s then a success: within the 3-attempt budget, so the call wins.
+        let api = FakeConfluenceApi::from_results(vec![http_err(503), http_err(503), Ok(json!({"id": "1"}))]);
+        let (connector, api) = connector_from(api);
+
+        let value = connector.fetch_page_raw("1").await.unwrap();
+        assert_eq!(value["id"], json!("1"));
+        // Three round trips: the page path was requested each attempt.
+        assert_eq!(api.captured().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn get_with_retry_gives_up_after_the_attempt_budget() {
+        // Three 500s exhausts the 3-attempt budget; the last error surfaces.
+        let api = FakeConfluenceApi::from_results(vec![http_err(500), http_err(500), http_err(500)]);
+        let (connector, api) = connector_from(api);
+
+        let err = connector.fetch_page_raw("1").await.unwrap_err();
+        assert!(matches!(err, CliError::IngestWiki { .. }), "got: {err}");
+        assert_eq!(api.captured().len(), 3, "must stop at the attempt budget");
+    }
+
+    #[tokio::test]
+    async fn body_fetch_permission_error_is_inaccessible_not_retried() {
+        // A 403 is deterministic: classified as inaccessible and never retried.
+        let api = FakeConfluenceApi::from_results(vec![http_err(403)]);
+        let (connector, api) = connector_from(api);
+
+        let err = connector.fetch_page_raw("77").await.unwrap_err();
+        match err {
+            CliError::IngestWikiInaccessible { page_id, .. } => assert_eq!(page_id, "77"),
+            other => panic!("expected inaccessible, got: {other}"),
+        }
+        assert_eq!(api.captured().len(), 1, "a permission error must not retry");
+    }
+
+    #[tokio::test]
+    async fn body_fetch_error_envelope_404_is_inaccessible() {
+        // A 200 carrying a 404 error envelope classifies the same as a transport 404.
+        let (connector, _) = connector(vec![json!({"errors": [{"status": 404, "title": "Not Found"}]})]);
+
+        let err = connector.fetch_page_raw("88").await.unwrap_err();
+        assert!(
+            matches!(err, CliError::IngestWikiInaccessible { ref page_id, .. } if page_id == "88"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1437,6 +1799,25 @@ mod tests {
         json!({"results": ids.iter().map(|id| json!({"id": id, "type": "page"})).collect::<Vec<_>>()})
     }
 
+    /// A v1 restriction response carrying no restrictions (the unrestricted page).
+    fn no_restrictions() -> Value {
+        json!({"results": []})
+    }
+
+    /// A v1 restriction response restricting `operation` (`read`/`update`) to the
+    /// given groups plus one user (to prove the user is counted but never stored).
+    fn group_restriction(operation: &str, groups: &[&str]) -> Value {
+        json!({
+            "results": [{
+                "operation": operation,
+                "restrictions": {
+                    "user": {"results": [{"accountId": "557058:abc", "displayName": "Ada"}]},
+                    "group": {"results": groups.iter().map(|g| json!({"name": g})).collect::<Vec<_>>()},
+                },
+            }],
+        })
+    }
+
     fn canonical_ids(doc: &SourceDocument) -> Vec<String> {
         doc.sections
             .iter()
@@ -1449,6 +1830,7 @@ mod tests {
         let (connector, _) = connector(vec![
             page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install the agent.</p>"),
             ancestors_response(&[12, 456]),
+            no_restrictions(),
         ]);
 
         let doc = connector.fetch_page("101").await.unwrap();
@@ -1479,6 +1861,7 @@ mod tests {
         let (connector, api) = connector(vec![
             page_response("101", "Setup", Some(456), "<p>Body.</p>"),
             ancestors_response(&[456]),
+            no_restrictions(),
         ]);
 
         connector.fetch_page("101").await.unwrap();
@@ -1491,6 +1874,8 @@ mod tests {
                 .contains(&("body-format".to_string(), "storage".to_string()))
         );
         assert_eq!(captured[1].0, "/api/v2/pages/101/ancestors");
+        // The one extra v1 call per page captures direct restrictions.
+        assert_eq!(captured[2].0, "/rest/api/content/101/restriction");
     }
 
     #[tokio::test]
@@ -1499,7 +1884,11 @@ mod tests {
             <ac:parameter ac:name=\"language\">rust</ac:parameter>\
             <ac:plain-text-body><![CDATA[fn main() {}]]></ac:plain-text-body>\
             </ac:structured-macro>";
-        let (connector, _) = connector(vec![page_response("101", "Setup", None, body), ancestors_response(&[])]);
+        let (connector, _) = connector(vec![
+            page_response("101", "Setup", None, body),
+            ancestors_response(&[]),
+            no_restrictions(),
+        ]);
 
         let doc = connector.fetch_page("101").await.unwrap();
         let rendered: String = doc
@@ -1516,6 +1905,7 @@ mod tests {
         let (connector, _) = connector(vec![
             page_response("101", "Home", None, "<p>Top of the space.</p>"),
             ancestors_response(&[]),
+            no_restrictions(),
         ]);
 
         let doc = connector.fetch_page("101").await.unwrap();
@@ -1530,8 +1920,10 @@ mod tests {
         let (connector, _) = connector(vec![
             page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install.</p>"),
             ancestors_response(&[456]),
+            no_restrictions(),
             page_response("101", "Setup", Some(456), "<h1>Setup</h1><p>Install.</p>"),
             ancestors_response(&[456]),
+            no_restrictions(),
         ]);
 
         let first = connector.fetch_page("101").await.unwrap();
@@ -1552,6 +1944,111 @@ mod tests {
         // The trait listing uses the unwindowed full-space CQL (no lastmodified).
         let (_, query) = &api.captured()[0];
         assert!(query.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
+    }
+
+    // ── restriction capture ─────────────────────────────────────────
+
+    #[test]
+    fn parse_restrictions_captures_groups_and_operation_not_users() {
+        let value = group_restriction("read", &["confluence-users", "eng-leads"]);
+        let meta = parse_restrictions(&value);
+        assert!(meta.restricted);
+        assert_eq!(meta.operations, ["view"]);
+        // Groups are sorted/deduped; the restricting user is counted but never stored.
+        assert_eq!(meta.groups, ["confluence-users", "eng-leads"]);
+    }
+
+    #[test]
+    fn parse_restrictions_maps_update_to_edit() {
+        let meta = parse_restrictions(&group_restriction("update", &["admins"]));
+        assert_eq!(meta.operations, ["edit"]);
+    }
+
+    #[test]
+    fn parse_restrictions_user_only_is_restricted_with_no_groups() {
+        // A read restriction naming only a user (no group) is still a restriction;
+        // the flag and operation are set, and no group name is invented.
+        let value = json!({
+            "results": [{
+                "operation": "read",
+                "restrictions": {"user": {"results": [{"accountId": "x"}]}, "group": {"results": []}},
+            }],
+        });
+        let meta = parse_restrictions(&value);
+        assert!(meta.restricted);
+        assert_eq!(meta.operations, ["view"]);
+        assert!(meta.groups.is_empty());
+    }
+
+    #[test]
+    fn parse_restrictions_empty_is_unrestricted() {
+        assert_eq!(parse_restrictions(&no_restrictions()), RestrictionMeta::default());
+        // An operation entry with empty user and group sets restricts nothing.
+        let empty_sets = json!({
+            "results": [{"operation": "read", "restrictions": {"user": {"results": []}, "group": {"results": []}}}],
+        });
+        assert!(!parse_restrictions(&empty_sets).restricted);
+    }
+
+    #[tokio::test]
+    async fn fetch_page_writes_restriction_metadata_when_restricted() {
+        let (connector, _) = connector(vec![
+            page_response("101", "Secret", None, "<p>Confidential.</p>"),
+            ancestors_response(&[]),
+            group_restriction("read", &["eng-leads"]),
+        ]);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+        assert_eq!(doc.frontmatter["frontmatter.restricted"], json!(true));
+        assert_eq!(doc.frontmatter["frontmatter.restriction_operations"], json!(["view"]));
+        assert_eq!(doc.frontmatter["frontmatter.restriction_groups"], json!(["eng-leads"]));
+    }
+
+    #[tokio::test]
+    async fn fetch_page_omits_restriction_metadata_when_unrestricted() {
+        let (connector, _) = connector(vec![
+            page_response("101", "Open", None, "<p>Public.</p>"),
+            ancestors_response(&[]),
+            no_restrictions(),
+        ]);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+        assert!(!doc.frontmatter.contains_key("frontmatter.restricted"));
+        assert!(!doc.frontmatter.contains_key("frontmatter.restriction_operations"));
+        assert!(!doc.frontmatter.contains_key("frontmatter.restriction_groups"));
+    }
+
+    #[tokio::test]
+    async fn restriction_read_is_best_effort_on_permission_error() {
+        // The body fetched fine; a 403 reading restrictions yields no metadata
+        // rather than failing the page.
+        let api = FakeConfluenceApi::from_results(vec![
+            Ok(page_response("101", "Open", None, "<p>Body.</p>")),
+            Ok(ancestors_response(&[])),
+            http_err(403),
+        ]);
+        let (connector, _) = connector_from(api);
+
+        let doc = connector.fetch_page("101").await.unwrap();
+        assert!(!doc.frontmatter.contains_key("frontmatter.restricted"));
+    }
+
+    #[tokio::test]
+    async fn space_restriction_status_reads_or_reports_unavailable() {
+        // A space-admin token reads the restrictions.
+        let (connector, _) = connector(vec![json!({"results": [{"operation": "read"}]})]);
+        assert_eq!(
+            connector.fetch_space_restriction_status("789").await,
+            SpaceRestrictionStatus::Available { restricted: true }
+        );
+
+        // A non-admin token is denied; the run records it as unavailable, not fatal.
+        let api = FakeConfluenceApi::from_results(vec![http_err(401)]);
+        let (connector, _) = connector_from(api);
+        assert_eq!(
+            connector.fetch_space_restriction_status("789").await,
+            SpaceRestrictionStatus::NotAvailable
+        );
     }
 
     // ── storage-format normalization ────────────────────────────────
