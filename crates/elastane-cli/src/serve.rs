@@ -47,19 +47,20 @@ use elastane_protocol::{
     DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
     GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
     GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
-    InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse,
-    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
-    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
-    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
-    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport, IngestionRunSummary, InsertEdgeRequest,
+    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
+    LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto,
+    LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto,
+    RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto,
+    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
+    VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -313,6 +314,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/summarize",
     "/memory/export",
     "/memory/import",
+    "/ingest/runs/list",
     "/search",
 ];
 
@@ -879,6 +881,7 @@ pub(crate) async fn router(
         .route("/memory/update", post(memory_update))
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
+        .route("/ingest/runs/list", post(ingestion_run_list))
         .route("/memory/config", post(memory_config))
         .route("/memory/stats", post(memory_stats))
         .route("/memory/summarize", post(memory_summarize))
@@ -4890,6 +4893,140 @@ async fn memory_list(
     }))
 }
 
+/// Reads a string property off a node's exported properties, if present.
+fn prop_string(props: &HashMap<String, grafeo::Value>, key: &str) -> Option<String> {
+    match props.get(key) {
+        Some(grafeo::Value::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// List persisted `IngestionRun` summaries through the shared `LayerStack` read
+/// path, so the same `read_scope` and `retired_at` filters as `memory_search`
+/// apply — an inspection read cannot surface a run the session could not already
+/// reach. Each summary carries the run's invocation provenance and its compact
+/// outcome report.
+async fn ingestion_run_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<IngestionRunListRequest>,
+) -> ApiResult<IngestionRunListResponse> {
+    let manager = lock_manager(&state)?;
+
+    let (stack, layer_ids) = if let Some(ref explicit) = request.layer_id {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        (s, vec![explicit.as_str().to_owned()])
+    } else if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    let mut runs = Vec::new();
+    for layer_id in &layer_ids {
+        let layer = stack.get_layer(layer_id).ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("layer not found: {layer_id}"),
+            )
+        })?;
+        for cid in layer.list_canonical_ids().map_err(map_core_error)? {
+            // The deterministic `ingest:run:` prefix cheaply excludes every
+            // non-run node before the subgraph export.
+            if !cid.starts_with("ingest:run:") {
+                continue;
+            }
+            let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
+            if subgraph.label != "IngestionRun" {
+                continue;
+            }
+            let props = &subgraph.properties;
+
+            let run_uuid = prop_string(props, "run_uuid").unwrap_or_default();
+            if let Some(ref wanted) = request.run_uuid {
+                if &run_uuid != wanted {
+                    continue;
+                }
+            }
+
+            let started_at = match props.get("started_at") {
+                Some(grafeo::Value::Int64(ts)) => *ts,
+                _ => 0,
+            };
+            let argv: Vec<String> = prop_string(props, "argv")
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default();
+            let report: IngestionRunReport = match prop_string(props, "report") {
+                Some(j) => serde_json::from_str(&j).map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("corrupt ingestion-run report on {cid}: {e}"),
+                    )
+                })?,
+                None => IngestionRunReport::default(),
+            };
+
+            runs.push(IngestionRunSummary {
+                run_uuid,
+                canonical_id: cid,
+                layer_id: layer.id().clone(),
+                started_at,
+                operator_identity: prop_string(props, "operator_identity").unwrap_or_default(),
+                operator_identity_source: prop_string(props, "operator_identity_source").unwrap_or_default(),
+                source_repo_revision: prop_string(props, "source_repo_revision"),
+                argv,
+                report,
+            });
+        }
+    }
+
+    // Most-recent first, with canonical_id as a deterministic tie-break so the
+    // cursor below is stable.
+    runs.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then(a.canonical_id.cmp(&b.canonical_id))
+    });
+
+    if let Some(ref cursor) = request.after {
+        if let Some(pos) = runs.iter().position(|r| r.canonical_id == *cursor) {
+            runs.drain(..=pos);
+        }
+    }
+
+    const HARD_MAX: usize = 1000;
+    if let Some(limit) = request.limit {
+        if limit > HARD_MAX {
+            return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
+        }
+    }
+
+    let has_more = match request.limit {
+        Some(limit) if runs.len() > limit => {
+            runs.truncate(limit);
+            true
+        }
+        _ => false,
+    };
+
+    Ok(Json(IngestionRunListResponse { runs, has_more }))
+}
+
 /// Provisional deterministic identity for an extracted entity node.
 ///
 /// Both `name` and `entity_type` are slugged so the LLM-supplied strings cannot
@@ -6050,6 +6187,7 @@ mod tests {
                     .route("/memory/update", post(memory_update))
                     .route("/memory/list", post(memory_list))
                     .route("/memory/history", post(memory_history))
+                    .route("/ingest/runs/list", post(ingestion_run_list))
                     .route("/memory/config", post(memory_config))
                     .route("/memory/stats", post(memory_stats))
                     .route("/memory/summarize", post(memory_summarize))
@@ -9677,6 +9815,108 @@ mod tests {
         });
     }
 
+    // A mixed batch (one clean chunk, one secret-bearing chunk under the default
+    // reject policy) is summarized by the query endpoint: the report tallies the
+    // created chunk and records the rejection as a bounded exception, and the
+    // matched bytes never cross into the response.
+    #[test]
+    fn ingestion_run_list_reports_counts_and_rejections() {
+        const SYNTHETIC_AKIA_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "55555555-6666-7777-8888-999999999999";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [
+                    { "content": "a perfectly clean body", "actor": "alice", "metadata": { "canonical_id": "run-list-clean" } },
+                    { "content": format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""), "actor": "alice", "metadata": { "canonical_id": "run-list-secret" } }
+                ],
+                "ingestion_run": { "run_uuid": run_uuid, "argv": ["--directory", "docs"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let listed = client
+            .post(format!("{}/ingest/runs/list", server.base_url))
+            .json(&serde_json::json!({ "run_uuid": run_uuid }))
+            .send()
+            .unwrap();
+        assert_eq!(listed.status(), 200);
+        let body = listed.text().unwrap();
+        let response: IngestionRunListResponse = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(response.runs.len(), 1, "exactly the queried run is returned");
+        let run = &response.runs[0];
+        assert_eq!(run.run_uuid, run_uuid);
+        assert_eq!(run.argv, vec!["--directory".to_owned(), "docs".to_owned()]);
+        assert_eq!(run.report.created, 1, "the clean chunk was created");
+        assert_eq!(run.report.total_exceptions, 1, "the secret chunk is one exception");
+        assert_eq!(run.report.exceptions.len(), 1);
+        let exc = &run.report.exceptions[0];
+        assert_eq!(exc.kind, "secret_rejected");
+        assert!(exc.rule_id.is_some());
+        assert!(
+            exc.context.as_deref().is_some_and(|c| c.contains("[...]")),
+            "exception context must be elided"
+        );
+
+        // No-leak contract end-to-end: the matched bytes appear nowhere in the
+        // serialized response.
+        assert!(
+            !body.contains(SYNTHETIC_AKIA_KEY),
+            "ingestion-run report leaked matched bytes into the response"
+        );
+    }
+
+    // The query endpoint can target a single run by UUID; other runs are excluded.
+    #[test]
+    fn ingestion_run_list_filters_by_run_uuid() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_a = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let run_b = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+        for (run_uuid, cid) in [(run_a, "filter-mem-a"), (run_b, "filter-mem-b")] {
+            let resp = client
+                .post(format!("{}/memory/add-batch", server.base_url))
+                .json(&serde_json::json!({
+                    "items": [{ "content": format!("body {cid}"), "actor": "alice", "metadata": { "canonical_id": cid } }],
+                    "ingestion_run": { "run_uuid": run_uuid, "argv": [] }
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+
+        // Unfiltered: both runs are listed.
+        let all = client
+            .post(format!("{}/ingest/runs/list", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        let all: IngestionRunListResponse = serde_json::from_str(&all.text().unwrap()).unwrap();
+        assert_eq!(all.runs.len(), 2);
+
+        // Filtered to run_a only.
+        let filtered = client
+            .post(format!("{}/ingest/runs/list", server.base_url))
+            .json(&serde_json::json!({ "run_uuid": run_a }))
+            .send()
+            .unwrap();
+        let filtered: IngestionRunListResponse = serde_json::from_str(&filtered.text().unwrap()).unwrap();
+        assert_eq!(filtered.runs.len(), 1);
+        assert_eq!(filtered.runs[0].run_uuid, run_a);
+    }
+
     #[test]
     fn memory_add_batch_subsequent_batch_reuses_ingestion_run_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -12147,11 +12387,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 22, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 23, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            29,
-            "total data-plane endpoint count drifted from audited surface (29)"
+            30,
+            "total data-plane endpoint count drifted from audited surface (30)"
         );
     }
 

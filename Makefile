@@ -48,19 +48,18 @@ test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nexte
 	cargo nextest run -p elastane-e2e
 
 # Run an arbitrary, caller-chosen subset of tests in one reviewed invocation.
-# TESTS is a space-separated list of substrings; each matches either a test
-# binary/journey name or a test-fn name (the two are OR'd, and the list is OR'd
-# via a regex alternation). Builds the test-fakes CLI first so e2e journeys can
-# run. Examples:
-#   make test-select TESTS='journey_03_serve_memory journey_12_init_first_write_server'
-#   make test-select TESTS='search_expansion'
+# TESTS is a space-separated list of substrings passed as nextest positional
+# filters; each is matched (as a substring) against test-fn names, so it selects
+# both crate unit tests and e2e journeys by their test function. The list is
+# OR'd. A substring that matches nothing only warns (it does not error), unlike a
+# `binary()` filterset, so unit tests that share a crate test binary select
+# cleanly. Builds the test-fakes CLI first so e2e journeys can run. Examples:
+#   make test-select TESTS='memory_add_then_search_finds_inserted_node'
+#   make test-select TESTS='run_report ingestion_run_list'
 # With no TESTS, runs the whole workspace.
-EMPTY :=
-SPACE := $(EMPTY) $(EMPTY)
-TESTS_RE = $(subst $(SPACE),|,$(strip $(TESTS)))
-test-select: ## Run a chosen subset of tests, e.g. make test-select TESTS='journey_03_serve_memory journey_12_init_first_write_server'
+test-select: ## Run a chosen subset of tests by test-fn substring, e.g. make test-select TESTS='run_report ingestion_run_list'
 	cargo build -p elastane-cli --features test-fakes
-	cargo nextest run --workspace -E 'binary(/$(TESTS_RE)/) | test(/$(TESTS_RE)/)'
+	cargo nextest run --workspace --no-tests=warn $(TESTS)
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings

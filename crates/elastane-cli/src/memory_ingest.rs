@@ -17,7 +17,10 @@ use std::sync::Arc;
 use elastane_core::{AllowlistRecord, LayerId, OperatorIdentity, OperatorIdentitySource};
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::EmbeddingProvider;
-use elastane_protocol::{IngestionRunMeta, MemoryAddRejection, MemoryAddRequest, MemoryAddResponse};
+use elastane_protocol::{
+    IngestionRunException, IngestionRunMeta, IngestionRunReport, MemoryAddRejection, MemoryAddRequest,
+    MemoryAddResponse,
+};
 use elastane_secret_scanner::SecretScanPolicy;
 use grafeo_common::types::PropertyKey;
 
@@ -235,6 +238,16 @@ pub(crate) fn persist_batch(
     // (created or confirmed pre-existing) within this batch, so subsequent items
     // targeting the same layer skip the existence lookup.
     let mut runs_created: HashSet<LayerId> = HashSet::new();
+    // Per-layer outcome report accumulated across this batch's items, persisted
+    // onto each layer's IngestionRun node after the loop. Only built when a real
+    // write carries invocation provenance — a dry run writes nothing, and a batch
+    // with no `ingestion_run` block has no run node to report on.
+    let record_report = !dry_run && ingestion_run.is_some();
+    let mut layer_reports: HashMap<LayerId, IngestionRunReport> = HashMap::new();
+    // A representative actor per layer, captured so the report can create the run
+    // node after the loop even for a layer whose every item was rejected (and so
+    // never reached the per-item lazy-create path below).
+    let mut layer_actors: HashMap<LayerId, String> = HashMap::new();
     for (i, (item, outcome)) in request_items.into_iter().zip(item_outcomes).enumerate() {
         let layer_id = item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone());
 
@@ -243,6 +256,22 @@ pub(crate) fn persist_batch(
         // bytes never appear in the response — the `context` field is the elided
         // window with `[...]` in place of the matched span.
         if let DocumentScanOutcome::Reject { details } = &outcome {
+            if record_report {
+                layer_actors
+                    .entry(layer_id.clone())
+                    .or_insert_with(|| item.actor.clone());
+                layer_reports
+                    .entry(layer_id.clone())
+                    .or_default()
+                    .push_exception(IngestionRunException {
+                        kind: "secret_rejected".to_owned(),
+                        source: Some(details.document.clone()),
+                        rule_id: Some(details.rule_id.clone()),
+                        offset: Some(details.offset),
+                        context: Some(details.context.clone()),
+                        remediation: Some(details.remediation.to_owned()),
+                    });
+            }
             results.push(MemoryAddResponse {
                 canonical_id: String::new(),
                 layer_id: layer_id.clone(),
@@ -373,6 +402,19 @@ pub(crate) fn persist_batch(
                 .execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now", params)?;
         }
 
+        // Tally this item's upsert outcome into the layer's run report.
+        if record_report {
+            layer_actors
+                .entry(layer_id.clone())
+                .or_insert_with(|| item.actor.clone());
+            let report = layer_reports.entry(layer_id.clone()).or_default();
+            match outcome {
+                UpsertOutcome::Created => report.created += 1,
+                UpsertOutcome::Updated => report.updated += 1,
+                UpsertOutcome::Unchanged => report.unchanged += 1,
+            }
+        }
+
         // Attach invocation provenance: ensure the layer-local IngestionRun node
         // exists and link the just-written Memory to it. The PRODUCED_BY edge is
         // written for every item — including no-op upserts — because the
@@ -410,6 +452,47 @@ pub(crate) fn persist_batch(
             upsert_outcome: None,
             rejection: None,
         });
+    }
+
+    // Persist the accumulated report onto each layer's IngestionRun node. The
+    // report accumulates across the multiple add-batch sub-batches of one run, so
+    // the existing report (written by an earlier sub-batch) is read back and this
+    // batch's tallies merged into it before the write. A layer whose every item
+    // was rejected never created its run node in the loop above; create it here so
+    // the rejection report has a home.
+    if let (Some(meta), Some(op)) = (ingestion_run, operator) {
+        for (layer_id, batch_report) in layer_reports {
+            let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+            let run_layer = stack
+                .get_layer(layer_id.as_str())
+                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+
+            if run_layer.node_by_canonical_id(&run_cid)?.is_none() {
+                let actor = layer_actors
+                    .get(&layer_id)
+                    .map(String::as_str)
+                    .unwrap_or(op.identity.as_str());
+                let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
+                stack.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
+            }
+
+            let run_layer = stack
+                .get_layer(layer_id.as_str())
+                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+            let mut report = match run_layer.export_subgraph(&run_cid)?.properties.get("report") {
+                Some(grafeo::Value::String(existing)) => serde_json::from_str(existing)
+                    .map_err(|e| IngestError::Message(format!("corrupt ingestion-run report on {run_cid}: {e}")))?,
+                _ => IngestionRunReport::default(),
+            };
+            report.merge(batch_report);
+
+            let report_json = serde_json::to_string(&report)
+                .map_err(|e| IngestError::Message(format!("failed to encode ingestion-run report: {e}")))?;
+            let mut params = HashMap::new();
+            params.insert("cid".to_owned(), grafeo::Value::String(run_cid.clone().into()));
+            params.insert("report".to_owned(), grafeo::Value::String(report_json.into()));
+            run_layer.execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.report = $report", params)?;
+        }
     }
 
     Ok(results)
@@ -702,6 +785,173 @@ mod tests {
                 "chunk {cid} should link to the ingestion run"
             );
         }
+    }
+
+    // ── ingestion-run report ────────────────────────────────────────
+
+    /// Content carrying a synthetic AWS key that the scanner rejects under the
+    /// default policy. Mirrors the assignment shape the secret-scan tests use.
+    fn bad_doc_item(canonical_id: &str) -> MemoryAddRequest {
+        doc_item(canonical_id, "config: aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"")
+    }
+
+    /// Read the persisted report off a run node, or `None` when the node (or its
+    /// report property) does not exist.
+    fn read_run_report(dir: &Path, run_cid: &str) -> Option<IngestionRunReport> {
+        let manager = open_manager(dir);
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        let subgraph = layer.export_subgraph(run_cid).ok()?;
+        match subgraph.properties.get("report") {
+            Some(grafeo::Value::String(json)) => Some(serde_json::from_str(json).unwrap()),
+            _ => None,
+        }
+    }
+
+    // The report tallies each upsert outcome and accumulates across the multiple
+    // sub-batches of one run (each `persist` here reopens the database, modeling a
+    // separate add-batch call reusing the same run_uuid).
+    #[test]
+    fn report_tallies_created_updated_and_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+        let cid = "ingest:doc:docs:guide.md:intro";
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "intro body")],
+            &meta,
+            &operator,
+            false,
+            1_000_000,
+        );
+        let report = read_run_report(dir.path(), &run_cid).expect("report written");
+        assert_eq!((report.created, report.updated, report.unchanged), (1, 0, 0));
+
+        // Identical content in a later sub-batch is a no-op: unchanged, cumulative.
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "intro body")],
+            &meta,
+            &operator,
+            false,
+            2_000_000,
+        );
+        let report = read_run_report(dir.path(), &run_cid).unwrap();
+        assert_eq!((report.created, report.updated, report.unchanged), (1, 0, 1));
+
+        // Changed content updates in place: updated, cumulative.
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "intro body v2")],
+            &meta,
+            &operator,
+            false,
+            3_000_000,
+        );
+        let report = read_run_report(dir.path(), &run_cid).unwrap();
+        assert_eq!((report.created, report.updated, report.unchanged), (1, 1, 1));
+        assert_eq!(report.total_exceptions, 0);
+    }
+
+    // A secret-rejected item is recorded as a bounded exception alongside the
+    // counts, and the matched bytes never appear in the persisted report.
+    #[test]
+    fn report_captures_secret_rejection_without_leaking_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![
+                doc_item("ingest:doc:clean", "a perfectly clean body"),
+                bad_doc_item("ingest:doc:secret"),
+            ],
+            &meta,
+            &operator,
+            false,
+            1_000_000,
+        );
+        assert!(results[0].rejection.is_none(), "clean item persists");
+        assert!(results[1].rejection.is_some(), "secret item rejected");
+
+        let report = read_run_report(dir.path(), &run_cid).unwrap();
+        assert_eq!(report.created, 1);
+        assert_eq!(report.total_exceptions, 1);
+        assert_eq!(report.exceptions.len(), 1);
+        let exc = &report.exceptions[0];
+        assert_eq!(exc.kind, "secret_rejected");
+        assert!(exc.rule_id.is_some(), "exception names the rule that fired");
+        assert!(exc.offset.is_some());
+        assert!(exc.source.is_some());
+        let context = exc.context.as_deref().expect("elided context present");
+        assert!(context.contains("[...]"), "context is elided: {context}");
+        assert!(
+            !context.contains("AKIAIOSFODNN7EXAMPLE"),
+            "context leaked matched bytes: {context}"
+        );
+    }
+
+    // A batch whose every item is rejected creates no Memory node, but the run
+    // node — and its rejection report — must still be written, otherwise the
+    // rejection would vanish.
+    #[test]
+    fn report_written_even_when_every_item_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![bad_doc_item("ingest:doc:secret")],
+            &meta,
+            &operator,
+            false,
+            1_000_000,
+        );
+        assert!(results[0].rejection.is_some());
+
+        let report = read_run_report(dir.path(), &run_cid).expect("run node + report exist for all-rejected batch");
+        assert_eq!((report.created, report.updated, report.unchanged), (0, 0, 0));
+        assert_eq!(report.total_exceptions, 1);
+    }
+
+    // A dry run predicts outcomes without writing, so it must not persist a run
+    // node or a report.
+    #[test]
+    fn dry_run_writes_no_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item("ingest:doc:intro", "intro body")],
+            &meta,
+            &operator,
+            true,
+            1_000_000,
+        );
+        assert!(
+            read_run_report(dir.path(), &run_cid).is_none(),
+            "dry run persists no report"
+        );
     }
 
     // ── json_to_grafeo coercion ─────────────────────────────────────

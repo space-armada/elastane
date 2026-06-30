@@ -357,6 +357,110 @@ impl IngestionRunMeta {
     }
 }
 
+/// Maximum number of [`IngestionRunException`] entries retained on a single
+/// run's persisted report.
+///
+/// The exception list is bounded by failure count rather than corpus size, but a
+/// pathological reject-heavy run could still produce thousands of entries; the
+/// cap keeps the inline report on the `IngestionRun` node bounded. When the cap
+/// is reached, [`IngestionRunReport::exceptions_truncated`] is set and
+/// [`IngestionRunReport::total_exceptions`] continues to count every exception
+/// observed so the operator can tell the list was clipped.
+pub const MAX_RUN_REPORT_EXCEPTIONS: usize = 256;
+
+/// A single non-persisting outcome recorded on an [`IngestionRunReport`].
+///
+/// Currently only secret-scan rejections are captured (`kind ==
+/// "secret_rejected"`); the `kind` field exists so future non-persisting
+/// outcomes can extend the list without a wire-shape change. Matched bytes never
+/// appear here — the fields mirror [`MemoryAddRejection`], so the `context`
+/// window is the elided form (matched span replaced by `[...]`) and the no-leak
+/// disclosure contract is inherited verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunException {
+    /// The outcome class. Currently always `"secret_rejected"`.
+    pub kind: String,
+    /// Identifier of the offending item (source page id, path, or `item[N]`),
+    /// when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The scanner rule that fired, when the exception is a secret rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// Byte offset of the matched span's first byte in the offending content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    /// Elided context window: a small slice of surrounding text with the matched
+    /// span replaced by `[...]`. The matched bytes never appear in this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// One-line remediation pointer the operator can act on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Compact, cumulative outcome report persisted on an `IngestionRun` node.
+///
+/// Records only the outcomes the shared add-batch service authoritatively
+/// observes: the `created` / `updated` / `unchanged` upsert tallies and the
+/// bounded secret-rejected [`exceptions`](Self::exceptions) list. Connector- and
+/// GC-level outcomes (skipped, failed-to-fetch, retired) are deliberately not
+/// recorded here — they are produced outside the service path and would be
+/// client-asserted. The report accumulates across the multiple add-batch
+/// sub-batches of a single run (joined by `run_uuid`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngestionRunReport {
+    /// Count of items that created a new node.
+    pub created: u64,
+    /// Count of items that updated an existing node.
+    pub updated: u64,
+    /// Count of items whose upsert was a no-op.
+    pub unchanged: u64,
+    /// Bounded list of non-persisting outcomes (secret rejections), capped at
+    /// [`MAX_RUN_REPORT_EXCEPTIONS`].
+    pub exceptions: Vec<IngestionRunException>,
+    /// `true` when more exceptions were observed than the cap retains.
+    pub exceptions_truncated: bool,
+    /// Total exceptions observed across the run, including any beyond the cap.
+    pub total_exceptions: u64,
+}
+
+impl IngestionRunReport {
+    /// Folds `other`'s tallies and exceptions into `self`. Counts add; exceptions
+    /// append until [`MAX_RUN_REPORT_EXCEPTIONS`] is reached, after which further
+    /// entries are dropped from the list but still counted in
+    /// [`total_exceptions`](Self::total_exceptions) and flagged via
+    /// [`exceptions_truncated`](Self::exceptions_truncated).
+    pub fn merge(&mut self, other: IngestionRunReport) {
+        self.created += other.created;
+        self.updated += other.updated;
+        self.unchanged += other.unchanged;
+        self.total_exceptions += other.total_exceptions;
+        for exc in other.exceptions {
+            if self.exceptions.len() < MAX_RUN_REPORT_EXCEPTIONS {
+                self.exceptions.push(exc);
+            } else {
+                self.exceptions_truncated = true;
+            }
+        }
+        // A merged-in report may itself have been truncated.
+        self.exceptions_truncated |= other.exceptions_truncated;
+    }
+
+    /// Records one secret-rejection exception, honoring the cap and updating the
+    /// truncation/total bookkeeping.
+    pub fn push_exception(&mut self, exc: IngestionRunException) {
+        self.total_exceptions += 1;
+        if self.exceptions.len() < MAX_RUN_REPORT_EXCEPTIONS {
+            self.exceptions.push(exc);
+        } else {
+            self.exceptions_truncated = true;
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchRequest {
@@ -377,6 +481,53 @@ pub struct MemoryAddBatchRequest {
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchResponse {
     pub results: Vec<MemoryAddResponse>,
+}
+
+// ---------------------------------------------------------------------------
+// Ingestion-run query protocol DTOs
+// ---------------------------------------------------------------------------
+
+/// Query for persisted `IngestionRun` summaries. Reads run through the same
+/// server-side `LayerStack` read path as `memory_search`, so the `read_scope`
+/// and `retired_at` filters apply with no new authorization surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunListRequest {
+    /// Restrict to a single layer; otherwise the session's active layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// Restrict to a single run by its UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    /// Cursor: `canonical_id` of the last run on the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// One persisted ingestion run, its invocation provenance, and its compact
+/// outcome report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunSummary {
+    pub run_uuid: String,
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+    pub started_at: i64,
+    pub operator_identity: String,
+    pub operator_identity_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_revision: Option<String>,
+    pub argv: Vec<String>,
+    pub report: IngestionRunReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngestionRunListResponse {
+    pub runs: Vec<IngestionRunSummary>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2010,5 +2161,101 @@ mod tests {
             err.contains("argv[0]"),
             "expected error to name the offending argv index, got: {err}"
         );
+    }
+
+    fn secret_exception(source: &str) -> IngestionRunException {
+        IngestionRunException {
+            kind: "secret_rejected".to_string(),
+            source: Some(source.to_string()),
+            rule_id: Some("aws-access-key-id".to_string()),
+            offset: Some(42),
+            context: Some("AWS_KEY = '[...]'".to_string()),
+            remediation: Some("verify the source or allowlist a false positive".to_string()),
+        }
+    }
+
+    #[test]
+    fn run_report_round_trips_through_json() {
+        let mut report = IngestionRunReport {
+            created: 3,
+            updated: 1,
+            unchanged: 5,
+            ..IngestionRunReport::default()
+        };
+        report.push_exception(secret_exception("item[0]"));
+
+        let json = serde_json::to_string(&report).unwrap();
+        let round_trip: IngestionRunReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, report);
+        assert!(
+            !json.contains("[...]") || !json.contains("AKIA"),
+            "elided context must not carry matched bytes: {json}"
+        );
+    }
+
+    #[test]
+    fn run_report_defaults_fill_missing_fields() {
+        // A report persisted before a field existed (or an empty node) still
+        // deserializes, defaulting every absent field.
+        let report: IngestionRunReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(report, IngestionRunReport::default());
+        assert_eq!(report.total_exceptions, 0);
+        assert!(!report.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_merge_adds_counts_and_appends_exceptions() {
+        let mut base = IngestionRunReport {
+            created: 2,
+            updated: 1,
+            unchanged: 0,
+            ..IngestionRunReport::default()
+        };
+        base.push_exception(secret_exception("item[0]"));
+
+        let mut next = IngestionRunReport {
+            created: 1,
+            updated: 0,
+            unchanged: 4,
+            ..IngestionRunReport::default()
+        };
+        next.push_exception(secret_exception("item[1]"));
+
+        base.merge(next);
+
+        assert_eq!(base.created, 3);
+        assert_eq!(base.updated, 1);
+        assert_eq!(base.unchanged, 4);
+        assert_eq!(base.exceptions.len(), 2);
+        assert_eq!(base.total_exceptions, 2);
+        assert!(!base.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_caps_exception_list_but_keeps_total() {
+        let mut report = IngestionRunReport::default();
+        let overflow = MAX_RUN_REPORT_EXCEPTIONS + 10;
+        for i in 0..overflow {
+            report.push_exception(secret_exception(&format!("item[{i}]")));
+        }
+        assert_eq!(report.exceptions.len(), MAX_RUN_REPORT_EXCEPTIONS);
+        assert_eq!(report.total_exceptions, overflow as u64);
+        assert!(report.exceptions_truncated);
+    }
+
+    #[test]
+    fn run_report_merge_propagates_truncation_flag() {
+        let mut base = IngestionRunReport::default();
+        let mut truncated = IngestionRunReport::default();
+        for i in 0..(MAX_RUN_REPORT_EXCEPTIONS + 1) {
+            truncated.push_exception(secret_exception(&format!("item[{i}]")));
+        }
+        assert!(truncated.exceptions_truncated);
+        let total = truncated.total_exceptions;
+
+        base.merge(truncated);
+        assert!(base.exceptions_truncated);
+        assert_eq!(base.total_exceptions, total);
+        assert_eq!(base.exceptions.len(), MAX_RUN_REPORT_EXCEPTIONS);
     }
 }

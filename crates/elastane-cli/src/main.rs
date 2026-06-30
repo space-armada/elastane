@@ -20,6 +20,7 @@ mod identity_cmd;
 mod idp_cmd;
 mod ingest_commits;
 mod ingest_docs;
+mod ingest_run_cmd;
 mod init;
 mod instance;
 mod llm_metrics;
@@ -449,6 +450,12 @@ enum Command {
     Graph {
         #[command(subcommand)]
         action: graph_cmd::GraphAction,
+    },
+
+    /// Inspect persisted ingestion runs and their outcome reports.
+    IngestRuns {
+        #[command(subcommand)]
+        action: ingest_run_cmd::IngestRunAction,
     },
 
     /// Manage the per-instance secret-scan allowlist.
@@ -1615,6 +1622,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
+        Command::IngestRuns { action } => ingest_run_cmd::run_ingest_runs(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
         Command::SecretPolicy { action } => secret_policy_cmd::run_secret_policy(action),
         Command::GraphExpansion { action } => graph_expansion_cmd::run_graph_expansion(action),
