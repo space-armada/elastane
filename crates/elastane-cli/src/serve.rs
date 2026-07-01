@@ -5715,6 +5715,14 @@ pub(crate) fn persist_entities_relations_and_mentions(
             continue;
         };
 
+        // An operator's rejection suppresses this exact (source, relation_type,
+        // target) triple, so re-extraction does not resurrect it.
+        if elastane_engine::not_relates_to_exists(edge_layer, &source_cid, &relation.relation_type, &target_cid)
+            .map_err(map_error)?
+        {
+            continue;
+        }
+
         let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
         properties.insert(
             "relation_type".to_owned(),

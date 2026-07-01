@@ -16,6 +16,9 @@ use crate::{CliError, CliResult, instance};
 /// Actor recorded on timeline entries for operator duplicate-review verdicts.
 const DUPLICATES_ACTOR: &str = "graph-duplicates";
 
+/// Actor recorded on timeline entries for operator relation-review verdicts.
+const RELATIONS_ACTOR: &str = "graph-relations";
+
 // ---------------------------------------------------------------------------
 // Output format
 // ---------------------------------------------------------------------------
@@ -207,6 +210,17 @@ pub(crate) enum GraphAction {
         #[command(subcommand)]
         action: ProvenanceAction,
     },
+
+    /// Review the `RELATES_TO` relations graph enrichment extracted.
+    ///
+    /// Local-only direct-DB maintenance, matching `Duplicates`: reject
+    /// hard-deletes the specific `(source, relation_type, target)` edge and
+    /// records a suppression marker so re-extraction does not resurrect it.
+    /// It takes a database slug and `--layer` rather than `--instance`.
+    Relations {
+        #[command(subcommand)]
+        action: RelationsAction,
+    },
 }
 
 /// Verdicts over the `POSSIBLE_DUPLICATE` candidate pairs.
@@ -337,6 +351,74 @@ pub(crate) enum ProvenanceAction {
     },
 }
 
+/// Verdicts over the live `RELATES_TO` relations extracted between entities.
+#[derive(Debug, Subcommand)]
+pub(crate) enum RelationsAction {
+    /// List the live relations awaiting review.
+    List {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer to review.
+        #[arg(long)]
+        layer: String,
+
+        /// Only list relations carrying this relation type.
+        #[arg(long = "relation-type")]
+        relation_type: Option<String>,
+
+        /// Maximum number of relations to return.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+    },
+
+    /// Confirm a relation is correct.
+    Accept {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the relation.
+        #[arg(long)]
+        layer: String,
+
+        /// Source entity `canonical_id`.
+        source: String,
+
+        /// Relation type carried on the `RELATES_TO` edge.
+        #[arg(long = "relation-type")]
+        relation_type: String,
+
+        /// Target entity `canonical_id`.
+        target: String,
+    },
+
+    /// Confirm a relation is wrong, suppressing it from future extraction.
+    Reject {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the relation.
+        #[arg(long)]
+        layer: String,
+
+        /// Source entity `canonical_id`.
+        source: String,
+
+        /// Relation type carried on the `RELATES_TO` edge.
+        #[arg(long = "relation-type")]
+        relation_type: String,
+
+        /// Target entity `canonical_id`.
+        target: String,
+    },
+}
+
 pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
     // The duplicate-review verdicts and provenance traces are local-only
     // direct-DB maintenance: they open the database directly rather than
@@ -347,6 +429,9 @@ pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
     }
     if let GraphAction::Provenance { action } = action {
         return run_provenance(action);
+    }
+    if let GraphAction::Relations { action } = action {
+        return run_relations(action);
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
         reason: format!("failed to create tokio runtime: {e}"),
@@ -431,6 +516,7 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
         }
         GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
         GraphAction::Provenance { .. } => unreachable!("Provenance is routed locally in run_graph"),
+        GraphAction::Relations { .. } => unreachable!("Relations is routed locally in run_graph"),
     };
 
     if let Some(sid) = &session_id {
@@ -449,6 +535,7 @@ fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
         | GraphAction::Aggregate { project, instance, .. } => (project.as_deref(), instance.as_deref()),
         GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
         GraphAction::Provenance { .. } => unreachable!("Provenance is routed locally in run_graph"),
+        GraphAction::Relations { .. } => unreachable!("Relations is routed locally in run_graph"),
     }
 }
 
@@ -787,6 +874,98 @@ fn truncate(s: &str, max: usize) -> String {
         s
     } else {
         format!("{}...", &s[..max - 3])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Relation review (local-only direct-DB)
+// ---------------------------------------------------------------------------
+
+fn run_relations(action: RelationsAction) -> CliResult<()> {
+    match action {
+        RelationsAction::List {
+            name,
+            layer,
+            relation_type,
+            limit,
+            output,
+        } => cmd_relations_list(&name, &layer, relation_type.as_deref(), limit, output),
+        RelationsAction::Accept {
+            name,
+            layer,
+            source,
+            relation_type,
+            target,
+        } => cmd_relations_accept(&name, &layer, &source, &relation_type, &target),
+        RelationsAction::Reject {
+            name,
+            layer,
+            source,
+            relation_type,
+            target,
+        } => cmd_relations_reject(&name, &layer, &source, &relation_type, &target),
+    }
+}
+
+fn cmd_relations_list(
+    name: &str,
+    layer: &str,
+    relation_type: Option<&str>,
+    limit: usize,
+    output: GraphOutput,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let relations = elastane_engine::list_relations(&stack, layer, relation_type, limit)?;
+    match output {
+        GraphOutput::Json => print_json(&relations),
+        GraphOutput::Tree => render_relations_tree(layer, &relations),
+    }
+    Ok(())
+}
+
+fn cmd_relations_accept(name: &str, layer: &str, source: &str, relation_type: &str, target: &str) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    elastane_engine::accept_relation(&stack, layer, source, relation_type, target)?;
+    println!("confirmed {source} -[{relation_type}]-> {target}");
+    Ok(())
+}
+
+fn cmd_relations_reject(name: &str, layer: &str, source: &str, relation_type: &str, target: &str) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    elastane_engine::reject_relation(&stack, layer, source, relation_type, target, RELATIONS_ACTOR)?;
+    println!("recorded {source} -[{relation_type}]-> {target} as rejected; it will not re-surface after extraction");
+    Ok(())
+}
+
+/// Renders the live relations as a flat indented list. An empty set is an
+/// explicit `(none)`, never silent.
+fn render_relations_tree(layer: &str, relations: &[elastane_engine::RelatesToEdge]) {
+    println!("relations in `{layer}`:");
+    if relations.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    for relation in relations {
+        println!(
+            "  {source} ({source_name}) -[{relation_type}]-> {target} ({target_name})",
+            source = relation.source_canonical_id,
+            source_name = relation.source_name.as_deref().unwrap_or("?"),
+            relation_type = relation.relation_type,
+            target = relation.target_canonical_id,
+            target_name = relation.target_name.as_deref().unwrap_or("?"),
+        );
     }
 }
 
@@ -1293,5 +1472,72 @@ mod tests {
             candidate_facts: Vec::new(),
         };
         render_relation_provenance_tree(&empty);
+    }
+
+    fn insert_relates_to(stack: &elastane_engine::LayerStack, source: &str, relation_type: &str, target: &str) {
+        let mut props = HashMap::new();
+        props.insert("relation_type".to_owned(), Value::String(relation_type.into()));
+        stack
+            .insert_edge(LAYER, source, target, "RELATES_TO", props, "test")
+            .unwrap();
+    }
+
+    #[test]
+    fn relations_reject_then_list_round_trips_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_entity(layer, "e:alice", "Alice");
+        insert_entity(layer, "e:billing", "Billing");
+        insert_relates_to(&stack, "e:alice", "owns", "e:billing");
+
+        assert_eq!(
+            elastane_engine::list_relations(&stack, LAYER, None, 50).unwrap().len(),
+            1
+        );
+        elastane_engine::reject_relation(&stack, LAYER, "e:alice", "owns", "e:billing", RELATIONS_ACTOR).unwrap();
+        assert!(
+            elastane_engine::list_relations(&stack, LAYER, None, 50)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn relations_accept_confirms_a_live_relation_and_errors_on_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_entity(layer, "e:alice", "Alice");
+        insert_entity(layer, "e:billing", "Billing");
+        insert_relates_to(&stack, "e:alice", "owns", "e:billing");
+
+        elastane_engine::accept_relation(&stack, LAYER, "e:alice", "owns", "e:billing").unwrap();
+        let err = elastane_engine::accept_relation(&stack, LAYER, "e:alice", "manages", "e:billing").unwrap_err();
+        assert!(matches!(err, elastane_engine::Error::RelationNotFound { .. }));
+    }
+
+    #[test]
+    fn render_relations_tree_does_not_panic_on_empty_or_populated_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_entity(layer, "e:alice", "Alice");
+        insert_entity(layer, "e:billing", "Billing");
+        insert_relates_to(&stack, "e:alice", "owns", "e:billing");
+
+        let relations = elastane_engine::list_relations(&stack, LAYER, None, 50).unwrap();
+        assert_eq!(relations.len(), 1);
+        render_relations_tree(LAYER, &relations);
+        render_relations_tree(LAYER, &[]);
     }
 }

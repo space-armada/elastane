@@ -380,6 +380,67 @@ impl LayerStack {
         Ok(removed)
     }
 
+    /// Hard-deletes a single `(source_cid)-[:RELATES_TO {relation_type}]->(target_cid)`
+    /// edge, matching the specific `relation_type` rather than every `RELATES_TO`
+    /// edge between the pair.
+    ///
+    /// Unlike [`Self::remove_edge`], which matches on `(from, to, edge_type)`
+    /// only, this filters on the `relation_type` edge property too: the same
+    /// two entities can carry multiple `RELATES_TO` edges with distinct
+    /// relation types (e.g. `OWNS` and `MANAGES`), and rejecting one must not
+    /// delete the others. Records a `ChangeAction::Update` timeline entry on
+    /// the source node when a matching edge was found and removed; a no-match
+    /// is a silent `Ok(false)`, matching [`Self::remove_edge`]'s no-spurious-
+    /// changelog-entry policy.
+    pub fn remove_relation_edge(
+        &self,
+        layer_id: &str,
+        source_cid: &str,
+        relation_type: &str,
+        target_cid: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let mut probe_params = HashMap::new();
+        probe_params.insert("from_cid".to_owned(), Value::String(source_cid.into()));
+        probe_params.insert("to_cid".to_owned(), Value::String(target_cid.into()));
+        probe_params.insert("rt".to_owned(), Value::String(relation_type.into()));
+        let probe = layer.execute_query_with_params(
+            "MATCH (a {canonical_id: $from_cid})-[r:RELATES_TO]->(b {canonical_id: $to_cid}) \
+             WHERE r.relation_type = $rt RETURN type(r)",
+            probe_params,
+        )?;
+        if probe.is_empty() {
+            return Ok(false);
+        }
+
+        let before = layer
+            .export_subgraph(source_cid)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+
+        let mut delete_params = HashMap::new();
+        delete_params.insert("from_cid".to_owned(), Value::String(source_cid.into()));
+        delete_params.insert("to_cid".to_owned(), Value::String(target_cid.into()));
+        delete_params.insert("rt".to_owned(), Value::String(relation_type.into()));
+        layer.execute_query_with_params(
+            "MATCH (a {canonical_id: $from_cid})-[r:RELATES_TO]->(b {canonical_id: $to_cid}) \
+             WHERE r.relation_type = $rt DELETE r",
+            delete_params,
+        )?;
+
+        self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, source_cid, before, || {
+            layer
+                .export_subgraph(source_cid)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        });
+        Ok(true)
+    }
+
     /// Soft-deletes a node and records a changelog entry when a timeline is configured.
     pub fn remove_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {

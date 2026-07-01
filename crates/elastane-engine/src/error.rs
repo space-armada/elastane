@@ -45,6 +45,15 @@ pub enum Error {
     #[error("node not found in source layer: canonical_id={canonical_id}, layer={layer_id}")]
     NodeNotFound { canonical_id: String, layer_id: String },
 
+    /// An `accept` verdict named a `RELATES_TO` relation that does not exist.
+    #[error("relation not found: {source_canonical_id} -[{relation_type}]-> {target_canonical_id} in layer={layer_id}")]
+    RelationNotFound {
+        source_canonical_id: String,
+        relation_type: String,
+        target_canonical_id: String,
+        layer_id: String,
+    },
+
     /// An entity-merge operation was requested with invalid arguments (e.g.
     /// merging a node with itself). Distinct from [`NodeNotFound`](Self::NodeNotFound),
     /// which covers a merge endpoint that is missing or already retired.

@@ -20,6 +20,7 @@ pub mod lineage_embedding;
 pub mod provenance;
 pub mod provenance_trace;
 pub mod reembed;
+pub mod relation_review;
 pub mod storage_migration;
 mod sync;
 
@@ -67,6 +68,9 @@ pub use provenance::{
 };
 pub use provenance_trace::{
     ChunkCoordinate, EntityProvenance, FactProvenance, RelationProvenance, trace_entity, trace_fact, trace_relation,
+};
+pub use relation_review::{
+    NOT_RELATES_TO_EDGE_TYPE, RelatesToEdge, accept_relation, list_relations, not_relates_to_exists, reject_relation,
 };
 pub use storage_migration::{
     MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,

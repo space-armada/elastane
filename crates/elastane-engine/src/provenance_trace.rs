@@ -240,7 +240,10 @@ fn fetch_facts_mentioning_both(layer: &dyn elastane_core::Layer, a: &str, b: &st
 
 /// Whether a `(source)-[:RELATES_TO {relation_type}]->(target)` edge exists,
 /// regardless of retired state on either endpoint.
-fn relates_to_edge_exists(
+///
+/// `pub(crate)` so [`crate::relation_review::accept_relation`] can reuse this
+/// exact query rather than duplicating it.
+pub(crate) fn relates_to_edge_exists(
     layer: &dyn elastane_core::Layer,
     source_cid: &str,
     relation_type: &str,
