@@ -194,6 +194,19 @@ pub(crate) enum GraphAction {
         #[command(subcommand)]
         action: DuplicatesAction,
     },
+
+    /// Trace a fact, entity, or relation back to the source chunk(s) it was
+    /// derived from.
+    ///
+    /// Local-only direct-DB maintenance: it reads `DERIVED_FROM` and
+    /// `MENTIONS` edges without the default retired filter, so a fact whose
+    /// source chunk (or the fact itself) has since been retired is still
+    /// traceable. It takes a database slug and `--layer` rather than
+    /// `--instance`, matching `Duplicates`.
+    Provenance {
+        #[command(subcommand)]
+        action: ProvenanceAction,
+    },
 }
 
 /// Verdicts over the `POSSIBLE_DUPLICATE` candidate pairs.
@@ -257,12 +270,83 @@ pub(crate) enum DuplicatesAction {
     },
 }
 
+/// Which node or edge a `graph provenance` trace addresses.
+#[derive(Debug, Subcommand)]
+pub(crate) enum ProvenanceAction {
+    /// Trace a fact (`Memory` node) back to its source chunk(s).
+    Fact {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the fact.
+        #[arg(long)]
+        layer: String,
+
+        /// The fact's `canonical_id`.
+        canonical_id: String,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+    },
+
+    /// Trace an entity back to the fact(s) that mention it, and each fact's
+    /// source chunk(s).
+    Entity {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the entity.
+        #[arg(long)]
+        layer: String,
+
+        /// The entity's `canonical_id`.
+        canonical_id: String,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+    },
+
+    /// Trace a `RELATES_TO` relation back to the candidate fact(s) that
+    /// mention both endpoints.
+    ///
+    /// `RELATES_TO` carries no back-reference to the fact that asserted it,
+    /// so the result is a candidate set, not a single authoritative source.
+    Relation {
+        /// Database slug name.
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Layer holding the relation.
+        #[arg(long)]
+        layer: String,
+
+        /// Source entity `canonical_id`.
+        source: String,
+
+        /// Relation type carried on the `RELATES_TO` edge.
+        #[arg(long = "relation-type")]
+        relation_type: String,
+
+        /// Target entity `canonical_id`.
+        target: String,
+
+        #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
+        output: GraphOutput,
+    },
+}
+
 pub(crate) fn run_graph(action: GraphAction) -> CliResult<()> {
-    // The duplicate-review verdicts are local-only direct-DB maintenance: they
-    // open the database directly rather than riding the data-plane transport the
-    // read queries use, so they are routed away before any server connect.
+    // The duplicate-review verdicts and provenance traces are local-only
+    // direct-DB maintenance: they open the database directly rather than
+    // riding the data-plane transport the read queries use, so they are
+    // routed away before any server connect.
     if let GraphAction::Duplicates { action } = action {
         return run_duplicates(action);
+    }
+    if let GraphAction::Provenance { action } = action {
+        return run_provenance(action);
     }
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
         reason: format!("failed to create tokio runtime: {e}"),
@@ -346,6 +430,7 @@ async fn run_graph_async(action: GraphAction) -> CliResult<()> {
             .await
         }
         GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
+        GraphAction::Provenance { .. } => unreachable!("Provenance is routed locally in run_graph"),
     };
 
     if let Some(sid) = &session_id {
@@ -363,6 +448,7 @@ fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
         | GraphAction::Orphans { project, instance, .. }
         | GraphAction::Aggregate { project, instance, .. } => (project.as_deref(), instance.as_deref()),
         GraphAction::Duplicates { .. } => unreachable!("Duplicates is routed locally in run_graph"),
+        GraphAction::Provenance { .. } => unreachable!("Provenance is routed locally in run_graph"),
     }
 }
 
@@ -498,6 +584,198 @@ fn render_fact_duplicates_tree(layer: &str, pairs: &[elastane_engine::FactDuplic
             score = pair.score,
             method = pair.method,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provenance trace (local-only direct-DB)
+// ---------------------------------------------------------------------------
+
+fn run_provenance(action: ProvenanceAction) -> CliResult<()> {
+    match action {
+        ProvenanceAction::Fact {
+            name,
+            layer,
+            canonical_id,
+            output,
+        } => cmd_provenance_fact(&name, &layer, &canonical_id, output),
+        ProvenanceAction::Entity {
+            name,
+            layer,
+            canonical_id,
+            output,
+        } => cmd_provenance_entity(&name, &layer, &canonical_id, output),
+        ProvenanceAction::Relation {
+            name,
+            layer,
+            source,
+            relation_type,
+            target,
+            output,
+        } => cmd_provenance_relation(&name, &layer, &source, &relation_type, &target, output),
+    }
+}
+
+fn cmd_provenance_fact(name: &str, layer: &str, canonical_id: &str, output: GraphOutput) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let trace = elastane_engine::trace_fact(&stack, layer, canonical_id)?.ok_or_else(|| CliError::Validation {
+        reason: format!("canonical_id `{canonical_id}` not found in layer `{layer}`"),
+    })?;
+
+    match output {
+        GraphOutput::Json => print_json(&trace),
+        GraphOutput::Tree => render_fact_provenance_tree(&trace, 0),
+    }
+    Ok(())
+}
+
+fn cmd_provenance_entity(name: &str, layer: &str, canonical_id: &str, output: GraphOutput) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let trace = elastane_engine::trace_entity(&stack, layer, canonical_id)?.ok_or_else(|| CliError::Validation {
+        reason: format!("canonical_id `{canonical_id}` not found in layer `{layer}`"),
+    })?;
+
+    match output {
+        GraphOutput::Json => print_json(&trace),
+        GraphOutput::Tree => render_entity_provenance_tree(&trace),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_provenance_relation(
+    name: &str,
+    layer: &str,
+    source: &str,
+    relation_type: &str,
+    target: &str,
+    output: GraphOutput,
+) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = open_existing(&db_dir)?;
+    require_layer(&manager, name, layer)?;
+    let stack = manager.build_layer_stack()?;
+
+    let trace = elastane_engine::trace_relation(&stack, layer, source, relation_type, target)?.ok_or_else(|| {
+        CliError::Validation {
+            reason: format!("`{source}` or `{target}` not found in layer `{layer}`"),
+        }
+    })?;
+
+    match output {
+        GraphOutput::Json => print_json(&trace),
+        GraphOutput::Tree => render_relation_provenance_tree(&trace),
+    }
+    Ok(())
+}
+
+/// Renders a fact's provenance at `depth` indent levels: the fact itself
+/// (with its retired state, if any) and its source chunk coordinates.
+fn render_fact_provenance_tree(fact: &elastane_engine::FactProvenance, depth: usize) {
+    let indent = "  ".repeat(depth);
+    println!(
+        "{indent}fact {}{}",
+        fact.fact_canonical_id,
+        retired_suffix(fact.retired_at)
+    );
+    if let Some(body) = &fact.body {
+        println!("{indent}  body: {}", truncate(body, 80));
+    }
+    if fact.chunks.is_empty() {
+        println!("{indent}  derived from: (none)");
+        return;
+    }
+    println!("{indent}  derived from {} chunk(s):", fact.chunks.len());
+    for chunk in &fact.chunks {
+        render_chunk_coordinate(chunk, depth + 2);
+    }
+}
+
+/// Renders a chunk's page and section coordinates at `depth` indent levels.
+fn render_chunk_coordinate(chunk: &elastane_engine::ChunkCoordinate, depth: usize) {
+    let indent = "  ".repeat(depth);
+    println!("{indent}{}{}", chunk.canonical_id, retired_suffix(chunk.retired_at));
+
+    let page = chunk
+        .title
+        .clone()
+        .or_else(|| chunk.source_file.clone())
+        .unwrap_or_else(|| "(unknown)".to_string());
+    let page_ref = chunk
+        .source_url
+        .clone()
+        .or_else(|| chunk.source_page_id.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "{}/{}",
+                chunk.source_directory.as_deref().unwrap_or("?"),
+                chunk.source_file.as_deref().unwrap_or("?"),
+            )
+        });
+    println!("{indent}  page: {page} ({page_ref})");
+
+    let section = chunk
+        .heading_path
+        .clone()
+        .or_else(|| chunk.section_anchor.clone())
+        .unwrap_or_else(|| "(root)".to_string());
+    println!("{indent}  section: {section}");
+}
+
+/// Renders an entity's provenance: the entity itself and every mentioning
+/// fact's own provenance trace, nested.
+fn render_entity_provenance_tree(entity: &elastane_engine::EntityProvenance) {
+    println!(
+        "entity {} ({}){}",
+        entity.entity_canonical_id,
+        entity.name.as_deref().unwrap_or("?"),
+        retired_suffix(entity.retired_at)
+    );
+    if entity.facts.is_empty() {
+        println!("  mentioned by: (none)");
+        return;
+    }
+    println!("  mentioned by {} fact(s):", entity.facts.len());
+    for fact in &entity.facts {
+        render_fact_provenance_tree(fact, 2);
+    }
+}
+
+/// Renders a relation's provenance: whether the `RELATES_TO` edge currently
+/// exists, and the candidate fact(s) that mention both endpoints. Candidates
+/// are the best available signal, not a claim of exact attribution.
+fn render_relation_provenance_tree(relation: &elastane_engine::RelationProvenance) {
+    println!(
+        "relation {} -[{}]-> {}",
+        relation.source_canonical_id, relation.relation_type, relation.target_canonical_id
+    );
+    println!("  edge found: {}", if relation.edge_found { "yes" } else { "no" });
+    if relation.candidate_facts.is_empty() {
+        println!("  candidate fact(s) mentioning both endpoints: (none)");
+        return;
+    }
+    println!(
+        "  candidate fact(s) mentioning both endpoints ({}):",
+        relation.candidate_facts.len()
+    );
+    for fact in &relation.candidate_facts {
+        render_fact_provenance_tree(fact, 2);
+    }
+}
+
+/// `"  [retired at <ms>]"` when set, empty otherwise.
+fn retired_suffix(retired_at: Option<i64>) -> String {
+    match retired_at {
+        Some(ms) => format!("  [retired at {ms}]"),
+        None => String::new(),
     }
 }
 
@@ -818,6 +1096,15 @@ mod tests {
         layer.insert_node("Memory", props).unwrap();
     }
 
+    fn insert_chunk(layer: &dyn Layer, cid: &str, source_file: &str, section_anchor: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("source_directory".to_owned(), Value::String("docs".into()));
+        props.insert("source_file".to_owned(), Value::String(source_file.into()));
+        props.insert("section_anchor".to_owned(), Value::String(section_anchor.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
     #[test]
     fn require_layer_errors_on_unknown_layer() {
         let dir = tempfile::tempdir().unwrap();
@@ -894,5 +1181,117 @@ mod tests {
         // The rendering path (kind=Memory) must not panic on a real fact pair.
         render_fact_duplicates_tree(LAYER, &pairs);
         render_fact_duplicates_tree(LAYER, &[]);
+    }
+
+    #[test]
+    fn provenance_fact_traces_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_fact(layer, "fact:a", "alice owns billing");
+        insert_chunk(layer, "ingest:doc:docs:guide.md:setup", "guide.md", "setup");
+        stack
+            .insert_edge(
+                LAYER,
+                "fact:a",
+                "ingest:doc:docs:guide.md:setup",
+                "DERIVED_FROM",
+                HashMap::new(),
+                "test",
+            )
+            .unwrap();
+
+        let trace = elastane_engine::trace_fact(&stack, LAYER, "fact:a").unwrap().unwrap();
+        assert_eq!(trace.chunks.len(), 1);
+        assert_eq!(trace.chunks[0].source_file.as_deref(), Some("guide.md"));
+
+        // Rendering must not panic on a real trace, or on a fact with no chunks.
+        render_fact_provenance_tree(&trace, 0);
+        let empty = elastane_engine::FactProvenance {
+            fact_canonical_id: "fact:ghost".to_owned(),
+            retired_at: None,
+            body: None,
+            chunks: Vec::new(),
+        };
+        render_fact_provenance_tree(&empty, 0);
+    }
+
+    #[test]
+    fn provenance_entity_traces_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_entity(layer, "e:alice", "Alice");
+        insert_fact(layer, "fact:a", "alice owns billing");
+        insert_chunk(layer, "ingest:doc:docs:guide.md:setup", "guide.md", "setup");
+        stack
+            .insert_edge(LAYER, "fact:a", "e:alice", "MENTIONS", HashMap::new(), "test")
+            .unwrap();
+        stack
+            .insert_edge(
+                LAYER,
+                "fact:a",
+                "ingest:doc:docs:guide.md:setup",
+                "DERIVED_FROM",
+                HashMap::new(),
+                "test",
+            )
+            .unwrap();
+
+        let trace = elastane_engine::trace_entity(&stack, LAYER, "e:alice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(trace.facts.len(), 1);
+        assert_eq!(trace.facts[0].chunks.len(), 1);
+
+        render_entity_provenance_tree(&trace);
+    }
+
+    #[test]
+    fn provenance_relation_traces_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_entity(layer, "e:alice", "Alice");
+        insert_entity(layer, "e:billing", "Billing");
+        insert_fact(layer, "fact:a", "alice owns billing");
+        stack
+            .insert_edge(LAYER, "fact:a", "e:alice", "MENTIONS", HashMap::new(), "test")
+            .unwrap();
+        stack
+            .insert_edge(LAYER, "fact:a", "e:billing", "MENTIONS", HashMap::new(), "test")
+            .unwrap();
+        let mut relates_props = HashMap::new();
+        relates_props.insert("relation_type".to_owned(), Value::String("owns".into()));
+        stack
+            .insert_edge(LAYER, "e:alice", "e:billing", "RELATES_TO", relates_props, "test")
+            .unwrap();
+
+        let trace = elastane_engine::trace_relation(&stack, LAYER, "e:alice", "owns", "e:billing")
+            .unwrap()
+            .unwrap();
+        assert!(trace.edge_found);
+        assert_eq!(trace.candidate_facts.len(), 1);
+
+        // Rendering must not panic on a populated trace, or on one with no
+        // edge and no candidates.
+        render_relation_provenance_tree(&trace);
+        let empty = elastane_engine::RelationProvenance {
+            source_canonical_id: "e:alice".to_owned(),
+            target_canonical_id: "e:billing".to_owned(),
+            relation_type: "manages".to_owned(),
+            edge_found: false,
+            candidate_facts: Vec::new(),
+        };
+        render_relation_provenance_tree(&empty);
     }
 }

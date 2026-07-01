@@ -18,6 +18,7 @@ mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
 pub mod provenance;
+pub mod provenance_trace;
 pub mod reembed;
 pub mod storage_migration;
 mod sync;
@@ -63,6 +64,9 @@ pub use layer_stack::LayerStack;
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
 pub use provenance::{
     DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
+};
+pub use provenance_trace::{
+    ChunkCoordinate, EntityProvenance, FactProvenance, RelationProvenance, trace_entity, trace_fact, trace_relation,
 };
 pub use storage_migration::{
     MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,
