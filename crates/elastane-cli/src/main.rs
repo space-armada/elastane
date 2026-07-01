@@ -498,12 +498,21 @@ enum WikiConnector {
 
         /// Fetch only pages new or changed since the last run, using XDG sync
         /// state. A wiped cache falls back to a full re-list.
-        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        #[arg(
+            long,
+            conflicts_with = "bulk",
+            required_unless_present_any = ["bulk", "stale_report"]
+        )]
         catch_up: bool,
 
         /// List what would be ingested without fetching bodies or writing anything.
         #[arg(long)]
         dry_run: bool,
+
+        /// Report source pages present in the last recorded sync cursor but
+        /// absent from a fresh listing, without ingesting or writing sync state.
+        #[arg(long, conflicts_with_all = ["bulk", "catch_up"])]
+        stale_report: bool,
 
         /// MediaWiki `api.php` endpoint (overrides `[connector].source_base_url`).
         #[arg(long, value_name = "URL")]
@@ -540,12 +549,21 @@ enum WikiConnector {
         /// Fetch only pages changed since the last run, using the CQL
         /// `lastmodified` window over XDG sync state. A wiped cache falls back to
         /// a full re-list.
-        #[arg(long, conflicts_with = "bulk", required_unless_present = "bulk")]
+        #[arg(
+            long,
+            conflicts_with = "bulk",
+            required_unless_present_any = ["bulk", "stale_report"]
+        )]
         catch_up: bool,
 
         /// List what would be ingested without fetching bodies or writing anything.
         #[arg(long)]
         dry_run: bool,
+
+        /// Report source pages present in the last recorded sync cursor but
+        /// absent from a fresh listing, without ingesting or writing sync state.
+        #[arg(long, conflicts_with_all = ["bulk", "catch_up"])]
+        stale_report: bool,
 
         /// Wiki base URL (overrides `[connector].source_base_url`). Classic:
         /// `https://your-site.atlassian.net/wiki`; scoped:
@@ -3621,6 +3639,7 @@ fn cmd_ingest_wiki(
                 bulk: _,
                 catch_up,
                 dry_run,
+                stale_report,
                 source_base_url,
                 source_collection,
                 credential_env,
@@ -3629,6 +3648,7 @@ fn cmd_ingest_wiki(
             } => cmd_ingest_wiki_mediawiki(MediawikiRun {
                 catch_up,
                 dry_run,
+                stale_report,
                 source_base_url,
                 source_collection,
                 credential_env,
@@ -3640,6 +3660,7 @@ fn cmd_ingest_wiki(
                 bulk: _,
                 catch_up,
                 dry_run,
+                stale_report,
                 source_base_url,
                 source_collection,
                 credential_env,
@@ -3649,6 +3670,7 @@ fn cmd_ingest_wiki(
             } => cmd_ingest_wiki_confluence(ConfluenceRun {
                 catch_up,
                 dry_run,
+                stale_report,
                 source_base_url,
                 source_collection,
                 credential_env,
@@ -3670,6 +3692,7 @@ fn cmd_ingest_wiki(
 struct MediawikiRun {
     catch_up: bool,
     dry_run: bool,
+    stale_report: bool,
     source_base_url: Option<String>,
     source_collection: Option<String>,
     credential_env: Option<String>,
@@ -3723,6 +3746,20 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         connector.source_system(),
         &collection,
     ));
+
+    if run.stale_report {
+        // Always the last recorded cursor (never the empty bulk baseline) diffed
+        // against a fresh, complete listing — reports pages gone from the
+        // source without ingesting or touching sync state.
+        let prev_state = connectors::state::load_connector_state(&state_path);
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+            reason: format!("failed to create tokio runtime: {e}"),
+        })?;
+        let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+        drop(runtime);
+        let stale = connectors::runner::stale_pages(&prev_state, &summaries);
+        return connectors::runner::report_stale(&stale, prev_state.pages.len(), run.json);
+    }
 
     let prev_state = match mode {
         SyncMode::CatchUp => connectors::state::load_connector_state(&state_path),
@@ -3782,6 +3819,7 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
 struct ConfluenceRun {
     catch_up: bool,
     dry_run: bool,
+    stale_report: bool,
     source_base_url: Option<String>,
     source_collection: Option<String>,
     credential_env: Option<String>,
@@ -3842,6 +3880,22 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         connector.source_system(),
         &collection,
     ));
+
+    if run.stale_report {
+        // Always the last recorded cursor (never the empty bulk baseline) diffed
+        // against a fresh, complete listing — bypassing the CQL `lastmodified`
+        // window entirely, since a windowed listing can't tell "outside the
+        // window" from "gone from the source". Reports without ingesting or
+        // touching sync state.
+        let prev_state = connectors::state::load_connector_state(&state_path);
+        let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+            reason: format!("failed to create tokio runtime: {e}"),
+        })?;
+        let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+        drop(runtime);
+        let stale = connectors::runner::stale_pages(&prev_state, &summaries);
+        return connectors::runner::report_stale(&stale, prev_state.pages.len(), run.json);
+    }
 
     let prev_state = match mode {
         SyncMode::CatchUp => connectors::state::load_connector_state(&state_path),

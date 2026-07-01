@@ -249,6 +249,49 @@ pub(crate) fn report_run_summary(report: &FetchReport, json: bool) -> CliResult<
     Ok(())
 }
 
+/// Source pages present in the last recorded sync cursor but absent from a
+/// fresh, complete listing — most often because they were deleted or moved at
+/// the source since the last successful sync.
+///
+/// Pure and synchronous, mirroring [`plan_fetches`]. `fresh` must be a
+/// *complete* listing ([`list_all_summaries`] walked to exhaustion), never a
+/// windowed catch-up listing, or an absence here would conflate "outside the
+/// window" with "gone from the source".
+pub(crate) fn stale_pages(prev: &ConnectorState, fresh: &[PageSummary]) -> Vec<String> {
+    let fresh_ids: std::collections::HashSet<&str> = fresh.iter().map(|s| s.source_page_id.as_str()).collect();
+    prev.pages
+        .keys()
+        .filter(|id| !fresh_ids.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Report the pages [`stale_pages`] found: present in the sync cursor, absent
+/// from a fresh listing. Pure output — touches no filesystem or network state.
+pub(crate) fn report_stale(stale: &[String], cached_pages: usize, json: bool) -> CliResult<()> {
+    if json {
+        let report = serde_json::json!({
+            "stale_report": true,
+            "cached_pages": cached_pages,
+            "stale_pages": stale,
+        });
+        return print_json(&report);
+    }
+    if stale.is_empty() {
+        println!("No stale pages: all {cached_pages} page(s) in the last sync cursor are still listed at the source.");
+    } else {
+        println!(
+            "{} of {} page(s) in the last sync cursor are no longer listed at the source:",
+            stale.len(),
+            cached_pages
+        );
+        for id in stale {
+            println!("  - {id}");
+        }
+    }
+    Ok(())
+}
+
 /// Report what a run *would* ingest without fetching bodies, persisting, or
 /// writing sync state.
 pub(crate) fn report_dry_run(planned: &[PageSummary], total_listed: usize, json: bool) -> CliResult<()> {
@@ -674,6 +717,45 @@ mod tests {
         let planned = vec![summary("1", Some("r1"))];
         report_dry_run(&planned, 3, true).unwrap();
         report_dry_run(&planned, 3, false).unwrap();
+    }
+
+    #[test]
+    fn stale_pages_reports_cached_pages_missing_from_a_fresh_listing() {
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2".into());
+        prev.pages.insert("3".into(), "r3".into());
+
+        // Page 2 was deleted at the source; the fresh listing no longer carries it.
+        let fresh = vec![summary("1", Some("r1")), summary("3", Some("r3-new"))];
+
+        assert_eq!(stale_pages(&prev, &fresh), vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn stale_pages_is_empty_when_every_cached_page_still_listed() {
+        let mut prev = ConnectorState::default();
+        prev.pages.insert("1".into(), "r1".into());
+        prev.pages.insert("2".into(), "r2".into());
+
+        let fresh = vec![summary("1", Some("r1-new")), summary("2", Some("r2"))];
+
+        assert!(stale_pages(&prev, &fresh).is_empty());
+    }
+
+    #[test]
+    fn stale_pages_is_empty_with_no_prior_state() {
+        let fresh = vec![summary("1", Some("r1"))];
+        assert!(stale_pages(&ConnectorState::default(), &fresh).is_empty());
+    }
+
+    #[test]
+    fn stale_report_writes_nothing() {
+        // The stale report is pure output: it touches no filesystem state.
+        let stale = vec!["2".to_string()];
+        report_stale(&stale, 3, true).unwrap();
+        report_stale(&stale, 3, false).unwrap();
+        report_stale(&[], 3, false).unwrap();
     }
 
     #[test]

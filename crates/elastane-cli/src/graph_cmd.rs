@@ -29,6 +29,16 @@ pub(crate) enum GraphOutput {
     Json,
 }
 
+/// Which node kind's `POSSIBLE_DUPLICATE` candidate pairs to list. `Entity`
+/// (the default) renders pairs by their `name`; `Memory` renders the
+/// fact-flavored read of the same edge type, by `body` preview.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub(crate) enum DuplicateKind {
+    #[default]
+    Entity,
+    Memory,
+}
+
 /// Which edge direction(s) count toward a node's `graph aggregate` rank. `In`
 /// (the default) ranks by inbound edges — "most depended-upon"; `Out` by
 /// outbound; `Both` sums them.
@@ -199,6 +209,10 @@ pub(crate) enum DuplicatesAction {
         #[arg(long)]
         layer: String,
 
+        /// Which node kind's candidate pairs to list.
+        #[arg(long, value_enum, default_value_t = DuplicateKind::Entity)]
+        kind: DuplicateKind,
+
         #[arg(short, long, value_enum, default_value_t = GraphOutput::Tree)]
         output: GraphOutput,
     },
@@ -358,7 +372,12 @@ fn extract_common(action: &GraphAction) -> (Option<&Path>, Option<&str>) {
 
 fn run_duplicates(action: DuplicatesAction) -> CliResult<()> {
     match action {
-        DuplicatesAction::List { name, layer, output } => cmd_duplicates_list(&name, &layer, output),
+        DuplicatesAction::List {
+            name,
+            layer,
+            kind,
+            output,
+        } => cmd_duplicates_list(&name, &layer, kind, output),
         DuplicatesAction::Accept {
             name,
             layer,
@@ -385,16 +404,27 @@ fn require_layer<'a>(manager: &elastane_engine::DatabaseManager, name: &str, lay
     }
 }
 
-fn cmd_duplicates_list(name: &str, layer: &str, output: GraphOutput) -> CliResult<()> {
+fn cmd_duplicates_list(name: &str, layer: &str, kind: DuplicateKind, output: GraphOutput) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = open_existing(&db_dir)?;
     require_layer(&manager, name, layer)?;
     let stack = manager.build_layer_stack()?;
 
-    let pairs = elastane_engine::list_possible_duplicates(&stack, layer)?;
-    match output {
-        GraphOutput::Json => print_json(&pairs),
-        GraphOutput::Tree => render_duplicates_tree(layer, &pairs),
+    match kind {
+        DuplicateKind::Entity => {
+            let pairs = elastane_engine::list_possible_duplicates(&stack, layer)?;
+            match output {
+                GraphOutput::Json => print_json(&pairs),
+                GraphOutput::Tree => render_duplicates_tree(layer, &pairs),
+            }
+        }
+        DuplicateKind::Memory => {
+            let pairs = elastane_engine::list_fact_duplicates(&stack, layer)?;
+            match output {
+                GraphOutput::Json => print_json(&pairs),
+                GraphOutput::Tree => render_fact_duplicates_tree(layer, &pairs),
+            }
+        }
     }
     Ok(())
 }
@@ -446,6 +476,39 @@ fn render_duplicates_tree(layer: &str, pairs: &[elastane_engine::PossibleDuplica
             score = pair.score,
             method = pair.method,
         );
+    }
+}
+
+/// Renders the candidate fact pairs as a flat indented list, each body preview
+/// truncated so a long chunk does not dominate the line. An empty set is an
+/// explicit `(none)`, never silent.
+fn render_fact_duplicates_tree(layer: &str, pairs: &[elastane_engine::FactDuplicatePair]) {
+    println!("possible duplicate memories in `{layer}`:");
+    if pairs.is_empty() {
+        println!("  (none)");
+        return;
+    }
+    for pair in pairs {
+        println!(
+            "  {high} ({high_body}) <-> {low} ({low_body})  score={score:.3} method={method}",
+            high = pair.high_canonical_id,
+            high_body = truncate(&pair.high_body, 60),
+            low = pair.low_canonical_id,
+            low_body = truncate(&pair.low_body, 60),
+            score = pair.score,
+            method = pair.method,
+        );
+    }
+}
+
+/// Truncates a body preview to `max` bytes, collapsing embedded newlines so a
+/// multi-line chunk still renders on one line.
+fn truncate(s: &str, max: usize) -> String {
+    let s = s.replace('\n', " ");
+    if s.len() <= max {
+        s
+    } else {
+        format!("{}...", &s[..max - 3])
     }
 }
 
@@ -748,6 +811,13 @@ mod tests {
         layer.insert_node("Entity", props).unwrap();
     }
 
+    fn insert_fact(layer: &dyn Layer, cid: &str, body: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
     #[test]
     fn require_layer_errors_on_unknown_layer() {
         let dir = tempfile::tempdir().unwrap();
@@ -792,5 +862,37 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn memory_kind_lists_fact_duplicate_pairs_through_the_built_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path());
+
+        let manager = open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        insert_fact(layer, "fact:a", "postgres uses mvcc");
+        insert_fact(layer, "fact:b", "postgres handles concurrency with mvcc");
+        // Stored high->low: "fact:b" -> "fact:a".
+        stack
+            .insert_edge(
+                LAYER,
+                "fact:b",
+                "fact:a",
+                POSSIBLE_DUPLICATE_EDGE_TYPE,
+                HashMap::new(),
+                "test",
+            )
+            .unwrap();
+
+        let pairs = elastane_engine::list_fact_duplicates(&stack, LAYER).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].high_canonical_id, "fact:b");
+        assert_eq!(pairs[0].low_canonical_id, "fact:a");
+
+        // The rendering path (kind=Memory) must not panic on a real fact pair.
+        render_fact_duplicates_tree(LAYER, &pairs);
+        render_fact_duplicates_tree(LAYER, &[]);
     }
 }
