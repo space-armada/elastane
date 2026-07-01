@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
-    ActivationContext, DiversityPolicy, ExpansionRequest, ImportMetadata, LayerId, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion,
-    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
-    VectorQuery,
+    ActivationContext, CrossLayerFusionExplain, DiversityPolicy, ExpansionExplain, ExpansionRequest, HitClassification,
+    HitExplain, ImportMetadata, LayerId, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain, ProjectActivationConfig,
+    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -724,6 +724,96 @@ pub enum PerLayerFusionDto {
     Weighted { text_weight: f64, vector_weight: f64 },
 }
 
+/// A layer's contribution to a hit's fused score in a search-explain
+/// breakdown, listed only for layers that actually carried the hit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerContributionDto {
+    pub layer_id: LayerId,
+    pub contribution: f64,
+}
+
+/// Classifies how a search-explain hit relates to the query. See
+/// [`HitClassification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitClassificationDto {
+    Direct,
+    Derived,
+    Expanded,
+}
+
+/// Stage-1 (within-layer) fusion breakdown for a search-explain hit. See
+/// [`PerLayerFusionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum PerLayerFusionExplainDto {
+    Rrf {
+        k: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contribution: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vector_contribution: Option<f64>,
+    },
+    Weighted {
+        text_weight: f64,
+        vector_weight: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_contribution: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vector_contribution: Option<f64>,
+    },
+}
+
+/// Stage-2 (cross-layer) fusion breakdown for a search-explain hit. See
+/// [`CrossLayerFusionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+pub enum CrossLayerFusionExplainDto {
+    Rrf {
+        k: usize,
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    PriorityWeighted {
+        base_weight: f64,
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    RelevanceOnly {
+        layer_contributions: Vec<LayerContributionDto>,
+    },
+    ConflictPolicy {
+        contribution: f64,
+    },
+}
+
+/// Graph-expansion provenance for a search-explain hit. See [`ExpansionExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpansionExplainDto {
+    pub anchor_canonical_id: String,
+    pub decay: f64,
+    pub discount: f64,
+}
+
+/// Per-stage scoring breakdown for one search hit, present on
+/// [`RankedHitDto`] only when [`MemorySearchRequest::explain`] was set. See
+/// [`HitExplain`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HitExplainDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_layer_fusion: Option<PerLayerFusionExplainDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_layer_fusion: Option<CrossLayerFusionExplainDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<ExpansionExplainDto>,
+    pub classification: HitClassificationDto,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiversityPolicyDto {
@@ -769,6 +859,11 @@ pub struct MemorySearchRequest {
     pub tier_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_score: Option<f64>,
+    /// Opt-in per-hit scoring breakdown. When `true`, each hit's
+    /// [`RankedHitDto::explain`] is populated. Normal search keeps its lean
+    /// hot path when this is `false` (the default).
+    #[serde(default)]
+    pub explain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -781,6 +876,9 @@ pub struct RankedHitDto {
     pub properties: HashMap<String, serde_json::Value>,
     pub source_layer: LayerId,
     pub source_priority: i32,
+    /// Present only when the request set [`MemorySearchRequest::explain`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explain: Option<HitExplainDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1125,6 +1223,107 @@ impl From<RankedHit> for RankedHitDto {
                 .collect(),
             source_layer: hit.source_layer,
             source_priority: hit.source_priority.value(),
+            explain: None,
+        }
+    }
+}
+
+impl RankedHitDto {
+    /// As [`From<RankedHit>`], but also attaches the hit's search-explain
+    /// breakdown.
+    pub fn from_explained(hit: RankedHit, explain: HitExplain) -> Self {
+        Self {
+            explain: Some(explain.into()),
+            ..Self::from(hit)
+        }
+    }
+}
+
+fn layer_contributions_dto(contributions: Vec<(LayerId, f64)>) -> Vec<LayerContributionDto> {
+    contributions
+        .into_iter()
+        .map(|(layer_id, contribution)| LayerContributionDto { layer_id, contribution })
+        .collect()
+}
+
+impl From<HitClassification> for HitClassificationDto {
+    fn from(classification: HitClassification) -> Self {
+        match classification {
+            HitClassification::Direct => Self::Direct,
+            HitClassification::Derived => Self::Derived,
+            HitClassification::Expanded => Self::Expanded,
+        }
+    }
+}
+
+impl From<PerLayerFusionExplain> for PerLayerFusionExplainDto {
+    fn from(explain: PerLayerFusionExplain) -> Self {
+        match explain {
+            PerLayerFusionExplain::Rrf {
+                k,
+                text_contribution,
+                vector_contribution,
+            } => Self::Rrf {
+                k,
+                text_contribution,
+                vector_contribution,
+            },
+            PerLayerFusionExplain::Weighted {
+                text_weight,
+                vector_weight,
+                text_contribution,
+                vector_contribution,
+            } => Self::Weighted {
+                text_weight,
+                vector_weight,
+                text_contribution,
+                vector_contribution,
+            },
+        }
+    }
+}
+
+impl From<CrossLayerFusionExplain> for CrossLayerFusionExplainDto {
+    fn from(explain: CrossLayerFusionExplain) -> Self {
+        match explain {
+            CrossLayerFusionExplain::Rrf { k, layer_contributions } => Self::Rrf {
+                k,
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::PriorityWeighted {
+                base_weight,
+                layer_contributions,
+            } => Self::PriorityWeighted {
+                base_weight,
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::RelevanceOnly { layer_contributions } => Self::RelevanceOnly {
+                layer_contributions: layer_contributions_dto(layer_contributions),
+            },
+            CrossLayerFusionExplain::ConflictPolicy { contribution } => Self::ConflictPolicy { contribution },
+        }
+    }
+}
+
+impl From<ExpansionExplain> for ExpansionExplainDto {
+    fn from(explain: ExpansionExplain) -> Self {
+        Self {
+            anchor_canonical_id: explain.anchor_canonical_id,
+            decay: explain.decay,
+            discount: explain.discount,
+        }
+    }
+}
+
+impl From<HitExplain> for HitExplainDto {
+    fn from(explain: HitExplain) -> Self {
+        Self {
+            text_score: explain.text_score,
+            vector_score: explain.vector_score,
+            per_layer_fusion: explain.per_layer_fusion.map(Into::into),
+            cross_layer_fusion: explain.cross_layer_fusion.map(Into::into),
+            expansion: explain.expansion.map(Into::into),
+            classification: explain.classification.into(),
         }
     }
 }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use grafeo::{QueryResult, Value};
 
-use crate::{ImportMetadata, ImportResult, LayerId, PerLayerFusion, Priority, Result, SearchHit, Subgraph};
+use crate::{HitExplain, ImportMetadata, ImportResult, LayerId, PerLayerFusion, Priority, Result, SearchHit, Subgraph};
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -137,6 +137,29 @@ pub trait Layer: Send + Sync {
         k: usize,
         fusion: Option<&PerLayerFusion>,
     ) -> Result<Vec<SearchHit>>;
+
+    /// As [`Self::hybrid_search`], but also returns the stage-1 scoring
+    /// breakdown behind each fused hit (raw text/vector scores and the
+    /// fusion method's per-source contribution), for search-explain mode.
+    ///
+    /// Runs text search and vector search independently and fuses them
+    /// itself, rather than delegating to a single opaque fused call, so the
+    /// raw per-source scores are visible. Uses the exact same fusion
+    /// function and inputs as [`Self::hybrid_search`], so the resulting
+    /// fused score is identical — this is not a re-derivation. A source
+    /// whose index is missing is silently omitted (matching
+    /// [`Self::hybrid_search`]'s contract), not an error.
+    #[allow(clippy::too_many_arguments)]
+    fn hybrid_search_explained(
+        &self,
+        label: &str,
+        text_property: &str,
+        vector_property: &str,
+        query_text: &str,
+        query_vector: &[f32],
+        k: usize,
+        fusion: Option<&PerLayerFusion>,
+    ) -> Result<Vec<(SearchHit, HitExplain)>>;
 
     /// Creates or updates an HNSW vector index on a node property.
     ///

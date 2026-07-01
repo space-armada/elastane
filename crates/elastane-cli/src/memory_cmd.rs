@@ -120,6 +120,12 @@ pub(crate) enum MemoryAction {
         #[arg(long)]
         ranking: Option<String>,
 
+        /// Show a per-hit scoring breakdown: text/vector scores, fusion
+        /// method and contribution at each stage, and graph-expansion
+        /// anchor/decay/discount. Captured during the actual scoring pass.
+        #[arg(long)]
+        explain: bool,
+
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
         output: OutputFormat,
@@ -469,6 +475,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             per_layer_fusion,
             include_derivations,
             ranking,
+            explain,
             output,
             ..
         } => {
@@ -484,6 +491,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 per_layer_fusion.as_deref(),
                 include_derivations,
                 ranking.as_deref(),
+                explain,
                 output,
             )
             .await
@@ -712,6 +720,7 @@ async fn cmd_search(
     per_layer_fusion: Option<&str>,
     include_derivations: bool,
     ranking: Option<&str>,
+    explain: bool,
     output: OutputFormat,
 ) -> CliResult<()> {
     let ranking_dto = match ranking {
@@ -779,6 +788,7 @@ async fn cmd_search(
         expansion: None,
         tier_names: tier,
         min_score,
+        explain,
     };
 
     let bytes = post_json(transport, "/search", &request, session_id)
@@ -810,6 +820,31 @@ async fn cmd_search(
                 .collect();
             print_table(headers, &rows);
             eprintln!("\n{} result(s)", response.hits.len());
+
+            for hit in &response.hits {
+                let Some(breakdown) = &hit.explain else { continue };
+                let label = hit.canonical_id.as_deref().unwrap_or("-");
+                eprintln!("\n  {label}:");
+                eprintln!("    classification: {:?}", breakdown.classification);
+                if let Some(v) = breakdown.text_score {
+                    eprintln!("    text_score: {v:.4}");
+                }
+                if let Some(v) = breakdown.vector_score {
+                    eprintln!("    vector_score: {v:.4}");
+                }
+                if let Some(fusion) = &breakdown.per_layer_fusion {
+                    eprintln!("    per_layer_fusion: {fusion:?}");
+                }
+                if let Some(fusion) = &breakdown.cross_layer_fusion {
+                    eprintln!("    cross_layer_fusion: {fusion:?}");
+                }
+                if let Some(exp) = &breakdown.expansion {
+                    eprintln!(
+                        "    expansion: anchor={} decay={:.2} discount={:.4}",
+                        exp.anchor_canonical_id, exp.decay, exp.discount
+                    );
+                }
+            }
         }
     }
     Ok(())

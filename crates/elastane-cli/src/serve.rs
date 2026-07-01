@@ -3749,6 +3749,7 @@ async fn memory_search(
 
     let tier_names = request.tier_names.take();
     let min_score = request.min_score.take();
+    let explain = request.explain;
 
     let engine_request = request.into_engine_request();
     let manager = lock_manager(&state)?;
@@ -3786,16 +3787,36 @@ async fn memory_search(
         }
     };
 
-    let hits = stack
-        .search_with_expansion(&engine_request, expansion.as_ref())
-        .map_err(map_error)?;
-    let dto_hits: Vec<RankedHitDto> = if let Some(threshold) = min_score {
-        hits.into_iter()
-            .filter(|h| h.score >= threshold)
-            .map(RankedHitDto::from)
-            .collect()
+    // Explain mode takes a separate, costlier engine path (independent
+    // per-source lookups instead of one opaque fused call) that captures the
+    // per-stage breakdown during the real scoring pass. Normal search stays
+    // on the lean hot path above.
+    let dto_hits: Vec<RankedHitDto> = if explain {
+        let hits = stack
+            .search_with_expansion_explained(&engine_request, expansion.as_ref())
+            .map_err(map_error)?;
+        if let Some(threshold) = min_score {
+            hits.into_iter()
+                .filter(|(hit, _)| hit.score >= threshold)
+                .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
+                .collect()
+        } else {
+            hits.into_iter()
+                .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
+                .collect()
+        }
     } else {
-        hits.into_iter().map(RankedHitDto::from).collect()
+        let hits = stack
+            .search_with_expansion(&engine_request, expansion.as_ref())
+            .map_err(map_error)?;
+        if let Some(threshold) = min_score {
+            hits.into_iter()
+                .filter(|h| h.score >= threshold)
+                .map(RankedHitDto::from)
+                .collect()
+        } else {
+            hits.into_iter().map(RankedHitDto::from).collect()
+        }
     };
     Ok(Json(MemorySearchResponse { hits: dto_hits }))
 }

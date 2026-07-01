@@ -1278,6 +1278,7 @@ dependencies = [
  "elastane-secret-scanner",
  "gethostname",
  "grafeo",
+ "grafeo-core",
  "md5",
  "serde",
  "serde_json",

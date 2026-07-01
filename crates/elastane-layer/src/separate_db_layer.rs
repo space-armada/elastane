@@ -6,10 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
 use grafeo_common::types::PropertyKey;
 
-use grafeo_core::index::text::FusionMethod;
+use grafeo_core::index::text::{FusionMethod, fuse_results};
 
 use elastane_core::{
-    ImportMetadata, ImportResult, Layer, LayerId, PerLayerFusion, Priority, SearchHit, Subgraph, SubgraphEdge,
+    HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId, PerLayerFusion, PerLayerFusionExplain,
+    Priority, SearchHit, Subgraph, SubgraphEdge, decompose_fusion_contributions,
 };
 
 use crate::Error;
@@ -444,6 +445,132 @@ impl Layer for SeparateDbLayer {
             grafeo_fusion,
         )?;
         Ok(self.resolve_hits(raw, k))
+    }
+
+    fn hybrid_search_explained(
+        &self,
+        label: &str,
+        text_property: &str,
+        vector_property: &str,
+        query_text: &str,
+        query_vector: &[f32],
+        k: usize,
+        fusion: Option<&PerLayerFusion>,
+    ) -> elastane_core::Result<Vec<(SearchHit, HitExplain)>> {
+        let grafeo_fusion = fusion
+            .map(|f| match f {
+                PerLayerFusion::Rrf { k } => FusionMethod::Rrf { k: *k },
+                PerLayerFusion::Weighted {
+                    text_weight,
+                    vector_weight,
+                } => FusionMethod::Weighted {
+                    weights: vec![*text_weight, *vector_weight],
+                },
+            })
+            .unwrap_or_default();
+
+        // Run each source independently instead of delegating to a single
+        // opaque fused call, so the raw per-source scores are visible.
+        // Fetch sizes mirror Grafeo's own hybrid_search exactly (k*4 per
+        // source, k*2 after fusion, k after resolve_hits) so the result set
+        // this produces is identical to the non-explain path.
+        //
+        // A missing index is silently omitted, matching hybrid_search's
+        // documented contract, rather than propagated as an error.
+        let text_results = self
+            .db
+            .text_search(label, text_property, query_text, k * 4)
+            .unwrap_or_default();
+        let vector_results = self
+            .db
+            .vector_search(label, vector_property, query_vector, k * 4, None, None)
+            .unwrap_or_default();
+
+        let raw_text_score: HashMap<NodeId, f64> = text_results.iter().copied().collect();
+        // Distances are negated so "closer = higher score," matching the text
+        // source convention Grafeo's internal hybrid_search uses for fusion.
+        // The un-negated distance is still what's reported as `vector_score`,
+        // matching plain (non-hybrid) vector_search's score convention.
+        let raw_vector_score: HashMap<NodeId, f64> = vector_results
+            .iter()
+            .map(|(id, dist)| (*id, f64::from(*dist)))
+            .collect();
+
+        let mut sources: Vec<Vec<(NodeId, f64)>> = Vec::new();
+        let mut text_source_idx: Option<usize> = None;
+        let mut vector_source_idx: Option<usize> = None;
+        if !text_results.is_empty() {
+            text_source_idx = Some(sources.len());
+            sources.push(text_results);
+        }
+        if !vector_results.is_empty() {
+            vector_source_idx = Some(sources.len());
+            sources.push(
+                vector_results
+                    .into_iter()
+                    .map(|(id, dist)| (id, -f64::from(dist)))
+                    .collect(),
+            );
+        }
+
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let fused = fuse_results(&sources, &grafeo_fusion, k * 2);
+        // Fusion only actually ran when more than one source contributed;
+        // `fuse_results` short-circuits a single source to a plain truncation.
+        let per_layer_fusion_ran = sources.len() > 1;
+        let contributions = decompose_fusion_contributions(&sources, &grafeo_fusion);
+
+        let mut explains: HashMap<NodeId, HitExplain> = HashMap::with_capacity(fused.len());
+        for (node_id, _fused_score) in &fused {
+            let text_contribution = text_source_idx.and_then(|i| contributions[i].get(node_id).copied());
+            let vector_contribution = vector_source_idx.and_then(|i| contributions[i].get(node_id).copied());
+
+            let per_layer_fusion = per_layer_fusion_ran.then(|| match &grafeo_fusion {
+                FusionMethod::Rrf { k } => PerLayerFusionExplain::Rrf {
+                    k: *k,
+                    text_contribution,
+                    vector_contribution,
+                },
+                FusionMethod::Weighted { weights } => PerLayerFusionExplain::Weighted {
+                    text_weight: weights.first().copied().unwrap_or(0.0),
+                    vector_weight: weights.get(1).copied().unwrap_or(0.0),
+                    text_contribution,
+                    vector_contribution,
+                },
+                // FusionMethod is #[non_exhaustive]; report as RRF with the
+                // library default rather than panicking on a future variant.
+                _ => PerLayerFusionExplain::Rrf {
+                    k: 60,
+                    text_contribution,
+                    vector_contribution,
+                },
+            });
+
+            explains.insert(
+                *node_id,
+                HitExplain {
+                    text_score: raw_text_score.get(node_id).copied(),
+                    vector_score: raw_vector_score.get(node_id).copied(),
+                    per_layer_fusion,
+                    // Filled in by the engine once cross-layer fusion runs.
+                    cross_layer_fusion: None,
+                    expansion: None,
+                    classification: HitClassification::Direct,
+                },
+            );
+        }
+
+        let hits = self.resolve_hits(fused.iter().copied(), k);
+        Ok(hits
+            .into_iter()
+            .filter_map(|hit| {
+                let explain = explains.remove(&hit.node_id)?;
+                Some((hit, explain))
+            })
+            .collect())
     }
 
     fn create_vector_index(

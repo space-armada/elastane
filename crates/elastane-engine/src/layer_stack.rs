@@ -9,10 +9,11 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, DiversityPolicy, ExpansionPolicy,
-    ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
-    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
-    TierConfigMap, TierName,
+    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain, DiversityPolicy,
+    ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId,
+    LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit,
+    RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    decompose_fusion_contributions,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
@@ -53,6 +54,14 @@ pub struct LayerSearchResult {
     pub layer_id: LayerId,
     pub priority: Priority,
     pub hits: Vec<SearchHit>,
+}
+
+/// As [`LayerSearchResult`], but for the explain-mode fan-out: each hit
+/// carries its stage-1 breakdown alongside it.
+struct LayerSearchResultExplained {
+    layer_id: LayerId,
+    priority: Priority,
+    hits: Vec<(SearchHit, HitExplain)>,
 }
 
 impl Default for LayerStack {
@@ -1520,6 +1529,38 @@ impl LayerStack {
         Ok(fused)
     }
 
+    /// As [`LayerStack::search_with_expansion`], but returns a per-hit
+    /// scoring breakdown alongside each [`RankedHit`], captured during the
+    /// same scoring pass rather than recomputed afterward. Pays the extra
+    /// cost of independent per-source lookups where [`LayerStack::search_with_expansion`]
+    /// uses a single opaque fused call — only worth it when a caller actually
+    /// wants the breakdown.
+    pub fn search_with_expansion_explained(
+        &self,
+        request: &SearchRequest,
+        expansion: Option<&ExpansionPolicy>,
+    ) -> Result<Vec<(RankedHit, HitExplain)>> {
+        if request.diversity.is_some() && request.vector.is_none() {
+            return Err(Error::DiversityRequiresVector);
+        }
+
+        let layer_results = self.search_fan_out_for_request_explained(request)?;
+        let mut fused =
+            fuse_cross_layer_explained(layer_results, &request.ranking, request.k, request.include_derivations);
+
+        if let Some(policy) = expansion {
+            let neighbors = self.expand_neighbors_explained(&fused, policy)?;
+            fused.extend(neighbors);
+            fused.sort_by(|a, b| b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal));
+        }
+
+        if let (Some(div), Some(vq)) = (&request.diversity, &request.vector) {
+            fused = rerank_mmr_explained(fused, div, &vq.property, &vq.query_vector, request.k);
+        }
+
+        Ok(fused)
+    }
+
     /// Walks each fused survivor's layer-local edges and returns the connected
     /// facts as discounted candidates, ready to inject into the result set.
     ///
@@ -1573,6 +1614,75 @@ impl LayerStack {
         // makes expansion reproducible without changing which neighbors win.
         let mut neighbors: Vec<RankedHit> = injected.into_values().collect();
         neighbors.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+        });
+        Ok(neighbors)
+    }
+
+    /// As [`LayerStack::expand_neighbors`], but pairs each injected neighbor
+    /// with its [`ExpansionExplain`] (anchor, decay, discount), captured
+    /// inline at injection time rather than recomputed afterward.
+    fn expand_neighbors_explained(
+        &self,
+        fused: &[(RankedHit, HitExplain)],
+        policy: &ExpansionPolicy,
+    ) -> Result<Vec<(RankedHit, HitExplain)>> {
+        let direct: HashSet<&str> = fused
+            .iter()
+            .filter_map(|(hit, _)| hit.canonical_id.as_deref())
+            .collect();
+        let mut injected: HashMap<String, (RankedHit, HitExplain)> = HashMap::new();
+
+        for (anchor, _) in fused {
+            let Some(cid) = anchor.canonical_id.as_deref() else {
+                continue;
+            };
+            let query = RelatedQuery {
+                anchor: TraversalAnchor::Fact(cid.to_string()),
+                entity_type: None,
+                relation_type: None,
+                k: policy.max_per_anchor,
+            };
+            let discounted = policy.decay * anchor.score;
+            for mut neighbor in self.related_one_hop(&query)? {
+                let Some(ncid) = neighbor.canonical_id.clone() else {
+                    continue;
+                };
+                if direct.contains(ncid.as_str()) {
+                    continue;
+                }
+                neighbor.score = discounted;
+                let explain = HitExplain {
+                    text_score: None,
+                    vector_score: None,
+                    per_layer_fusion: None,
+                    cross_layer_fusion: None,
+                    expansion: Some(ExpansionExplain {
+                        anchor_canonical_id: cid.to_string(),
+                        decay: policy.decay,
+                        discount: discounted,
+                    }),
+                    classification: HitClassification::Expanded,
+                };
+                injected
+                    .entry(ncid)
+                    .and_modify(|(existing, existing_explain)| {
+                        if discounted > existing.score {
+                            existing.score = discounted;
+                            *existing_explain = explain.clone();
+                        }
+                    })
+                    .or_insert((neighbor, explain));
+            }
+        }
+
+        // Same deterministic ordering as `expand_neighbors`: descending score,
+        // then `canonical_id`, so equal-scored neighbors truncate consistently.
+        let mut neighbors: Vec<(RankedHit, HitExplain)> = injected.into_values().collect();
+        neighbors.sort_by(|(a, _), (b, _)| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1867,6 +1977,100 @@ impl LayerStack {
                 });
 
                 Ok(LayerSearchResult {
+                    layer_id: layer.id().clone(),
+                    priority: layer.priority(),
+                    hits,
+                })
+            })
+            .collect();
+
+        let mut collected = Vec::with_capacity(results.len());
+        for r in results {
+            collected.push(r?);
+        }
+        collected.sort_by_key(|r| r.priority);
+        Ok(collected)
+    }
+
+    /// As [`LayerStack::search_fan_out_for_request`], but calls
+    /// [`Layer::hybrid_search_explained`] for the hybrid case so each hit
+    /// carries its stage-1 breakdown. For a text-only or vector-only
+    /// request, no stage-1 fusion happens at all, so `per_layer_fusion` is
+    /// `None` and the single raw score is reported as `text_score` /
+    /// `vector_score`.
+    fn search_fan_out_for_request_explained(&self, request: &SearchRequest) -> Result<Vec<LayerSearchResultExplained>> {
+        let layers = self.layers_by_priority();
+        let effective_k = effective_k_for_request(request);
+
+        let results: Vec<Result<_>> = layers
+            .par_iter()
+            .map(|layer| {
+                let mut hits = match (&request.vector, &request.text) {
+                    (Some(v), Some(t)) => layer.hybrid_search_explained(
+                        &request.label,
+                        &t.property,
+                        &v.property,
+                        &t.query_text,
+                        &v.query_vector,
+                        effective_k,
+                        request.per_layer_fusion.as_ref(),
+                    )?,
+                    (Some(v), None) => layer
+                        .vector_search(
+                            &request.label,
+                            &v.property,
+                            &v.query_vector,
+                            effective_k,
+                            v.ef,
+                            v.filters.as_ref(),
+                        )?
+                        .into_iter()
+                        .map(|hit| {
+                            let explain = HitExplain {
+                                text_score: None,
+                                vector_score: Some(hit.score),
+                                per_layer_fusion: None,
+                                cross_layer_fusion: None,
+                                expansion: None,
+                                classification: HitClassification::Direct,
+                            };
+                            (hit, explain)
+                        })
+                        .collect(),
+                    (None, Some(t)) => layer
+                        .text_search(&request.label, &t.property, &t.query_text, effective_k)?
+                        .into_iter()
+                        .map(|hit| {
+                            let explain = HitExplain {
+                                text_score: Some(hit.score),
+                                vector_score: None,
+                                per_layer_fusion: None,
+                                cross_layer_fusion: None,
+                                expansion: None,
+                                classification: HitClassification::Direct,
+                            };
+                            (hit, explain)
+                        })
+                        .collect(),
+                    (None, None) => {
+                        return Ok(LayerSearchResultExplained {
+                            layer_id: layer.id().clone(),
+                            priority: layer.priority(),
+                            hits: Vec::new(),
+                        });
+                    }
+                };
+
+                // Same tie-break as `search_fan_out_for_request`: descending
+                // score, then `canonical_id`, for a stable per-layer order.
+                hits.sort_by(|(a, _), (b, _)| {
+                    b.score
+                        .partial_cmp(&a.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+                });
+
+                Ok(LayerSearchResultExplained {
                     layer_id: layer.id().clone(),
                     priority: layer.priority(),
                     hits,
@@ -2630,7 +2834,7 @@ pub fn fuse_cross_layer(
             fuse_with_method(layer_results, &FusionMethod::Rrf { k: *rrf_k }, k, include_derivations)
         }
         RankingPolicy::PriorityWeighted { base_weight } => {
-            let weights = priority_weights(&layer_results, *base_weight);
+            let weights = priority_weights(layer_results.len(), *base_weight);
             fuse_with_method(
                 layer_results,
                 &FusionMethod::Weighted { weights },
@@ -2747,6 +2951,219 @@ fn fuse_with_method(
     ranked
 }
 
+/// As [`fuse_cross_layer`], but returns each hit's stage-2 breakdown
+/// alongside it, merged with the stage-1 breakdown already captured on its
+/// input pair.
+fn fuse_cross_layer_explained(
+    layer_results: Vec<LayerSearchResultExplained>,
+    policy: &RankingPolicy,
+    k: usize,
+    include_derivations: bool,
+) -> Vec<(RankedHit, HitExplain)> {
+    if layer_results.is_empty() {
+        return Vec::new();
+    }
+
+    match policy {
+        RankingPolicy::Rrf { k: rrf_k } => {
+            let rrf_k = *rrf_k;
+            fuse_with_method_explained(
+                layer_results,
+                &FusionMethod::Rrf { k: rrf_k },
+                k,
+                include_derivations,
+                |layer_contributions| CrossLayerFusionExplain::Rrf {
+                    k: rrf_k,
+                    layer_contributions,
+                },
+            )
+        }
+        RankingPolicy::PriorityWeighted { base_weight } => {
+            let weights = priority_weights(layer_results.len(), *base_weight);
+            let base_weight = *base_weight;
+            fuse_with_method_explained(
+                layer_results,
+                &FusionMethod::Weighted { weights },
+                k,
+                include_derivations,
+                move |layer_contributions| CrossLayerFusionExplain::PriorityWeighted {
+                    base_weight,
+                    layer_contributions,
+                },
+            )
+        }
+        RankingPolicy::RelevanceOnly => {
+            let n = layer_results.len();
+            let weight = 1.0 / n as f64;
+            let weights = vec![weight; n];
+            fuse_with_method_explained(
+                layer_results,
+                &FusionMethod::Weighted { weights },
+                k,
+                include_derivations,
+                |layer_contributions| CrossLayerFusionExplain::RelevanceOnly { layer_contributions },
+            )
+        }
+        RankingPolicy::ConflictPolicy(cp) => {
+            fuse_with_conflict_policy_explained(layer_results, cp, k, include_derivations)
+        }
+    }
+}
+
+/// As [`fuse_with_method`], but also decomposes each hit's fused score into
+/// its per-layer contributions (via [`decompose_fusion_contributions`], the
+/// same `sources`/`method` fed to [`fuse_results`]) and carries forward the
+/// stage-1 breakdown already captured on each input hit.
+///
+/// `build_explain` turns a hit's `(LayerId, contribution)` list into the
+/// right [`CrossLayerFusionExplain`] variant — needed because
+/// [`RankingPolicy::PriorityWeighted`] and [`RankingPolicy::RelevanceOnly`]
+/// both lower to the same [`FusionMethod::Weighted`], so `method` alone
+/// can't tell them apart.
+fn fuse_with_method_explained(
+    layer_results: Vec<LayerSearchResultExplained>,
+    method: &FusionMethod,
+    k: usize,
+    include_derivations: bool,
+    build_explain: impl Fn(Vec<(LayerId, f64)>) -> CrossLayerFusionExplain,
+) -> Vec<(RankedHit, HitExplain)> {
+    let mut cid_to_synthetic: HashMap<String, NodeId> = HashMap::new();
+    let mut next_id: u64 = 1;
+
+    let mut best_hit: HashMap<NodeId, (&SearchHit, &HitExplain, &LayerId, Priority)> = HashMap::new();
+
+    let mut sources: Vec<Vec<(NodeId, f64)>> = Vec::with_capacity(layer_results.len());
+    let mut layer_ids: Vec<LayerId> = Vec::with_capacity(layer_results.len());
+
+    for lr in &layer_results {
+        layer_ids.push(lr.layer_id.clone());
+        let mut source = Vec::with_capacity(lr.hits.len());
+        for (hit, explain) in &lr.hits {
+            let synthetic = if include_derivations {
+                let id = NodeId::new(next_id);
+                next_id += 1;
+                id
+            } else {
+                match &hit.canonical_id {
+                    Some(cid) => *cid_to_synthetic.entry(cid.clone()).or_insert_with(|| {
+                        let id = NodeId::new(next_id);
+                        next_id += 1;
+                        id
+                    }),
+                    None => {
+                        let id = NodeId::new(next_id);
+                        next_id += 1;
+                        id
+                    }
+                }
+            };
+
+            source.push((synthetic, hit.score));
+
+            match best_hit.entry(synthetic) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert((hit, explain, &lr.layer_id, lr.priority));
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if lr.priority < e.get().3 {
+                        e.insert((hit, explain, &lr.layer_id, lr.priority));
+                    }
+                }
+            }
+        }
+        sources.push(source);
+    }
+
+    let fused = fuse_results(&sources, method, k);
+    let contributions = decompose_fusion_contributions(&sources, method);
+
+    let mut ranked: Vec<(RankedHit, HitExplain)> = Vec::with_capacity(fused.len());
+    for (synthetic, fused_score) in fused {
+        let Some((hit, stage_one_explain, layer_id, priority)) = best_hit.get(&synthetic) else {
+            continue;
+        };
+
+        let layer_contributions: Vec<(LayerId, f64)> = layer_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, lid)| contributions[i].get(&synthetic).map(|c| (lid.clone(), *c)))
+            .collect();
+
+        let classification = if hit.is_materialized() || hit.is_internalized() {
+            HitClassification::Derived
+        } else {
+            HitClassification::Direct
+        };
+
+        ranked.push((
+            RankedHit {
+                canonical_id: hit.canonical_id.clone(),
+                node_id: hit.node_id,
+                score: fused_score,
+                label: hit.label.clone(),
+                properties: hit.properties.clone(),
+                source_layer: (*layer_id).clone(),
+                source_priority: *priority,
+            },
+            HitExplain {
+                text_score: stage_one_explain.text_score,
+                vector_score: stage_one_explain.vector_score,
+                per_layer_fusion: stage_one_explain.per_layer_fusion.clone(),
+                cross_layer_fusion: Some(build_explain(layer_contributions)),
+                expansion: None,
+                classification,
+            },
+        ));
+    }
+
+    ranked
+}
+
+/// As [`fuse_with_conflict_policy`], but pairs each surviving hit with a
+/// minimal [`HitExplain`]. [`RankingPolicy::ConflictPolicy`] is a
+/// priority/recency winner-take-all dedup, not a summed score, so there is
+/// no per-source decomposition to report — `cross_layer_fusion` carries the
+/// winning hit's own score as-is. This delegates to the real
+/// `fuse_with_conflict_policy` for the ranking itself, so the scores and
+/// order are identical to the non-explain path.
+fn fuse_with_conflict_policy_explained(
+    layer_results: Vec<LayerSearchResultExplained>,
+    cp: &ConflictPolicy,
+    k: usize,
+    include_derivations: bool,
+) -> Vec<(RankedHit, HitExplain)> {
+    let plain: Vec<LayerSearchResult> = layer_results
+        .into_iter()
+        .map(|lr| LayerSearchResult {
+            layer_id: lr.layer_id,
+            priority: lr.priority,
+            hits: lr.hits.into_iter().map(|(hit, _)| hit).collect(),
+        })
+        .collect();
+
+    fuse_with_conflict_policy(plain, cp, k, include_derivations)
+        .into_iter()
+        .map(|hit| {
+            let classification = if hit.is_materialized() || hit.is_internalized() {
+                HitClassification::Derived
+            } else {
+                HitClassification::Direct
+            };
+            let explain = HitExplain {
+                text_score: None,
+                vector_score: None,
+                per_layer_fusion: None,
+                cross_layer_fusion: Some(CrossLayerFusionExplain::ConflictPolicy {
+                    contribution: hit.score,
+                }),
+                expansion: None,
+                classification,
+            };
+            (hit, explain)
+        })
+        .collect()
+}
+
 /// Returns the number of candidates each layer should fetch for a search request.
 ///
 /// When diversity reranking is enabled, layers fetch more candidates (`fetch_k`)
@@ -2803,6 +3220,52 @@ fn rerank_mmr(
     // Map selected NodeIds (which encode original indices) back to RankedHit.
     // We need to move out of candidates by index, so collect into an indexed vec.
     let mut candidates_by_idx: HashMap<usize, RankedHit> = candidates.into_iter().enumerate().collect();
+
+    selected
+        .into_iter()
+        .filter_map(|(node_id, _dist)| candidates_by_idx.remove(&(node_id.as_u64() as usize)))
+        .collect()
+}
+
+/// As [`rerank_mmr`], but carries each candidate's [`HitExplain`] through the
+/// same selection. Reuses the candidate's *index into this call's input* —
+/// not `node_id` — as the synthetic id `mmr_select` selects by, exactly as
+/// `rerank_mmr` does; `RankedHit::node_id` is only unique within its source
+/// layer and can collide across separate-database layers, so it cannot be
+/// used to re-pair explain data after selection.
+fn rerank_mmr_explained(
+    candidates: Vec<(RankedHit, HitExplain)>,
+    policy: &DiversityPolicy,
+    vector_property: &str,
+    query_vector: &[f32],
+    k: usize,
+) -> Vec<(RankedHit, HitExplain)> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let query_f32: Vec<f32> = query_vector.to_vec();
+    let mut indexed_candidates: Vec<(usize, f32, &[f32])> = Vec::new();
+
+    for (i, (hit, _)) in candidates.iter().enumerate() {
+        if let Some(vec) = hit.properties.get(vector_property).and_then(|v| v.as_vector()) {
+            let dist = compute_distance(&query_f32, vec, DistanceMetric::Cosine);
+            indexed_candidates.push((i, dist, vec));
+        }
+    }
+
+    if indexed_candidates.is_empty() {
+        return candidates;
+    }
+
+    let mmr_input: Vec<(NodeId, f32, &[f32])> = indexed_candidates
+        .iter()
+        .map(|(idx, dist, vec)| (NodeId::new(*idx as u64), *dist, *vec))
+        .collect();
+
+    let selected = mmr_select(&query_f32, &mmr_input, k, policy.lambda as f32, DistanceMetric::Cosine);
+
+    let mut candidates_by_idx: HashMap<usize, (RankedHit, HitExplain)> = candidates.into_iter().enumerate().collect();
 
     selected
         .into_iter()
@@ -2896,9 +3359,12 @@ fn fuse_with_conflict_policy(
 /// proportionally to their inverse priority rank.
 ///
 /// `base_weight` is clamped to `[0.01, 0.99]` to prevent degenerate weights
-/// (all-zero remaining weights or negative values).
-fn priority_weights(layers: &[LayerSearchResult], base_weight: f64) -> Vec<f64> {
-    let n = layers.len();
+/// (all-zero remaining weights or negative values). Takes the layer *count*
+/// rather than the layer results themselves — the weights depend only on how
+/// many layers there are and their (already priority-sorted) order, not on
+/// their content, so this is reusable across both the plain and
+/// explain-mode fan-out shapes.
+fn priority_weights(n: usize, base_weight: f64) -> Vec<f64> {
     if n == 0 {
         return Vec::new();
     }
@@ -2972,11 +3438,17 @@ mod tests {
 
     use grafeo::Value;
 
+    use grafeo_core::index::text::{FusionMethod, fuse_results};
+
     use super::{
-        LayerSearchResult, consensus_properties, dedup_by_canonical_id, effective_k_for_request, fuse_cross_layer,
-        priority_weights, rerank_mmr, search_higher_priority_wins, search_most_recent_wins, search_return_all,
+        LayerSearchResult, LayerSearchResultExplained, consensus_properties, dedup_by_canonical_id,
+        effective_k_for_request, fuse_cross_layer, fuse_with_method_explained, priority_weights, rerank_mmr,
+        search_higher_priority_wins, search_most_recent_wins, search_return_all,
     };
-    use elastane_core::{DiversityPolicy, LayerId, Priority, RankedHit, RankingPolicy, SearchHit, SearchRequest};
+    use elastane_core::{
+        CrossLayerFusionExplain, DiversityPolicy, HitClassification, HitExplain, LayerId, Priority, RankedHit,
+        RankingPolicy, SearchHit, SearchRequest, decompose_fusion_contributions,
+    };
 
     #[test]
     fn consensus_properties_filters_system_fields() {
@@ -3219,15 +3691,15 @@ mod tests {
 
     #[test]
     fn priority_weights_single_layer() {
-        let layers = vec![layer_result("shared", 0, vec![])];
-        let weights = priority_weights(&layers, 0.6);
+        let layers = [layer_result("shared", 0, vec![])];
+        let weights = priority_weights(layers.len(), 0.6);
         assert_eq!(weights, vec![1.0]);
     }
 
     #[test]
     fn priority_weights_two_layers() {
-        let layers = vec![layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
-        let weights = priority_weights(&layers, 0.6);
+        let layers = [layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
+        let weights = priority_weights(layers.len(), 0.6);
         assert_eq!(weights.len(), 2);
         assert!((weights[0] - 0.6).abs() < f64::EPSILON);
         assert!((weights[1] - 0.4).abs() < f64::EPSILON);
@@ -3235,12 +3707,12 @@ mod tests {
 
     #[test]
     fn priority_weights_three_layers_sum_to_one() {
-        let layers = vec![
+        let layers = [
             layer_result("shared", 0, vec![]),
             layer_result("team", 10, vec![]),
             layer_result("private", 20, vec![]),
         ];
-        let weights = priority_weights(&layers, 0.6);
+        let weights = priority_weights(layers.len(), 0.6);
         assert_eq!(weights.len(), 3);
         assert!((weights[0] - 0.6).abs() < f64::EPSILON);
         let sum: f64 = weights.iter().sum();
@@ -3464,8 +3936,8 @@ mod tests {
 
     #[test]
     fn priority_weights_clamps_negative_base_weight() {
-        let layers = vec![layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
-        let weights = priority_weights(&layers, -0.5);
+        let layers = [layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
+        let weights = priority_weights(layers.len(), -0.5);
         assert!((weights[0] - 0.01).abs() < f64::EPSILON);
         let sum: f64 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 1e-10);
@@ -3473,11 +3945,128 @@ mod tests {
 
     #[test]
     fn priority_weights_clamps_base_weight_above_one() {
-        let layers = vec![layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
-        let weights = priority_weights(&layers, 1.5);
+        let layers = [layer_result("shared", 0, vec![]), layer_result("private", 10, vec![])];
+        let weights = priority_weights(layers.len(), 1.5);
         assert!((weights[0] - 0.99).abs() < f64::EPSILON);
         let sum: f64 = weights.iter().sum();
         assert!((sum - 1.0).abs() < 1e-10);
+    }
+
+    // decompose_fusion_contributions tests: a search-explain breakdown is
+    // only faithful if the per-source contributions it reports actually sum
+    // back to the fused score `fuse_results` produced for the same inputs.
+
+    #[test]
+    fn decompose_fusion_contributions_rrf_sums_to_fused_score() {
+        let source_a = vec![(grafeo::NodeId::new(1), 10.0), (grafeo::NodeId::new(2), 8.0)];
+        let source_b = vec![(grafeo::NodeId::new(2), 0.9), (grafeo::NodeId::new(3), 0.8)];
+        let sources = vec![source_a, source_b];
+        let method = FusionMethod::Rrf { k: 60 };
+
+        let fused = fuse_results(&sources, &method, 10);
+        let contributions = decompose_fusion_contributions(&sources, &method);
+
+        assert!(!fused.is_empty());
+        for (node_id, fused_score) in &fused {
+            let sum: f64 = contributions.iter().filter_map(|c| c.get(node_id)).sum();
+            assert!(
+                (sum - fused_score).abs() < 1e-12,
+                "decomposed contributions for {node_id:?} summed to {sum}, expected {fused_score}"
+            );
+        }
+
+        // Node 2 appears in both sources, so it should have a contribution
+        // from each — unlike node 1 and node 3, which appear in only one.
+        let node2 = grafeo::NodeId::new(2);
+        assert_eq!(contributions.len(), 2);
+        assert!(contributions[0].contains_key(&node2));
+        assert!(contributions[1].contains_key(&node2));
+        assert!(!contributions[1].contains_key(&grafeo::NodeId::new(1)));
+    }
+
+    #[test]
+    fn decompose_fusion_contributions_weighted_sums_to_fused_score() {
+        let source_a = vec![(grafeo::NodeId::new(1), 2.5), (grafeo::NodeId::new(2), 1.0)];
+        let source_b = vec![(grafeo::NodeId::new(2), 0.95), (grafeo::NodeId::new(3), 0.8)];
+        let sources = vec![source_a, source_b];
+        let method = FusionMethod::Weighted {
+            weights: vec![0.5, 0.5],
+        };
+
+        let fused = fuse_results(&sources, &method, 10);
+        let contributions = decompose_fusion_contributions(&sources, &method);
+
+        assert!(!fused.is_empty());
+        for (node_id, fused_score) in &fused {
+            let sum: f64 = contributions.iter().filter_map(|c| c.get(node_id)).sum();
+            assert!(
+                (sum - fused_score).abs() < 1e-12,
+                "decomposed contributions for {node_id:?} summed to {sum}, expected {fused_score}"
+            );
+        }
+    }
+
+    // fuse_with_method_explained classification tests
+
+    fn empty_hit_explain() -> HitExplain {
+        HitExplain {
+            text_score: None,
+            vector_score: None,
+            per_layer_fusion: None,
+            cross_layer_fusion: None,
+            expansion: None,
+            classification: HitClassification::Direct,
+        }
+    }
+
+    #[test]
+    fn fuse_with_method_explained_classifies_materialized_hit_as_derived() {
+        let mut materialized_props = HashMap::new();
+        materialized_props.insert(
+            "_provenance_materialization_type".to_owned(),
+            Value::String("consensus".into()),
+        );
+        let materialized_hit = SearchHit {
+            canonical_id: Some("fact:1".to_owned()),
+            node_id: grafeo::NodeId::new(1),
+            score: 5.0,
+            label: "Fact".to_owned(),
+            properties: materialized_props,
+        };
+        let plain_hit = search_hit(Some("fact:2"), 2, 3.0);
+
+        let layer_results = vec![LayerSearchResultExplained {
+            layer_id: LayerId::new("shared").unwrap(),
+            priority: Priority::new(0),
+            hits: vec![
+                (materialized_hit, empty_hit_explain()),
+                (plain_hit, empty_hit_explain()),
+            ],
+        }];
+
+        let fused = fuse_with_method_explained(
+            layer_results,
+            &FusionMethod::Rrf { k: 60 },
+            10,
+            false,
+            |layer_contributions| CrossLayerFusionExplain::Rrf {
+                k: 60,
+                layer_contributions,
+            },
+        );
+
+        let materialized = fused
+            .iter()
+            .find(|(h, _)| h.canonical_id.as_deref() == Some("fact:1"))
+            .expect("materialized hit present");
+        assert_eq!(materialized.1.classification, HitClassification::Derived);
+        assert!(materialized.1.cross_layer_fusion.is_some());
+
+        let plain = fused
+            .iter()
+            .find(|(h, _)| h.canonical_id.as_deref() == Some("fact:2"))
+            .expect("plain hit present");
+        assert_eq!(plain.1.classification, HitClassification::Direct);
     }
 
     // Provenance-chain resolution tests

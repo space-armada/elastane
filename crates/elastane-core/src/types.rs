@@ -917,6 +917,162 @@ impl RankedHit {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Search explain: per-stage scoring breakdown, populated only when a search
+// is run with explain requested.
+// ---------------------------------------------------------------------------
+
+/// Classifies how a search-explain hit relates to the query, relative to the
+/// fused direct-search result set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitClassification {
+    /// Matched directly by the search query and cross-layer fusion.
+    Direct,
+    /// A consensus-materialized or internalized derivative of a source entity
+    /// (see [`RankedHit::is_materialized`] / [`RankedHit::is_internalized`]).
+    Derived,
+    /// Injected by search-time graph expansion; not matched by the query itself.
+    Expanded,
+}
+
+/// Stage-1 (within-layer) fusion breakdown for one hit, captured during the
+/// actual scoring pass. Carries the fusion method and params actually in
+/// force — an RRF/Weighted contribution is uninterpretable without them.
+///
+/// `*_contribution` is `None` when that source produced no results (missing
+/// index, or the request didn't query it) and `Some` otherwise, including
+/// `Some(0.0)` for "queried but contributed nothing to the fused score."
+#[derive(Debug, Clone, PartialEq)]
+pub enum PerLayerFusionExplain {
+    Rrf {
+        k: usize,
+        text_contribution: Option<f64>,
+        vector_contribution: Option<f64>,
+    },
+    Weighted {
+        text_weight: f64,
+        vector_weight: f64,
+        text_contribution: Option<f64>,
+        vector_contribution: Option<f64>,
+    },
+}
+
+/// Stage-2 (cross-layer) fusion breakdown for one hit, captured during the
+/// actual scoring pass. `layer_contributions` lists only the layers that
+/// actually carried this hit's `canonical_id`, each with that layer's
+/// contribution to the fused score.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrossLayerFusionExplain {
+    Rrf {
+        k: usize,
+        layer_contributions: Vec<(LayerId, f64)>,
+    },
+    PriorityWeighted {
+        base_weight: f64,
+        layer_contributions: Vec<(LayerId, f64)>,
+    },
+    RelevanceOnly {
+        layer_contributions: Vec<(LayerId, f64)>,
+    },
+    /// [`RankingPolicy::ConflictPolicy`] has no per-source decomposition (it's
+    /// a priority/recency winner-take-all dedup, not a summed score) — the
+    /// winning hit's own score is reported as-is.
+    ConflictPolicy {
+        contribution: f64,
+    },
+}
+
+/// Graph-expansion provenance for an [`HitClassification::Expanded`] hit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExpansionExplain {
+    /// The `canonical_id` of the fused hit used as the expansion anchor.
+    pub anchor_canonical_id: String,
+    /// The decay multiplier applied to the anchor's fused score.
+    pub decay: f64,
+    /// The resulting score: `decay * anchor.score`.
+    pub discount: f64,
+}
+
+/// Per-stage scoring breakdown for one search hit, returned only when
+/// explain is requested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HitExplain {
+    /// Raw BM25 text score, when a text query was part of the search.
+    pub text_score: Option<f64>,
+    /// Raw vector similarity score, when a vector query was part of the search.
+    pub vector_score: Option<f64>,
+    /// Stage-1 fusion breakdown. `None` when the search was not hybrid (only
+    /// one of text/vector was queried, so no within-layer fusion happened).
+    pub per_layer_fusion: Option<PerLayerFusionExplain>,
+    /// Stage-2 (cross-layer) fusion breakdown. `None` for an
+    /// [`HitClassification::Expanded`] hit — expansion neighbors are injected
+    /// by graph traversal after cross-layer fusion runs, so they never go
+    /// through it.
+    pub cross_layer_fusion: Option<CrossLayerFusionExplain>,
+    /// Anchor/decay/discount, present only for [`HitClassification::Expanded`] hits.
+    pub expansion: Option<ExpansionExplain>,
+    /// Whether this hit was matched directly, is a derived entity, or was
+    /// injected by graph expansion.
+    pub classification: HitClassification,
+}
+
+/// Decomposes a fused score into each source's contribution, using the exact
+/// formula [`grafeo_core::index::text::fuse_results`] applies for `method`.
+///
+/// Given the same `sources` and `method` already passed to `fuse_results`,
+/// summing the per-source contributions for a given node reproduces its
+/// fused score exactly (same arithmetic, same inputs) — this is what lets
+/// explain mode report a faithful per-source breakdown rather than an
+/// approximation. Returns one map per source (same order/length as
+/// `sources`), keyed by `NodeId`, holding that source's contribution to each
+/// node's fused score.
+pub fn decompose_fusion_contributions(
+    sources: &[Vec<(grafeo::NodeId, f64)>],
+    method: &grafeo_core::index::text::FusionMethod,
+) -> Vec<HashMap<grafeo::NodeId, f64>> {
+    use grafeo_core::index::text::FusionMethod;
+
+    match method {
+        FusionMethod::Rrf { k } => sources
+            .iter()
+            .map(|source| {
+                source
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, (node_id, _score))| (*node_id, 1.0 / (*k as f64 + (rank + 1) as f64)))
+                    .collect()
+            })
+            .collect(),
+        FusionMethod::Weighted { weights } => sources
+            .iter()
+            .enumerate()
+            .map(|(i, source)| {
+                if source.is_empty() {
+                    return HashMap::new();
+                }
+                let weight = weights.get(i).copied().unwrap_or(1.0 / sources.len() as f64);
+                let min_score = source.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+                let max_score = source.iter().map(|(_, s)| *s).fold(f64::NEG_INFINITY, f64::max);
+                let range = max_score - min_score;
+                source
+                    .iter()
+                    .map(|(node_id, score)| {
+                        let normalized = if range > f64::EPSILON {
+                            (score - min_score) / range
+                        } else {
+                            1.0
+                        };
+                        (*node_id, weight * normalized)
+                    })
+                    .collect()
+            })
+            .collect(),
+        // FusionMethod is #[non_exhaustive]; fall back to the raw per-source
+        // score as its own "contribution" for any future variant.
+        _ => sources.iter().map(|source| source.iter().copied().collect()).collect(),
+    }
+}
+
 /// Result of importing a [`Subgraph`] into a layer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportResult {
