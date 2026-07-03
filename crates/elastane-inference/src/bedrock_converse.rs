@@ -9,9 +9,12 @@
 //! into the requested type. A response with no tool-use block, or an input that
 //! does not deserialize, fails loudly rather than returning a silent default.
 //!
-//! The extraction provider and fact verifier that force their own tools over
-//! this helper wire in as a follow-up; until then the plumbing is exercised
-//! only by the tests below.
+//! `BedrockExtractionProvider` and `BedrockFactVerifier` sit on top of this
+//! helper, each forcing its own tool — the `ExtractionResult` shape for
+//! `extract`, the `{verdict, confidence}` shape for `verify`. The `bedrock` arm
+//! that constructs them behind the extraction-config surface wires in as a
+//! follow-up; some construction paths (`from_default_chain`) stay unreferenced
+//! within the crate until then.
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -22,9 +25,12 @@ use aws_sdk_bedrockruntime::types::{
     ToolChoice, ToolConfiguration, ToolInputSchema, ToolSpecification,
 };
 use aws_smithy_types::{Document, Number};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::usage::{PROVIDER_BEDROCK, Usage, emit_usage};
+use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
 use crate::{Error, Result};
 
 type DynConverseInvoker = dyn ConverseInvoker + Send + Sync;
@@ -190,6 +196,198 @@ fn build_converse(invoker: Arc<DynConverseInvoker>, model: String, region: Optio
     Ok(BedrockConverse { invoker, model, region })
 }
 
+/// Bedrock extraction provider driving fact/entity/relation extraction through
+/// the Converse API's forced tool use. Deserialize mismatches and missing
+/// tool-use blocks surface loudly from the shared [`BedrockConverse`] helper.
+#[derive(Clone)]
+pub struct BedrockExtractionProvider {
+    converse: BedrockConverse,
+}
+
+impl BedrockExtractionProvider {
+    /// Builds a provider from the default AWS credential chain (env vars, shared
+    /// config files, IAM roles, SSO), which also supplies the region label on
+    /// the extract span. Async because the chain load is async.
+    pub async fn from_default_chain(model: impl Into<String>) -> Result<BedrockExtractionProvider> {
+        Ok(BedrockExtractionProvider {
+            converse: BedrockConverse::from_default_chain(model).await?,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_invoker(
+        invoker: impl ConverseInvoker + Send + Sync + 'static,
+        model: impl Into<String>,
+        region: Option<String>,
+    ) -> Result<BedrockExtractionProvider> {
+        Ok(BedrockExtractionProvider {
+            converse: BedrockConverse::from_invoker(invoker, model, region)?,
+        })
+    }
+}
+
+#[async_trait]
+impl ExtractionProvider for BedrockExtractionProvider {
+    #[tracing::instrument(
+        level = "info",
+        skip_all,
+        name = "extract",
+        fields(provider = "bedrock", model = %self.converse.model_id(), memory_type = context.memory_type.as_prompt_label(), text_len = text.len())
+    )]
+    async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
+        if text.trim().is_empty() {
+            return Err(Error::EmptyExtractionInput);
+        }
+
+        let call = ConverseToolCall {
+            system: context.prompt(),
+            user: format!(
+                "memory_type: {}\ntext:\n{}",
+                context.memory_type.as_prompt_label(),
+                text
+            ),
+            tool_name: EXTRACTION_TOOL_NAME,
+            tool_description: "Record the facts, entities, and relations extracted from the user text.",
+            input_schema: extraction_input_schema(),
+        };
+
+        self.converse.converse_tool(call, "extract").await
+    }
+}
+
+/// Bedrock fact verifier: an LLM-as-judge classifying whether two fact
+/// statements assert the same proposition, forcing the `{verdict, confidence}`
+/// tool over the same Converse helper as extraction.
+#[derive(Clone)]
+pub struct BedrockFactVerifier {
+    converse: BedrockConverse,
+}
+
+impl BedrockFactVerifier {
+    /// Builds a verifier from the default AWS credential chain, mirroring
+    /// [`BedrockExtractionProvider::from_default_chain`].
+    pub async fn from_default_chain(model: impl Into<String>) -> Result<BedrockFactVerifier> {
+        Ok(BedrockFactVerifier {
+            converse: BedrockConverse::from_default_chain(model).await?,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_invoker(
+        invoker: impl ConverseInvoker + Send + Sync + 'static,
+        model: impl Into<String>,
+        region: Option<String>,
+    ) -> Result<BedrockFactVerifier> {
+        Ok(BedrockFactVerifier {
+            converse: BedrockConverse::from_invoker(invoker, model, region)?,
+        })
+    }
+}
+
+#[async_trait]
+impl FactVerifier for BedrockFactVerifier {
+    async fn verify(&self, a: &str, b: &str) -> Result<FactJudgment> {
+        if a.trim().is_empty() || b.trim().is_empty() {
+            return Err(Error::EmptyExtractionInput);
+        }
+
+        let call = ConverseToolCall {
+            system: VERIFIER_PROMPT.to_owned(),
+            user: format!("statement A:\n{a}\n\nstatement B:\n{b}"),
+            tool_name: VERDICT_TOOL_NAME,
+            tool_description: "Record the verdict comparing the two statements and the confidence in it.",
+            input_schema: verdict_input_schema(),
+        };
+
+        let parsed: VerdictResponse = self.converse.converse_tool(call, "verify").await?;
+
+        Ok(FactJudgment::new(
+            FactVerdict::from_label(&parsed.verdict),
+            parsed.confidence,
+        ))
+    }
+}
+
+/// The judge's verdict payload, forced through the `record_verdict` tool. A
+/// missing `verdict` parses to the empty string (mapped to `Ambiguous`); a
+/// missing `confidence` defaults to `0.0`, the most conservative value under the
+/// under-merge bias.
+#[derive(Debug, Deserialize)]
+struct VerdictResponse {
+    #[serde(default)]
+    verdict: String,
+    #[serde(default)]
+    confidence: f64,
+}
+
+const EXTRACTION_TOOL_NAME: &str = "record_extraction";
+const VERDICT_TOOL_NAME: &str = "record_verdict";
+
+/// System prompt instructing the judge to classify two fact statements. The four
+/// labels match [`FactVerdict`]; `ambiguous` is the explicit escape for
+/// uncertainty. Forced tool use enforces the JSON shape, so the prompt only
+/// carries the label and confidence semantics.
+const VERIFIER_PROMPT: &str = "You compare two factual statements and decide whether they assert the same proposition. verdict is one of: \"same\" (both assert the same proposition, including paraphrases), \"contradiction\" (one negates or conflicts with the other), \"unrelated\" (different propositions), \"ambiguous\" (you cannot tell). confidence is a number from 0 to 1 expressing how certain you are of the verdict. Treat a statement and its negation as a contradiction, never as the same.";
+
+/// JSON schema for the extraction tool's input, mirroring [`ExtractionResult`]:
+/// required `facts` / `entities` / `relations` arrays over the `Fact`, `Entity`,
+/// and `Relation` shapes.
+fn extraction_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "facts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"]
+                }
+            },
+            "entities": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "entity_type": { "type": "string" }
+                    },
+                    "required": ["name", "entity_type"]
+                }
+            },
+            "relations": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "target": { "type": "string" },
+                        "relation_type": { "type": "string" }
+                    },
+                    "required": ["source", "target", "relation_type"]
+                }
+            }
+        },
+        "required": ["facts", "entities", "relations"]
+    })
+}
+
+/// JSON schema for the verdict tool's input: a verdict label constrained to the
+/// four [`FactVerdict`] variants and a confidence number.
+fn verdict_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "verdict": {
+                "type": "string",
+                "enum": ["same", "contradiction", "unrelated", "ambiguous"]
+            },
+            "confidence": { "type": "number" }
+        },
+        "required": ["verdict", "confidence"]
+    })
+}
+
 /// Reduces an AWS Converse output to the decoupled reply: every tool-use block
 /// in the assistant message, plus the token usage.
 fn reply_from_output(output: aws_sdk_bedrockruntime::operation::converse::ConverseOutput) -> ConverseReply {
@@ -283,10 +481,14 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BedrockConverse, ConverseInvoker, ConverseReply, ConverseToolCall, ConverseToolUse, document_to_json,
-        json_to_document,
+        BedrockConverse, BedrockExtractionProvider, BedrockFactVerifier, ConverseInvoker, ConverseReply,
+        ConverseToolCall, ConverseToolUse, document_to_json, json_to_document,
+    };
+    use crate::extraction::{
+        Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
     };
     use crate::usage::Usage;
+    use crate::verifier::{FactVerdict, FactVerifier};
     use crate::{Error, Result};
 
     /// Minimal target type, kept independent of the extraction/verdict shapes so
@@ -439,5 +641,137 @@ mod tests {
         let round_tripped = document_to_json(&json_to_document(value.clone()));
 
         assert_eq!(round_tripped, value);
+    }
+
+    fn stub_with(reply: ConverseReply) -> StubConverseInvoker {
+        StubConverseInvoker::with_replies(vec![Ok(reply)])
+    }
+
+    #[tokio::test]
+    async fn extract_returns_parsed_result() {
+        let invoker = stub_with(reply_with_tool(
+            "record_extraction",
+            json!({
+                "facts": [{ "text": "Rust is used" }],
+                "entities": [{ "name": "Rust", "entity_type": "language" }],
+                "relations": [{ "source": "Rust", "target": "used", "relation_type": "describes" }]
+            }),
+            Usage::EMPTY,
+        ));
+        let provider = BedrockExtractionProvider::from_invoker(invoker, "model-x", None).expect("provider");
+
+        let result = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            ExtractionResult {
+                facts: vec![Fact {
+                    text: "Rust is used".to_owned()
+                }],
+                entities: vec![Entity {
+                    name: "Rust".to_owned(),
+                    entity_type: "language".to_owned()
+                }],
+                relations: vec![Relation {
+                    source: "Rust".to_owned(),
+                    target: "used".to_owned(),
+                    relation_type: "describes".to_owned()
+                }],
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn extract_rejects_empty_input() {
+        let invoker = StubConverseInvoker::with_replies(Vec::new());
+        let provider = BedrockExtractionProvider::from_invoker(invoker, "model-x", None).expect("provider");
+
+        let error = provider
+            .extract("   ", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::EmptyExtractionInput));
+    }
+
+    #[tokio::test]
+    async fn extract_fails_loudly_on_malformed_tool_use() {
+        // `entities` is a string rather than the expected array, so the tool-use
+        // input does not deserialize into `ExtractionResult`.
+        let invoker = stub_with(reply_with_tool(
+            "record_extraction",
+            json!({ "facts": [], "entities": "bad", "relations": [] }),
+            Usage::EMPTY,
+        ));
+        let provider = BedrockExtractionProvider::from_invoker(invoker, "model-x", None).expect("provider");
+
+        let error = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
+    }
+
+    #[tokio::test]
+    async fn verify_returns_judgment() {
+        let invoker = stub_with(reply_with_tool(
+            "record_verdict",
+            json!({ "verdict": "same", "confidence": 0.92 }),
+            Usage::EMPTY,
+        ));
+        let verifier = BedrockFactVerifier::from_invoker(invoker, "model-x", None).expect("verifier");
+
+        let judgment = verifier
+            .verify("Postgres uses MVCC", "Postgres handles concurrency with MVCC")
+            .await
+            .unwrap();
+
+        assert_eq!(judgment.verdict, FactVerdict::Same);
+        assert_eq!(judgment.confidence, 0.92);
+    }
+
+    #[tokio::test]
+    async fn verify_rejects_empty_input() {
+        let invoker = StubConverseInvoker::with_replies(Vec::new());
+        let verifier = BedrockFactVerifier::from_invoker(invoker, "model-x", None).expect("verifier");
+
+        let error = verifier.verify("   ", "something").await.unwrap_err();
+
+        assert!(matches!(error, Error::EmptyExtractionInput));
+    }
+
+    #[tokio::test]
+    async fn verify_maps_unknown_label_and_clamps_confidence() {
+        let invoker = stub_with(reply_with_tool(
+            "record_verdict",
+            json!({ "verdict": "maybe-same", "confidence": 1.7 }),
+            Usage::EMPTY,
+        ));
+        let verifier = BedrockFactVerifier::from_invoker(invoker, "model-x", None).expect("verifier");
+
+        let judgment = verifier.verify("a", "b").await.unwrap();
+
+        assert_eq!(judgment.verdict, FactVerdict::Ambiguous);
+        assert_eq!(judgment.confidence, 1.0);
+    }
+
+    #[tokio::test]
+    async fn verify_fails_loudly_on_malformed_tool_use() {
+        // `confidence` is a string rather than a number, so the tool-use input
+        // does not deserialize into the verdict shape.
+        let invoker = stub_with(reply_with_tool(
+            "record_verdict",
+            json!({ "verdict": "same", "confidence": "high" }),
+            Usage::EMPTY,
+        ));
+        let verifier = BedrockFactVerifier::from_invoker(invoker, "model-x", None).expect("verifier");
+
+        let error = verifier.verify("a", "b").await.unwrap_err();
+
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
     }
 }

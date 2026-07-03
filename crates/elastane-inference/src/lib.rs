@@ -19,6 +19,7 @@ pub mod usage;
 mod verifier;
 pub mod voyage;
 
+pub use bedrock_converse::{BedrockExtractionProvider, BedrockFactVerifier};
 pub use embedding::{
     BatchedEmbeddingProvider, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,
     EmbeddingProviderStreamExt, ProgressCallback, embed_as_stream,
