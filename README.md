@@ -50,6 +50,16 @@ step-by-step onboarding guide.
 - [LLM Providers](docs/llm-providers.md) — supported embedding and extraction
   providers
 
+Workflows:
+
+- [Graph Queries](docs/workflows/graph-queries.md) — reachability, shortest
+  path, absence, and ranking queries over the entity graph
+- [Semantic Enrichment](docs/workflows/semantic-enrichment.md) — turning
+  ingested chunks into a graph of facts, entities, and relations
+- [Operator Inspection](docs/workflows/operator-inspection.md) — diagnosing
+  ingestion runs, explaining search results, and tracing/reviewing graph
+  knowledge
+
 Architecture:
 
 - [Access Control](docs/architecture/access-control.md) — authentication,

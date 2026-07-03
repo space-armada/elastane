@@ -112,6 +112,7 @@ the data it operates on:
 | `ingest-commits` | Local-or-remote |
 | `ingest-wiki mediawiki` | Local-or-remote |
 | `ingest-wiki --from-json` | Local-or-remote |
+| `ingest-runs list` / `show` | Local-or-remote |
 | `sync` | Local-only |
 | `migrate` | Local-only |
 | `migrate-tier` | Local-only |
@@ -276,6 +277,7 @@ elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
 |------|-------------|
 | `--bulk` | Re-fetch and re-ingest every page (idempotent under deterministic IDs) |
 | `--catch-up` | Fetch only pages new or changed since the last run, using XDG sync state; mutually exclusive with `--bulk` |
+| `--stale-report` | Report source pages present in the last sync cursor but absent from a fresh listing, without fetching bodies, ingesting, or writing sync state; mutually exclusive with `--bulk` and `--catch-up`. See [workflows/operator-inspection.md](workflows/operator-inspection.md#finding-stale-source-pages) |
 | `--dry-run` | List what would be ingested without fetching bodies or writing |
 | `--source-base-url` | MediaWiki `api.php` endpoint (overrides `[connector].source_base_url`) |
 | `--source-collection` | Logical collection label recorded on every page (overrides `[connector].source_collection`) |
@@ -293,6 +295,39 @@ against a versioned JSON Schema (`schema_version`) and rejected loudly on an
 unknown version. See
 [operations/wiki-connector-setup.md](operations/wiki-connector-setup.md) for
 the end-to-end flow.
+
+### elastane ingest-runs
+
+Inspect persisted ingestion runs and their compact outcome reports. A data-plane
+read: it runs server-side through the same `LayerStack` read path as
+`memory search`, so the same `read_scope` and `retired_at` filters apply, and it
+works against both `local://` and `http(s)://` instances. See
+[workflows/operator-inspection.md](workflows/operator-inspection.md#diagnosing-an-ingestion-run)
+for the diagnosis workflow.
+
+```
+elastane ingest-runs list [--limit N] [--after CURSOR] [--layer ID] [--output table|json|jsonl]
+elastane ingest-runs show RUN_UUID [--output table|json|jsonl]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--limit` | Page size for `list` (default: 50) |
+| `--after` | Cursor: canonical ID of the last run on the previous page |
+| `--layer` | Restrict `list` to a specific layer |
+| `--output` | `table` (default), `json`, or `jsonl` |
+| `--project` | Instance resolution: path to `.elastane.toml` |
+| `--instance` | Instance resolution: explicit instance URI |
+
+Each run summary carries its invocation provenance (`run_uuid`, `layer`,
+`started_at`, operator identity, `argv`, optional source revision) and a compact
+report: the `created` / `updated` / `unchanged` upsert counts plus a bounded
+`exceptions` list of secret-rejected pages. Each exception names the `rule_id`
+that fired, the offending `source`, the byte `offset`, and an elided `context`
+window (matched bytes replaced by `[...]`); `total_exceptions` and
+`exceptions_truncated` report the full count when the list is capped. Created and
+updated chunks stay enumerable through the `PRODUCED_BY` edges the run wrote;
+skipped, failed-to-fetch, and retired outcomes are not recorded here.
 
 ### elastane sync
 
@@ -835,6 +870,7 @@ elastane memory search QUERY [flags]
 | `--per-layer-fusion S` | `rrf` or `weighted:TEXT_W,VEC_W` |
 | `--include-derivations` | Include materialized memories |
 | `--ranking S` | Cross-layer ranking: `rrf`, `priority-weighted`, `relevance-only` |
+| `--explain` | Emit a per-hit scoring breakdown (text/vector scores, per-layer and cross-layer fusion method+contributions, graph-expansion anchor/decay/discount, `direct`/`derived`/`expanded` classification), captured during the actual scoring pass. Table mode prints it to stderr; `--output json` threads it into the response. See [workflows/operator-inspection.md](workflows/operator-inspection.md#explaining-why-a-result-ranked-where-it-did) |
 
 #### memory history
 
@@ -1047,16 +1083,62 @@ lock and applies the retired filter itself, so it takes a database **slug** and
 reachable remotely.
 
 ```
-elastane graph duplicates list [NAME] --layer LAYER [--output tree|json]
+elastane graph duplicates list [NAME] --layer LAYER [--kind entity|memory] [--output tree|json]
 elastane graph duplicates accept [NAME] --layer LAYER CID_A CID_B [--survivor CID]
 elastane graph duplicates reject [NAME] --layer LAYER CID_A CID_B
 ```
 
 | Action | Description |
 |--------|-------------|
-| `list` | List the open candidate pairs awaiting a verdict (retired endpoints omitted). `--output json` for scripts |
+| `list` | List the open candidate pairs awaiting a verdict (retired endpoints omitted). `--kind entity` (default) lists entity pairs by name; `--kind memory` lists fact pairs by body preview. `--output json` for scripts |
 | `accept` | Confirm the pair is one entity and merge it now via the same `MERGED_FROM` mechanics as `db dedup`. `--survivor CID` forces one of the pair to survive, overriding the deterministic (most-referenced) selection |
 | `reject` | Confirm the pair is distinct: replace the `POSSIBLE_DUPLICATE` edge with a `NOT_DUPLICATE` edge so later sweeps skip the pair |
+
+`NAME` is the database slug (default: `default`). `--layer` is required. `accept`
+and `reject` are entity-only; fact-duplicate mutation is out of scope.
+
+#### graph provenance
+
+Trace an extracted fact, entity, or relation back to the source chunk(s) it was
+derived from. Like `graph duplicates`, this is **local-only direct-DB
+maintenance**: it takes a database slug and `--layer` rather than
+`--project` / `--instance`, and is not reachable remotely. It reads
+`DERIVED_FROM` and `MENTIONS` edges **without** the default `retired_at` filter,
+so a fact, entity, or chunk that has since been soft-retired is still traceable
+(retired nodes render with a `[retired at <ms>]` suffix). See
+[workflows/operator-inspection.md](workflows/operator-inspection.md#tracing-a-fact-entity-or-relation-to-its-source).
+
+```
+elastane graph provenance fact [NAME] --layer LAYER CANONICAL_ID [--output tree|json]
+elastane graph provenance entity [NAME] --layer LAYER CANONICAL_ID [--output tree|json]
+elastane graph provenance relation [NAME] --layer LAYER SOURCE --relation-type TYPE TARGET [--output tree|json]
+```
+
+| Action | Description |
+|--------|-------------|
+| `fact` | Trace a fact `Memory` node to its source chunk(s); each chunk's own properties carry its page (`title`/`source_url`/`source_page_id`) and section (`heading_path`/`section_anchor`) coordinates |
+| `entity` | Trace an entity to the fact(s) that mention it, and each fact's source chunk(s) |
+| `relation` | Report whether the `RELATES_TO` edge exists and the facts that `MENTIONS` both endpoints as **candidates** — `RELATES_TO` carries no back-reference to the asserting fact, so this is a candidate set, not a single authoritative source |
+
+`NAME` is the database slug (default: `default`). `--layer` is required.
+
+#### graph relations
+
+Review the live `RELATES_TO` relations graph enrichment extracted. Also
+**local-only direct-DB maintenance** (slug + `--layer`). See
+[workflows/operator-inspection.md](workflows/operator-inspection.md#reviewing-questionable-relations).
+
+```
+elastane graph relations list [NAME] --layer LAYER [--relation-type TYPE] [--limit N] [--output tree|json]
+elastane graph relations accept [NAME] --layer LAYER SOURCE --relation-type TYPE TARGET
+elastane graph relations reject [NAME] --layer LAYER SOURCE --relation-type TYPE TARGET
+```
+
+| Action | Description |
+|--------|-------------|
+| `list` | List the live relations awaiting review; `--relation-type` filters to one type, `--limit` bounds the result (default: 50) |
+| `accept` | Confirm a relation is correct. The edge is already live, so this only validates it exists |
+| `reject` | Confirm a relation is wrong: hard-delete the specific `(source, relation_type, target)` edge and record a directional, typed `NOT_RELATES_TO` marker so re-extraction does not resurface it. Idempotent and usable pre-emptively |
 
 `NAME` is the database slug (default: `default`). `--layer` is required.
 

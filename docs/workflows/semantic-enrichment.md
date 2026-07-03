@@ -68,6 +68,11 @@ signal you want, not two near-duplicate nodes. The source chunk stays the audit
 anchor; the fact is derived data that can always be removed or regenerated from
 its source.
 
+`elastane graph provenance fact|entity|relation` walks these anchors for you,
+resolving a fact, entity, or relation to its source chunk's page and section
+coordinates. See
+[Operator inspection](operator-inspection.md#tracing-a-fact-entity-or-relation-to-its-source).
+
 The pass is **idempotent**. Re-running over an unchanged chunk re-extracts the
 same content-keyed facts, hits the existence check, and writes nothing new. When
 a chunk's text *changes*, re-enrichment diffs the anchors at the edge level:
@@ -138,7 +143,12 @@ treat them as ground truth.** The graph is built to support that:
 
 - **Trace any fact to its source.** Every fact is anchored to the chunk it came
   from via `DERIVED_FROM`, so a surprising relation can be checked against the
-  text that produced it rather than taken on faith.
+  text that produced it rather than taken on faith. `graph provenance` walks that
+  anchor; see [Operator inspection](operator-inspection.md).
+- **Accept or reject a questionable relation.** `graph relations list` surfaces
+  the live `RELATES_TO` edges the extractor minted; `reject` hard-deletes one and
+  records a suppression marker so re-extraction does not resurface it. See
+  [Operator inspection](operator-inspection.md#reviewing-questionable-relations).
 - **Preview before committing cost or edits.** `--dry-run` shows scope and token
   projection before a real run; the run-bound caps stop loudly rather than
   enrich a partial corpus that reads as complete.

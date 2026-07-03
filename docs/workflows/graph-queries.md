@@ -26,7 +26,9 @@ focus it with `--entity-type` and `--relation-type`. Full flags are in the
   document/commit ingestion. Their quality tracks the extractor. For how a wiki
   corpus is enriched into these edges, the standard relation-type vocabulary, and
   what review they expect, see
-  [Semantic Enrichment](semantic-enrichment.md).
+  [Semantic Enrichment](semantic-enrichment.md). To trace an extracted relation
+  back to its source or reject a wrong one, see
+  [Operator inspection](operator-inspection.md).
 - **Deterministic cross-references** (`REFERENCES` edges) come from the seeding
   pass `elastane db crossref`. It scans ingested doc nodes for stable-reference
   tokens by shape — an uppercase key, a hyphen, a number
