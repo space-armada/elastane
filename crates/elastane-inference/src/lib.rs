@@ -4,6 +4,7 @@
 //! provider-backed implementations.
 
 pub mod bedrock;
+mod bedrock_converse;
 mod embedding;
 mod error;
 mod extraction;

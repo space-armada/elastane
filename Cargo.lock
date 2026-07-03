@@ -1344,6 +1344,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-bedrockruntime",
+ "aws-smithy-types",
  "aws-types",
  "metrics",
  "reqwest 0.12.28",
