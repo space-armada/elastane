@@ -117,6 +117,40 @@ Or use `~/.aws/credentials` and `~/.aws/config` as usual.
 | `amazon.titan-embed-text-v2:0` | 1024 | Recommended |
 | `amazon.titan-embed-text-v1` | 1536 | Legacy |
 
+### Bedrock extraction
+
+Bedrock is also an extraction backend, driving fact/entity/relationship
+extraction and fact-resolution verification through the Converse API. Like
+Bedrock embeddings, it authenticates through the AWS credential chain — so no
+`--api-key-env` is needed. The flag is ignored on the `bedrock` arm; the chain
+supplies both credentials and region.
+
+```sh
+elastane db extraction bedrock global.anthropic.claude-haiku-4-5-20251001-v1:0
+```
+
+The default is **Claude Haiku 4.5** — the current Haiku-tier Claude model,
+Anthropic's fastest and cheapest, with reliable Converse tool use.
+
+| Model | Notes |
+|-------|-------|
+| `global.anthropic.claude-haiku-4-5-20251001-v1:0` | Default. Cheapest, reliable Converse tool use |
+| `anthropic.claude-sonnet-4-6` | Higher accuracy, higher cost |
+| `amazon.nova-lite-v1:0` | Amazon in-house, low cost |
+| `amazon.nova-pro-v1:0` | Amazon in-house, higher capability |
+
+Two caveats:
+
+- **Confirm tool use.** Structured output is obtained by forcing a Converse
+  tool, so the chosen model must support Converse tool use — the Claude and
+  Nova families do; older or text-only models do not. A model that ignores the
+  forced tool fails loudly rather than returning garbage.
+- **Inference profiles.** Current-generation Claude models are invoked through a
+  cross-region inference profile, not the bare `anthropic.`-prefixed base model
+  ID. The `global.` profile is the no-premium default (dynamic routing);
+  regional profiles (`us.` / `eu.`) carry roughly a 10% premium and exist for
+  data residency.
+
 ## OpenRouter
 
 OpenRouter fronts dozens of embedding models — OpenAI, Google/Gemini, Qwen, and
@@ -183,9 +217,11 @@ Key considerations:
   `db migrate-metadata` → `db reembed`. See the CLI reference for these
   commands. Deleting the database and re-ingesting also works as a last
   resort.
-- **Extraction is configured separately** from embedding and is currently
-  backed by OpenAI (chat completions for structured JSON output). It is set
-  per-database with `elastane db extraction` — see
+- **Extraction is configured separately** from embedding. It is backed by
+  OpenAI (chat completions for structured JSON output) or AWS Bedrock (the
+  Converse API with forced tool use — see
+  [Bedrock extraction](#bedrock-extraction)). It is set per-database with
+  `elastane db extraction` — see
   [Configuring extraction](#configuring-extraction) — and is independent of
   your embedding provider choice.
 
@@ -200,7 +236,9 @@ elastane db extraction openai gpt-4o-mini --api-key-env OPENAI_API_KEY
 ```
 
 `provider` and `model` are positional; `--api-key-env` names the environment
-variable holding the API key. `openai` is the only extraction backend today.
+variable holding the API key. The extraction backends are `openai` and
+`bedrock`. `bedrock` authenticates through the AWS credential chain and ignores
+`--api-key-env` — see [Bedrock extraction](#bedrock-extraction).
 
 The command resolves which instance to configure the same way other admin
 mutators do — pass `--instance` or `--project` to target a specific instance,
