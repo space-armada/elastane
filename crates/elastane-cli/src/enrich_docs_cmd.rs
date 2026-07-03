@@ -217,6 +217,14 @@ pub(crate) fn cmd_db_enrich_docs(
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
 
+    // Extraction is async; drive it on a short-lived runtime, the same pattern
+    // the other provider-backed maintenance commands use. Building the provider
+    // is itself async (the Bedrock arm loads the AWS credential chain), so the
+    // runtime is created before the provider build rather than after.
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+
     // A real run needs the extraction provider; build it up-front so a
     // misconfiguration fails before any layer is touched. A dry-run only counts
     // eligible chunks and makes no provider call, so it skips the build — an
@@ -228,7 +236,8 @@ pub(crate) fn cmd_db_enrich_docs(
         let registry = manager.registry().ok_or_else(|| CliError::Server {
             reason: "registry unavailable after opening database".to_string(),
         })?;
-        let inner = serve::build_extraction_provider(registry)
+        let inner = runtime
+            .block_on(serve::build_extraction_provider(registry))
             .map_err(|reason| CliError::Validation { reason })?
             .ok_or_else(|| CliError::Validation {
                 reason: format!("no extraction provider configured for database `{name}`; enrichment requires one"),
@@ -254,12 +263,6 @@ pub(crate) fn cmd_db_enrich_docs(
         debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
         manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
     };
-
-    // Extraction is async; drive it on a short-lived runtime, the same pattern
-    // the other provider-backed maintenance commands use.
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server {
-        reason: format!("failed to create tokio runtime: {e}"),
-    })?;
 
     let (projection, per_layer) = run_enrichment(
         &runtime,

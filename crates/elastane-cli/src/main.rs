@@ -2738,8 +2738,13 @@ fn cmd_db_fact_dedup(
             reason: "no embedding config set for this database; run `db embedding` first".to_string(),
         })?;
 
-    // The verifier reuses the configured extraction provider.
-    let verifier = serve::build_fact_verifier(registry)
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    // The verifier reuses the configured extraction provider. Building it is
+    // async (the Bedrock arm loads the AWS credential chain), so it runs inside
+    // the runtime that also drives the dedup sweep.
+    let verifier = runtime
+        .block_on(serve::build_fact_verifier(registry))
         .map_err(|reason| CliError::Validation { reason })?
         .ok_or_else(|| CliError::Validation {
             reason: "no extraction provider configured; the fact verifier requires one".to_string(),
@@ -2760,8 +2765,6 @@ fn cmd_db_fact_dedup(
         debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
         state.layers.iter().collect()
     };
-
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
     let dedup_cfg = elastane_engine::FactDedupConfig {
         recall: elastane_engine::FactRecallConfig::for_config(config_id),

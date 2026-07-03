@@ -659,7 +659,7 @@ pub(crate) async fn build_embedding_provider(
     Ok(Some(provider))
 }
 
-pub(crate) fn build_extraction_provider(
+pub(crate) async fn build_extraction_provider(
     registry: &LayerRegistry,
 ) -> Result<Option<Arc<dyn ExtractionProvider>>, String> {
     let config = registry
@@ -668,14 +668,14 @@ pub(crate) fn build_extraction_provider(
     let Some(config) = config else {
         return Ok(None);
     };
-    Ok(Some(build_extraction_provider_from_config(&config)?))
+    Ok(Some(build_extraction_provider_from_config(&config).await?))
 }
 
 /// Builds the live extraction provider from an explicit config, reading the
 /// configured `api_key_env` from the process environment. Failure here (an
 /// unknown provider or an unset key var) is what lets the admin mutator validate
 /// a configuration against the server's environment *before* committing it.
-pub(crate) fn build_extraction_provider_from_config(
+pub(crate) async fn build_extraction_provider_from_config(
     config: &ExtractionConfig,
 ) -> Result<Arc<dyn ExtractionProvider>, String> {
     #[cfg(feature = "test-fakes")]
@@ -683,13 +683,23 @@ pub(crate) fn build_extraction_provider_from_config(
         return Ok(Arc::new(elastane_inference::FakeExtractionProvider));
     }
 
-    let api_key = std::env::var(&config.api_key_env)
-        .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;
+    // Only the HTTP-key providers read a single bearer key from the environment.
+    // Bedrock authenticates through the AWS credential chain, so its arm never
+    // touches `api_key_env`.
+    let api_key = || {
+        std::env::var(&config.api_key_env)
+            .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))
+    };
 
     let provider: Arc<dyn ExtractionProvider> = match config.provider.as_str() {
         "openai" => Arc::new(
-            elastane_inference::openai::OpenAiExtractionProvider::new(api_key, &config.model)
+            elastane_inference::openai::OpenAiExtractionProvider::new(api_key()?, &config.model)
                 .map_err(|e| format!("failed to create OpenAI extraction provider: {e}"))?,
+        ),
+        "bedrock" => Arc::new(
+            elastane_inference::BedrockExtractionProvider::from_default_chain(&config.model)
+                .await
+                .map_err(|e| format!("failed to create Bedrock extraction provider: {e}"))?,
         ),
         other => return Err(format!("unknown extraction provider: {other}")),
     };
@@ -700,7 +710,7 @@ pub(crate) fn build_extraction_provider_from_config(
 /// Builds the fact-resolution verifier from the same extraction config the
 /// `infer` path uses, so it adds no new model lock, infrastructure, or
 /// credential. Returns `Ok(None)` when no extraction config is set.
-pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc<dyn FactVerifier>>, String> {
+pub(crate) async fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc<dyn FactVerifier>>, String> {
     let config = registry
         .load_extraction_config()
         .map_err(|e| format!("failed to load extraction config: {e}"))?;
@@ -713,13 +723,22 @@ pub(crate) fn build_fact_verifier(registry: &LayerRegistry) -> Result<Option<Arc
         return Ok(Some(Arc::new(elastane_inference::FakeFactVerifier)));
     }
 
-    let api_key = std::env::var(&config.api_key_env)
-        .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))?;
+    // Bedrock rides the AWS credential chain; only the HTTP-key providers read a
+    // bearer key from `api_key_env`.
+    let api_key = || {
+        std::env::var(&config.api_key_env)
+            .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))
+    };
 
     let verifier: Arc<dyn FactVerifier> = match config.provider.as_str() {
         "openai" => Arc::new(
-            elastane_inference::openai::OpenAiFactVerifier::new(api_key, &config.model)
+            elastane_inference::openai::OpenAiFactVerifier::new(api_key()?, &config.model)
                 .map_err(|e| format!("failed to create OpenAI fact verifier: {e}"))?,
+        ),
+        "bedrock" => Arc::new(
+            elastane_inference::BedrockFactVerifier::from_default_chain(&config.model)
+                .await
+                .map_err(|e| format!("failed to create Bedrock fact verifier: {e}"))?,
         ),
         other => return Err(format!("unknown extraction provider: {other}")),
     };
@@ -751,7 +770,7 @@ pub(crate) async fn router(
     // Attempt to build the extraction provider from registry config.
     // Failures are logged but do not prevent the server from starting.
     let extraction_provider = match manager.registry() {
-        Some(registry) => match build_extraction_provider(registry) {
+        Some(registry) => match build_extraction_provider(registry).await {
             Ok(provider) => provider,
             Err(msg) => {
                 warn!(error = %msg, "extraction provider not available");
@@ -2247,7 +2266,9 @@ async fn admin_extraction_set(
 
     // Build against the server's environment first. Nothing is persisted or
     // swapped if this fails.
-    let provider = build_extraction_provider_from_config(&config).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let provider = build_extraction_provider_from_config(&config)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Commit: persist the config, then swap the already-built live provider.
     {
@@ -14403,5 +14424,51 @@ mod tests {
 
         assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
         assert_eq!(provider.dimensions(), 1024);
+    }
+
+    /// A `--provider bedrock` config must build a Bedrock extraction provider
+    /// through the serve path, not fail with `unknown extraction provider`. The
+    /// build only loads the AWS credential chain (lazy, no model invocation), so
+    /// the test runs without AWS credentials or network; stub-driven `extract()`
+    /// behavior is covered in `bedrock_converse.rs`. The empty `api_key_env`
+    /// confirms the bedrock arm never reads it.
+    #[tokio::test]
+    async fn build_extraction_provider_wires_bedrock_config() {
+        let _guard = AwsEnvGuard::set();
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "bedrock".to_string(),
+                model: "global.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
+                api_key_env: String::new(),
+            })
+            .unwrap();
+
+        build_extraction_provider(&registry)
+            .await
+            .expect("bedrock extraction provider builds")
+            .expect("config present");
+    }
+
+    /// The verifier rides the same `bedrock` arm as extraction: a `--provider
+    /// bedrock` config must build a Bedrock fact verifier without an
+    /// `api_key_env` or network. Stub-driven `verify()` behavior is covered in
+    /// `bedrock_converse.rs`.
+    #[tokio::test]
+    async fn build_fact_verifier_wires_bedrock_config() {
+        let _guard = AwsEnvGuard::set();
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "bedrock".to_string(),
+                model: "global.anthropic.claude-haiku-4-5-20251001-v1:0".to_string(),
+                api_key_env: String::new(),
+            })
+            .unwrap();
+
+        build_fact_verifier(&registry)
+            .await
+            .expect("bedrock fact verifier builds")
+            .expect("config present");
     }
 }

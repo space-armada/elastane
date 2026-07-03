@@ -1548,7 +1548,8 @@ fn run_local(
         let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
             reason: "registry unavailable after opening database".to_string(),
         })?;
-        let provider = crate::serve::build_extraction_provider(registry)
+        let provider = runtime
+            .block_on(crate::serve::build_extraction_provider(registry))
             .map_err(|reason| CliError::Validation { reason })?
             .ok_or_else(|| CliError::Validation {
                 reason: "no extraction provider configured; --infer requires one".to_string(),
