@@ -198,6 +198,41 @@ vector must share it. A mismatch between the configured dimensions and what the
 model returns is rejected loudly rather than silently corrupting the vector
 space.
 
+### OpenRouter extraction
+
+OpenRouter is also an extraction backend, driving fact/entity/relationship
+extraction and fact-resolution verification through its OpenAI-compatible chat
+endpoint. It reuses the same JSON-mode path as native OpenAI, so no extra wiring
+is involved. Like the embedding arm, no key env var is assumed — pass
+`--api-key-env OPENROUTER_API_KEY`.
+
+```sh
+elastane db extraction openrouter openai/gpt-5-mini --api-key-env OPENROUTER_API_KEY
+```
+
+The default is **`openai/gpt-5-mini`** — OpenAI's current small tier, reached
+through OpenRouter with native `json_object` support.
+
+| OpenRouter model ID | Family | JSON-mode reliability | Notes |
+|---------------------|--------|-----------------------|-------|
+| `openai/gpt-5-mini` | OpenAI | High (native `json_object`) | Recommended default; OpenAI's current small tier |
+| `anthropic/claude-haiku-4.5` | Anthropic | Medium (emulated via OpenRouter) | Strong extractor; confirm JSON mode before relying on it |
+| `google/gemini-3.5-flash` | Google / Gemini | High | Cheap secondary option |
+
+Model slugs use OpenRouter's `provider/model` format. The list above is a curated
+starting set, not a frozen one — confirm the current slug and JSON-mode behavior
+against each model's card on the OpenRouter models page.
+
+Two caveats:
+
+- **Confirm JSON mode.** Extraction requests `json_object` unconditionally and
+  strict-parses the response. A model that ignores JSON mode fails loudly with a
+  parse error rather than ingesting garbage facts. Pick a model that reliably
+  honors `json_object`, and validate it before relying on it.
+- **`openrouter` is its own provider.** Extraction and verification spend is
+  attributed to `openrouter`, distinct from native `openai`, in usage events and
+  traces.
+
 ## Choosing a provider
 
 For most users, **OpenAI** is the simplest choice: one API key gives you both
@@ -218,7 +253,9 @@ Key considerations:
   commands. Deleting the database and re-ingesting also works as a last
   resort.
 - **Extraction is configured separately** from embedding. It is backed by
-  OpenAI (chat completions for structured JSON output) or AWS Bedrock (the
+  OpenAI (chat completions for structured JSON output), OpenRouter (the same
+  chat path over its OpenAI-compatible endpoint — see
+  [OpenRouter extraction](#openrouter-extraction)), or AWS Bedrock (the
   Converse API with forced tool use — see
   [Bedrock extraction](#bedrock-extraction)). It is set per-database with
   `elastane db extraction` — see
@@ -236,9 +273,13 @@ elastane db extraction openai gpt-4o-mini --api-key-env OPENAI_API_KEY
 ```
 
 `provider` and `model` are positional; `--api-key-env` names the environment
-variable holding the API key. The extraction backends are `openai` and
-`bedrock`. `bedrock` authenticates through the AWS credential chain and ignores
-`--api-key-env` — see [Bedrock extraction](#bedrock-extraction).
+variable holding the API key. The extraction backends are `openai`,
+`openrouter`, and `bedrock`. `openrouter` rides its OpenAI-compatible chat
+endpoint and assumes no key env var by default — pass
+`--api-key-env OPENROUTER_API_KEY` (see
+[OpenRouter extraction](#openrouter-extraction)). `bedrock` authenticates
+through the AWS credential chain and ignores `--api-key-env` — see
+[Bedrock extraction](#bedrock-extraction).
 
 The command resolves which instance to configure the same way other admin
 mutators do — pass `--instance` or `--project` to target a specific instance,
