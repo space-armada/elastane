@@ -73,6 +73,12 @@ trybuild = { workspace = true }
 default = ["connector-mediawiki", "connector-confluence"]
 test-fakes = ["elastane-inference/test-fakes"]
 
+# The operator browser UI. Off by default so CLI-only and agent installs that
+# never serve a UI carry none of its endpoints or embedded assets. Enabling it
+# compiles the operator read endpoints into `elastane serve`; the stale-source
+# endpoint additionally needs a connector feature to have a source to list.
+ui = []
+
 # Per-connector gates: a build carries only the connectors it enables, so a
 # connector's source-specific API dependencies never bloat a build that omits it.
 # `connectors` is the umbrella that turns on every in-tree connector.

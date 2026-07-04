@@ -958,11 +958,283 @@ pub(crate) async fn router(
     // Clone the manager handle before `state` is consumed by the sub-routers so
     // the health listener can share the same opened database for `/readyz`.
     let manager = state.manager.clone();
+
+    // The operator browser UI read surface is compiled only under the
+    // off-by-default `ui` feature. It is a separate, opt-in sub-router outside
+    // the two audited data-plane posture arrays; its routes ride the same
+    // `auth_middleware` as the opt-out data plane, so they inherit
+    // auth-required-by-default and honor `--insecure`. Built here before `state`
+    // is moved into `admin_router`.
+    #[cfg(feature = "ui")]
+    let ui = ui_read_router(state.clone());
+
     let app = always_auth_data_plane
         .merge(opt_out_data_plane)
-        .merge(admin_router(state))
-        .layer(http_trace);
+        .merge(admin_router(state));
+
+    #[cfg(feature = "ui")]
+    let app = app.merge(ui);
+
+    let app = app.layer(http_trace);
     Ok((app, manager))
+}
+
+// ===========================================================================
+// Operator browser UI read endpoints (off-by-default `ui` feature)
+// ===========================================================================
+//
+// Thin adapters over the same in-process operator services the CLI calls, so a
+// rendered read cannot diverge from the equivalent CLI read. Compiled only under
+// the `ui` feature, so CLI-only and agent installs carry none of them. Each
+// handler builds the session-aware read stack (session's active layers when a
+// session header is present, else every registered layer), so `read_scope`
+// narrows the readable layers structurally — the UI adds no authorization logic.
+//
+// The provenance handlers are deliberately retired-inclusive, matching the
+// `graph provenance` CLI: tracing a fact to a since-retired or drifted source
+// chunk is the whole point. Exposing that over HTTP is bounded by the
+// off-by-default feature gate and by the session read-scope still limiting which
+// layers the stack spans. No secret bytes reach these bodies — secret material
+// is neutralized when it is written, so there is nothing to mask at read time.
+
+/// Addresses a single fact or entity node for a provenance trace.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiProvenanceNodeRequest {
+    layer: String,
+    canonical_id: String,
+}
+
+/// Addresses a directed relation between two entities for a provenance trace.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiProvenanceRelationRequest {
+    layer: String,
+    source: String,
+    relation_type: String,
+    target: String,
+}
+
+/// Names the layer whose open duplicate candidates to list.
+#[cfg(feature = "ui")]
+#[derive(serde::Deserialize)]
+struct UiDuplicatesRequest {
+    layer: String,
+}
+
+/// Traces a fact back to the source chunk(s) it was derived from.
+#[cfg(feature = "ui")]
+async fn ui_provenance_fact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceNodeRequest>,
+) -> ApiResult<elastane_engine::FactProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_fact(&stack, &request.layer, &request.canonical_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no node with canonical id `{}`", request.canonical_id),
+            )
+        })?;
+    Ok(Json(trace))
+}
+
+/// Traces an entity back to every fact that mentions it and each fact's chunks.
+#[cfg(feature = "ui")]
+async fn ui_provenance_entity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceNodeRequest>,
+) -> ApiResult<elastane_engine::EntityProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_entity(&stack, &request.layer, &request.canonical_id)
+        .map_err(map_error)?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("no node with canonical id `{}`", request.canonical_id),
+            )
+        })?;
+    Ok(Json(trace))
+}
+
+/// Traces a named relation back to whether its edge exists and its candidate facts.
+#[cfg(feature = "ui")]
+async fn ui_provenance_relation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiProvenanceRelationRequest>,
+) -> ApiResult<elastane_engine::RelationProvenance> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let trace = elastane_engine::trace_relation(
+        &stack,
+        &request.layer,
+        &request.source,
+        &request.relation_type,
+        &request.target,
+    )
+    .map_err(map_error)?
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("no relation endpoint `{}` or `{}`", request.source, request.target),
+        )
+    })?;
+    Ok(Json(trace))
+}
+
+/// Lists the open `POSSIBLE_DUPLICATE` entity candidate pairs in a layer. The
+/// service drops any pair whose endpoint is already merged/retired, so this is a
+/// live-only read that inherits the read-path filtering.
+#[cfg(feature = "ui")]
+async fn ui_duplicates_entities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiDuplicatesRequest>,
+) -> ApiResult<Vec<elastane_engine::PossibleDuplicatePair>> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let pairs = elastane_engine::list_possible_duplicates(&stack, &request.layer).map_err(map_error)?;
+    Ok(Json(pairs))
+}
+
+/// Lists the open `POSSIBLE_DUPLICATE` fact candidate pairs in a layer. Like the
+/// entity variant, merged/retired endpoints are already filtered out.
+#[cfg(feature = "ui")]
+async fn ui_duplicates_facts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<UiDuplicatesRequest>,
+) -> ApiResult<Vec<elastane_engine::FactDuplicatePair>> {
+    let manager = lock_manager(&state)?;
+    let (stack, _ids) = build_session_stack(&manager, &state, &headers)?;
+    let pairs = elastane_engine::list_fact_duplicates(&stack, &request.layer).map_err(map_error)?;
+    Ok(Json(pairs))
+}
+
+/// Names the source connector and the config needed to list it live. Credentials
+/// are never carried here: the server resolves them itself from the named env var
+/// (then the OS keychain by URL), so no secret crosses the request.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+#[derive(serde::Deserialize)]
+struct UiStaleRequest {
+    /// Connector tag: `mediawiki` or `confluence`.
+    connector: String,
+    /// The instance whose persisted sync cursor is diffed against the source.
+    instance: String,
+    source_base_url: Option<String>,
+    source_collection: Option<String>,
+    /// Env var the connector token is read from; defaults to the standard name.
+    credential_env: Option<String>,
+    /// Non-secret paired account identity some connectors need (e.g. an email).
+    email: Option<String>,
+}
+
+/// The stale-source report: how many pages the cursor held and which are gone.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+#[derive(serde::Serialize)]
+struct UiStaleResponse {
+    cached_pages: usize,
+    stale_pages: Vec<String>,
+}
+
+/// Lists the live source and reports pages present in the last recorded sync
+/// cursor but absent from the source now — most often deleted or moved. Unlike
+/// the other read endpoints this performs a live source fetch (no DB read), so it
+/// is meaningful when the server is the ingesting instance that holds the cursor.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+async fn ui_stale(State(_state): State<AppState>, Json(request): Json<UiStaleRequest>) -> ApiResult<UiStaleResponse> {
+    use crate::connectors::Connector;
+
+    let credential_env = request
+        .credential_env
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::connector_config::DEFAULT_CREDENTIAL_ENV.to_string());
+    let cfg = crate::connector_config::ConnectorConfig {
+        source_base_url: request.source_base_url,
+        source_collection: request.source_collection,
+        instance: Some(request.instance.clone()),
+        credential_env,
+        email: request.email,
+    };
+
+    // Build the requested connector; each arm is gated by its own connector
+    // feature, so an unknown or feature-disabled connector is a bad request.
+    let connector: Box<dyn Connector> = match request.connector.as_str() {
+        #[cfg(feature = "connector-mediawiki")]
+        "mediawiki" => Box::new(
+            crate::connectors::mediawiki::MediaWikiConnector::from_config(&cfg)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        #[cfg(feature = "connector-confluence")]
+        "confluence" => Box::new(
+            crate::connectors::confluence::ConfluenceConnector::from_config(&cfg)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?,
+        ),
+        other => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unknown or disabled connector `{other}`"),
+            ));
+        }
+    };
+
+    let state_dir = crate::instance::ensure_remote_state_dir(&request.instance).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to prepare connector state cache: {e}"),
+        )
+    })?;
+    let collection = cfg.source_collection.clone().unwrap_or_default();
+    let state_path = state_dir.join(crate::connectors::state::connector_state_filename(
+        connector.source_system(),
+        &collection,
+    ));
+    let prev_state = crate::connectors::state::load_connector_state(&state_path);
+
+    let summaries = crate::connectors::runner::list_all_summaries(connector.as_ref())
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let stale = crate::connectors::runner::stale_pages(&prev_state, &summaries);
+    Ok(Json(UiStaleResponse {
+        cached_pages: prev_state.pages.len(),
+        stale_pages: stale,
+    }))
+}
+
+/// Builds the operator UI read sub-router. Every route rides `auth_middleware`,
+/// so it inherits auth-required-by-default and honors `--insecure`, exactly like
+/// the opt-out data plane. The stale endpoint is present only when a connector
+/// feature gives it a source to list.
+#[cfg(feature = "ui")]
+fn ui_read_router(state: AppState) -> Router {
+    let router = Router::new()
+        .route("/ui/provenance/fact", post(ui_provenance_fact))
+        .route("/ui/provenance/entity", post(ui_provenance_entity))
+        .route("/ui/provenance/relation", post(ui_provenance_relation))
+        .route("/ui/duplicates/entities", post(ui_duplicates_entities))
+        .route("/ui/duplicates/facts", post(ui_duplicates_facts));
+
+    #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
+    let router = router.route("/ui/stale", post(ui_stale));
+
+    router
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .with_state(state)
 }
 
 /// Body returned for 401s in the no-tokens startup window. Names both
@@ -5974,6 +6246,278 @@ mod tests {
             props.insert("updated_at".to_owned(), Value::Int64(updated_at));
         }
         layer.insert_node("Concept", props).unwrap();
+    }
+
+    // ── Operator browser UI read-endpoint tests (`ui` feature) ─────────
+
+    /// Builds a minimal `AppState` over the database at `dir` for calling the UI
+    /// read handlers directly. Auth is off (no session), so handlers build the
+    /// full read stack — the same path an unauthenticated `--insecure` read takes.
+    #[cfg(feature = "ui")]
+    fn ui_app_state(dir: &Path) -> AppState {
+        let manager = open_manager(dir).unwrap();
+        AppState {
+            manager: Arc::new(Mutex::new(manager)),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            embedding_provider: None,
+            extraction_provider: Arc::new(RwLock::new(None)),
+            auth_required: Arc::new(AtomicBool::new(false)),
+            has_active_tokens: Arc::new(AtomicBool::new(false)),
+            insecure: true,
+            embedding_config_id: None,
+            secret_scan_policy: SecretScanPolicy::default(),
+            secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            sync_scan_enabled: false,
+            graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
+            backup_root: dir.join("_test_backups"),
+            oidc: None,
+        }
+    }
+
+    /// Opens the database at `dir` and hands the built stack to `f` for seeding,
+    /// then drops it so the UI handler can reopen the same on-disk layers.
+    #[cfg(feature = "ui")]
+    fn ui_seed<F: FnOnce(&elastane_engine::LayerStack)>(dir: &Path, f: F) {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        f(&stack);
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_memory(layer: &dyn Layer, cid: &str, body: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_chunk(layer: &dyn Layer, cid: &str, source_file: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("source_file".to_owned(), Value::String(source_file.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    #[cfg(feature = "ui")]
+    fn ui_insert_entity(layer: &dyn Layer, cid: &str, name: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String(name.into()));
+        props.insert("entity_type".to_owned(), Value::String("Person".into()));
+        layer.insert_node("Entity", props).unwrap();
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_reports_source_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_chunk(layer, "chunk:a", "guide.md");
+            layer
+                .insert_edge("fact:a", "chunk:a", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:a".to_string(),
+        };
+        let Json(trace) = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact trace");
+        assert_eq!(trace.fact_canonical_id, "fact:a");
+        assert_eq!(trace.body.as_deref(), Some("alice owns billing"));
+        assert_eq!(trace.chunks.len(), 1);
+        assert_eq!(trace.chunks[0].source_file.as_deref(), Some("guide.md"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_still_traces_a_retired_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_chunk(layer, "chunk:a", "guide.md");
+            layer
+                .insert_edge("fact:a", "chunk:a", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+            // Soft-retire the chunk: the read endpoint must still surface it.
+            stack.remove_node("team", "chunk:a", "test").unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:a".to_string(),
+        };
+        let Json(trace) = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact trace");
+        assert_eq!(trace.chunks.len(), 1, "retired chunk is still traced, not hidden");
+        assert!(trace.chunks[0].retired_at.is_some());
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_fact_unknown_id_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "fact:ghost".to_string(),
+        };
+        let err = ui_provenance_fact(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect_err("unknown id");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_entity_aggregates_mentioning_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            ui_insert_memory(layer, "fact:b", "alice manages payroll");
+            layer
+                .insert_edge("fact:a", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+            layer
+                .insert_edge("fact:b", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceNodeRequest {
+            layer: "team".to_string(),
+            canonical_id: "entity:alice".to_string(),
+        };
+        let Json(trace) = ui_provenance_entity(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("entity trace");
+        assert_eq!(trace.name.as_deref(), Some("Alice"));
+        assert_eq!(trace.facts.len(), 2);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_provenance_relation_reports_edge_and_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:billing", "Billing");
+            ui_insert_memory(layer, "fact:a", "alice owns billing");
+            layer
+                .insert_edge("fact:a", "entity:alice", "MENTIONS", HashMap::new())
+                .unwrap();
+            layer
+                .insert_edge("fact:a", "entity:billing", "MENTIONS", HashMap::new())
+                .unwrap();
+            let mut edge = HashMap::new();
+            edge.insert("relation_type".to_owned(), Value::String("owns".into()));
+            layer
+                .insert_edge("entity:alice", "entity:billing", "RELATES_TO", edge)
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiProvenanceRelationRequest {
+            layer: "team".to_string(),
+            source: "entity:alice".to_string(),
+            relation_type: "owns".to_string(),
+            target: "entity:billing".to_string(),
+        };
+        let Json(trace) = ui_provenance_relation(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("relation trace");
+        assert!(trace.edge_found);
+        assert_eq!(trace.candidate_facts.len(), 1);
+        assert_eq!(trace.candidate_facts[0].fact_canonical_id, "fact:a");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_duplicates_entities_lists_open_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+
+        let state = ui_app_state(dir.path());
+        let request = UiDuplicatesRequest {
+            layer: "team".to_string(),
+        };
+        let Json(pairs) = ui_duplicates_entities(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("duplicates list");
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].high_canonical_id, "entity:alice");
+        assert_eq!(pairs[0].low_canonical_id, "entity:alicia");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_duplicates_facts_empty_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiDuplicatesRequest {
+            layer: "team".to_string(),
+        };
+        let Json(pairs) = ui_duplicates_facts(State(state), HeaderMap::new(), Json(request))
+            .await
+            .expect("fact duplicates list");
+        assert!(pairs.is_empty());
+    }
+
+    #[cfg(all(
+        feature = "ui",
+        any(feature = "connector-mediawiki", feature = "connector-confluence")
+    ))]
+    #[tokio::test]
+    async fn ui_stale_unknown_connector_is_400() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+
+        let state = ui_app_state(dir.path());
+        let request = UiStaleRequest {
+            connector: "bogus".to_string(),
+            instance: "https://wiki.test".to_string(),
+            source_base_url: Some("https://wiki.test/w/api.php".to_string()),
+            source_collection: None,
+            credential_env: None,
+            email: None,
+        };
+        let err = ui_stale(State(state), Json(request))
+            .await
+            .err()
+            .expect("unknown connector should be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 
     fn timeline_insert_node(dir: &Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
