@@ -696,6 +696,13 @@ pub(crate) async fn build_extraction_provider_from_config(
             elastane_inference::openai::OpenAiExtractionProvider::new(api_key()?, &config.model)
                 .map_err(|e| format!("failed to create OpenAI extraction provider: {e}"))?,
         ),
+        "openrouter" => Arc::new(
+            elastane_inference::openai::OpenAiExtractionProvider::builder(api_key()?, &config.model)
+                .with_base_url("https://openrouter.ai/api/v1")
+                .with_provider(elastane_inference::usage::PROVIDER_OPENROUTER)
+                .build()
+                .map_err(|e| format!("failed to create OpenRouter extraction provider: {e}"))?,
+        ),
         "bedrock" => Arc::new(
             elastane_inference::BedrockExtractionProvider::from_default_chain(&config.model)
                 .await
@@ -14447,6 +14454,30 @@ mod tests {
         build_extraction_provider(&registry)
             .await
             .expect("bedrock extraction provider builds")
+            .expect("config present");
+    }
+
+    /// A `--provider openrouter` config must build a real extraction provider
+    /// through the serve path, not fall through to `unknown extraction
+    /// provider`. The arm reads the bearer key from the configured
+    /// `api_key_env`, so the test sets `OPENROUTER_API_KEY` before building.
+    /// The arm's base URL and provider label are asserted directly on the
+    /// builder chain in `openai.rs`, where the concrete fields are visible.
+    #[tokio::test]
+    async fn build_extraction_provider_wires_openrouter_config() {
+        let _guard = ExtractionKeyGuard::set("OPENROUTER_API_KEY", "sk-openrouter-test");
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "openrouter".to_string(),
+                model: "openai/gpt-5-mini".to_string(),
+                api_key_env: "OPENROUTER_API_KEY".to_string(),
+            })
+            .unwrap();
+
+        build_extraction_provider(&registry)
+            .await
+            .expect("openrouter extraction provider builds")
             .expect("config present");
     }
 

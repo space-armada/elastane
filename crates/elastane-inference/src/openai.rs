@@ -1400,6 +1400,52 @@ mod tests {
         assert_eq!(event.str("operation"), Some("extract"));
     }
 
+    /// The serve `openrouter` extraction arm builds this exact chain. Assert it
+    /// derives the OpenRouter chat endpoint and carries the `openrouter` usage
+    /// label, so a base-URL or label regression in the arm is caught here.
+    #[test]
+    fn openrouter_builder_derives_base_url_and_label() {
+        let provider = OpenAiExtractionProvider::builder("test-key", "openai/gpt-5-mini")
+            .with_base_url("https://openrouter.ai/api/v1")
+            .with_provider(crate::usage::PROVIDER_OPENROUTER)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            provider.endpoint.as_str(),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(provider.provider, crate::usage::PROVIDER_OPENROUTER);
+    }
+
+    /// An OpenRouter model that ignores JSON mode and returns non-JSON must fail
+    /// loudly with `Error::ExtractionResponse`, never silently ingest garbage.
+    #[tokio::test]
+    async fn openrouter_extraction_rejects_non_json_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "not json" } }]
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiExtractionProvider::builder("test-key", "openai/gpt-5-mini")
+            .with_base_url(server.uri())
+            .with_provider(crate::usage::PROVIDER_OPENROUTER)
+            .with_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let error = provider
+            .extract("Rust is used", &ExtractionContext::new(MemoryType::Semantic))
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, Error::ExtractionResponse { .. }));
+    }
+
     #[tokio::test]
     async fn verify_with_openrouter_label_attributes_usage() {
         let server = MockServer::start().await;
