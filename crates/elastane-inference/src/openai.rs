@@ -1418,6 +1418,24 @@ mod tests {
         assert_eq!(provider.provider, crate::usage::PROVIDER_OPENROUTER);
     }
 
+    /// The serve `openrouter` fact-verifier arm builds this exact chain. Assert
+    /// it derives the OpenRouter chat endpoint and carries the `openrouter`
+    /// usage label, so a base-URL or label regression in the arm is caught here.
+    #[test]
+    fn openrouter_verifier_builder_derives_base_url_and_label() {
+        let verifier = OpenAiFactVerifier::builder("test-key", "openai/gpt-5-mini")
+            .with_base_url("https://openrouter.ai/api/v1")
+            .with_provider(crate::usage::PROVIDER_OPENROUTER)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            verifier.endpoint.as_str(),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(verifier.provider, crate::usage::PROVIDER_OPENROUTER);
+    }
+
     /// An OpenRouter model that ignores JSON mode and returns non-JSON must fail
     /// loudly with `Error::ExtractionResponse`, never silently ingest garbage.
     #[tokio::test]
