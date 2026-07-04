@@ -14488,6 +14488,30 @@ mod tests {
             .expect("config present");
     }
 
+    /// The extraction-config allowlist is closed: a provider name outside the
+    /// known arms must fail loudly with `unknown extraction provider`, not build
+    /// a stray provider. The unknown arm returns before any `api_key_env` read,
+    /// so no env var is set.
+    #[tokio::test]
+    async fn build_extraction_provider_rejects_unknown_provider() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "not-a-real-provider".to_string(),
+                model: "whatever".to_string(),
+                api_key_env: "UNUSED".to_string(),
+            })
+            .unwrap();
+
+        let Err(err) = build_extraction_provider(&registry).await else {
+            panic!("unknown extraction provider must be rejected");
+        };
+        assert!(
+            err.contains("unknown extraction provider"),
+            "expected unknown-provider error, got: {err}"
+        );
+    }
+
     /// The verifier rides the same `bedrock` arm as extraction: a `--provider
     /// bedrock` config must build a Bedrock fact verifier without an
     /// `api_key_env` or network. Stub-driven `verify()` behavior is covered in
@@ -14532,5 +14556,29 @@ mod tests {
             .await
             .expect("openrouter fact verifier builds")
             .expect("config present");
+    }
+
+    /// The verifier rides the same closed allowlist as extraction: an unknown
+    /// provider name must fail with `unknown extraction provider` rather than
+    /// build a stray verifier. The unknown arm returns before any `api_key_env`
+    /// read, so no env var is set.
+    #[tokio::test]
+    async fn build_fact_verifier_rejects_unknown_provider() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_extraction_config(&elastane_core::ExtractionConfig {
+                provider: "not-a-real-provider".to_string(),
+                model: "whatever".to_string(),
+                api_key_env: "UNUSED".to_string(),
+            })
+            .unwrap();
+
+        let Err(err) = build_fact_verifier(&registry).await else {
+            panic!("unknown extraction provider must be rejected");
+        };
+        assert!(
+            err.contains("unknown extraction provider"),
+            "expected unknown-provider error, got: {err}"
+        );
     }
 }
