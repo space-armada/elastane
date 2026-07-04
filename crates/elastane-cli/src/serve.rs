@@ -1338,8 +1338,11 @@ fn ui_read_router(state: AppState) -> Router {
         ));
 
     // The login surface establishes the session cookie, so it must be reachable
-    // without one — it carries no session middleware.
+    // without one — it carries no session middleware. The stylesheet sits here
+    // too: the login page links it before any session exists, and it carries no
+    // operator data.
     let public = Router::new()
+        .route("/ui/app.css", get(crate::ui::stylesheet))
         .route("/ui/login", get(ui_login).post(ui_login_submit))
         .route("/ui/login/oidc", get(ui_login_oidc))
         .route("/ui/callback", get(ui_callback))
@@ -7181,6 +7184,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_stylesheet_served_public_as_css() {
+        // The embedded stylesheet is reachable without a session on an
+        // auth-required server, so the unauthenticated login page can load it.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/app.css", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let css = String::from_utf8(body.to_vec()).unwrap();
+        assert!(css.contains("color-scheme"), "the embedded sheet must render: {css}");
+        assert!(css.contains(".login"), "the login rules must be present: {css}");
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_stylesheet_revalidates_with_etag() {
+        // The sheet carries an ETag and honors If-None-Match with a 304, so a
+        // browser revalidates cheaply instead of re-downloading each navigation.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.clone().oneshot(get_req("/ui/app.css", None, false)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag")
+            .to_string();
+
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri("/ui/app.css")
+            .header(axum::http::header::IF_NONE_MATCH, &etag)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[cfg(feature = "ui")]
+    #[tokio::test]
+    async fn ui_base_template_links_external_stylesheet() {
+        // The CSS lives in the embedded asset, not inline in the template. The
+        // public login page proves the base layout links the sheet and dropped
+        // the inline block.
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let app = ui_read_router(ui_secure_state(dir.path()));
+
+        let resp = app.oneshot(get_req("/ui/login", None, true)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            html.contains(r#"<link rel="stylesheet" href="/ui/app.css">"#),
+            "the base layout must link the embedded sheet: {html}"
+        );
+        assert!(
+            !html.contains("color-scheme"),
+            "the inline style block must be gone: {html}"
+        );
     }
 
     #[cfg(feature = "ui")]

@@ -51,6 +51,50 @@ pub(crate) fn html_routes() -> Router<AppState> {
 }
 
 // ---------------------------------------------------------------------------
+// Embedded static assets
+// ---------------------------------------------------------------------------
+
+/// The operator UI stylesheet, embedded at compile time. Only the `ui` build
+/// carries it because this module compiles only under the feature.
+const STYLESHEET: &str = include_str!("../assets/ui/app.css");
+
+/// Serves the embedded stylesheet.
+///
+/// Registered on the public UI sub-router without session middleware: the login
+/// page is unauthenticated and links this sheet, so it must load before a session
+/// exists. The bytes are pure styling with no operator data, so an unauthenticated
+/// read matches the content.
+///
+/// The response carries a content-hash `ETag` and `Cache-Control: no-cache`, so a
+/// browser revalidates each navigation and gets a cheap `304` while the sheet is
+/// unchanged, yet never serves a stale sheet after it changes.
+pub(crate) async fn stylesheet(headers: HeaderMap) -> Response {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    STYLESHEET.hash(&mut hasher);
+    let etag = format!("\"{:x}\"", hasher.finish());
+
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == etag)
+    {
+        return StatusCode::NOT_MODIFIED.into_response();
+    }
+
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::ETAG, etag.as_str()),
+        ],
+        STYLESHEET,
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Error handling and rendering
 // ---------------------------------------------------------------------------
 

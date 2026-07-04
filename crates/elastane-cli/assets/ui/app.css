@@ -1,0 +1,42 @@
+:root { color-scheme: light dark; }
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  margin: 0; line-height: 1.5;
+}
+header {
+  border-bottom: 1px solid #8884; padding: 0.6rem 1rem;
+  display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap;
+}
+header .brand { font-weight: 600; }
+header nav a { margin-right: 0.9rem; text-decoration: none; }
+header nav a:hover { text-decoration: underline; }
+main { padding: 1rem 1.25rem; max-width: 60rem; }
+h1 { font-size: 1.3rem; }
+h2 { font-size: 1.05rem; margin-top: 1.5rem; }
+table { border-collapse: collapse; width: 100%; margin: 0.5rem 0; }
+th, td {
+  text-align: left; padding: 0.35rem 0.6rem;
+  border-bottom: 1px solid #8883; vertical-align: top;
+}
+th { font-weight: 600; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+.muted { color: #8889; }
+.empty { color: #8889; font-style: italic; }
+form.query { margin: 0.5rem 0 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+form.query input[type=text] { padding: 0.3rem 0.5rem; min-width: 18rem; }
+details { margin: 0.25rem 0; }
+summary { cursor: pointer; }
+ul.chunks { margin: 0.25rem 0; padding-left: 1.1rem; }
+.pill { border: 1px solid #8886; border-radius: 0.7rem; padding: 0 0.5rem; font-size: 0.8em; }
+.review-note { margin-top: 1.25rem; }
+.review-note pre { overflow-x: auto; padding: 0.5rem 0.6rem; border: 1px solid #8883; border-radius: 0.3rem; }
+header form.logout { margin-left: auto; }
+header form.logout button { font: inherit; background: none; border: 1px solid #8886; border-radius: 0.4rem; padding: 0.15rem 0.6rem; cursor: pointer; }
+.login { max-width: 26rem; }
+.login form { display: flex; flex-direction: column; gap: 0.6rem; margin: 1rem 0; }
+.login input[type=password] { padding: 0.4rem 0.5rem; }
+.login button { padding: 0.4rem 0.6rem; font: inherit; cursor: pointer; }
+.login .idps { margin: 1rem 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.login .idps a { text-decoration: none; border: 1px solid #8886; border-radius: 0.4rem; padding: 0.4rem 0.6rem; }
+.error { color: #c0392b; border: 1px solid #c0392b55; border-radius: 0.3rem; padding: 0.4rem 0.6rem; margin: 0.5rem 0; }
+.sep { text-align: center; color: #8889; margin: 0.75rem 0; }
