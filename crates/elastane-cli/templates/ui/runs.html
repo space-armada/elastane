@@ -1,0 +1,64 @@
+{% extends "ui/base.html" %}
+{% block title %}Ingestion runs{% endblock %}
+{% block content %}
+<h1>Ingestion runs</h1>
+<form class="query" action="/ui/runs" method="get">
+  <label>Layer <input type="text" name="layer_id" value="{{ filter_layer }}"></label>
+  <label>Run UUID <input type="text" name="run_uuid" value="{{ filter_run }}"></label>
+  <button type="submit">Filter</button>
+</form>
+{% if runs.is_empty() %}
+  <p class="empty">No ingestion runs in scope.</p>
+{% else %}
+<table>
+  <thead>
+    <tr>
+      <th>Started</th><th>Run</th><th>Layer</th><th>Operator</th>
+      <th>Created</th><th>Updated</th><th>Unchanged</th><th>Rejected</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for r in runs %}
+    <tr>
+      <td>{{ r.started_at }}</td>
+      <td class="mono">{{ r.run_uuid }}</td>
+      <td class="mono">{{ r.layer_id }}</td>
+      <td>{{ r.operator }} <span class="muted">({{ r.operator_source }})</span></td>
+      <td>{{ r.created }}</td>
+      <td>{{ r.updated }}</td>
+      <td>{{ r.unchanged }}</td>
+      <td>{{ r.total_exceptions }}</td>
+    </tr>
+    <tr>
+      <td colspan="8">
+        <div class="muted mono">{{ r.canonical_id }} · argv: {{ r.argv }}</div>
+        {% if r.exceptions.is_empty() %}{% else %}
+        <details>
+          <summary>{{ r.total_exceptions }} secret-scan rejection(s){% if r.exceptions_truncated %} · list truncated{% endif %}</summary>
+          <table>
+            <thead>
+              <tr><th>Kind</th><th>Source</th><th>Rule</th><th>Offset</th><th>Context</th><th>Remediation</th></tr>
+            </thead>
+            <tbody>
+            {% for e in r.exceptions %}
+              <tr>
+                <td>{{ e.kind }}</td>
+                <td>{{ e.source }}</td>
+                <td class="mono">{{ e.rule_id }}</td>
+                <td>{{ e.offset }}</td>
+                <td class="mono">{{ e.context }}</td>
+                <td>{{ e.remediation }}</td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </details>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if has_more %}<p class="muted">More runs exist beyond this page.</p>{% endif %}
+{% endif %}
+{% endblock %}

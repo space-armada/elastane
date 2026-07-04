@@ -1,0 +1,18 @@
+{% extends "ui/base.html" %}
+{% import "ui/_macros.html" as m %}
+{% block title %}Relation provenance{% endblock %}
+{% block content %}
+<h1>Relation provenance</h1>
+<p class="mono">{{ source }} —[{{ relation_type }}]→ {{ target }}</p>
+<p>
+  Edge in graph:
+  {% if edge_found %}<span class="pill">present</span>{% else %}<span class="pill">absent</span>{% endif %}
+  · layer <span class="mono">{{ layer }}</span>
+</p>
+<h2>Candidate facts</h2>
+{% if candidate_facts.is_empty() %}
+  <p class="empty">No candidate facts.</p>
+{% else %}
+  {% for f in candidate_facts %}{% call m::fact(f) %}{% endcall %}{% endfor %}
+{% endif %}
+{% endblock %}

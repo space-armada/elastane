@@ -1,0 +1,39 @@
+{% extends "ui/base.html" %}
+{% block title %}Overview{% endblock %}
+{% block content %}
+<h1>Operator inspection</h1>
+<p class="muted">
+  Read-only views over this instance. Every read inherits the same layer scope
+  and retired-node filtering as the equivalent CLI command.
+</p>
+<h2>Surfaces</h2>
+<table>
+  <tr>
+    <td><a href="/ui/runs">Ingestion runs</a></td>
+    <td>Persisted ingestion runs with their upsert tallies and secret-scan rejections.</td>
+  </tr>
+  <tr>
+    <td><a href="/ui/search">Search explain</a></td>
+    <td>Run a search and see the per-stage scoring breakdown for each hit.</td>
+  </tr>
+  <tr>
+    <td><a href="/ui/duplicates/entities">Duplicate entities</a> ·
+        <a href="/ui/duplicates/facts">facts</a></td>
+    <td>Open duplicate-candidate pairs awaiting review.</td>
+  </tr>
+  <tr>
+    <td><a href="/ui/stale">Stale sources</a></td>
+    <td>Pages present in the last sync cursor but gone from the live source.</td>
+  </tr>
+</table>
+<h2>Provenance</h2>
+<p class="muted">
+  Trace a fact, entity, or relation back to its source chunks. Reach these from a
+  search hit, or by canonical id:
+</p>
+<form class="query" action="/ui/provenance/fact" method="get">
+  <label>Layer <input type="text" name="layer" placeholder="layer id"></label>
+  <label>Canonical id <input type="text" name="id" placeholder="fact:…"></label>
+  <button type="submit">Trace fact</button>
+</form>
+{% endblock %}

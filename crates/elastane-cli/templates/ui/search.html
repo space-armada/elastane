@@ -1,0 +1,46 @@
+{% extends "ui/base.html" %}
+{% block title %}Search explain{% endblock %}
+{% block content %}
+<h1>Search explain</h1>
+<form class="query" action="/ui/search" method="get">
+  <input type="text" name="q" value="{{ query }}" placeholder="query text">
+  <label>k <input type="text" name="k" value="{{ k }}" style="width:4rem"></label>
+  <label><input type="checkbox" name="explain" value="true"{% if explain %} checked{% endif %}> explain</label>
+  <button type="submit">Search</button>
+</form>
+{% if searched %}
+  {% if hits.is_empty() %}
+    <p class="empty">No hits.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>#</th><th>Score</th><th>Label</th><th>Layer</th><th>Class</th><th></th></tr>
+    </thead>
+    <tbody>
+    {% for h in hits %}
+      <tr>
+        <td>{{ h.rank }}</td>
+        <td>{{ h.score }}</td>
+        <td>{{ h.label }}<div class="muted mono">{{ h.canonical_id }}</div></td>
+        <td class="mono">{{ h.source_layer }} <span class="muted">(p{{ h.source_priority }})</span></td>
+        <td>{{ h.classification }}</td>
+        <td>{% if h.provenance_href.is_empty() %}{% else %}<a href="{{ h.provenance_href }}">provenance →</a>{% endif %}</td>
+      </tr>
+      <tr>
+        <td colspan="6">
+          <div class="muted">
+            text {{ h.text_score }} · vector {{ h.vector_score }}
+            {% if h.per_layer.is_empty() %}{% else %} · within-layer: {{ h.per_layer }}{% endif %}
+            {% if h.cross_layer.is_empty() %}{% else %} · cross-layer: {{ h.cross_layer }}{% endif %}
+            {% if h.expansion.is_empty() %}{% else %} · expansion: {{ h.expansion }}{% endif %}
+          </div>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% else %}
+  <p class="muted">Enter a query to see per-hit scoring breakdowns.</p>
+{% endif %}
+{% endblock %}

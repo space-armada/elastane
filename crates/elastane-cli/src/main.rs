@@ -43,6 +43,8 @@ mod sync_check;
 mod sync_config;
 mod token_cmd;
 mod transport;
+#[cfg(feature = "ui")]
+mod ui;
 mod wiki_ingest_json;
 
 use std::collections::{HashMap, HashSet};

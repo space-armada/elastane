@@ -1,0 +1,37 @@
+{% extends "ui/base.html" %}
+{% block title %}Stale sources{% endblock %}
+{% block content %}
+<h1>Stale sources</h1>
+<p class="muted">
+  Lists the live source and reports pages held in the last sync cursor but gone
+  now. Meaningful when this server is the ingesting instance that holds the
+  cursor. Credentials are read server-side from the named env var — none are
+  entered here.
+</p>
+<form class="query" action="/ui/stale" method="get">
+  <label>Connector
+    <input type="text" name="connector" value="{{ connector }}" placeholder="mediawiki | confluence">
+  </label>
+  <label>Instance <input type="text" name="instance" value="{{ instance }}"></label>
+  <label>Base URL <input type="text" name="source_base_url" value="{{ source_base_url }}"></label>
+  <label>Collection <input type="text" name="source_collection" value="{{ source_collection }}"></label>
+  <label>Credential env <input type="text" name="credential_env" value="{{ credential_env }}"></label>
+  <label>Email <input type="text" name="email" value="{{ email }}"></label>
+  <button type="submit">Check</button>
+</form>
+{% if reported %}
+  <p>Sync cursor held <strong>{{ cached_pages }}</strong> page(s).</p>
+  {% if stale_pages.is_empty() %}
+    <p class="empty">No stale pages: every cached page is still present at the source.</p>
+  {% else %}
+    <h2>Stale pages ({{ stale_pages.len() }})</h2>
+    <ul class="chunks">
+    {% for p in stale_pages %}
+      <li class="mono">{{ p }}</li>
+    {% endfor %}
+    </ul>
+  {% endif %}
+{% else %}
+  <p class="muted">Enter a connector and instance to run the check.</p>
+{% endif %}
+{% endblock %}

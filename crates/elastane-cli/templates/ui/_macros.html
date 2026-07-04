@@ -1,0 +1,31 @@
+{% macro chunk(c) %}
+<details class="chunk">
+  <summary>{{ c.title }} <span class="muted mono">{{ c.canonical_id }}</span></summary>
+  <table>
+    <tr><th>Retired</th><td>{{ c.retired }}</td></tr>
+    <tr><th>Source system</th><td>{{ c.source_system }}</td></tr>
+    <tr><th>Collection</th><td>{{ c.source_collection }}</td></tr>
+    <tr><th>Directory</th><td>{{ c.source_directory }}</td></tr>
+    <tr><th>File</th><td>{{ c.source_file }}</td></tr>
+    <tr><th>Page id</th><td>{{ c.source_page_id }}</td></tr>
+    <tr><th>Heading path</th><td>{{ c.heading_path }}</td></tr>
+    <tr><th>Section anchor</th><td>{{ c.section_anchor }}</td></tr>
+    {% if c.source_url.is_empty() %}{% else %}
+    <tr><th>URL</th><td><a href="{{ c.source_url }}">{{ c.source_url }}</a></td></tr>
+    {% endif %}
+  </table>
+</details>
+{% endmacro %}
+
+{% macro fact(f) %}
+<div class="fact">
+  <p><a class="mono" href="{{ f.href }}">{{ f.canonical_id }}</a>
+     <span class="muted">retired {{ f.retired }}</span></p>
+  <p>{{ f.body }}</p>
+  {% if f.chunks.is_empty() %}
+    <p class="empty">No source chunks.</p>
+  {% else %}
+    {% for c in f.chunks %}{% call chunk(c) %}{% endcall %}{% endfor %}
+  {% endif %}
+</div>
+{% endmacro %}

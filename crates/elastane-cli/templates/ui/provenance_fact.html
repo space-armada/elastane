@@ -1,0 +1,8 @@
+{% extends "ui/base.html" %}
+{% import "ui/_macros.html" as m %}
+{% block title %}Fact provenance{% endblock %}
+{% block content %}
+<h1>Fact provenance</h1>
+<p class="muted mono">layer {{ layer }}</p>
+{% call m::fact(fact) %}{% endcall %}
+{% endblock %}

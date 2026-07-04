@@ -1,0 +1,14 @@
+{% extends "ui/base.html" %}
+{% import "ui/_macros.html" as m %}
+{% block title %}Entity provenance{% endblock %}
+{% block content %}
+<h1>Entity provenance</h1>
+<p class="muted mono">{{ canonical_id }} · layer {{ layer }} · retired {{ retired }}</p>
+<p><strong>{{ name }}</strong> <span class="muted">{{ entity_type }}</span></p>
+<h2>Mentioning facts</h2>
+{% if facts.is_empty() %}
+  <p class="empty">No facts mention this entity.</p>
+{% else %}
+  {% for f in facts %}{% call m::fact(f) %}{% endcall %}{% endfor %}
+{% endif %}
+{% endblock %}

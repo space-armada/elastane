@@ -85,7 +85,7 @@ struct SessionState {
 }
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     manager: Arc<Mutex<DatabaseManager>>,
     sessions: Arc<RwLock<HashMap<String, SessionState>>>,
     embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
@@ -1125,17 +1125,17 @@ async fn ui_duplicates_facts(
     any(feature = "connector-mediawiki", feature = "connector-confluence")
 ))]
 #[derive(serde::Deserialize)]
-struct UiStaleRequest {
+pub(crate) struct UiStaleRequest {
     /// Connector tag: `mediawiki` or `confluence`.
-    connector: String,
+    pub(crate) connector: String,
     /// The instance whose persisted sync cursor is diffed against the source.
-    instance: String,
-    source_base_url: Option<String>,
-    source_collection: Option<String>,
+    pub(crate) instance: String,
+    pub(crate) source_base_url: Option<String>,
+    pub(crate) source_collection: Option<String>,
     /// Env var the connector token is read from; defaults to the standard name.
-    credential_env: Option<String>,
+    pub(crate) credential_env: Option<String>,
     /// Non-secret paired account identity some connectors need (e.g. an email).
-    email: Option<String>,
+    pub(crate) email: Option<String>,
 }
 
 /// The stale-source report: how many pages the cursor held and which are gone.
@@ -1144,9 +1144,9 @@ struct UiStaleRequest {
     any(feature = "connector-mediawiki", feature = "connector-confluence")
 ))]
 #[derive(serde::Serialize)]
-struct UiStaleResponse {
-    cached_pages: usize,
-    stale_pages: Vec<String>,
+pub(crate) struct UiStaleResponse {
+    pub(crate) cached_pages: usize,
+    pub(crate) stale_pages: Vec<String>,
 }
 
 /// Lists the live source and reports pages present in the last recorded sync
@@ -1158,6 +1158,17 @@ struct UiStaleResponse {
     any(feature = "connector-mediawiki", feature = "connector-confluence")
 ))]
 async fn ui_stale(State(_state): State<AppState>, Json(request): Json<UiStaleRequest>) -> ApiResult<UiStaleResponse> {
+    Ok(Json(collect_stale(request).await?))
+}
+
+/// Shared core for the stale-source read, called by the JSON handler and the
+/// operator UI's stale page. Performs the live source listing and diffs it
+/// against the persisted sync cursor.
+#[cfg(all(
+    feature = "ui",
+    any(feature = "connector-mediawiki", feature = "connector-confluence")
+))]
+pub(crate) async fn collect_stale(request: UiStaleRequest) -> HandlerResult<UiStaleResponse> {
     use crate::connectors::Connector;
 
     let credential_env = request
@@ -1210,10 +1221,10 @@ async fn ui_stale(State(_state): State<AppState>, Json(request): Json<UiStaleReq
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
     let stale = crate::connectors::runner::stale_pages(&prev_state, &summaries);
-    Ok(Json(UiStaleResponse {
+    Ok(UiStaleResponse {
         cached_pages: prev_state.pages.len(),
         stale_pages: stale,
-    }))
+    })
 }
 
 /// Builds the operator UI read sub-router. Every route rides `auth_middleware`,
@@ -1232,7 +1243,11 @@ fn ui_read_router(state: AppState) -> Router {
     #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
     let router = router.route("/ui/stale", post(ui_stale));
 
+    // The server-rendered HTML pages ride the same auth layer and state. They are
+    // GET routes; where a path already carries a JSON POST above, the GET method
+    // is merged onto it so both coexist.
     router
+        .merge(crate::ui::html_routes())
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
         .with_state(state)
 }
@@ -2876,7 +2891,7 @@ fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> R
     Ok(())
 }
 
-fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
+pub(crate) fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {
     state
         .manager
         .lock()
@@ -4033,8 +4048,19 @@ async fn elastane_list_layers(
 async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut request): Json<MemorySearchRequest>,
+    Json(request): Json<MemorySearchRequest>,
 ) -> ApiResult<MemorySearchResponse> {
+    let hits = run_search(&state, &headers, request).await?;
+    Ok(Json(MemorySearchResponse { hits }))
+}
+
+/// Shared search core, called by the JSON handler and the operator UI's search
+/// page so a rendered search cannot diverge from the equivalent JSON search.
+pub(crate) async fn run_search(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut request: MemorySearchRequest,
+) -> HandlerResult<Vec<RankedHitDto>> {
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
@@ -4059,9 +4085,9 @@ async fn memory_search(
     let explain = request.explain;
 
     let engine_request = request.into_engine_request();
-    let manager = lock_manager(&state)?;
+    let manager = lock_manager(state)?;
 
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+    let mut stack = if let Some(sid) = extract_session_id(headers) {
         let sessions = state
             .sessions
             .read()
@@ -4125,7 +4151,7 @@ async fn memory_search(
             hits.into_iter().map(RankedHitDto::from).collect()
         }
     };
-    Ok(Json(MemorySearchResponse { hits: dto_hits }))
+    Ok(dto_hits)
 }
 
 /// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
@@ -4372,7 +4398,7 @@ async fn graph_aggregate(
 /// when a session header is present, otherwise every registered layer — the
 /// same scoping `memory_related` applies. Returns the stack and the layer IDs
 /// it spans (for anchor resolution).
-fn build_session_stack(
+pub(crate) fn build_session_stack(
     manager: &DatabaseManager,
     state: &AppState,
     headers: &HeaderMap,
@@ -5239,12 +5265,23 @@ async fn ingestion_run_list(
     headers: HeaderMap,
     Json(request): Json<IngestionRunListRequest>,
 ) -> ApiResult<IngestionRunListResponse> {
-    let manager = lock_manager(&state)?;
+    Ok(Json(collect_ingestion_runs(&state, &headers, &request)?))
+}
+
+/// Shared core for the ingestion-run read, called by the JSON handler and the
+/// operator UI's runs page so a rendered read cannot diverge from the equivalent
+/// CLI/JSON read.
+pub(crate) fn collect_ingestion_runs(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: &IngestionRunListRequest,
+) -> HandlerResult<IngestionRunListResponse> {
+    let manager = lock_manager(state)?;
 
     let (stack, layer_ids) = if let Some(ref explicit) = request.layer_id {
         let s = manager.build_layer_stack().map_err(map_error)?;
         (s, vec![explicit.as_str().to_owned()])
-    } else if let Some(sid) = extract_session_id(&headers) {
+    } else if let Some(sid) = extract_session_id(headers) {
         let sessions = state
             .sessions
             .read()
@@ -5352,7 +5389,7 @@ async fn ingestion_run_list(
         _ => false,
     };
 
-    Ok(Json(IngestionRunListResponse { runs, has_more }))
+    Ok(IngestionRunListResponse { runs, has_more })
 }
 
 /// Provisional deterministic identity for an extracted entity node.
@@ -6111,7 +6148,7 @@ fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
     map_error(elastane_engine::Error::Core(error))
 }
 
-fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
+pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
     let status = match &error {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
@@ -6520,6 +6557,226 @@ mod tests {
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 
+    // ── Operator browser UI HTML page tests (`ui` feature) ─────────────
+    //
+    // These drive the rendered pages over the real router (routing, the shared
+    // auth layer, query extraction, and template rendering), so a page cannot
+    // pass while diverging from the JSON read it mirrors.
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_index_page_links_the_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client.get(format!("{}/ui", server.base_url)).send().unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.text().unwrap();
+        assert!(body.contains("Operator inspection"));
+        assert!(body.contains("/ui/runs"));
+        assert!(body.contains("/ui/search"));
+        assert!(body.contains("/ui/duplicates/entities"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_runs_page_lists_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let run_uuid = "11111111-2222-3333-4444-555555555555";
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({
+                "items": [ { "content": "a clean body", "actor": "alice", "metadata": { "canonical_id": "ui-run-1" } } ],
+                "ingestion_run": { "run_uuid": run_uuid, "argv": ["--directory", "docs"] }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let page = client
+            .get(format!("{}/ui/runs?run_uuid={run_uuid}", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+        assert!(body.contains(run_uuid), "runs page must list the run uuid");
+        assert!(body.contains("--directory"), "argv must be rendered");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_search_page_renders_explain_and_provenance_link() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "mem-fox", "the quick brown fox jumps over the lazy dog");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/search?q=fox&explain=true", server.base_url))
+            .send()
+            .unwrap();
+        let status = page.status();
+        let body = page.text().unwrap();
+        assert_eq!(status, 200, "body: {body}");
+        assert!(
+            body.contains("/ui/provenance/fact?layer=shared"),
+            "a hit must cross-link to its fact provenance"
+        );
+        assert!(body.contains("mem-fox"), "the hit's canonical id must render");
+        assert!(body.contains("text "), "the per-hit scoring breakdown must render");
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_fact_page_renders_chunk_and_escapes_body() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_memory(layer, "fact:x", "<script>alert(1)</script> danger");
+            ui_insert_chunk(layer, "chunk:x", "guide.md");
+            layer
+                .insert_edge("fact:x", "chunk:x", "DERIVED_FROM", HashMap::new())
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/provenance/fact?layer=team&id=fact:x", server.base_url))
+            .send()
+            .unwrap();
+        let status = page.status();
+        let body = page.text().unwrap();
+        assert_eq!(status, 200, "body: {body}");
+        assert!(body.contains("guide.md"), "the source chunk must render");
+        assert!(body.contains("danger"), "the fact body must render");
+        assert!(
+            !body.contains("<script>"),
+            "the body must be HTML-escaped, not rendered as raw markup"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_fact_page_unknown_id_is_404() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!(
+                "{}/ui/provenance/fact?layer=team&id=fact:ghost",
+                server.base_url
+            ))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 404);
+        assert!(page.text().unwrap().contains("404"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_duplicates_entities_page_lists_pair_with_links() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/entities?layer=team", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+        assert!(body.contains("Alice"), "the pair endpoints must render");
+        assert!(
+            body.contains("/ui/provenance/entity?layer=team"),
+            "each endpoint must cross-link to its provenance"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_duplicates_facts_page_without_layer_shows_form() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/facts", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(
+            page.status(),
+            200,
+            "a layerless duplicates page renders the form, not a 400"
+        );
+        assert!(page.text().unwrap().contains("Enter a layer id"));
+    }
+
+    #[cfg(all(
+        feature = "ui",
+        any(feature = "connector-mediawiki", feature = "connector-confluence")
+    ))]
+    #[test]
+    fn ui_stale_page_without_params_shows_form() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client.get(format!("{}/ui/stale", server.base_url)).send().unwrap();
+        assert_eq!(page.status(), 200);
+        assert!(page.text().unwrap().contains("Stale sources"));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn ui_page_inherits_the_data_plane_auth_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        // Secure default (no `--insecure`) with no tokens locks the data plane;
+        // the UI rides the same middleware, so an unauthenticated GET is 401.
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        let page = client.get(format!("{}/ui", server.base_url)).send().unwrap();
+        assert_eq!(page.status(), 401, "the UI must inherit auth-required-by-default");
+    }
+
     fn timeline_insert_node(dir: &Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
         let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
         let timeline = std::sync::Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
@@ -6814,9 +7071,16 @@ mod tests {
                     .layer(axum::middleware::from_fn_with_state(state.clone(), auth_middleware))
                     .with_state(state.clone());
 
+                // Mirror the production `router()` merge so the operator UI
+                // pages are reachable in tests under the `ui` feature.
+                #[cfg(feature = "ui")]
+                let ui_state = state.clone();
                 let app = always_auth_data_plane
                     .merge(opt_out_data_plane)
                     .merge(test_admin_router(state));
+                #[cfg(feature = "ui")]
+                let app = app.merge(ui_read_router(ui_state));
+
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async move {
                         let _ = shutdown_rx.await;

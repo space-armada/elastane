@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Operator{% endblock %} · elastane</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      margin: 0; line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid #8884; padding: 0.6rem 1rem;
+      display: flex; gap: 1rem; align-items: baseline; flex-wrap: wrap;
+    }
+    header .brand { font-weight: 600; }
+    header nav a { margin-right: 0.9rem; text-decoration: none; }
+    header nav a:hover { text-decoration: underline; }
+    main { padding: 1rem 1.25rem; max-width: 60rem; }
+    h1 { font-size: 1.3rem; }
+    h2 { font-size: 1.05rem; margin-top: 1.5rem; }
+    table { border-collapse: collapse; width: 100%; margin: 0.5rem 0; }
+    th, td {
+      text-align: left; padding: 0.35rem 0.6rem;
+      border-bottom: 1px solid #8883; vertical-align: top;
+    }
+    th { font-weight: 600; }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+    .muted { color: #8889; }
+    .empty { color: #8889; font-style: italic; }
+    form.query { margin: 0.5rem 0 1rem; display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    form.query input[type=text] { padding: 0.3rem 0.5rem; min-width: 18rem; }
+    details { margin: 0.25rem 0; }
+    summary { cursor: pointer; }
+    ul.chunks { margin: 0.25rem 0; padding-left: 1.1rem; }
+    .pill { border: 1px solid #8886; border-radius: 0.7rem; padding: 0 0.5rem; font-size: 0.8em; }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">elastane operator</span>
+    <nav>
+      <a href="/ui">Overview</a>
+      <a href="/ui/runs">Ingestion runs</a>
+      <a href="/ui/search">Search explain</a>
+      <a href="/ui/duplicates/entities">Duplicates</a>
+      <a href="/ui/stale">Stale</a>
+    </nav>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

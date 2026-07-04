@@ -1,0 +1,37 @@
+{% extends "ui/base.html" %}
+{% block title %}Duplicate {{ kind }} pairs{% endblock %}
+{% block content %}
+<h1>Duplicate {{ kind }} candidates</h1>
+<p class="muted">
+  <a href="/ui/duplicates/entities">Entities</a> ·
+  <a href="/ui/duplicates/facts">Facts</a>
+</p>
+<form class="query" action="{{ list_path }}" method="get">
+  <label>Layer <input type="text" name="layer" value="{{ layer }}"></label>
+  <button type="submit">List</button>
+</form>
+{% if queried %}
+  {% if pairs.is_empty() %}
+    <p class="empty">No open duplicate {{ kind }} pairs in layer {{ layer }}.</p>
+  {% else %}
+  <table>
+    <thead>
+      <tr><th>Score</th><th>Method</th><th>Detected</th><th>Higher id</th><th>Lower id</th></tr>
+    </thead>
+    <tbody>
+    {% for p in pairs %}
+      <tr>
+        <td>{{ p.score }}</td>
+        <td class="mono">{{ p.method }}</td>
+        <td>{{ p.detected_at }}</td>
+        <td><a href="{{ p.high_href }}">{{ p.high_label }}</a><div class="muted mono">{{ p.high_id }}</div></td>
+        <td><a href="{{ p.low_href }}">{{ p.low_label }}</a><div class="muted mono">{{ p.low_id }}</div></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+{% else %}
+  <p class="muted">Enter a layer id to list its open duplicate {{ kind }} candidates.</p>
+{% endif %}
+{% endblock %}
