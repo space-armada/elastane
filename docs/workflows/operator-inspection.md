@@ -25,6 +25,16 @@ command takes:
 Every surface takes `--output`/`-o` (`table`/`tree` by default, plus `json`; the
 run reports also offer `jsonl`) so it can be scripted.
 
+## In a browser
+
+The same read surfaces render as cross-linked web pages when `elastane serve` is
+built with the `ui` Cargo feature. The browser authenticates with a session cookie
+rather than a bearer header. An operator signs in at `/ui/login` — by pasting a
+token or, for OIDC deployments, through the identity provider — and the pages then
+inherit the same `read_scope` and `retired_at` filtering as the CLI reads above.
+The browser surface is read-only; review still happens through the CLI. See
+[Browser sessions](../architecture/access-control.md#browser-sessions-operator-ui).
+
 ## Diagnosing an ingestion run
 
 After a bulk or catch-up run, `ingest-runs` answers "what did that run actually

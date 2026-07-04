@@ -84,6 +84,9 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+// Subcommand variants wrap their own arg trees and differ in size; this parse
+// tree is built once per invocation, so the spread is immaterial.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Initialize elastane for a project (creates .elastane.toml and prints MCP config).
     Init {

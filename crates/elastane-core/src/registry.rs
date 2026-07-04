@@ -99,6 +99,20 @@ pub struct OidcIssuerRecord {
     /// The effective TTL is the lesser of this and the token's remaining `exp`.
     /// `None` means the engine default applies.
     pub introspection_cache_max_secs: Option<u64>,
+    /// OAuth 2.0 client identifier for the browser Authorization Code login flow.
+    /// `None` unless the operator configured browser login for this issuer. An
+    /// older record without this column reads back as `None`.
+    pub client_id: Option<String>,
+    /// Name of the environment variable holding the Authorization Code client
+    /// secret. The *name* is config; the secret itself is never stored plaintext
+    /// and is resolved from the environment or keychain at request time.
+    pub client_secret_env: Option<String>,
+    /// Absolute redirect URL registered at the IdP (the server's `…/ui/callback`).
+    /// `None` falls back to the request origin at flow time.
+    pub redirect_url: Option<String>,
+    /// OAuth scopes requested in the Authorization Code flow. Empty selects the
+    /// engine default (`openid email profile`).
+    pub scopes: Vec<String>,
 }
 
 /// A revoked-token denylist entry persisted in the registry.
@@ -1589,6 +1603,7 @@ impl LayerRegistry {
         let rules_json = serde_json::to_string(&record.principal_type_rules).expect("rule serialization cannot fail");
         let attrs_json =
             serde_json::to_string(&record.attribute_claims).expect("attribute-claim serialization cannot fail");
+        let scopes_json = serde_json::to_string(&record.scopes).expect("Vec<String> serialization cannot fail");
         let created_at = crate::auth::now_epoch_secs();
 
         let mut params = HashMap::new();
@@ -1644,6 +1659,22 @@ impl LayerRegistry {
                     .unwrap_or(NO_EXPIRY_SENTINEL),
             ),
         );
+        // Browser Authorization Code login fields. Optional; stored as `""` when
+        // unset and mapped back to `None` on read, mirroring the introspection
+        // client columns. `scopes_json` is an empty array when unset.
+        params.insert(
+            "p17".to_owned(),
+            Value::String(record.client_id.clone().unwrap_or_default().into()),
+        );
+        params.insert(
+            "p18".to_owned(),
+            Value::String(record.client_secret_env.clone().unwrap_or_default().into()),
+        );
+        params.insert(
+            "p19".to_owned(),
+            Value::String(record.redirect_url.clone().unwrap_or_default().into()),
+        );
+        params.insert("p20".to_owned(), Value::String(scopes_json.into()));
 
         session.execute_with_params(
             "INSERT (:_OidcIssuerEntry {\
@@ -1652,7 +1683,8 @@ impl LayerRegistry {
                 leeway_secs: $p6, identity_claim: $p7, principal_type_rules_json: $p8, \
                 attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11, \
                 validation_mode: $p12, introspection_endpoint: $p13, introspection_client_id: $p14, \
-                introspection_client_secret_env: $p15, introspection_cache_max_secs: $p16\
+                introspection_client_secret_env: $p15, introspection_cache_max_secs: $p16, \
+                client_id: $p17, client_secret_env: $p18, redirect_url: $p19, scopes_json: $p20\
              })",
             params,
         )?;
@@ -1822,7 +1854,8 @@ const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_sou
      n.audience_required, n.algorithms_json, n.leeway_secs, n.identity_claim, \
      n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs, \
      n.validation_mode, n.introspection_endpoint, n.introspection_client_id, \
-     n.introspection_client_secret_env, n.introspection_cache_max_secs";
+     n.introspection_client_secret_env, n.introspection_cache_max_secs, \
+     n.client_id, n.client_secret_env, n.redirect_url, n.scopes_json";
 
 /// Columns returned by OIDC jti-revocation queries, in fixed order.
 const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
@@ -1927,6 +1960,12 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
         Some(Value::Int64(n)) if *n >= 0 => Some(*n as u64),
         _ => None,
     };
+    // Browser Authorization Code login columns are absent on records written
+    // before browser-login support; they read back as `None`/empty there.
+    let client_id = non_empty_string(row.get(16));
+    let client_secret_env = non_empty_string(row.get(17));
+    let redirect_url = non_empty_string(row.get(18));
+    let scopes = parse_oidc_json_vec(value_as_str(row.get(19).unwrap_or(&Value::Null)), &issuer)?;
 
     Ok(OidcIssuerRecord {
         issuer,
@@ -1945,6 +1984,10 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
         introspection_client_id,
         introspection_client_secret_env,
         introspection_cache_max_secs,
+        client_id,
+        client_secret_env,
+        redirect_url,
+        scopes,
     })
 }
 
@@ -3690,6 +3733,10 @@ mod tests {
             introspection_client_id: None,
             introspection_client_secret_env: None,
             introspection_cache_max_secs: None,
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -3714,6 +3761,10 @@ mod tests {
             introspection_client_id: Some("elastane-rs".to_string()),
             introspection_client_secret_env: Some("ELASTANE_INTROSPECT_SECRET".to_string()),
             introspection_cache_max_secs: Some(30),
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         }
     }
 
@@ -3798,6 +3849,10 @@ mod tests {
             introspection_client_id: None,
             introspection_client_secret_env: None,
             introspection_cache_max_secs: None,
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         };
         reg.store_oidc_issuer(&record).unwrap();
 
@@ -3838,6 +3893,41 @@ mod tests {
             Some("ELASTANE_INTROSPECT_SECRET")
         );
         assert_eq!(loaded.introspection_cache_max_secs, Some(30));
+    }
+
+    #[test]
+    fn oidc_issuer_round_trip_preserves_browser_login_config() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mut record = make_oidc_record("https://idp.example.com");
+        record.client_id = Some("elastane-browser".to_string());
+        record.client_secret_env = Some("ELASTANE_OIDC_CLIENT_SECRET".to_string());
+        record.redirect_url = Some("https://mem.example.com/ui/callback".to_string());
+        record.scopes = vec!["openid".to_string(), "email".to_string(), "profile".to_string()];
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(loaded.client_id.as_deref(), Some("elastane-browser"));
+        assert_eq!(loaded.client_secret_env.as_deref(), Some("ELASTANE_OIDC_CLIENT_SECRET"));
+        assert_eq!(
+            loaded.redirect_url.as_deref(),
+            Some("https://mem.example.com/ui/callback")
+        );
+        assert_eq!(loaded.scopes, vec!["openid", "email", "profile"]);
+    }
+
+    #[test]
+    fn oidc_issuer_defaults_browser_login_absent() {
+        // A record with no browser-login config round-trips with those fields
+        // empty rather than surfacing a phantom client.
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_oidc_issuer(&make_oidc_record("https://idp.example.com"))
+            .unwrap();
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert!(loaded.client_id.is_none());
+        assert!(loaded.client_secret_env.is_none());
+        assert!(loaded.redirect_url.is_none());
+        assert!(loaded.scopes.is_empty());
     }
 
     #[test]

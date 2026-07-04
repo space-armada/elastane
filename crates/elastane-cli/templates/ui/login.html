@@ -1,0 +1,29 @@
+{% extends "ui/base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block nav %}{% endblock %}
+{% block content %}
+<div class="login">
+  <h1>Sign in</h1>
+
+  {% if let Some(message) = error %}
+  <p class="error">{{ message }}</p>
+  {% endif %}
+
+  {% if !idps.is_empty() %}
+  <div class="idps">
+    {% for idp in idps %}
+    <a href="{{ idp.href }}">Sign in with {{ idp.issuer }}</a>
+    {% endfor %}
+  </div>
+  <p class="sep">or paste a token</p>
+  {% endif %}
+
+  <form method="post" action="/ui/login">
+    <label for="token">Bearer or API token</label>
+    <input type="password" id="token" name="token" autocomplete="off" autofocus>
+    <button type="submit">Sign in</button>
+  </form>
+
+  <p class="muted">The token is exchanged for a session cookie. It is not stored in the browser.</p>
+</div>
+{% endblock %}

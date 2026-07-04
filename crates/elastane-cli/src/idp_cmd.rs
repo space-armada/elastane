@@ -39,6 +39,10 @@ impl IdentityClaimArg {
 }
 
 #[derive(Debug, Subcommand)]
+// The `Set` variant carries the full issuer trust config (many optional flags),
+// so it is larger than the lookup/revoke variants. This is a one-shot CLI parse
+// tree built once, so the size spread does not matter.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum IdpAction {
     /// Register or replace an issuer's trust configuration (e.g.,
     /// `idp set https://idp.example.com --discovery-url ... --audience elastane`).
@@ -118,6 +122,27 @@ pub(crate) enum IdpAction {
         /// `exp - iat` exceeds this is rejected. Omit for no cap.
         #[arg(long)]
         max_token_lifetime_secs: Option<u64>,
+
+        /// OAuth client id enabling browser (Authorization Code) login for this
+        /// issuer. Requires --discovery-url. Omit to disable browser login.
+        #[arg(long, requires = "discovery_url")]
+        client_id: Option<String>,
+
+        /// Name of the environment variable holding the browser-login client
+        /// secret. The secret itself is never stored on disk. Omit for a public
+        /// (PKCE-only) client.
+        #[arg(long, requires = "client_id")]
+        client_secret_env: Option<String>,
+
+        /// Absolute redirect URL registered at the IdP (the server's
+        /// `…/ui/callback`). Omit to derive it from the request origin.
+        #[arg(long, requires = "client_id")]
+        redirect_url: Option<String>,
+
+        /// OAuth scope requested during browser login (repeatable). Omit to use
+        /// the default `openid email profile`.
+        #[arg(long = "scope", requires = "client_id")]
+        scopes: Vec<String>,
     },
 
     /// Show one issuer's trust configuration.
@@ -218,6 +243,10 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
             principal_type_rules,
             attribute_claims,
             max_token_lifetime_secs,
+            client_id,
+            client_secret_env,
+            redirect_url,
+            scopes,
         } => {
             let dto = build_issuer_dto(BuildIssuerArgs {
                 issuer,
@@ -235,6 +264,10 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
                 principal_type_rules: &principal_type_rules,
                 attribute_claims: &attribute_claims,
                 max_token_lifetime_secs,
+                client_id,
+                client_secret_env,
+                redirect_url,
+                scopes,
             })?;
             if let Some(dir) = db_dir {
                 return cmd_set_local(&dir, dto);
@@ -344,6 +377,10 @@ struct BuildIssuerArgs<'a> {
     principal_type_rules: &'a [String],
     attribute_claims: &'a [String],
     max_token_lifetime_secs: Option<u64>,
+    client_id: Option<String>,
+    client_secret_env: Option<String>,
+    redirect_url: Option<String>,
+    scopes: Vec<String>,
 }
 
 fn build_issuer_dto(args: BuildIssuerArgs<'_>) -> CliResult<IdpIssuerDto> {
@@ -416,6 +453,10 @@ fn build_issuer_dto(args: BuildIssuerArgs<'_>) -> CliResult<IdpIssuerDto> {
         introspection_client_id: args.introspection_client_id,
         introspection_client_secret_env: args.introspection_client_secret_env,
         introspection_cache_max_secs: args.introspection_cache_max_secs,
+        client_id: args.client_id,
+        client_secret_env: args.client_secret_env,
+        redirect_url: args.redirect_url,
+        scopes: args.scopes,
     })
 }
 
@@ -850,6 +891,10 @@ mod tests {
             principal_type_rules: &["roles=elastane-admin:admin".to_string()],
             attribute_claims: &["groups".to_string(), "scope: ".to_string()],
             max_token_lifetime_secs: Some(3600),
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         })
         .unwrap()
     }
@@ -871,6 +916,10 @@ mod tests {
             principal_type_rules: &[],
             attribute_claims: &["scope: ".to_string()],
             max_token_lifetime_secs: None,
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         })
         .unwrap()
     }
@@ -1129,6 +1178,10 @@ mod tests {
             principal_type_rules: &[],
             attribute_claims: &[],
             max_token_lifetime_secs: None,
+            client_id: None,
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
         }
     }
 

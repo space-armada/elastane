@@ -140,6 +140,41 @@ fn enc(value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------------
+
+/// One configured IdP button on the login page, display-ready.
+struct LoginIdpView {
+    issuer: String,
+    href: String,
+}
+
+#[derive(Template)]
+#[template(path = "ui/login.html")]
+struct LoginPage {
+    idps: Vec<LoginIdpView>,
+    error: Option<String>,
+}
+
+/// Renders the login page: a token-paste form plus one button per issuer that has
+/// browser (Authorization Code) login configured. Callable from the server's
+/// login handlers, so it returns a ready response and maps a template failure to a
+/// 500 page.
+pub(crate) fn render_login(issuers: Vec<String>, error: Option<String>) -> Response {
+    let idps = issuers
+        .into_iter()
+        .map(|issuer| LoginIdpView {
+            href: format!("/ui/login/oidc?issuer={}", enc(&issuer)),
+            issuer,
+        })
+        .collect();
+    match render(LoginPage { idps, error }) {
+        Ok(html) => html.into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Overview
 // ---------------------------------------------------------------------------
 

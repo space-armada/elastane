@@ -1599,6 +1599,20 @@ pub struct IdpIssuerDto {
     /// Upper bound, in seconds, on caching of introspection responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection_cache_max_secs: Option<u64>,
+    /// OAuth client id for the browser Authorization Code login flow. Absent
+    /// unless browser login is configured for this issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// Name of the env var holding the Authorization Code client secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_env: Option<String>,
+    /// Absolute redirect URL registered at the IdP (the server's `…/ui/callback`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    /// OAuth scopes requested in the Authorization Code flow; empty uses the
+    /// engine default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// Default `validation_mode` for a DTO deserialized from a peer that predates
@@ -1690,6 +1704,10 @@ impl From<OidcIssuerRecord> for IdpIssuerDto {
             introspection_client_id: r.introspection_client_id,
             introspection_client_secret_env: r.introspection_client_secret_env,
             introspection_cache_max_secs: r.introspection_cache_max_secs,
+            client_id: r.client_id,
+            client_secret_env: r.client_secret_env,
+            redirect_url: r.redirect_url,
+            scopes: r.scopes,
         }
     }
 }
@@ -1728,6 +1746,10 @@ impl From<IdpIssuerDto> for OidcIssuerRecord {
             introspection_client_id: d.introspection_client_id,
             introspection_client_secret_env: d.introspection_client_secret_env,
             introspection_cache_max_secs: d.introspection_cache_max_secs,
+            client_id: d.client_id,
+            client_secret_env: d.client_secret_env,
+            redirect_url: d.redirect_url,
+            scopes: d.scopes,
         }
     }
 }

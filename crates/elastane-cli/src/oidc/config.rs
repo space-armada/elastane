@@ -196,6 +196,45 @@ pub struct IssuerConfig {
     /// rather than local JWT signature verification. `None` (default) is local
     /// JWT mode, so `key_source` and `allowed_algorithms` apply.
     pub introspection: Option<IntrospectionConfig>,
+    /// When `Some`, browser login via the OAuth Authorization Code flow is
+    /// enabled for this issuer. Requires a discovery key source so the authorize
+    /// and token endpoints are discoverable. `None` (default) means this issuer
+    /// accepts only bearer/JWT presentation, not a browser redirect login.
+    pub authcode: Option<AuthCodeConfig>,
+}
+
+/// OAuth Authorization Code client configuration for browser login.
+///
+/// The ID token returned by the flow is validated by the same local-JWT path
+/// (`key_source` JWKS, `allowed_algorithms`) the bearer path uses, so browser
+/// login is only meaningful on a local-JWT, discovery-mode issuer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCodeConfig {
+    /// OAuth client identifier registered at the IdP.
+    pub client_id: String,
+    /// Name of the environment variable holding the client secret. The name is
+    /// config; the secret is resolved at request time and never stored plaintext.
+    /// `None` for a public client (PKCE-only, no client secret).
+    pub client_secret_env: Option<String>,
+    /// Absolute redirect URL registered at the IdP (the server's `…/ui/callback`).
+    /// `None` falls back to the request origin at flow time.
+    pub redirect_url: Option<String>,
+    /// Requested scopes. Empty selects [`DEFAULT_AUTHCODE_SCOPES`].
+    pub scopes: Vec<String>,
+}
+
+/// Scopes requested when an issuer configures no explicit scope list.
+pub const DEFAULT_AUTHCODE_SCOPES: [&str; 3] = ["openid", "email", "profile"];
+
+impl AuthCodeConfig {
+    /// The effective scope list, applying the engine default when none are set.
+    pub fn effective_scopes(&self) -> Vec<String> {
+        if self.scopes.is_empty() {
+            DEFAULT_AUTHCODE_SCOPES.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.scopes.clone()
+        }
+    }
 }
 
 impl IssuerConfig {
@@ -215,6 +254,7 @@ impl IssuerConfig {
             attribute_claims: Vec::new(),
             max_token_lifetime_secs: None,
             introspection: None,
+            authcode: None,
         }
     }
 
@@ -286,6 +326,17 @@ impl IssuerConfig {
     pub fn with_introspection(mut self, introspection: IntrospectionConfig) -> Self {
         self.introspection = Some(introspection);
         self
+    }
+
+    /// Enable browser Authorization Code login for this issuer.
+    pub fn with_authcode(mut self, authcode: AuthCodeConfig) -> Self {
+        self.authcode = Some(authcode);
+        self
+    }
+
+    /// Whether browser Authorization Code login is enabled for this issuer.
+    pub fn has_authcode(&self) -> bool {
+        self.authcode.is_some()
     }
 
     /// True if every configured algorithm is asymmetric. A config that fails this
@@ -423,6 +474,36 @@ impl IssuerConfig {
             ));
         }
 
+        // Browser Authorization Code login. The ID token it returns is validated by
+        // the local-JWT path, and the authorize/token endpoints are read from the
+        // discovery document, so browser login requires a local-JWT, discovery-mode
+        // issuer. Reject a config that could never complete the flow.
+        let authcode = match record.client_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(client_id) => {
+                if introspection.is_some() {
+                    return Err(invalid(
+                        "browser login (client_id) is not supported on an introspection issuer; \
+                         use a local-JWT discovery issuer"
+                            .to_string(),
+                    ));
+                }
+                if !matches!(key_source, KeySource::Discovery(_)) {
+                    return Err(invalid(
+                        "browser login (client_id) requires a discovery key source so the authorize \
+                         and token endpoints can be resolved"
+                            .to_string(),
+                    ));
+                }
+                Some(AuthCodeConfig {
+                    client_id: client_id.to_string(),
+                    client_secret_env: record.client_secret_env.clone().filter(|s| !s.is_empty()),
+                    redirect_url: record.redirect_url.clone().filter(|s| !s.is_empty()),
+                    scopes: record.scopes.clone(),
+                })
+            }
+            None => None,
+        };
+
         Ok(IssuerConfig {
             issuer: record.issuer.clone(),
             key_source,
@@ -435,6 +516,7 @@ impl IssuerConfig {
             attribute_claims,
             max_token_lifetime_secs: record.max_token_lifetime_secs,
             introspection,
+            authcode,
         })
     }
 
@@ -501,6 +583,10 @@ impl IssuerConfig {
             introspection_client_id: self.introspection.as_ref().and_then(|i| i.client_id.clone()),
             introspection_client_secret_env: self.introspection.as_ref().and_then(|i| i.client_secret_env.clone()),
             introspection_cache_max_secs: self.introspection.as_ref().and_then(|i| i.cache_max_secs),
+            client_id: self.authcode.as_ref().map(|a| a.client_id.clone()),
+            client_secret_env: self.authcode.as_ref().and_then(|a| a.client_secret_env.clone()),
+            redirect_url: self.authcode.as_ref().and_then(|a| a.redirect_url.clone()),
+            scopes: self.authcode.as_ref().map(|a| a.scopes.clone()).unwrap_or_default(),
         }
     }
 }
@@ -603,6 +689,12 @@ impl OidcConfig {
     /// True if any configured issuer uses introspection validation.
     pub fn has_introspection(&self) -> bool {
         self.issuers.values().any(IssuerConfig::is_introspection)
+    }
+
+    /// Iterate the issuers that have browser Authorization Code login enabled, in
+    /// issuer order.
+    pub fn authcode_issuers(&self) -> impl Iterator<Item = &IssuerConfig> {
+        self.issuers.values().filter(|c| c.has_authcode())
     }
 }
 
@@ -874,6 +966,70 @@ mod tests {
         // must accept it rather than applying the local-JWT requirements.
         let record = introspection_config().to_record();
         assert!(IssuerConfig::from_record(&record).is_ok());
+    }
+
+    fn authcode_config() -> IssuerConfig {
+        IssuerConfig::new(
+            "https://idp.example.com",
+            KeySource::Discovery("https://idp.example.com/.well-known/openid-configuration".to_string()),
+        )
+        .with_audiences(["elastane"])
+        .with_authcode(AuthCodeConfig {
+            client_id: "elastane-browser".to_string(),
+            client_secret_env: Some("ELASTANE_OIDC_CLIENT_SECRET".to_string()),
+            redirect_url: Some("https://mem.example.com/ui/callback".to_string()),
+            scopes: vec!["openid".to_string(), "email".to_string()],
+        })
+    }
+
+    #[test]
+    fn authcode_round_trips_through_record() {
+        let original = authcode_config();
+        let record = original.to_record();
+        assert_eq!(record.client_id.as_deref(), Some("elastane-browser"));
+        assert_eq!(record.client_secret_env.as_deref(), Some("ELASTANE_OIDC_CLIENT_SECRET"));
+        assert_eq!(
+            record.redirect_url.as_deref(),
+            Some("https://mem.example.com/ui/callback")
+        );
+        assert_eq!(record.scopes, vec!["openid", "email"]);
+
+        let rebuilt = IssuerConfig::from_record(&record).unwrap();
+        assert!(rebuilt.has_authcode());
+        let ac = rebuilt.authcode.unwrap();
+        assert_eq!(ac.client_id, "elastane-browser");
+        assert_eq!(ac.client_secret_env.as_deref(), Some("ELASTANE_OIDC_CLIENT_SECRET"));
+        assert_eq!(ac.effective_scopes(), vec!["openid", "email"]);
+    }
+
+    #[test]
+    fn authcode_default_scopes_apply_when_empty() {
+        let ac = AuthCodeConfig {
+            client_id: "c".to_string(),
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
+        };
+        assert_eq!(ac.effective_scopes(), vec!["openid", "email", "profile"]);
+    }
+
+    #[test]
+    fn from_record_rejects_authcode_on_jwks_issuer() {
+        // A jwks (non-discovery) issuer cannot resolve the authorize/token
+        // endpoints, so a client_id there is a loud config error.
+        let mut record = authcode_config().to_record();
+        record.key_source_kind = "jwks".to_string();
+        record.key_source_url = "https://idp.example.com/jwks".to_string();
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("discovery key source"));
+    }
+
+    #[test]
+    fn from_record_rejects_authcode_on_introspection_issuer() {
+        let mut record = introspection_config().to_record();
+        record.client_id = Some("elastane-browser".to_string());
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(err.to_string().contains("introspection issuer"));
     }
 
     #[test]

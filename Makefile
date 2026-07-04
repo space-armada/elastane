@@ -31,6 +31,9 @@ test-rust: ## Run Rust tests
 test-ui: ## Run elastane-cli tests with the operator browser UI feature enabled
 	cargo test -p elastane-cli --features ui
 
+test-ui-select: ## Run a chosen subset of ui-feature tests by test-fn substring, e.g. make test-ui-select TESTS='ui_token_login'
+	cargo nextest run -p elastane-cli --features ui --no-tests=warn $(TESTS)
+
 test-engine-error: ## Run elastane-engine error Display unit tests
 	cargo test -p elastane-engine --lib error::tests
 

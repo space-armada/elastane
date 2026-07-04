@@ -18,6 +18,8 @@
 //! `dead_code` allow rather than annotating each test-only helper.
 #![allow(dead_code)]
 
+#[cfg(feature = "ui")]
+mod authcode;
 mod claims;
 mod config;
 mod introspect;
@@ -27,20 +29,29 @@ mod validate;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+// Browser Authorization Code login mechanics, compiled only with the UI.
+#[cfg(feature = "ui")]
+#[allow(unused_imports)]
+pub use authcode::{
+    AuthCodeTransport, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce, TokenExchangeParams, TokenExchanger,
+    TokenResponse, build_authorize_url, generate_pkce, pkce_challenge, random_token,
+};
+
 // The engine's public surface. A handful of the re-exports below are consumed
 // only by tests or the config surface, so the unused-import allows stay; the
 // validator itself is now imported by the request middleware.
 #[allow(unused_imports)]
 pub use config::{
-    AttributeClaim, DEFAULT_INTROSPECTION_CACHE_MAX_SECS, DEFAULT_LEEWAY_SECS, IdentityClaim, IntrospectionConfig,
-    IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule, algorithm_name, is_asymmetric, parse_algorithm,
+    AttributeClaim, AuthCodeConfig, DEFAULT_AUTHCODE_SCOPES, DEFAULT_INTROSPECTION_CACHE_MAX_SECS, DEFAULT_LEEWAY_SECS,
+    IdentityClaim, IntrospectionConfig, IssuerConfig, KeySource, OidcConfig, PrincipalTypeRule, algorithm_name,
+    is_asymmetric, parse_algorithm,
 };
 #[allow(unused_imports)]
 pub use introspect::{HttpTokenIntrospector, IntrospectionCache, IntrospectionResponse, TokenIntrospector};
 #[allow(unused_imports)]
 pub use jwks::{DEFAULT_JWKS_TTL_SECS, HttpJwksFetcher, JwksCache, JwksFetcher};
 #[allow(unused_imports)]
-pub use validate::{JtiDenylist, NoRevocations, OidcValidator};
+pub use validate::{JtiDenylist, NoRevocations, OidcValidator, ValidatedIdToken};
 
 use thiserror::Error;
 

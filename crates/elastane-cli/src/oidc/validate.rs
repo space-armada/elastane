@@ -30,6 +30,10 @@ struct Claims {
     exp: Option<i64>,
     #[serde(default)]
     jti: Option<String>,
+    /// Present on an OIDC ID token from the Authorization Code flow; bound to the
+    /// login attempt's server-generated nonce to defeat replay.
+    #[serde(default)]
+    nonce: Option<String>,
     #[serde(flatten)]
     all: serde_json::Map<String, serde_json::Value>,
 }
@@ -61,6 +65,14 @@ struct IssuerClaim {
     iss: String,
 }
 
+/// A validated OIDC ID token: the resolved identity plus the `jti`/`exp` a
+/// browser session needs to track revocation and lifetime.
+pub struct ValidatedIdToken {
+    pub user: AuthenticatedUser,
+    pub jti: Option<String>,
+    pub expires_at: Option<i64>,
+}
+
 /// Validates OIDC/JWT bearer tokens against a set of trusted issuers, caching
 /// each issuer's signing keys.
 pub struct OidcValidator {
@@ -89,6 +101,17 @@ impl OidcValidator {
         }
     }
 
+    /// The trust config for an issuer, if configured. Used by the browser login
+    /// flow to read an issuer's Authorization Code client settings.
+    pub fn issuer_config(&self, issuer: &str) -> Option<&IssuerConfig> {
+        self.config.get(issuer)
+    }
+
+    /// The issuers with browser Authorization Code login enabled.
+    pub fn authcode_issuers(&self) -> Vec<&IssuerConfig> {
+        self.config.authcode_issuers().collect()
+    }
+
     /// Validate `token` and produce an [`AuthenticatedUser`].
     ///
     /// Steps: route by the unverified `iss` to its trust config; enforce an
@@ -104,6 +127,36 @@ impl OidcValidator {
         fetcher: &dyn JwksFetcher,
         denylist: &dyn JtiDenylist,
     ) -> Result<AuthenticatedUser, OidcError> {
+        Ok(self.validate_inner(token, fetcher, denylist, None, None).await?.user)
+    }
+
+    /// Validate an OIDC ID token returned by the browser Authorization Code flow.
+    ///
+    /// Same hardened path as [`validate`](OidcValidator::validate), with two
+    /// ID-token specifics: the audience must be the browser `client_id` (an ID
+    /// token's `aud` is the client, not the API audience), and the token's
+    /// `nonce` must equal the login attempt's server-generated nonce, which
+    /// binds the token to this browser session and defeats replay.
+    pub async fn validate_id_token(
+        &self,
+        token: &str,
+        fetcher: &dyn JwksFetcher,
+        denylist: &dyn JtiDenylist,
+        client_id: &str,
+        expected_nonce: &str,
+    ) -> Result<ValidatedIdToken, OidcError> {
+        self.validate_inner(token, fetcher, denylist, Some(client_id), Some(expected_nonce))
+            .await
+    }
+
+    async fn validate_inner(
+        &self,
+        token: &str,
+        fetcher: &dyn JwksFetcher,
+        denylist: &dyn JtiDenylist,
+        audience_override: Option<&str>,
+        expected_nonce: Option<&str>,
+    ) -> Result<ValidatedIdToken, OidcError> {
         let issuer = unverified_issuer(token)?;
         let cfg = self.config.get(&issuer).ok_or(OidcError::UntrustedIssuer(issuer))?;
         // An introspection-mode issuer is not validated by local signature checks;
@@ -121,10 +174,23 @@ impl OidcValidator {
         let decoding_key = DecodingKey::from_jwk(&jwk)
             .map_err(|e| OidcError::KeyResolution(format!("signing key is unusable: {e}")))?;
 
-        let validation = build_validation(cfg, header.alg);
+        let validation = build_validation(cfg, header.alg, audience_override);
         let claims = decode::<Claims>(token, &decoding_key, &validation)
             .map_err(|e| OidcError::Validation(e.to_string()))?
             .claims;
+
+        // Bind an ID token to its login attempt: the `nonce` must match the value
+        // the server generated and stashed for this browser session.
+        if let Some(expected) = expected_nonce {
+            match claims.nonce.as_deref() {
+                Some(actual) if actual == expected => {}
+                _ => {
+                    return Err(OidcError::Validation(
+                        "ID token `nonce` does not match the login attempt".to_string(),
+                    ));
+                }
+            }
+        }
 
         // The JWT library validates `exp`/`nbf` but not `iat`. Reject a token
         // stamped further into the future than the configured skew allows.
@@ -161,10 +227,14 @@ impl OidcValidator {
         let principal_type = claims::derive_principal_type(cfg, &claims.all);
         let attributes = claims::extract_attributes(cfg, &claims.all);
 
-        Ok(AuthenticatedUser {
-            identity,
-            principal_type,
-            attributes,
+        Ok(ValidatedIdToken {
+            user: AuthenticatedUser {
+                identity,
+                principal_type,
+                attributes,
+            },
+            jti: claims.jti,
+            expires_at: claims.exp,
         })
     }
 
@@ -279,7 +349,12 @@ fn introspection_ttl(claims: &Map<String, Value>, intro: Option<&IntrospectionCo
 /// Build the JWT library's validation rules from an issuer config: pin the
 /// issuer, restrict algorithms to the asymmetric allow-list, enforce `exp`/`nbf`
 /// within the configured skew, and require/relax `aud` per the issuer's setting.
-fn build_validation(cfg: &IssuerConfig, alg: Algorithm) -> Validation {
+///
+/// `audience_override` pins `aud` to a specific value regardless of the issuer's
+/// configured audiences and requirement flag. The ID-token path uses it to
+/// require `aud == client_id`, since an ID token's audience is the OAuth client,
+/// not the API audience the access-token path checks.
+fn build_validation(cfg: &IssuerConfig, alg: Algorithm, audience_override: Option<&str>) -> Validation {
     let mut validation = Validation::new(alg);
     validation.algorithms = cfg.allowed_algorithms.clone();
     validation.set_issuer(&[cfg.issuer.as_str()]);
@@ -288,12 +363,20 @@ fn build_validation(cfg: &IssuerConfig, alg: Algorithm) -> Validation {
     validation.leeway = cfg.leeway_secs;
 
     let mut required = vec!["exp".to_string(), "iss".to_string()];
-    if cfg.audience_required {
-        validation.validate_aud = true;
-        validation.set_audience(&cfg.audiences);
-        required.push("aud".to_string());
-    } else {
-        validation.validate_aud = false;
+    match audience_override {
+        Some(aud) => {
+            validation.validate_aud = true;
+            validation.set_audience(&[aud]);
+            required.push("aud".to_string());
+        }
+        None if cfg.audience_required => {
+            validation.validate_aud = true;
+            validation.set_audience(&cfg.audiences);
+            required.push("aud".to_string());
+        }
+        None => {
+            validation.validate_aud = false;
+        }
     }
     validation.set_required_spec_claims(&required);
     validation
@@ -802,6 +885,64 @@ mod tests {
     #[tokio::test]
     async fn malformed_token_is_rejected() {
         assert!(matches!(validate("not-a-jwt").await, Err(OidcError::MalformedToken(_))));
+    }
+
+    // ── ID token (Authorization Code flow) ────────────────────────
+
+    fn id_token_claims(client_id: &str, nonce: Option<&str>) -> serde_json::Value {
+        let mut c = base_claims();
+        c["aud"] = serde_json::json!(client_id);
+        if let Some(n) = nonce {
+            c["nonce"] = serde_json::json!(n);
+        }
+        c
+    }
+
+    async fn validate_id(token: &str, client_id: &str, nonce: &str) -> Result<ValidatedIdToken, OidcError> {
+        validator()
+            .validate_id_token(token, &StaticFetcher::new(), &NoRevocations, client_id, nonce)
+            .await
+    }
+
+    #[tokio::test]
+    async fn id_token_with_matching_nonce_and_client_aud_is_accepted() {
+        let mut claims = id_token_claims("browser-client", Some("n-123"));
+        claims["jti"] = serde_json::json!("id-1");
+        let token = encode_rs256(&claims, Some(KID));
+        let validated = validate_id(&token, "browser-client", "n-123")
+            .await
+            .expect("valid id token");
+        assert_eq!(validated.user.identity, "alice@corp.example.com");
+        assert_eq!(validated.jti.as_deref(), Some("id-1"));
+        assert!(validated.expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn id_token_with_mismatched_nonce_is_rejected() {
+        let token = encode_rs256(&id_token_claims("browser-client", Some("n-123")), Some(KID));
+        assert!(matches!(
+            validate_id(&token, "browser-client", "n-999").await,
+            Err(OidcError::Validation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn id_token_without_nonce_is_rejected() {
+        let token = encode_rs256(&id_token_claims("browser-client", None), Some(KID));
+        assert!(matches!(
+            validate_id(&token, "browser-client", "n-123").await,
+            Err(OidcError::Validation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn id_token_with_wrong_client_aud_is_rejected() {
+        // `aud` carries the API audience, not the browser client id: rejected.
+        let token = encode_rs256(&id_token_claims("elastane", Some("n-123")), Some(KID));
+        assert!(matches!(
+            validate_id(&token, "browser-client", "n-123").await,
+            Err(OidcError::Validation(_))
+        ));
     }
 
     // ── Introspection ─────────────────────────────────────────────

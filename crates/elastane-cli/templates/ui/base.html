@@ -37,11 +37,22 @@
     .pill { border: 1px solid #8886; border-radius: 0.7rem; padding: 0 0.5rem; font-size: 0.8em; }
     .review-note { margin-top: 1.25rem; }
     .review-note pre { overflow-x: auto; padding: 0.5rem 0.6rem; border: 1px solid #8883; border-radius: 0.3rem; }
+    header form.logout { margin-left: auto; }
+    header form.logout button { font: inherit; background: none; border: 1px solid #8886; border-radius: 0.4rem; padding: 0.15rem 0.6rem; cursor: pointer; }
+    .login { max-width: 26rem; }
+    .login form { display: flex; flex-direction: column; gap: 0.6rem; margin: 1rem 0; }
+    .login input[type=password] { padding: 0.4rem 0.5rem; }
+    .login button { padding: 0.4rem 0.6rem; font: inherit; cursor: pointer; }
+    .login .idps { margin: 1rem 0; display: flex; flex-direction: column; gap: 0.4rem; }
+    .login .idps a { text-decoration: none; border: 1px solid #8886; border-radius: 0.4rem; padding: 0.4rem 0.6rem; }
+    .error { color: #c0392b; border: 1px solid #c0392b55; border-radius: 0.3rem; padding: 0.4rem 0.6rem; margin: 0.5rem 0; }
+    .sep { text-align: center; color: #8889; margin: 0.75rem 0; }
   </style>
 </head>
 <body>
   <header>
     <span class="brand">elastane operator</span>
+    {% block nav %}
     <nav>
       <a href="/ui">Overview</a>
       <a href="/ui/runs">Ingestion runs</a>
@@ -49,6 +60,10 @@
       <a href="/ui/duplicates/entities">Duplicates</a>
       <a href="/ui/stale">Stale</a>
     </nav>
+    <form class="logout" method="post" action="/ui/logout">
+      <button type="submit">Log out</button>
+    </form>
+    {% endblock %}
   </header>
   <main>
     {% block content %}{% endblock %}

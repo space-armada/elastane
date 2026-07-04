@@ -137,6 +137,14 @@ and tier-policy state are stored: it travels with database backups and needs no
 separate config file. The config is read at startup and held read-only for the
 server's lifetime, so a restart picks up changes.
 
+An issuer may also carry browser-login (OAuth Authorization Code) client config
+for the operator UI: `elastane idp set <issuer> --discovery-url ... --client-id
+<id> [--client-secret-env <ENV>] [--redirect-url <url>] [--scope openid ...]`.
+Browser login requires a discovery key source so the authorize and token
+endpoints can be resolved. `--client-secret-env` names the environment variable
+holding the client secret; the secret itself is never stored on disk. Omit it for
+a public (PKCE-only) client. See [Browser sessions](#browser-sessions-operator-ui).
+
 ### Revocation and token lifetime
 
 Self-contained JWTs cannot be revoked by a registry lookup the way static keys
@@ -175,6 +183,44 @@ retrying the request once with the freshly minted token (`CredentialRefresher`
 in `elastane-cli`'s `credential.rs`, wired into the remote transport's
 401-retry path). This keeps interactive sessions alive across short token
 lifetimes without embedding an OAuth client in `connect`.
+
+### Browser sessions (operator UI)
+
+The operator UI is an off-by-default build: it compiles into `elastane serve`
+only under the `ui` Cargo feature. When built, the server renders inspection pages
+same-origin. A browser does not attach an `Authorization` header to a page
+navigation, so those pages authenticate with a cookie instead of a bearer header.
+
+The cookie is a credential *carrier*, not a second authorization surface. Its value
+is an opaque, server-side session id — never the credential. On each request the
+UI middleware resolves the cookie to the same `AuthenticatedUser` the bearer path
+produces, then runs the ordinary read path. No `read_scope` or retired-filtering
+logic is re-derived for the UI, so a rendered read shows exactly what an equivalent
+`memory_search` in the same session would. The cookie is set `HttpOnly` (off page
+JavaScript), `SameSite=Lax`, and `Secure` when the request arrives over HTTPS
+(detected via `X-Forwarded-Proto: https`, so a local HTTP dev instance still
+works).
+
+Two login shapes end at the same identity:
+
+- **Token exchange.** `POST /ui/login` takes a bearer credential the operator pastes
+  — a static key, a JWT, or an opaque token. It is validated by the same path the
+  data plane uses, and on success the server sets the session cookie. This covers
+  every deployment.
+- **OIDC Authorization Code.** `GET /ui/login/oidc?issuer=<iss>` redirects to the
+  IdP with PKCE, a CSRF `state`, and a nonce. The IdP redirects back to
+  `GET /ui/callback`, which exchanges the code for tokens, validates the ID token
+  (audience = the client id, plus the nonce), and sets the session cookie. This
+  reuses the same claim-mapping and JWKS validation the bearer JWT path uses.
+
+Under `--insecure` the UI inherits the data plane's unauthenticated posture rather
+than defining a bypass of its own. v1 is read-only, so browser requests are GETs and
+the CSRF surface is minimal; the only state-changing form is logout.
+
+The session tracks the underlying identity's revocation rather than floating free.
+A token-exchange session re-resolves its stored bearer credential every request, so
+a revoked static key or expired JWT ends it. An OIDC session lives until the ID
+token's `exp` and is dropped early if the ID token's `jti` is revoked.
 
 ### Key types
 
