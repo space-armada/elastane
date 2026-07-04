@@ -40,6 +40,7 @@ impl Usage {
 // record on the embed/extract spans, so span-context and event-context joins
 // (the downstream metrics layer) see the same value.
 pub const PROVIDER_OPENAI: &str = "openai";
+pub const PROVIDER_OPENROUTER: &str = "openrouter";
 pub const PROVIDER_VOYAGE: &str = "voyage";
 pub const PROVIDER_MISTRAL: &str = "mistral";
 pub const PROVIDER_BEDROCK: &str = "bedrock";

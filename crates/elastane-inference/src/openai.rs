@@ -33,6 +33,7 @@ pub struct OpenAiExtractionProvider {
     endpoint: Url,
     api_key: String,
     model: String,
+    provider: &'static str,
 }
 
 /// OpenAI LLM-as-judge fact verifier using JSON-only chat completions. Reuses
@@ -44,6 +45,7 @@ pub struct OpenAiFactVerifier {
     endpoint: Url,
     api_key: String,
     model: String,
+    provider: &'static str,
 }
 
 /// System prompt instructing the judge to classify two fact statements and
@@ -159,6 +161,7 @@ impl OpenAiExtractionProvider {
             model: model.into(),
             base_url: "https://api.openai.com".to_owned(),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            provider: crate::usage::PROVIDER_OPENAI,
         }
     }
 }
@@ -176,6 +179,7 @@ impl OpenAiFactVerifier {
             model: model.into(),
             base_url: "https://api.openai.com".to_owned(),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            provider: crate::usage::PROVIDER_OPENAI,
         }
     }
 }
@@ -232,10 +236,12 @@ impl BatchedEmbeddingProvider for OpenAiEmbeddingProvider {
 /// choice's message content. Shared by extraction and verification so the
 /// HTTP/JSON plumbing — auth, `json_object` response format, error-envelope
 /// decoding, empty-content guard — lives in one place.
+#[allow(clippy::too_many_arguments)]
 async fn chat_completion_json(
     client: &Client,
     endpoint: &Url,
     api_key: &str,
+    provider: &'static str,
     model: &str,
     operation: &'static str,
     system: &str,
@@ -278,7 +284,7 @@ async fn chat_completion_json(
 
     let payload: ChatCompletionResponse = response.json().await?;
     let usage = payload.usage.as_ref().map(Usage::from).unwrap_or(Usage::EMPTY);
-    crate::usage::emit_usage(crate::usage::PROVIDER_OPENAI, model, operation, usage);
+    crate::usage::emit_usage(provider, model, operation, usage);
     let content = payload
         .choices
         .into_iter()
@@ -300,7 +306,7 @@ async fn chat_completion_json(
 
 #[async_trait]
 impl ExtractionProvider for OpenAiExtractionProvider {
-    #[tracing::instrument(level = "info", skip_all, name = "extract", fields(provider = "openai", model = %self.model, memory_type = context.memory_type.as_prompt_label(), text_len = text.len()))]
+    #[tracing::instrument(level = "info", skip_all, name = "extract", fields(provider = self.provider, model = %self.model, memory_type = context.memory_type.as_prompt_label(), text_len = text.len()))]
     async fn extract(&self, text: &str, context: &ExtractionContext) -> Result<ExtractionResult> {
         if text.trim().is_empty() {
             return Err(Error::EmptyExtractionInput);
@@ -310,6 +316,7 @@ impl ExtractionProvider for OpenAiExtractionProvider {
             &self.client,
             &self.endpoint,
             &self.api_key,
+            self.provider,
             &self.model,
             "extract",
             &context.prompt(),
@@ -338,6 +345,7 @@ impl FactVerifier for OpenAiFactVerifier {
             &self.client,
             &self.endpoint,
             &self.api_key,
+            self.provider,
             &self.model,
             "verify",
             VERIFIER_PROMPT,
@@ -374,6 +382,7 @@ pub struct OpenAiExtractionProviderBuilder {
     model: String,
     base_url: String,
     timeout: Duration,
+    provider: &'static str,
 }
 
 /// Builder for [`OpenAiFactVerifier`].
@@ -383,6 +392,7 @@ pub struct OpenAiFactVerifierBuilder {
     model: String,
     base_url: String,
     timeout: Duration,
+    provider: &'static str,
 }
 
 impl OpenAiEmbeddingProviderBuilder {
@@ -468,6 +478,13 @@ impl OpenAiExtractionProviderBuilder {
         self
     }
 
+    /// Overrides the provider label used for usage attribution and tracing.
+    /// Defaults to `openai`; the OpenRouter arm sets `openrouter`.
+    pub fn with_provider(mut self, provider: &'static str) -> Self {
+        self.provider = provider;
+        self
+    }
+
     /// Builds the provider.
     pub fn build(self) -> Result<OpenAiExtractionProvider> {
         if self.api_key.trim().is_empty() {
@@ -497,6 +514,7 @@ impl OpenAiExtractionProviderBuilder {
             endpoint,
             api_key: self.api_key,
             model: self.model,
+            provider: self.provider,
         })
     }
 }
@@ -511,6 +529,13 @@ impl OpenAiFactVerifierBuilder {
     /// Overrides the HTTP timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Overrides the provider label used for usage attribution and tracing.
+    /// Defaults to `openai`; the OpenRouter arm sets `openrouter`.
+    pub fn with_provider(mut self, provider: &'static str) -> Self {
+        self.provider = provider;
         self
     }
 
@@ -543,6 +568,7 @@ impl OpenAiFactVerifierBuilder {
             endpoint,
             api_key: self.api_key,
             model: self.model,
+            provider: self.provider,
         })
     }
 }
@@ -1336,6 +1362,77 @@ mod tests {
         assert!(!event.has("total_tokens"));
         assert!(!event.has("cached_prompt_tokens"));
         assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn extract_with_openrouter_label_attributes_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"facts\":[],\"entities\":[],\"relations\":[]}" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12 }
+            })))
+            .mount(&server)
+            .await;
+
+        // The OpenRouter serve arm builds this same client with a base-URL
+        // override and the `openrouter` provider label.
+        let provider = OpenAiExtractionProvider::builder("test-key", "openai/gpt-5-mini")
+            .with_base_url(server.uri())
+            .with_provider(crate::usage::PROVIDER_OPENROUTER)
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            provider
+                .extract("anything", &ExtractionContext::new(MemoryType::Semantic))
+                .await
+                .unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openrouter"));
+        assert_eq!(event.str("model"), Some("openai/gpt-5-mini"));
+        assert_eq!(event.str("operation"), Some("extract"));
+    }
+
+    #[tokio::test]
+    async fn verify_with_openrouter_label_attributes_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({ "verdict": "same", "confidence": 0.9 }).to_string()
+                    }
+                }],
+                "usage": { "prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9 }
+            })))
+            .mount(&server)
+            .await;
+
+        let verifier = OpenAiFactVerifier::builder("test-key", "openai/gpt-5-mini")
+            .with_base_url(server.uri())
+            .with_provider(crate::usage::PROVIDER_OPENROUTER)
+            .build()
+            .unwrap();
+
+        let (_result, capture) = crate::test_support::with_capture(|_| async {
+            verifier.verify("a", "b").await.unwrap();
+        })
+        .await;
+
+        let events = capture.events();
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.str("provider"), Some("openrouter"));
+        assert_eq!(event.str("model"), Some("openai/gpt-5-mini"));
+        assert_eq!(event.str("operation"), Some("verify"));
     }
 
     #[tokio::test]
