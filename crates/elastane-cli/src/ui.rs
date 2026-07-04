@@ -9,7 +9,7 @@
 //! a body because secret material is neutralized when it is written.
 //!
 //! The pages ride the same auth layer as the JSON read endpoints (bearer, or the
-//! `--insecure` posture). A browser-friendly cookie carrier is a later milestone;
+//! `--insecure` posture). A browser-friendly cookie carrier is not yet wired;
 //! until then a browser reaches these pages under `--insecure` or behind a proxy
 //! that injects the header.
 
@@ -641,6 +641,13 @@ async fn provenance_relation(
 // ---------------------------------------------------------------------------
 // Duplicate candidates
 // ---------------------------------------------------------------------------
+//
+// These pages list candidate pairs read-only. Resolving a pair (accept/reject)
+// is a mutating, local-only maintenance action and is deliberately absent from
+// the browser; operators resolve pairs through the CLI. The pages point them
+// there. A localhost-only in-process review path — where the running server
+// performs the merge in-process when the browser is talking to a local instance
+// — is a possible follow-up, not part of this read-only surface.
 
 #[derive(Deserialize)]
 struct DuplicatesParams {

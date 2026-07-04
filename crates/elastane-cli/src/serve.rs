@@ -6729,6 +6729,65 @@ mod tests {
 
     #[cfg(feature = "ui")]
     #[test]
+    fn ui_duplicates_page_is_read_only_and_points_to_the_cli() {
+        // v1 renders duplicate candidates but never mutates them: accept/reject
+        // is a CLI/local-only action. Lock in that the page carries no mutation
+        // control and that it directs the operator to the CLI instead.
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "team");
+        ui_seed(dir.path(), |stack| {
+            let layer = stack.get_layer("team").unwrap();
+            ui_insert_entity(layer, "entity:alice", "Alice");
+            ui_insert_entity(layer, "entity:alicia", "Alicia");
+            let mut edge = HashMap::new();
+            edge.insert("score".to_owned(), Value::Float64(0.92));
+            edge.insert("detection_method".to_owned(), Value::String("fuzzy".into()));
+            edge.insert("detected_at".to_owned(), Value::Int64(1000));
+            layer
+                .insert_edge("entity:alice", "entity:alicia", "POSSIBLE_DUPLICATE", edge)
+                .unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let page = client
+            .get(format!("{}/ui/duplicates/entities?layer=team", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(page.status(), 200);
+        let body = page.text().unwrap();
+
+        // The candidate still renders, and the page tells the operator how to act.
+        assert!(body.contains("Alice"), "the candidate pair must still render");
+        assert!(
+            body.contains("graph duplicates"),
+            "the page must point the operator to the CLI review command"
+        );
+
+        // The only form is the read-only layer query; no mutation control exists.
+        assert!(
+            !body.to_lowercase().contains("method=\"post\""),
+            "a read-only page must carry no POST form"
+        );
+        for control in ["Accept", "Reject", "Merge"] {
+            assert!(!body.contains(control), "no {control} action may appear in the browser");
+        }
+
+        // No review endpoint was added to the router: a plausible mutation path
+        // is unrouted, not a live handler.
+        let mutate = client
+            .post(format!("{}/ui/duplicates/entities/accept", server.base_url))
+            .send()
+            .unwrap();
+        assert_eq!(
+            mutate.status(),
+            404,
+            "the browser exposes no duplicate-review mutation endpoint"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
     fn ui_duplicates_facts_page_without_layer_shows_form() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "team");

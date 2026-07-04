@@ -34,4 +34,14 @@
 {% else %}
   <p class="muted">Enter a layer id to list its open duplicate {{ kind }} candidates.</p>
 {% endif %}
+<div class="muted review-note">
+  {% if kind == "entity" %}
+  <p>Resolving a pair is a CLI action. To confirm or reject a candidate:</p>
+  <pre class="mono">elastane graph duplicates accept &lt;db&gt; --layer LAYER CID_A CID_B
+elastane graph duplicates reject &lt;db&gt; --layer LAYER CID_A CID_B</pre>
+  {% else %}
+  <p>Fact duplicates have no direct accept/reject action. This listing informs
+  the enrichment and dedup passes (<code class="mono">db fact-dedup</code>).</p>
+  {% endif %}
+</div>
 {% endblock %}
