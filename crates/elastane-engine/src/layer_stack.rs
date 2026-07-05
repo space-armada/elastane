@@ -2292,7 +2292,7 @@ impl LayerStack {
                 let best = candidates
                     .into_iter()
                     .find(|c| c.layer.as_str() == win.as_str())
-                    .expect("decree winner layer must be among the grouped candidates");
+                    .ok_or_else(|| Error::DecreeWinnerUnresolved { canonical_id: cid.clone() })?;
                 entities.push(best);
                 continue;
             }
@@ -2329,7 +2329,7 @@ impl LayerStack {
                 let best = candidates
                     .into_iter()
                     .find(|c| c.layer.as_str() == win.as_str())
-                    .expect("decree winner layer must be among the grouped candidates");
+                    .ok_or_else(|| Error::DecreeWinnerUnresolved { canonical_id: cid.clone() })?;
                 entities.push(best);
             } else if candidates.len() == 1 {
                 entities.extend(candidates);

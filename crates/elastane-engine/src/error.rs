@@ -285,6 +285,16 @@ pub enum Error {
     /// node carried no `_decree_strength` to clear.
     #[error("not a decree: canonical_id={canonical_id} in layer={layer_id} carries no decree to clear")]
     NotADecree { canonical_id: String, layer_id: String },
+
+    /// Conflict resolution found a decree for `canonical_id` but the winning
+    /// decree layer was absent from that id's grouped candidates. This can only
+    /// happen if layers in one fan-out disagree on result column shape, so the
+    /// canonical_id derived per-layer for the decree scan does not match the one
+    /// derived from the shared columns used for grouping. Refused loudly rather
+    /// than returning a non-decreed winner, which would silently drop the
+    /// decree's guaranteed authority.
+    #[error("decree resolution failed: winning decree layer for `{canonical_id}` is not among its grouped candidates")]
+    DecreeWinnerUnresolved { canonical_id: String },
 }
 
 #[cfg(test)]
