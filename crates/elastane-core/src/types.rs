@@ -354,6 +354,11 @@ pub struct Provenance {
     pub materialized_from: Vec<LayerId>,
     /// The type of materialization (e.g. `"consensus"`).
     pub materialization_type: Option<String>,
+    /// If this entity was internalized from an advisory decree, the strength of
+    /// the source decree (e.g. `"advisory"`). The `_decree_*` properties are
+    /// stripped from the derived copy, so this mark is what keeps the derivation
+    /// auditable.
+    pub derived_from_decree: Option<String>,
 }
 
 impl Provenance {
@@ -376,6 +381,7 @@ impl Provenance {
             dissenting_layers: Vec::new(),
             materialized_from: Vec::new(),
             materialization_type: None,
+            derived_from_decree: None,
         }
     }
 
@@ -406,6 +412,7 @@ impl Provenance {
             dissenting_layers: Vec::new(),
             materialized_from: Vec::new(),
             materialization_type: None,
+            derived_from_decree: None,
         }
     }
 
@@ -2051,6 +2058,8 @@ mod tests {
         let internalized = Provenance::internalized(origin, "alice", 2_000_000, "fact-123", source, "alice", 2_000_100);
         assert!(internalized.is_internalized());
         assert!(internalized.materialization_type.is_none());
+        // A plain internalization is not decree-derived until the engine marks it.
+        assert!(internalized.derived_from_decree.is_none());
 
         let mut materialized = Provenance::new(LayerId::new("team-shared").unwrap(), "system", 3_000_000);
         materialized.materialization_type = Some("consensus".to_owned());

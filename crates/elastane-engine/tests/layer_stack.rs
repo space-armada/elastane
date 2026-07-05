@@ -6483,3 +6483,134 @@ fn internalize_records_changelog_entry() {
     assert!(entry.before.is_some());
     assert!(entry.after.is_some());
 }
+
+// ── Decree enforcement (lower-layer writes + internalization) ──────────────
+
+/// A binding decree in a higher-authority layer refuses an insert of the same
+/// canonical_id into a lower-authority layer, and no copy is created.
+#[test]
+fn insert_blocked_by_higher_binding_decree() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-1", "policy", "binding");
+
+    let err = stack
+        .insert_node("private", "Memory", upsert_props("dw-1", "override"), "alice")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("write refused") && msg.contains("dw-1"), "got: {msg}");
+    assert!(
+        stack
+            .get_layer("private")
+            .unwrap()
+            .node_by_canonical_id("dw-1")
+            .unwrap()
+            .is_none(),
+        "no contradicting copy should be created"
+    );
+}
+
+/// A binding decree refuses an upsert that would create a fresh lower-layer copy.
+#[test]
+fn upsert_create_blocked_by_higher_binding_decree() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-2", "policy", "binding");
+
+    let err = stack
+        .upsert_node("private", "Memory", upsert_props("dw-2", "override"), &[], "alice")
+        .unwrap_err();
+    assert!(err.to_string().contains("write refused"), "got: {err}");
+}
+
+/// A binding decree also refuses an upsert that would rewrite a pre-existing
+/// lower-layer copy of the same canonical_id.
+#[test]
+fn upsert_update_blocked_by_higher_binding_decree() {
+    let stack = build_stack();
+    // A lower copy already exists (seeded directly, before any decree).
+    insert_named_node(stack.get_layer("private").unwrap(), "dw-3", "Memory", "old");
+    // A binding decree later appears in a higher layer.
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-3", "policy", "binding");
+
+    let err = stack
+        .upsert_node("private", "Memory", upsert_props("dw-3", "new"), &[], "alice")
+        .unwrap_err();
+    assert!(err.to_string().contains("write refused"), "got: {err}");
+}
+
+/// An advisory decree does not block a lower-layer write.
+#[test]
+fn advisory_decree_does_not_block_write() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-4", "advice", "advisory");
+
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("dw-4", "mine"), &[], "alice")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
+}
+
+/// With no higher decree, an ordinary lower-layer write still succeeds.
+#[test]
+fn write_succeeds_without_higher_decree() {
+    let stack = build_stack();
+
+    let cid = stack
+        .insert_node("private", "Memory", upsert_props("dw-5", "free"), "alice")
+        .unwrap();
+    assert_eq!(cid, "dw-5");
+}
+
+/// A write into the decree's own layer is never blocked: the check inspects
+/// only strictly higher-authority layers, so a same-layer revise is allowed.
+#[test]
+fn write_into_decree_own_layer_is_not_blocked() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-6", "policy", "binding");
+
+    let mut props = upsert_props("dw-6", "revised");
+    props.insert("_decree_strength".to_owned(), Value::String("binding".into()));
+    let (_, outcome) = stack.upsert_node("shared", "Concept", props, &[], "svc").unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
+}
+
+/// A binding decree source refuses internalization into a lower-authority
+/// layer; no copy lands in the target.
+#[test]
+fn internalize_binding_decree_is_refused() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "di-1", "policy", "binding");
+
+    let err = stack
+        .internalize("di-1", "shared", "private", "alice", None)
+        .unwrap_err();
+    assert!(err.to_string().contains("internalization refused"), "got: {err}");
+    assert!(
+        stack
+            .get_layer("private")
+            .unwrap()
+            .node_by_canonical_id("di-1")
+            .unwrap()
+            .is_none(),
+        "no derived copy should be created"
+    );
+}
+
+/// An advisory decree may be internalized, but the derived copy carries no
+/// `_decree_*` property and records a decree-derived provenance mark.
+#[test]
+fn internalize_advisory_decree_strips_status_and_marks_provenance() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "di-2", "advice", "advisory");
+
+    stack.internalize("di-2", "shared", "private", "bob", None).unwrap();
+
+    let sg = stack.get_layer("private").unwrap().export_subgraph("di-2").unwrap();
+    assert!(
+        !sg.properties.contains_key("_decree_strength"),
+        "decree status must not leak into the personal layer"
+    );
+    assert_eq!(
+        sg.properties.get("_provenance_derived_from_decree"),
+        Some(&Value::String("advisory".into()))
+    );
+}

@@ -6903,6 +6903,9 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         elastane_engine::Error::InvalidSyncCursor { .. } | elastane_engine::Error::InvalidSyncEndpoints { .. } => {
             StatusCode::CONFLICT
         }
+        elastane_engine::Error::DecreeBlocksWrite { .. } | elastane_engine::Error::DecreeBlocksInternalize { .. } => {
+            StatusCode::CONFLICT
+        }
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,

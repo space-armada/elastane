@@ -255,6 +255,30 @@ pub enum Error {
     /// set.
     #[error("restore target `{path}` is not empty; refusing without an explicit overwrite")]
     RestoreTargetNotEmpty { path: String },
+
+    /// A write into a lower-authority layer was refused because a binding decree
+    /// for the same `canonical_id` lives in a strictly higher-authority in-scope
+    /// layer. Refused loudly rather than accepted-but-shadowed, so the caller
+    /// never believes it recorded a fact that is silently shadowed.
+    #[error(
+        "write refused: a binding decree for `{canonical_id}` in higher-authority layer `{decree_layer}` cannot be overridden by a write to `{target_layer}`"
+    )]
+    DecreeBlocksWrite {
+        canonical_id: String,
+        decree_layer: String,
+        target_layer: String,
+    },
+
+    /// An internalization was refused because the source copy is a binding decree
+    /// and the target layer is lower authority. No contradicting copy is created.
+    #[error(
+        "internalization refused: a binding decree for `{canonical_id}` in `{decree_layer}` may not be copied into lower-authority layer `{target_layer}`"
+    )]
+    DecreeBlocksInternalize {
+        canonical_id: String,
+        decree_layer: String,
+        target_layer: String,
+    },
 }
 
 #[cfg(test)]

@@ -691,6 +691,12 @@ impl Layer for SeparateDbLayer {
                     Value::String(mtype.clone().into()),
                 );
             }
+            if let Some(ref strength) = provenance.derived_from_decree {
+                props.insert(
+                    "_provenance_derived_from_decree".to_owned(),
+                    Value::String(strength.clone().into()),
+                );
+            }
         }
 
         if let Some(sync) = &metadata.sync {

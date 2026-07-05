@@ -186,6 +186,14 @@ impl LayerStack {
             ))));
         }
 
+        if let Some(decree_layer) = self.binding_decree_above(&canonical_id, layer.priority())? {
+            return Err(Error::DecreeBlocksWrite {
+                canonical_id,
+                decree_layer: decree_layer.as_str().to_owned(),
+                target_layer: layer_id.to_owned(),
+            });
+        }
+
         let inserted = layer.insert_node(label, properties)?;
         self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
             layer
@@ -230,6 +238,14 @@ impl LayerStack {
                 )));
             }
         };
+
+        if let Some(decree_layer) = self.binding_decree_above(&canonical_id, layer.priority())? {
+            return Err(Error::DecreeBlocksWrite {
+                canonical_id,
+                decree_layer: decree_layer.as_str().to_owned(),
+                target_layer: layer_id.to_owned(),
+            });
+        }
 
         if layer.node_by_canonical_id(&canonical_id)?.is_none() {
             let inserted = layer.insert_node(label, properties)?;
@@ -2442,6 +2458,32 @@ impl LayerStack {
         layers
     }
 
+    /// Returns the highest-authority in-scope layer holding a *binding* decree
+    /// for `canonical_id` in a layer strictly higher authority than
+    /// `target_priority` (strictly lower priority value), if any.
+    ///
+    /// Used to refuse a contradicting lower-layer write or internalization
+    /// before any copy is created. The scan is bounded to the visible stack and
+    /// stops at the first layer that is not strictly higher authority, so it
+    /// costs O(L) over higher-authority layers for one `canonical_id` — the same
+    /// cost the consensus check already pays on a user-layer write.
+    fn binding_decree_above(&self, canonical_id: &str, target_priority: Priority) -> Result<Option<LayerId>> {
+        for layer in self.layers_by_priority() {
+            if layer.priority() >= target_priority {
+                break;
+            }
+            if layer.node_by_canonical_id(canonical_id)?.is_some() {
+                let subgraph = layer.export_subgraph(canonical_id)?;
+                if elastane_core::decree_strength_from(&subgraph.properties)?
+                    == Some(elastane_core::DecreeStrength::Binding)
+                {
+                    return Ok(Some(layer.id().clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn transfer(
         &self,
         canonical_id: &str,
@@ -2577,6 +2619,25 @@ impl LayerStack {
             other => Error::Core(other),
         })?;
 
+        // A decree may not be silently copied into a personal layer. A binding
+        // decree refuses the derivation outright; an advisory decree is allowed
+        // but its decree status is stripped from the derived copy and recorded
+        // only as a provenance mark, so it never leaks into the personal layer.
+        let derived_from_decree = match elastane_core::decree_strength_from(&subgraph.properties)? {
+            Some(elastane_core::DecreeStrength::Binding) if target.priority() > source.priority() => {
+                return Err(Error::DecreeBlocksInternalize {
+                    canonical_id: canonical_id.to_owned(),
+                    decree_layer: source.id().as_str().to_owned(),
+                    target_layer: target.id().as_str().to_owned(),
+                });
+            }
+            Some(strength) => {
+                subgraph.properties.retain(|k, _| !k.starts_with("_decree_"));
+                Some(strength.as_str().to_owned())
+            }
+            None => None,
+        };
+
         if let Some(override_text) = text_override {
             subgraph
                 .properties
@@ -2588,7 +2649,7 @@ impl LayerStack {
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
 
-        let provenance = Provenance::internalized(
+        let mut provenance = Provenance::internalized(
             target.id().clone(),
             actor,
             now_millis,
@@ -2597,6 +2658,7 @@ impl LayerStack {
             actor,
             now_millis,
         );
+        provenance.derived_from_decree = derived_from_decree;
 
         let result = target.import_subgraph(
             &subgraph,
