@@ -77,6 +77,39 @@ gets a unique synthetic ID and shows up as a distinct result. Useful for
 inspection and debugging the materialization pipeline; rarely the right
 choice for end-user search.
 
+## Decrees win resolution
+
+When several layers hold the same `canonical_id`, a **conflict policy** picks
+the winner. The default, `HigherPriorityWins`, keeps the copy from the
+most-authoritative layer; alternates like `MostRecentWins` or a `Custom` policy
+pick differently.
+
+A **decree** — an authority-layer fact marked with a `_decree_strength` property
+(see [access control](access-control.md#decrees)) — short-circuits that choice. A
+**decree pre-pass runs before the conflict policy**: for each `canonical_id`
+among the in-scope layers, if any copy carries `_decree_strength`, the
+highest-authority decree copy is the resolved winner and the conflict policy is
+not consulted for that id. This hardens `HigherPriorityWins` and overrides
+`MostRecentWins` / `Custom`, so a decree wins "by fiat" regardless of how the
+instance is configured.
+
+- **Where it applies.** The default relevance-ranked search path (RRF,
+  priority-weighted, and relevance-only ranking) and the raw federated query
+  path both run the pre-pass, so a decree wins live retrieval.
+- **What is exempt.** `ReturnAll` and derivation listings (`include_derivations`)
+  are deliberate no-dedup diagnostics, so they still surface every copy; the
+  decree remains identifiable by its `_decree_strength`. Graph traversal is out of
+  scope for the pre-pass, though a decree still surfaces there when it is the
+  highest-authority copy.
+- **Scoped to visible layers.** The pre-pass only compares copies the session can
+  see, so a decree's power is co-extensive with its reach. A session that does not
+  activate the decree's host layer never has it in scope.
+
+Semantic (different-`canonical_id`) contradiction detection is out of scope. A
+contradicting assertion authored under a *different* id is not a `canonical_id`
+collision, so dedup never compares the two. Retrieval surfaces it alongside the
+decree; nothing shadows it.
+
 ## Diversity reranking (MMR)
 
 The optional **`DiversityPolicyDto`** runs after stage two:

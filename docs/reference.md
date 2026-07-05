@@ -903,7 +903,8 @@ Create a new memory.
 
 ```
 elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
-    [--metadata K=V]... [--metadata-json JSON] [--infer]
+    [--metadata K=V]... [--metadata-json JSON] [--infer] \
+    [--decree advisory|binding]
 ```
 
 | Flag | Description |
@@ -914,6 +915,7 @@ elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
 | `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string |
 | `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins) |
 | `--infer` | Run LLM fact extraction on the content and store the derived facts |
+| `--decree` | Author the fact as a decree of the given strength (`advisory` or `binding`). See [Decrees](architecture/access-control.md#decrees). Not combinable with `--infer` — a decree is a single directly-authored fact |
 
 #### memory update
 
@@ -921,7 +923,22 @@ Replace content and metadata of an existing memory.
 
 ```
 elastane memory update ID CONTENT [--type TYPE] [--actor NAME] \
-    [--metadata K=V]... [--metadata-json JSON]
+    [--metadata K=V]... [--metadata-json JSON] [--decree advisory|binding]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--decree` | Change the decree strength of the revised node, including `advisory`↔`binding`. When omitted, an existing decree is preserved, so a plain revise never silently demotes one |
+
+#### memory clear-decree
+
+Clear the decree on a memory, demoting it to an ordinary authority-layer fact.
+The knowledge survives — it still wins under higher-priority resolution — but no
+longer wins the decree pre-pass or blocks contradicting writes. Records a
+`ClearDecree` timeline action. See [Decrees](architecture/access-control.md#decrees).
+
+```
+elastane memory clear-decree ID [--actor NAME]
 ```
 
 #### memory delete

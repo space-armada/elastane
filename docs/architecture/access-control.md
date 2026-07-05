@@ -484,3 +484,92 @@ The `explicit` variant of each scope (allow-list of identities or selectors)
 is parsed but rejected at runtime. Per-identity write/read overrides that
 don't fit the tier model are also out of scope; the policy unit is a tier,
 not an individual user.
+
+## Decrees
+
+A **decree** is a fact that is true by fiat in a context. It wins resolution the
+moment it is seeded, and — at binding strength — cannot be contradicted by a
+lower-authority write or internalization. Decrees are how an organization seeds
+policy and best practice: a company name, "S3 buckets must not be public,"
+"Terraform is the infrastructure-management tool."
+
+### What a decree is
+
+A decree is an ordinary fact node in an authority layer carrying a reserved
+`_decree_strength` property. Its presence marks the node a decree; its value
+grades it:
+
+- `advisory` — wins resolution, but a user may keep a contradicting copy.
+- `binding` — wins resolution, and a contradicting copy is refused.
+
+This mirrors the `_provenance_*` convention: a reserved, flat, scalar property on
+a normal fact node, read through presence-check accessors. No distinct node kind
+is introduced, so retrieval, ranking, dedup, and internalization are unchanged
+for non-decree nodes. An unknown `_decree_strength` value is a loud error at the
+read boundary.
+
+### Reach is tier placement
+
+A decree's reach is exactly the set of sessions that activate its host layer —
+the same context-path activation model that governs reads (see
+[Identity selector resolution](#identity-selector-resolution)). Generic policy
+lives in the top (`global`) tier and is active in every session. A contextual
+decision lives in the relevant mid tier and is active only for sessions whose
+context path includes it. There is no separate scope attribute: reach equals
+visibility.
+
+### Relation to consensus
+
+A decree is the deliberate opposite of consensus materialization. Consensus (see
+[System-autonomous operations](#1-system-autonomous-operations)) *discovers*
+emergent agreement — when K layers independently assert the same fact, the engine
+materializes it to a shared ancestor. A decree *asserts* knowledge directly and
+holds from the moment it is seeded, without waiting for a quorum. The two never
+interact: a decree is authored straight into an authority layer and never flows
+through materialization, and a decree layer is not a consensus target.
+
+### Enforcement: binding vs advisory
+
+Both strengths win resolution (see the decree pre-pass in
+[federated search](search.md#decrees-win-resolution)). Strength governs only
+whether a user may create a contradicting copy at all:
+
+- **Binding** — a contradicting lower-layer write *and* a contradicting
+  internalization for the same `canonical_id` are refused at operation time with
+  a loud error. No contradicting copy is ever created. The write-path check looks
+  for a binding decree in a strictly higher-authority in-scope layer, right after
+  the target-layer collision check.
+- **Advisory** — both are allowed. The written or derived copy stays shadowed
+  wherever the decree is in scope, and surfaces only where the decree is out of
+  scope. On internalization, the copy has its `_decree_*` properties stripped and
+  gains a provenance mark recording that it was derived from a decree — decree
+  status never leaks into a personal (`own`-writable) layer.
+
+Enforcement is scoped to the writer's visible layers, consistent with reach: a
+binding decree blocks only sessions that have it in scope.
+
+Semantic (different-`canonical_id`) contradiction detection is out of scope. A
+contradicting assertion authored under a *different* id is not a collision, so
+nothing shadows it; it coexists with the decree.
+
+### Lifecycle
+
+Decrees are created, revised, and cleared through audited, timeline-recorded
+operations:
+
+- **Create** — `memory add --decree advisory|binding` writes the fact into the
+  authority layer and stamps `_decree_strength`.
+- **Revise** — `memory update --decree advisory|binding` changes the value, text,
+  or strength (including advisory↔binding). A plain update with no `--decree` flag
+  preserves an existing decree, so a revise never silently demotes one.
+- **Clear (un-decree)** — `memory clear-decree` removes `_decree_*` and demotes
+  the node to an ordinary authority-layer fact. The knowledge survives — it still
+  wins under `HigherPriorityWins`, but no longer wins the pre-pass or blocks
+  contradictions. This is distinct from deleting the fact, and emits a dedicated
+  `ClearDecree` timeline action so the audit shows an explicit un-decree rather
+  than a silent property edit.
+
+*Who* may create, revise, or clear a decree is a separate authorization concern
+and is not yet enforced beyond the authority tier's `write_scope`. These
+operations are gated only by that `write_scope` today — typically `service-only`,
+so a `service` or `engine-autonomous` principal seeds them.
