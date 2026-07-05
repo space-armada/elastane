@@ -391,6 +391,7 @@ fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<
         "Create" => Ok(ChangeAction::Create),
         "Update" => Ok(ChangeAction::Update),
         "Delete" => Ok(ChangeAction::Delete),
+        "ClearDecree" => Ok(ChangeAction::ClearDecree),
         "Promote" => {
             let from = LayerId::new(from_layer.unwrap_or_default())?;
             let to = LayerId::new(to_layer.unwrap_or_default())?;

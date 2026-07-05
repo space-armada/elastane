@@ -823,6 +823,7 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<Memo
                     memory_type: Some("semantic".to_string()),
                     metadata: Some(metadata),
                     infer: Some(false),
+                    decree_strength: None,
                 });
             }
         }

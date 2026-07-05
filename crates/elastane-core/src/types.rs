@@ -564,6 +564,22 @@ impl DecreeStrength {
             Self::Binding => "binding",
         }
     }
+
+    /// Parses a decree strength from its canonical string form.
+    ///
+    /// Accepts only `"advisory"` and `"binding"`. Any other value is a loud
+    /// error, so a caller validating an incoming strength (e.g. a write
+    /// handler) rejects a bad value at the boundary rather than storing it and
+    /// tripping the read-boundary check later.
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        match value {
+            "advisory" => Ok(Self::Advisory),
+            "binding" => Ok(Self::Binding),
+            other => Err(Error::InvalidDecreeStrength {
+                value: other.to_owned(),
+            }),
+        }
+    }
 }
 
 /// Reads and validates the decree strength from a fact node's property map.

@@ -4,9 +4,9 @@ use std::sync::Arc;
 use grafeo::Value;
 
 use elastane_core::{
-    ConflictPolicy, ConsensusConfig, ContentSynthesizer, ContextTree, Layer, LayerId, LayerRegistration,
-    LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, RankingPolicy, SearchRequest, Subgraph,
-    TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
+    ConflictPolicy, ConsensusConfig, ContentSynthesizer, ContextTree, DecreeStrength, Layer, LayerId,
+    LayerRegistration, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, RankingPolicy,
+    SearchRequest, Subgraph, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -6613,4 +6613,89 @@ fn internalize_advisory_decree_strips_status_and_marks_provenance() {
         sg.properties.get("_provenance_derived_from_decree"),
         Some(&Value::String("advisory".into()))
     );
+}
+
+// ── Decree lifecycle: clear (un-decree) ────────────────────────────────────
+
+/// Clearing a decree strips every `_decree_*` property, keeps the other
+/// properties (the knowledge survives), and returns the cleared strength.
+#[test]
+fn clear_decree_strips_status_and_keeps_other_props() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-1", "policy", "binding");
+
+    let cleared = stack.clear_decree("dc-1", "shared", "svc").unwrap();
+    assert_eq!(cleared, DecreeStrength::Binding);
+
+    let sg = stack.get_layer("shared").unwrap().export_subgraph("dc-1").unwrap();
+    assert!(
+        !sg.properties.contains_key("_decree_strength"),
+        "decree status must be stripped"
+    );
+    assert_eq!(
+        sg.properties.get("name"),
+        Some(&Value::String("policy".into())),
+        "non-decree properties must survive the demotion"
+    );
+}
+
+/// After a binding decree is cleared, a lower-layer write for the same
+/// canonical_id is no longer refused: the node is now an ordinary fact.
+#[test]
+fn clear_decree_demotes_so_lower_write_is_no_longer_blocked() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-2", "policy", "binding");
+
+    // While the binding decree stands, the lower-layer write is refused.
+    assert!(
+        stack
+            .upsert_node("private", "Memory", upsert_props("dc-2", "override"), &[], "alice")
+            .is_err()
+    );
+
+    stack.clear_decree("dc-2", "shared", "svc").unwrap();
+
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("dc-2", "override"), &[], "alice")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
+}
+
+/// Clearing a node that carries no decree is a loud error, not a silent no-op.
+#[test]
+fn clear_decree_on_non_decree_is_a_loud_error() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "dc-3", "Concept", "plain");
+
+    let err = stack.clear_decree("dc-3", "shared", "svc").unwrap_err();
+    assert!(err.to_string().contains("not a decree"), "got: {err}");
+}
+
+/// Clearing a decree that does not exist surfaces a not-found error.
+#[test]
+fn clear_decree_missing_node_is_not_found() {
+    let stack = build_stack();
+
+    let err = stack.clear_decree("dc-missing", "shared", "svc").unwrap_err();
+    assert!(err.to_string().contains("node not found"), "got: {err}");
+}
+
+/// Clearing a decree records a dedicated `ClearDecree` timeline entry with
+/// before/after snapshots, so the audit shows an explicit un-decree.
+#[test]
+fn clear_decree_records_changelog_entry() {
+    let (stack, timeline) = build_stack_with_timeline();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-4", "policy", "binding");
+
+    stack.clear_decree("dc-4", "shared", "svc").unwrap();
+
+    let entries = timeline.query_entity("dc-4").unwrap();
+    let entry = entries.last().expect("a changelog entry should exist");
+    assert_eq!(entry.actor, "svc");
+    assert_eq!(entry.entity_id, "dc-4");
+    assert_eq!(entry.entity_kind, EntityKind::Node);
+    assert_eq!(entry.action, ChangeAction::ClearDecree);
+    assert_eq!(entry.layer, LayerId::new("shared").unwrap());
+    assert!(entry.before.is_some());
+    assert!(entry.after.is_some());
 }

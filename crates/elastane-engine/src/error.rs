@@ -279,6 +279,12 @@ pub enum Error {
         decree_layer: String,
         target_layer: String,
     },
+
+    /// A clear-decree operation named a node that is not a decree. Refused
+    /// loudly rather than treated as a silent no-op, so the caller learns the
+    /// node carried no `_decree_strength` to clear.
+    #[error("not a decree: canonical_id={canonical_id} in layer={layer_id} carries no decree to clear")]
+    NotADecree { canonical_id: String, layer_id: String },
 }
 
 #[cfg(test)]

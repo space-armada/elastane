@@ -142,6 +142,11 @@ pub struct MemoryAddRequest {
     pub metadata: Option<HashMap<String, serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infer: Option<bool>,
+    /// When set, authors the fact as a decree by stamping `_decree_strength`.
+    /// Value is `"advisory"` or `"binding"`; the server validates it and rejects
+    /// an unknown strength. Not combinable with `infer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decree_strength: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +229,11 @@ pub struct MemoryUpdateRequest {
     pub memory_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, serde_json::Value>>,
+    /// When set, changes the decree strength of the revised node (`"advisory"`
+    /// or `"binding"`). When absent, an existing decree is preserved across the
+    /// revision; clearing a decree is the separate clear-decree operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decree_strength: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +241,24 @@ pub struct MemoryUpdateRequest {
 pub struct MemoryUpdateResponse {
     pub canonical_id: String,
     pub layer_id: LayerId,
+}
+
+/// Clears the decree on a node, demoting it to an ordinary authority-layer fact.
+/// The knowledge survives; only the `_decree_*` properties are stripped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearDecreeRequest {
+    pub canonical_id: String,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearDecreeResponse {
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+    /// The decree strength that was cleared (`"advisory"` or `"binding"`).
+    pub previous_strength: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

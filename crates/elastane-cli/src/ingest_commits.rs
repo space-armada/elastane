@@ -1002,6 +1002,7 @@ async fn run_remote(
             memory_type: Some("episodic".to_string()),
             metadata: Some(metadata),
             infer: Some(false),
+            decree_strength: None,
         });
     }
 

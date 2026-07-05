@@ -609,6 +609,7 @@ mod tests {
             memory_type: Some("semantic".to_string()),
             metadata: Some(metadata),
             infer: Some(false),
+            decree_strength: None,
         }
     }
 

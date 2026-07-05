@@ -585,6 +585,7 @@ async fn handle_memory_add(
         memory_type,
         metadata: None,
         infer,
+        decree_strength: None,
     };
 
     let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
@@ -695,6 +696,7 @@ async fn handle_memory_update(
         actor: "agent".to_string(),
         memory_type,
         metadata: None,
+        decree_strength: None,
     };
 
     let response_bytes = post_json(transport, "/memory/update", &update_request, session_id)
@@ -867,6 +869,7 @@ async fn handle_memory_add_batch(
                 memory_type,
                 metadata: None,
                 infer: None,
+                decree_strength: None,
             }
         })
         .collect();

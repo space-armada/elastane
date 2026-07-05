@@ -9,10 +9,10 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain, DiversityPolicy,
-    ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId,
-    LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance, RankedHit,
-    RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain, DecreeStrength,
+    DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata, ImportResult,
+    Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
+    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
     decompose_fusion_contributions,
 };
 use elastane_protocol::UpsertOutcome;
@@ -2694,6 +2694,69 @@ impl LayerStack {
         }
 
         Ok(result)
+    }
+
+    /// Clears the decree on a node, demoting it to an ordinary fact in its own
+    /// layer. Strips every reserved `_decree_*` property, keeps all other
+    /// properties (the knowledge survives — this is not a delete), and records a
+    /// dedicated [`ChangeAction::ClearDecree`] timeline entry so the audit shows
+    /// an explicit un-decree rather than a silent property edit.
+    ///
+    /// Returns the strength that was cleared. A node that carries no decree is a
+    /// loud [`Error::NotADecree`]; a missing node is [`Error::NodeNotFound`].
+    pub fn clear_decree(&self, canonical_id: &str, layer_id: &str, actor: &str) -> Result<DecreeStrength> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: layer_id.to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        let strength = match elastane_core::decree_strength_from(&subgraph.properties)? {
+            Some(s) => s,
+            None => {
+                return Err(Error::NotADecree {
+                    canonical_id: canonical_id.to_owned(),
+                    layer_id: layer_id.to_owned(),
+                });
+            }
+        };
+
+        let before = serde_json::to_value(&subgraph.properties).ok();
+
+        // Strip every reserved decree property. `canonical_id` lives outside
+        // `Subgraph.properties`, so re-add it for the rewrite.
+        let mut properties = subgraph.properties.clone();
+        properties.retain(|k, _| !k.starts_with("_decree_"));
+        properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+
+        // Full-overwrite rewrite in place, mirroring the upsert Update path:
+        // soft-delete the decree node, then insert the demoted copy. Operates on
+        // the raw layer so this same-layer rewrite does not trip the
+        // higher-layer binding check that guards `insert_node`.
+        layer.remove_node(canonical_id)?;
+        layer.insert_node(&subgraph.label, properties)?;
+
+        self.record_timeline_entry(
+            actor,
+            layer.id(),
+            ChangeAction::ClearDecree,
+            canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+        );
+
+        Ok(strength)
     }
 }
 

@@ -8,13 +8,14 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
-    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
-    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto, TextQueryDto,
+    ClearDecreeRequest, ClearDecreeResponse, DiversityPolicyDto, InternalizeRequest, InternalizeResponse,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListRequest, MemoryListResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto,
+    TextQueryDto,
 };
 
 use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json, resolve_user_identity};
@@ -30,6 +31,25 @@ pub(crate) enum OutputFormat {
     Table,
     Json,
     Jsonl,
+}
+
+/// Decree strength for `memory add --decree` / `memory update --decree`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum DecreeStrengthArg {
+    /// Wins resolution, but a contradicting lower-authority copy may be kept.
+    Advisory,
+    /// Wins resolution, and a contradicting copy is refused at operation time.
+    Binding,
+}
+
+impl DecreeStrengthArg {
+    /// Returns the canonical string stored in the `_decree_strength` property.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Binding => "binding",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +236,11 @@ pub(crate) enum MemoryAction {
         #[arg(long)]
         infer: bool,
 
+        /// Author the fact as a decree of the given strength. Not combinable
+        /// with --infer.
+        #[arg(long, value_enum, conflicts_with = "infer")]
+        decree: Option<DecreeStrengthArg>,
+
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
         output: OutputFormat,
@@ -252,6 +277,33 @@ pub(crate) enum MemoryAction {
         /// Full JSON object merged with --metadata (wins on key conflict).
         #[arg(long)]
         metadata_json: Option<String>,
+
+        /// Change the decree strength of the revised node. When omitted, an
+        /// existing decree is preserved.
+        #[arg(long, value_enum)]
+        decree: Option<DecreeStrengthArg>,
+
+        /// Output format.
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+
+        /// Path to .elastane.toml for project context.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+    },
+
+    /// Clear the decree on a memory, demoting it to an ordinary fact.
+    ClearDecree {
+        /// Canonical ID of the decree to clear.
+        id: String,
+
+        /// Actor performing the clear (defaults to system username).
+        #[arg(long)]
+        actor: Option<String>,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -507,6 +559,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             metadata,
             metadata_json,
             infer,
+            decree,
             output,
             ..
         } => {
@@ -520,6 +573,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 &metadata,
                 metadata_json.as_deref(),
                 infer,
+                decree,
                 output,
             )
             .await
@@ -531,6 +585,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             memory_type,
             metadata,
             metadata_json,
+            decree,
             output,
             ..
         } => {
@@ -543,9 +598,13 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 memory_type,
                 &metadata,
                 metadata_json.as_deref(),
+                decree,
                 output,
             )
             .await
+        }
+        MemoryAction::ClearDecree { id, actor, output, .. } => {
+            cmd_clear_decree(&transport, session_id.as_deref(), &id, actor, output).await
         }
         MemoryAction::Delete { id, actor, output, .. } => {
             cmd_delete(&transport, session_id.as_deref(), &id, actor, output).await
@@ -616,6 +675,7 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
         | MemoryAction::Config { project, instance, .. }
         | MemoryAction::Add { project, instance, .. }
         | MemoryAction::Update { project, instance, .. }
+        | MemoryAction::ClearDecree { project, instance, .. }
         | MemoryAction::Delete { project, instance, .. }
         | MemoryAction::DeleteAll { project, instance, .. }
         | MemoryAction::Internalize { project, instance, .. }
@@ -1007,6 +1067,7 @@ async fn cmd_add(
     metadata: &[String],
     metadata_json: Option<&str>,
     infer: bool,
+    decree: Option<DecreeStrengthArg>,
     output: OutputFormat,
 ) -> CliResult<()> {
     let actor = resolve_actor(actor)?;
@@ -1019,6 +1080,7 @@ async fn cmd_add(
         memory_type,
         metadata,
         infer: if infer { Some(true) } else { None },
+        decree_strength: decree.map(|d| d.as_str().to_owned()),
     };
     let bytes = post_json(transport, "/memory/add", &request, session_id)
         .await
@@ -1053,6 +1115,7 @@ async fn cmd_update(
     memory_type: Option<String>,
     metadata: &[String],
     metadata_json: Option<&str>,
+    decree: Option<DecreeStrengthArg>,
     output: OutputFormat,
 ) -> CliResult<()> {
     let actor = resolve_actor(actor)?;
@@ -1064,6 +1127,7 @@ async fn cmd_update(
         actor,
         memory_type,
         metadata,
+        decree_strength: decree.map(|d| d.as_str().to_owned()),
     };
     let bytes = post_json(transport, "/memory/update", &request, session_id)
         .await
@@ -1075,6 +1139,35 @@ async fn cmd_update(
         OutputFormat::Table => {
             println!("ID:    {}", response.canonical_id);
             println!("Layer: {}", response.layer_id.as_str());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_clear_decree(
+    transport: &Transport,
+    session_id: Option<&str>,
+    id: &str,
+    actor: Option<String>,
+    output: OutputFormat,
+) -> CliResult<()> {
+    let actor = resolve_actor(actor)?;
+
+    let request = ClearDecreeRequest {
+        canonical_id: id.to_string(),
+        actor,
+    };
+    let bytes = post_json(transport, "/memory/clear-decree", &request, session_id)
+        .await
+        .map_err(|msg| CliError::Server { reason: msg })?;
+    let response: ClearDecreeResponse = parse_response(&bytes)?;
+
+    match output {
+        OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
+        OutputFormat::Table => {
+            println!("ID:              {}", response.canonical_id);
+            println!("Layer:           {}", response.layer_id.as_str());
+            println!("Cleared decree:  {}", response.previous_strength);
         }
     }
     Ok(())
@@ -1302,6 +1395,7 @@ async fn cmd_add_batch(
                 memory_type: item_type,
                 metadata: item_metadata,
                 infer: item_infer,
+                decree_strength: None,
             })
         })
         .collect::<CliResult<Vec<_>>>()?;

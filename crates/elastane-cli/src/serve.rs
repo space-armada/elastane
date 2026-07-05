@@ -44,23 +44,23 @@ use elastane_protocol::{
     AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
     AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
     AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
-    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
-    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
-    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
-    IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport, IngestionRunSummary, InsertEdgeRequest,
-    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
-    LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto,
-    LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
-    MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
-    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto,
-    RemovedNodeResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto,
-    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
-    VectorQueryDto,
+    ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
+    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
+    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
+    IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport,
+    IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
+    LayerExistsResponse, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
+    LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
+    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest,
+    MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
+    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto,
+    OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse,
+    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
@@ -378,6 +378,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/add-batch",
     "/memory/extract",
     "/memory/update",
+    "/memory/clear-decree",
     "/memory/list",
     "/memory/history",
     "/memory/config",
@@ -1007,6 +1008,7 @@ pub(crate) async fn router(
         .route("/memory/add-batch", post(memory_add_batch))
         .route("/memory/extract", post(memory_extract))
         .route("/memory/update", post(memory_update))
+        .route("/memory/clear-decree", post(memory_clear_decree))
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
         .route("/ingest/runs/list", post(ingestion_run_list))
@@ -5287,6 +5289,24 @@ async fn memory_add(
     Json(mut request): Json<MemoryAddRequest>,
 ) -> ApiResult<MemoryAddResponse> {
     let use_infer = request.infer.unwrap_or(false);
+
+    // A decree is a single directly-authored fact, so it cannot ride the
+    // extraction path (which fans one document into many derived facts).
+    // Validate the strength string up front so a bad value fails loudly before
+    // any write.
+    let decree_strength = match request.decree_strength.as_deref() {
+        Some(s) => {
+            if use_infer {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "--decree cannot be combined with --infer".to_owned(),
+                ));
+            }
+            Some(elastane_core::DecreeStrength::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?)
+        }
+        None => None,
+    };
+
     let policy = state.secret_scan_policy;
     let context_chars = state.secret_scan_context_chars;
     let doc_label = memory_add_document_label(&request);
@@ -5544,6 +5564,14 @@ async fn memory_add(
         if let Some(config_id) = state.embedding_config_id {
             properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
         }
+        // Stamp the decree strength when authoring a decree. Only the
+        // store-as-is path carries it; the infer path is rejected up front.
+        if let Some(strength) = decree_strength {
+            properties.insert(
+                "_decree_strength".to_owned(),
+                grafeo::Value::String(strength.as_str().into()),
+            );
+        }
         // Scanner-authored properties land after the metadata loop so any
         // caller-supplied `secret_scan_*` keys are overwritten.
         if let Some((action, ref hits_json)) = scan_property_pair {
@@ -5707,6 +5735,21 @@ async fn memory_update(
     };
     stack.set_timeline(Arc::new(timeline));
 
+    // Decide the decree strength to carry onto the revised node. A supplied
+    // strength (advisory↔binding, or promoting an ordinary fact) wins; absent
+    // one, an existing decree is preserved so a plain revise never silently
+    // demotes it. Clearing a decree is the separate clear-decree operation.
+    let effective_decree_strength = match request.decree_strength.as_deref() {
+        Some(s) => Some(elastane_core::DecreeStrength::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?),
+        None => stack
+            .get_layer(&owning_layer_id)
+            .and_then(|l| l.export_subgraph(&request.canonical_id).ok())
+            .map(|sg| elastane_core::decree_strength_from(&sg.properties))
+            .transpose()
+            .map_err(map_core_error)?
+            .flatten(),
+    };
+
     let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
     properties.insert(
         "canonical_id".to_owned(),
@@ -5728,6 +5771,12 @@ async fn memory_update(
     }
     if let Some(config_id) = state.embedding_config_id {
         properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
+    }
+    if let Some(strength) = effective_decree_strength {
+        properties.insert(
+            "_decree_strength".to_owned(),
+            grafeo::Value::String(strength.as_str().into()),
+        );
     }
 
     let (_returned_cid, outcome) = stack
@@ -5753,6 +5802,71 @@ async fn memory_update(
     Ok(Json(MemoryUpdateResponse {
         canonical_id: request.canonical_id,
         layer_id,
+    }))
+}
+
+async fn memory_clear_decree(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<ClearDecreeRequest>,
+) -> ApiResult<ClearDecreeResponse> {
+    let mut manager = lock_manager(&state)?;
+
+    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let s = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        (s, ids)
+    } else {
+        let s = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        (s, ids)
+    };
+
+    // Find which layer owns this node.
+    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = if let Some(sid) = extract_session_id(&headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?
+    } else {
+        manager.build_layer_stack().map_err(map_error)?
+    };
+    stack.set_timeline(Arc::new(timeline));
+
+    let previous_strength = stack
+        .clear_decree(&request.canonical_id, &owning_layer_id, &request.actor)
+        .map_err(map_error)?;
+
+    let layer_id = LayerId::new(&owning_layer_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
+    Ok(Json(ClearDecreeResponse {
+        canonical_id: request.canonical_id,
+        layer_id,
+        previous_strength: previous_strength.as_str().to_owned(),
     }))
 }
 
@@ -6906,6 +7020,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         elastane_engine::Error::DecreeBlocksWrite { .. } | elastane_engine::Error::DecreeBlocksInternalize { .. } => {
             StatusCode::CONFLICT
         }
+        elastane_engine::Error::NotADecree { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -8423,6 +8538,7 @@ mod tests {
                     .route("/memory/add-batch", post(memory_add_batch))
                     .route("/memory/extract", post(memory_extract))
                     .route("/memory/update", post(memory_update))
+                    .route("/memory/clear-decree", post(memory_clear_decree))
                     .route("/memory/list", post(memory_list))
                     .route("/memory/history", post(memory_history))
                     .route("/ingest/runs/list", post(ingestion_run_list))
@@ -12589,6 +12705,248 @@ mod tests {
         );
     }
 
+    /// Reads the `after` property snapshot of the most recent timeline entry for
+    /// a canonical_id. Properties serialize as grafeo-tagged values, so a string
+    /// property `p` reads as `after[p]["String"]`.
+    fn latest_after_snapshot(client: &reqwest::blocking::Client, base_url: &str, cid: &str) -> serde_json::Value {
+        let history: serde_json::Value = client
+            .post(format!("{base_url}/memory/history"))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        entries.last().unwrap()["after"].clone()
+    }
+
+    #[test]
+    fn memory_add_with_decree_marks_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "decree-add-cid";
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "S3 buckets must not be public",
+                "actor": "svc",
+                "metadata": { "canonical_id": cid },
+                "decree_strength": "binding"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let after = latest_after_snapshot(&client, &server.base_url, cid);
+        assert_eq!(
+            after["_decree_strength"]["String"].as_str(),
+            Some("binding"),
+            "add --decree must stamp _decree_strength"
+        );
+    }
+
+    #[test]
+    fn memory_add_decree_with_infer_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "policy",
+                "actor": "svc",
+                "infer": true,
+                "decree_strength": "binding"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400, "--decree cannot combine with --infer");
+    }
+
+    #[test]
+    fn memory_add_unknown_decree_strength_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "policy",
+                "actor": "svc",
+                "decree_strength": "mandatory"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400, "an unknown strength must be a loud error");
+    }
+
+    #[test]
+    fn memory_update_preserves_existing_decree() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "decree-preserve-cid";
+        client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "original",
+                "actor": "svc",
+                "metadata": { "canonical_id": cid },
+                "decree_strength": "binding"
+            }))
+            .send()
+            .unwrap();
+
+        // A plain revise (no decree flag) must not silently demote the decree.
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": cid,
+                "content": "revised text",
+                "actor": "svc"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let after = latest_after_snapshot(&client, &server.base_url, cid);
+        assert_eq!(
+            after["_decree_strength"]["String"].as_str(),
+            Some("binding"),
+            "a plain revise must preserve the decree"
+        );
+        assert_eq!(
+            after["body"]["String"].as_str(),
+            Some("revised text"),
+            "the revised text must be written"
+        );
+    }
+
+    #[test]
+    fn memory_update_changes_decree_strength() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "decree-flip-cid";
+        client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "policy",
+                "actor": "svc",
+                "metadata": { "canonical_id": cid },
+                "decree_strength": "binding"
+            }))
+            .send()
+            .unwrap();
+
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .json(&serde_json::json!({
+                "canonical_id": cid,
+                "content": "policy",
+                "actor": "svc",
+                "decree_strength": "advisory"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let after = latest_after_snapshot(&client, &server.base_url, cid);
+        assert_eq!(
+            after["_decree_strength"]["String"].as_str(),
+            Some("advisory"),
+            "update --decree must flip binding to advisory"
+        );
+    }
+
+    #[test]
+    fn memory_clear_decree_demotes_and_records_action() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "decree-clear-cid";
+        client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "policy",
+                "actor": "svc",
+                "metadata": { "canonical_id": cid },
+                "decree_strength": "binding"
+            }))
+            .send()
+            .unwrap();
+
+        let resp = client
+            .post(format!("{}/memory/clear-decree", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid, "actor": "svc" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["previous_strength"].as_str(), Some("binding"));
+
+        // The node is demoted: the property is gone, the knowledge (body) stays.
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        let last = entries.last().unwrap();
+        assert_eq!(last["action"].as_str(), Some("ClearDecree"));
+        let after = last["after"].as_object().unwrap();
+        assert!(
+            !after.contains_key("_decree_strength"),
+            "clear must strip the decree property"
+        );
+        assert_eq!(
+            after["body"]["String"].as_str(),
+            Some("policy"),
+            "clear must keep the underlying knowledge"
+        );
+    }
+
+    #[test]
+    fn memory_clear_decree_on_non_decree_is_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = "not-a-decree-cid";
+        client
+            .post(format!("{}/memory/add", server.base_url))
+            .json(&serde_json::json!({
+                "content": "plain fact",
+                "actor": "svc",
+                "metadata": { "canonical_id": cid }
+            }))
+            .send()
+            .unwrap();
+
+        let resp = client
+            .post(format!("{}/memory/clear-decree", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid, "actor": "svc" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 409, "clearing a non-decree must be a loud error");
+    }
+
     #[test]
     fn memory_extract_not_found_returns_404() {
         let dir = tempfile::tempdir().unwrap();
@@ -14632,11 +14990,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 23, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 24, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            30,
-            "total data-plane endpoint count drifted from audited surface (30)"
+            31,
+            "total data-plane endpoint count drifted from audited surface (31)"
         );
     }
 

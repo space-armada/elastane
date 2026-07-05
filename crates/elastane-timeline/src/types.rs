@@ -26,6 +26,10 @@ pub enum ChangeAction {
     Materialize { sources: Vec<LayerId>, target: LayerId },
     /// An entity was internalized (derived copy) from one layer to another.
     Internalize { from: LayerId, to: LayerId },
+    /// A decree was cleared, demoting the entity to an ordinary fact in its
+    /// layer. The affected layer is the entry's `layer` field; no source or
+    /// target is carried.
+    ClearDecree,
 }
 
 impl fmt::Display for ChangeAction {
@@ -39,6 +43,7 @@ impl fmt::Display for ChangeAction {
             Self::ConsensusPromote { .. } => write!(f, "ConsensusPromote"),
             Self::Materialize { .. } => write!(f, "Materialize"),
             Self::Internalize { .. } => write!(f, "Internalize"),
+            Self::ClearDecree => write!(f, "ClearDecree"),
         }
     }
 }
@@ -111,6 +116,7 @@ mod tests {
         assert_eq!(ChangeAction::Create.to_string(), "Create");
         assert_eq!(ChangeAction::Update.to_string(), "Update");
         assert_eq!(ChangeAction::Delete.to_string(), "Delete");
+        assert_eq!(ChangeAction::ClearDecree.to_string(), "ClearDecree");
         assert_eq!(
             ChangeAction::Promote {
                 from: test_layer_id("a"),
