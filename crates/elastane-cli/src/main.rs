@@ -1004,31 +1004,77 @@ enum MaterializeAction {
 
 #[derive(Debug, Subcommand)]
 enum CredentialAction {
-    /// Store a credential for a remote server in the system keychain.
+    /// Store a credential in the system keychain.
     Store {
         /// Remote server URL (e.g., https://elastane.corp.example.com).
+        #[arg(long, conflicts_with = "env_var", required_unless_present = "env_var")]
+        server: Option<String>,
+
+        /// Provider env-var name to key the credential by (e.g., OPENAI_API_KEY).
         #[arg(long)]
-        server: String,
+        env_var: Option<String>,
     },
 
-    /// Delete a stored credential for a remote server from the system keychain.
+    /// Delete a stored credential from the system keychain.
     Delete {
         /// Remote server URL.
+        #[arg(long, conflicts_with = "env_var", required_unless_present = "env_var")]
+        server: Option<String>,
+
+        /// Provider env-var name whose keychain entry to delete (e.g., OPENAI_API_KEY).
         #[arg(long)]
-        server: String,
+        env_var: Option<String>,
     },
 
-    /// Check whether a credential exists for a remote server.
+    /// Check whether a credential exists.
     Show {
         /// Remote server URL.
+        #[arg(long, conflicts_with = "env_var", required_unless_present = "env_var")]
+        server: Option<String>,
+
+        /// Provider env-var name to look up (e.g., OPENAI_API_KEY).
         #[arg(long)]
-        server: String,
+        env_var: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
         json: bool,
     },
+}
+
+/// The keychain entry a `credential` subcommand acts on: either a remote server
+/// URL or a provider env-var name. clap enforces that exactly one of the two
+/// selectors is present, so [`Self::from_args`] never sees an ambiguous pair.
+enum CredentialTarget {
+    Server(String),
+    EnvVar(String),
+}
+
+impl CredentialTarget {
+    fn from_args(server: Option<String>, env_var: Option<String>) -> Self {
+        match (server, env_var) {
+            (Some(s), None) => Self::Server(s),
+            (None, Some(e)) => Self::EnvVar(e),
+            _ => unreachable!("clap enforces exactly one of --server / --env-var"),
+        }
+    }
+
+    /// The keychain key: the server URL or the env-var name, verbatim.
+    fn key(&self) -> &str {
+        match self {
+            Self::Server(s) => s,
+            Self::EnvVar(e) => e,
+        }
+    }
+
+    /// Human-readable label for status messages.
+    fn describe(&self) -> String {
+        match self {
+            Self::Server(s) => s.clone(),
+            Self::EnvVar(e) => format!("env var {e}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1598,7 +1644,8 @@ fn run(cli: Cli) -> CliResult<()> {
         }
         Command::Token { action } => token_cmd::run_token(action),
         Command::Credential { action } => match action {
-            CredentialAction::Store { server } => {
+            CredentialAction::Store { server, env_var } => {
+                let target = CredentialTarget::from_args(server, env_var);
                 let token = rpassword::prompt_password("API token: ").map_err(|e| CliError::Validation {
                     reason: format!("failed to read token: {e}"),
                 })?;
@@ -1608,24 +1655,33 @@ fn run(cli: Cli) -> CliResult<()> {
                         reason: "token must not be empty".to_string(),
                     });
                 }
-                credential::keychain_store(&server, token).map_err(|reason| CliError::Validation { reason })?;
-                eprintln!("Credential stored for {server}");
+                credential::keychain_store(target.key(), token).map_err(|reason| CliError::Validation { reason })?;
+                eprintln!("Credential stored for {}", target.describe());
                 Ok(())
             }
-            CredentialAction::Delete { server } => {
-                credential::keychain_delete(&server).map_err(|reason| CliError::Validation { reason })?;
-                eprintln!("Credential deleted for {server}");
+            CredentialAction::Delete { server, env_var } => {
+                let target = CredentialTarget::from_args(server, env_var);
+                credential::keychain_delete(target.key()).map_err(|reason| CliError::Validation { reason })?;
+                eprintln!("Credential deleted for {}", target.describe());
                 Ok(())
             }
-            CredentialAction::Show { server, json } => {
-                let found = credential::resolve_remote_credential(&server).is_some();
+            CredentialAction::Show { server, env_var, json } => {
+                let target = CredentialTarget::from_args(server, env_var);
+                let found = match &target {
+                    CredentialTarget::Server(url) => credential::resolve_remote_credential(url).is_some(),
+                    CredentialTarget::EnvVar(name) => credential::resolve_provider_api_key(name).is_some(),
+                };
                 if json {
                     #[derive(Serialize)]
-                    struct CredentialShowOutput<'a> {
-                        server: &'a str,
-                        found: bool,
+                    #[serde(untagged)]
+                    enum CredentialShowOutput<'a> {
+                        Server { server: &'a str, found: bool },
+                        EnvVar { env_var: &'a str, found: bool },
                     }
-                    let output = CredentialShowOutput { server: &server, found };
+                    let output = match &target {
+                        CredentialTarget::Server(url) => CredentialShowOutput::Server { server: url, found },
+                        CredentialTarget::EnvVar(name) => CredentialShowOutput::EnvVar { env_var: name, found },
+                    };
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
@@ -1633,9 +1689,9 @@ fn run(cli: Cli) -> CliResult<()> {
                         })?,
                     );
                 } else if found {
-                    println!("Credential found for {server}");
+                    println!("Credential found for {}", target.describe());
                 } else {
-                    println!("No credential found for {server}");
+                    println!("No credential found for {}", target.describe());
                 }
                 Ok(())
             }
@@ -6672,5 +6728,84 @@ new_parent_layer_id = "shared"
             result.is_err(),
             "expected parse error when no canonical_id given to revive"
         );
+    }
+
+    #[test]
+    fn clap_parses_credential_store_with_server() {
+        let cli = Cli::parse_from(["elastane", "credential", "store", "--server", "https://host"]);
+        match cli.command {
+            Command::Credential {
+                action: CredentialAction::Store { server, env_var },
+            } => {
+                assert_eq!(server.as_deref(), Some("https://host"));
+                assert_eq!(env_var, None);
+            }
+            other => panic!("expected credential store command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_credential_store_with_env_var() {
+        let cli = Cli::parse_from(["elastane", "credential", "store", "--env-var", "OPENAI_API_KEY"]);
+        match cli.command {
+            Command::Credential {
+                action: CredentialAction::Store { server, env_var },
+            } => {
+                assert_eq!(server, None);
+                assert_eq!(env_var.as_deref(), Some("OPENAI_API_KEY"));
+            }
+            other => panic!("expected credential store command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_credential_store_with_both_selectors() {
+        let result = Cli::try_parse_from([
+            "elastane",
+            "credential",
+            "store",
+            "--server",
+            "https://host",
+            "--env-var",
+            "OPENAI_API_KEY",
+        ]);
+        assert!(
+            result.is_err(),
+            "expected parse error when --server and --env-var both given"
+        );
+    }
+
+    #[test]
+    fn clap_rejects_credential_store_without_selector() {
+        let result = Cli::try_parse_from(["elastane", "credential", "store"]);
+        assert!(
+            result.is_err(),
+            "expected parse error when neither --server nor --env-var given"
+        );
+    }
+
+    #[test]
+    fn clap_rejects_credential_show_without_selector() {
+        let result = Cli::try_parse_from(["elastane", "credential", "show"]);
+        assert!(
+            result.is_err(),
+            "expected parse error when neither --server nor --env-var given"
+        );
+    }
+
+    #[test]
+    fn credential_target_from_server_arg() {
+        let target = CredentialTarget::from_args(Some("https://host".to_string()), None);
+        assert!(matches!(target, CredentialTarget::Server(_)));
+        assert_eq!(target.key(), "https://host");
+        assert_eq!(target.describe(), "https://host");
+    }
+
+    #[test]
+    fn credential_target_from_env_var_arg() {
+        let target = CredentialTarget::from_args(None, Some("OPENAI_API_KEY".to_string()));
+        assert!(matches!(target, CredentialTarget::EnvVar(_)));
+        assert_eq!(target.key(), "OPENAI_API_KEY");
+        assert_eq!(target.describe(), "env var OPENAI_API_KEY");
     }
 }

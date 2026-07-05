@@ -41,3 +41,23 @@ fn credential_show_against_empty_mock_backend_returns_not_found() {
     assert_eq!(parsed["server"], "https://e2e.example.com", "got {parsed}");
     assert_eq!(parsed["found"], false, "got {parsed}");
 }
+
+#[test]
+fn credential_show_env_var_against_empty_mock_backend_returns_not_found() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+
+    // Clear the env var so a developer's real key can't make this non-deterministic;
+    // with an empty mock keychain the lookup must report not-found.
+    let assert = project
+        .cmd()
+        .env_remove("OPENAI_API_KEY")
+        .args(["credential", "show", "--env-var", "OPENAI_API_KEY", "--json"])
+        .assert()
+        .success();
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&assert.get_output().stdout).expect("credential show --json output is valid JSON");
+    assert_eq!(parsed["env_var"], "OPENAI_API_KEY", "got {parsed}");
+    assert_eq!(parsed["found"], false, "got {parsed}");
+}
