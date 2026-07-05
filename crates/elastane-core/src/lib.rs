@@ -42,5 +42,5 @@ pub use types::{
     ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
     PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome,
     SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap,
-    TierHierarchy, TierName, VectorQuery, decompose_fusion_contributions,
+    TierHierarchy, TierName, VectorQuery, decompose_fusion_contributions, decree_strength_from,
 };

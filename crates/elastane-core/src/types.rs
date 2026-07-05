@@ -564,7 +564,11 @@ impl DecreeStrength {
 /// Returns `Ok(None)` when the node carries no `_decree_strength` property. A
 /// present property with an unknown string or a non-string value is a loud
 /// error at the read boundary, rather than being silently ignored.
-fn decree_strength_of(properties: &HashMap<String, Value>) -> crate::Result<Option<DecreeStrength>> {
+///
+/// Callers holding a `SearchHit` or `RankedHit` should use the accessors on
+/// those types; this is for reading the strength off a raw property map, such
+/// as a node subgraph exported during query resolution.
+pub fn decree_strength_from(properties: &HashMap<String, Value>) -> crate::Result<Option<DecreeStrength>> {
     match properties.get("_decree_strength") {
         None => Ok(None),
         Some(Value::String(s)) if s == "advisory" => Ok(Some(DecreeStrength::Advisory)),
@@ -623,7 +627,7 @@ impl SearchHit {
     ///
     /// A present but unrecognized `_decree_strength` value is a loud error.
     pub fn decree_strength(&self) -> crate::Result<Option<DecreeStrength>> {
-        decree_strength_of(&self.properties)
+        decree_strength_from(&self.properties)
     }
 
     /// Returns `true` if this hit is a binding decree.
@@ -986,7 +990,7 @@ impl RankedHit {
     ///
     /// A present but unrecognized `_decree_strength` value is a loud error.
     pub fn decree_strength(&self) -> crate::Result<Option<DecreeStrength>> {
-        decree_strength_of(&self.properties)
+        decree_strength_from(&self.properties)
     }
 
     /// Returns `true` if this hit is a binding decree.

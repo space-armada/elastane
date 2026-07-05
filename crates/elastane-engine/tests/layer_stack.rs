@@ -1605,6 +1605,161 @@ fn query_higher_priority_wins() {
     assert_eq!(find_entity_name(&result, "hp-1"), Some("shared-version".to_string()));
 }
 
+// ── Decree resolution tests (query path) ───────────────────────
+
+/// Inserts a Concept carrying a name and a `_decree_strength` marker.
+fn insert_decree_concept(layer: &dyn Layer, canonical_id: &str, name: &str, strength: &str) {
+    insert_node_with_properties(
+        layer,
+        canonical_id,
+        "Concept",
+        &[
+            ("name", Value::String(name.into())),
+            ("_decree_strength", Value::String(strength.into())),
+        ],
+    );
+}
+
+#[test]
+fn query_decree_wins_under_higher_priority_wins() {
+    let stack = build_stack();
+
+    // Non-decree in shared (priority 0); binding decree in private (priority 10).
+    insert_named_node(stack.get_layer("shared").unwrap(), "dq-hpw", "Concept", "shared-plain");
+    insert_decree_concept(
+        stack.get_layer("private").unwrap(),
+        "dq-hpw",
+        "private-decree",
+        "binding",
+    );
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(
+        result.entities[0].layer.as_str(),
+        "private",
+        "the decree wins over the higher-authority copy"
+    );
+    assert_eq!(find_entity_name(&result, "dq-hpw"), Some("private-decree".to_string()));
+}
+
+#[test]
+fn query_decree_wins_under_most_recent_wins() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
+
+    // Decree in shared (older); newer non-decree in private.
+    insert_node_with_properties(
+        stack.get_layer("shared").unwrap(),
+        "dq-mrw",
+        "Concept",
+        &[
+            ("name", Value::String("shared-decree".into())),
+            ("_decree_strength", Value::String("binding".into())),
+            ("updated_at", Value::Int64(1000)),
+        ],
+    );
+    insert_timestamped_node(
+        stack.get_layer("private").unwrap(),
+        "dq-mrw",
+        "Concept",
+        "private-new",
+        2000,
+    );
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name, n.updated_at")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(
+        result.entities[0].layer.as_str(),
+        "shared",
+        "the decree wins over the newer copy"
+    );
+}
+
+#[test]
+fn query_decree_overrides_custom_resolver() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
+    // A resolver that would always pick the private copy.
+    stack.set_conflict_policy(ConflictPolicy::Custom(Arc::new(|candidates| {
+        candidates
+            .iter()
+            .find(|e| e.layer.as_str() == "private")
+            .cloned()
+            .unwrap_or_else(|| candidates[0].clone())
+    })));
+
+    insert_decree_concept(
+        stack.get_layer("shared").unwrap(),
+        "dq-cust",
+        "shared-decree",
+        "advisory",
+    );
+    insert_named_node(
+        stack.get_layer("private").unwrap(),
+        "dq-cust",
+        "Concept",
+        "private-plain",
+    );
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 1);
+    assert_eq!(
+        result.entities[0].layer.as_str(),
+        "shared",
+        "the decree overrides the custom resolver"
+    );
+    assert_eq!(find_entity_name(&result, "dq-cust"), Some("shared-decree".to_string()));
+}
+
+#[test]
+fn query_return_all_keeps_shadowed_decree_copies() {
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
+    stack.set_conflict_policy(ConflictPolicy::ReturnAll);
+
+    insert_named_node(stack.get_layer("shared").unwrap(), "dq-all", "Concept", "shared-plain");
+    insert_decree_concept(
+        stack.get_layer("private").unwrap(),
+        "dq-all",
+        "private-decree",
+        "binding",
+    );
+
+    let result = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap();
+
+    assert_eq!(result.entities.len(), 2, "ReturnAll is exempt from the decree pre-pass");
+}
+
+#[test]
+fn query_unknown_decree_strength_is_a_loud_error() {
+    let stack = build_stack();
+    insert_decree_concept(stack.get_layer("shared").unwrap(), "dq-bad", "bad", "mandatory");
+
+    let err = stack
+        .query("MATCH (n:Concept) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.name")
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid _decree_strength value `mandatory`"),
+        "unexpected error: {err}"
+    );
+}
+
 #[test]
 fn query_returns_results_from_all_layers() {
     let stack = build_stack();
@@ -2156,6 +2311,40 @@ fn insert_search_hybrid_timestamped(
     props.insert("embedding".to_owned(), Value::from(embedding));
     props.insert("updated_at".to_owned(), Value::Int64(updated_at));
     layer.insert_node("Doc", props).unwrap();
+}
+
+/// Inserts a hybrid Doc carrying a `_decree_strength` marker.
+fn insert_search_hybrid_decree(layer: &dyn Layer, canonical_id: &str, body: &str, embedding: &[f32], strength: &str) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    props.insert("_decree_strength".to_owned(), Value::String(strength.into()));
+    layer.insert_node("Doc", props).unwrap();
+}
+
+/// Builds a `SearchRequest` over the `Doc` label with the given cross-layer
+/// ranking policy, matching the shared body/embedding used by decree tests.
+fn decree_search_request(ranking: RankingPolicy) -> SearchRequest {
+    SearchRequest {
+        label: "Doc".to_owned(),
+        vector: Some(VectorQuery {
+            property: "embedding".to_owned(),
+            query_vector: vec![1.0, 0.0, 0.0],
+            ef: None,
+            filters: None,
+        }),
+        text: Some(TextQuery {
+            property: "body".to_owned(),
+            query_text: "decree resolution test".to_owned(),
+        }),
+        k: 10,
+        ranking,
+        per_layer_fusion: None,
+        include_derivations: false,
+        diversity: None,
+        expansion: None,
+    }
 }
 
 /// Creates search indexes on a layer for the `Doc` label.
@@ -3373,6 +3562,249 @@ fn search_conflict_policy_most_recent_wins() {
         recent_hits[0].source_layer.as_str(),
         "personal",
         "should keep hit from layer with newer timestamp"
+    );
+}
+
+// ── Decree resolution tests (search path) ──────────────────────
+
+#[test]
+fn search_decree_beats_higher_authority_under_rrf() {
+    let stack = build_search_stack();
+
+    // Non-decree copy in the most-authoritative layer; a binding decree in a
+    // mid-tier layer. Under RRF the highest-authority copy would ordinarily
+    // represent the id; the decree pre-pass makes the decree win instead.
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "dec-rrf",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid_decree(
+        stack.get_layer("team").unwrap(),
+        "dec-rrf",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        "binding",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&decree_search_request(RankingPolicy::Rrf { k: 60 }))
+        .unwrap();
+
+    let dup: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-rrf"))
+        .collect();
+    assert_eq!(dup.len(), 1, "decree collapses the id to a single winner");
+    assert_eq!(
+        dup[0].source_layer.as_str(),
+        "team",
+        "the decree copy wins over the higher-authority copy"
+    );
+    assert!(dup[0].is_decree(), "the surviving copy is the decree");
+}
+
+#[test]
+fn search_decree_wins_under_higher_priority_wins() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "dec-hpw",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid_decree(
+        stack.get_layer("personal").unwrap(),
+        "dec-hpw",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        "advisory",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&decree_search_request(RankingPolicy::ConflictPolicy(
+            ConflictPolicy::HigherPriorityWins,
+        )))
+        .unwrap();
+
+    let dup: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-hpw"))
+        .collect();
+    assert_eq!(dup.len(), 1);
+    assert_eq!(
+        dup[0].source_layer.as_str(),
+        "personal",
+        "the decree wins even though it sits in the lower-authority layer"
+    );
+    assert!(dup[0].is_decree());
+}
+
+#[test]
+fn search_decree_wins_under_most_recent_wins() {
+    let stack = build_search_stack();
+
+    // Decree in shared (no timestamp); a newer non-decree copy in personal.
+    insert_search_hybrid_decree(
+        stack.get_layer("shared").unwrap(),
+        "dec-mrw",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+        "binding",
+    );
+    insert_search_hybrid_timestamped(
+        stack.get_layer("personal").unwrap(),
+        "dec-mrw",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        2000,
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&decree_search_request(RankingPolicy::ConflictPolicy(
+            ConflictPolicy::MostRecentWins,
+        )))
+        .unwrap();
+
+    let dup: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-mrw"))
+        .collect();
+    assert_eq!(dup.len(), 1);
+    assert_eq!(
+        dup[0].source_layer.as_str(),
+        "shared",
+        "the decree wins over the newer non-decree copy"
+    );
+    assert!(dup[0].is_decree());
+}
+
+#[test]
+fn search_highest_authority_decree_wins_among_decrees() {
+    let stack = build_search_stack();
+
+    // Decree copies in two layers; the higher-authority one wins.
+    insert_search_hybrid_decree(
+        stack.get_layer("shared").unwrap(),
+        "dec-multi",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+        "binding",
+    );
+    insert_search_hybrid_decree(
+        stack.get_layer("personal").unwrap(),
+        "dec-multi",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        "advisory",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&decree_search_request(RankingPolicy::Rrf { k: 60 }))
+        .unwrap();
+
+    let dup: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-multi"))
+        .collect();
+    assert_eq!(dup.len(), 1);
+    assert_eq!(dup[0].source_layer.as_str(), "shared", "highest-authority decree wins");
+}
+
+#[test]
+fn search_return_all_keeps_shadowed_decree_copies() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "dec-all",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid_decree(
+        stack.get_layer("personal").unwrap(),
+        "dec-all",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        "advisory",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let hits = stack
+        .search(&decree_search_request(RankingPolicy::ConflictPolicy(
+            ConflictPolicy::ReturnAll,
+        )))
+        .unwrap();
+
+    let dup = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-all"))
+        .count();
+    assert_eq!(dup, 2, "ReturnAll is exempt from the decree pre-pass");
+}
+
+#[test]
+fn search_include_derivations_keeps_shadowed_decree_copies() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid(
+        stack.get_layer("shared").unwrap(),
+        "dec-deriv",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+    );
+    insert_search_hybrid_decree(
+        stack.get_layer("personal").unwrap(),
+        "dec-deriv",
+        "decree resolution test",
+        &[0.95, 0.05, 0.0],
+        "binding",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let mut request = decree_search_request(RankingPolicy::Rrf { k: 60 });
+    request.include_derivations = true;
+    let hits = stack.search(&request).unwrap();
+
+    let dup = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("dec-deriv"))
+        .count();
+    assert_eq!(dup, 2, "derivation listings are exempt from the decree pre-pass");
+}
+
+#[test]
+fn search_unknown_decree_strength_is_a_loud_error() {
+    let stack = build_search_stack();
+
+    insert_search_hybrid_decree(
+        stack.get_layer("shared").unwrap(),
+        "dec-bad",
+        "decree resolution test",
+        &[1.0, 0.0, 0.0],
+        "mandatory",
+    );
+
+    create_search_indexes_all(&stack);
+
+    let err = stack
+        .search(&decree_search_request(RankingPolicy::Rrf { k: 60 }))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid _decree_strength value `mandatory`"),
+        "unexpected error: {err}"
     );
 }
 

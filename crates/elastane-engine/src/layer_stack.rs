@@ -1574,7 +1574,10 @@ impl LayerStack {
             return Err(Error::DiversityRequiresVector);
         }
 
-        let layer_results = self.search_fan_out_for_request(request)?;
+        let mut layer_results = self.search_fan_out_for_request(request)?;
+        if decree_prepass_applies(&request.ranking, request.include_derivations) {
+            layer_results = apply_decree_prepass_layer_results(layer_results)?;
+        }
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
         if let Some(policy) = expansion {
@@ -1605,7 +1608,10 @@ impl LayerStack {
             return Err(Error::DiversityRequiresVector);
         }
 
-        let layer_results = self.search_fan_out_for_request_explained(request)?;
+        let mut layer_results = self.search_fan_out_for_request_explained(request)?;
+        if decree_prepass_applies(&request.ranking, request.include_derivations) {
+            layer_results = apply_decree_prepass_explained(layer_results)?;
+        }
         let mut fused =
             fuse_cross_layer_explained(layer_results, &request.ranking, request.k, request.include_derivations);
 
@@ -1948,6 +1954,11 @@ impl LayerStack {
         F: Fn(&dyn Layer) -> elastane_core::Result<Vec<SearchHit>> + Sync,
     {
         let fan_out = self.search_fan_out(&search_fn)?;
+        let fan_out = if matches!(self.conflict_policy, ConflictPolicy::ReturnAll) {
+            fan_out
+        } else {
+            apply_decree_prepass(fan_out)?
+        };
 
         let mut hits = match &self.conflict_policy {
             ConflictPolicy::HigherPriorityWins | ConflictPolicy::Custom(_) => search_higher_priority_wins(fan_out),
@@ -2173,6 +2184,7 @@ impl LayerStack {
     /// priority order).
     fn query_higher_priority_wins(&self, gql: &str) -> Result<LayeredQueryResult> {
         let fan_out = self.fan_out(gql)?;
+        let decree_winners = self.query_decree_winners(&fan_out)?;
         let mut seen: HashMap<String, usize> = HashMap::new();
         let mut columns: Option<Vec<String>> = None;
         let mut entities: Vec<LayeredEntity> = Vec::new();
@@ -2187,6 +2199,14 @@ impl LayerStack {
             for row in result.into_rows() {
                 match extract_canonical_id(&row, cols_ref) {
                     Some(cid) => {
+                        // A decreed canonical_id resolves to its winning layer
+                        // only; copies in other layers are shadowed.
+                        if decree_winners
+                            .get(&cid)
+                            .is_some_and(|win| win.as_str() != layer.id().as_str())
+                        {
+                            continue;
+                        }
                         if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(cid) {
                             e.insert(entities.len());
                             entities.push(LayeredEntity {
@@ -2245,12 +2265,21 @@ impl LayerStack {
     /// `i64::MIN` as a tiebreaker, so any entity with a timestamp wins.
     /// When timestamps tie, the higher-priority layer wins.
     fn query_most_recent_wins(&self, gql: &str) -> Result<LayeredQueryResult> {
-        let (columns, groups, no_cid) = self.collect_grouped(gql)?;
+        let (columns, groups, no_cid, decree_winners) = self.collect_grouped(gql)?;
 
         let mut entities: Vec<LayeredEntity> = Vec::new();
         let cols_ref = columns.as_deref().unwrap_or(&[]);
 
-        for (_cid, candidates) in groups {
+        for (cid, candidates) in groups {
+            // A decree wins its canonical_id regardless of timestamp.
+            if let Some(win) = decree_winners.get(&cid) {
+                let best = candidates
+                    .into_iter()
+                    .find(|c| c.layer.as_str() == win.as_str())
+                    .expect("decree winner layer must be among the grouped candidates");
+                entities.push(best);
+                continue;
+            }
             let best = candidates
                 .into_iter()
                 .max_by(|a, b| {
@@ -2274,12 +2303,19 @@ impl LayerStack {
     /// the winner. Single-entity groups are passed through without calling
     /// the resolver.
     fn query_custom(&self, gql: &str, resolver: ConflictResolver) -> Result<LayeredQueryResult> {
-        let (columns, groups, no_cid) = self.collect_grouped(gql)?;
+        let (columns, groups, no_cid, decree_winners) = self.collect_grouped(gql)?;
 
         let mut entities: Vec<LayeredEntity> = Vec::new();
 
-        for (_cid, candidates) in groups {
-            if candidates.len() == 1 {
+        for (cid, candidates) in groups {
+            // A decree wins its canonical_id; the custom resolver is not consulted.
+            if let Some(win) = decree_winners.get(&cid) {
+                let best = candidates
+                    .into_iter()
+                    .find(|c| c.layer.as_str() == win.as_str())
+                    .expect("decree winner layer must be among the grouped candidates");
+                entities.push(best);
+            } else if candidates.len() == 1 {
                 entities.extend(candidates);
             } else {
                 entities.push(resolver(&candidates));
@@ -2294,10 +2330,52 @@ impl LayerStack {
         })
     }
 
+    /// Reads the decree copies among a query fan-out and returns, per
+    /// `canonical_id`, the highest-authority layer holding a decree copy.
+    ///
+    /// Query result rows carry only the projected columns, so `_decree_strength`
+    /// is read from each candidate node's exported subgraph rather than the row.
+    /// Only `canonical_id`s that appear in the fan-out are looked up, bounding
+    /// the work to the result set. An unrecognized `_decree_strength` value is a
+    /// loud error.
+    fn query_decree_winners(&self, fan_out: &[(&dyn Layer, QueryResult)]) -> Result<HashMap<String, LayerId>> {
+        let mut winners: HashMap<String, (i32, LayerId)> = HashMap::new();
+        for (layer, result) in fan_out {
+            let mut seen_in_layer: HashSet<String> = HashSet::new();
+            for row in result.rows() {
+                let Some(cid) = extract_canonical_id(row, &result.columns) else {
+                    continue;
+                };
+                if !seen_in_layer.insert(cid.clone()) {
+                    continue;
+                }
+                let subgraph = layer.export_subgraph(&cid).map_err(Error::Core)?;
+                if elastane_core::decree_strength_from(&subgraph.properties)
+                    .map_err(Error::Core)?
+                    .is_some()
+                {
+                    let priority = layer.priority().value();
+                    match winners.entry(cid) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert((priority, layer.id().clone()));
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            if priority < e.get().0 {
+                                e.insert((priority, layer.id().clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(winners.into_iter().map(|(cid, (_, lid))| (cid, lid)).collect())
+    }
+
     /// Fans out a query and groups results by canonical_id. Returns:
     /// - column names
     /// - ordered map of canonical_id -> Vec<LayeredEntity>
     /// - entities without a canonical_id (always included)
+    /// - per-canonical_id decree winner (highest-authority decree layer)
     ///
     /// Insertion order is preserved via `IndexMap`-style Vec of keys.
     #[allow(clippy::type_complexity)]
@@ -2308,8 +2386,10 @@ impl LayerStack {
         Option<Vec<String>>,
         Vec<(String, Vec<LayeredEntity>)>,
         Vec<LayeredEntity>,
+        HashMap<String, LayerId>,
     )> {
         let fan_out = self.fan_out(gql)?;
+        let decree_winners = self.query_decree_winners(&fan_out)?;
         let mut columns: Option<Vec<String>> = None;
         let mut group_order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<LayeredEntity>> = HashMap::new();
@@ -2351,7 +2431,7 @@ impl LayerStack {
             })
             .collect();
 
-        Ok((columns, ordered, no_cid))
+        Ok((columns, ordered, no_cid, decree_winners))
     }
 
     /// Returns references to all layers sorted by priority (ascending value =
@@ -2778,6 +2858,118 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
     }
 
     None
+}
+
+/// Computes, per `canonical_id`, the priority of the winning decree copy: the
+/// lowest priority value (highest authority) among copies carrying
+/// `_decree_strength`. Copies without a `canonical_id` and non-decree copies
+/// are ignored.
+///
+/// Every hit's `_decree_strength` is validated, so an unrecognized value
+/// anywhere is a loud error even when that copy is not duplicated.
+fn decree_winner_priorities<'a>(hits: impl Iterator<Item = (i32, &'a SearchHit)>) -> Result<HashMap<String, i32>> {
+    let mut winners: HashMap<String, i32> = HashMap::new();
+    for (priority, hit) in hits {
+        if hit.decree_strength().map_err(Error::Core)?.is_some() {
+            if let Some(cid) = &hit.canonical_id {
+                winners
+                    .entry(cid.clone())
+                    .and_modify(|best| {
+                        if priority < *best {
+                            *best = priority;
+                        }
+                    })
+                    .or_insert(priority);
+            }
+        }
+    }
+    Ok(winners)
+}
+
+/// Whether a hit survives the decree pre-pass. A copy of a decreed
+/// `canonical_id` survives only when it sits in the winning (highest-authority)
+/// layer, so the shadowed copies are dropped before resolution. Copies of an
+/// undecreed `canonical_id`, and rows without one, always survive.
+fn survives_decree_prepass(canonical_id: Option<&str>, priority: i32, winners: &HashMap<String, i32>) -> bool {
+    match canonical_id {
+        Some(cid) => winners.get(cid).is_none_or(|&win| win == priority),
+        None => true,
+    }
+}
+
+/// Drops the shadowed copies of every decreed `canonical_id` from a per-layer
+/// search fan-out, keeping only the highest-authority decree copy. Undecreed
+/// ids are untouched. Running this before fusion/dedup makes the surviving
+/// decree copy the resolved representative regardless of ranking or conflict
+/// policy. Returns the fan-out unchanged when no copy is a decree.
+fn apply_decree_prepass(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Result<Vec<(i32, Vec<SearchHit>)>> {
+    let winners = decree_winner_priorities(fan_out.iter().flat_map(|(p, hits)| hits.iter().map(move |h| (*p, h))))?;
+    if winners.is_empty() {
+        return Ok(fan_out);
+    }
+    Ok(fan_out
+        .into_iter()
+        .map(|(p, hits)| {
+            let kept = hits
+                .into_iter()
+                .filter(|h| survives_decree_prepass(h.canonical_id.as_deref(), p, &winners))
+                .collect();
+            (p, kept)
+        })
+        .collect())
+}
+
+/// As [`apply_decree_prepass`], for the [`LayerSearchResult`] fan-out shape used
+/// by the ranked search path.
+fn apply_decree_prepass_layer_results(layer_results: Vec<LayerSearchResult>) -> Result<Vec<LayerSearchResult>> {
+    let winners = decree_winner_priorities(
+        layer_results
+            .iter()
+            .flat_map(|lr| lr.hits.iter().map(move |h| (lr.priority.value(), h))),
+    )?;
+    if winners.is_empty() {
+        return Ok(layer_results);
+    }
+    Ok(layer_results
+        .into_iter()
+        .map(|mut lr| {
+            let p = lr.priority.value();
+            lr.hits
+                .retain(|h| survives_decree_prepass(h.canonical_id.as_deref(), p, &winners));
+            lr
+        })
+        .collect())
+}
+
+/// As [`apply_decree_prepass`], for the explain-mode fan-out shape, whose hits
+/// carry a stage-1 breakdown alongside each [`SearchHit`].
+fn apply_decree_prepass_explained(
+    layer_results: Vec<LayerSearchResultExplained>,
+) -> Result<Vec<LayerSearchResultExplained>> {
+    let winners = decree_winner_priorities(
+        layer_results
+            .iter()
+            .flat_map(|lr| lr.hits.iter().map(move |(h, _)| (lr.priority.value(), h))),
+    )?;
+    if winners.is_empty() {
+        return Ok(layer_results);
+    }
+    Ok(layer_results
+        .into_iter()
+        .map(|mut lr| {
+            let p = lr.priority.value();
+            lr.hits
+                .retain(|(h, _)| survives_decree_prepass(h.canonical_id.as_deref(), p, &winners));
+            lr
+        })
+        .collect())
+}
+
+/// The decree pre-pass collapses each decreed `canonical_id` to its winning
+/// copy, so it is skipped for the deliberately non-deduplicating search
+/// surfaces: derivation listings and the `ReturnAll` conflict policy.
+fn decree_prepass_applies(ranking: &RankingPolicy, include_derivations: bool) -> bool {
+    !include_derivations && !matches!(ranking, RankingPolicy::ConflictPolicy(ConflictPolicy::ReturnAll))
 }
 
 /// `HigherPriorityWins` for search hits: first-seen `canonical_id` wins
