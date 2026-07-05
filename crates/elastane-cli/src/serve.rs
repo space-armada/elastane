@@ -588,12 +588,16 @@ async fn healthz() -> impl IntoResponse {
 /// since gone unhealthy (lock lost, file removed). Any error is collapsed to the
 /// fixed `database` check key — no path, config, or error detail leaks.
 async fn readyz(State(manager): State<Arc<Mutex<DatabaseManager>>>) -> impl IntoResponse {
-    let ready = {
-        let manager = manager.lock().unwrap();
-        match manager.registry() {
+    let ready = match manager.lock() {
+        Ok(manager) => match manager.registry() {
             Some(registry) => registry.has_active_tokens().is_ok(),
             None => false,
-        }
+        },
+        // A poisoned lock means a handler panicked mid-mutation and the database
+        // subsystem is wedged. That is exactly the "opened at startup but since
+        // gone unhealthy" case readiness exists to catch, so report not-ready
+        // (503) rather than panicking the probe.
+        Err(_) => false,
     };
     if ready {
         (StatusCode::OK, READYZ_READY_BODY)
@@ -1827,7 +1831,7 @@ async fn resolve_bearer_token(state: &AppState, token: &str) -> Result<Authentic
     let token_hash = hash_token(token);
 
     let record = {
-        let manager = state.manager.lock().unwrap();
+        let manager = lock_manager(state).map_err(|e| e.into_response())?;
         match manager.registry() {
             Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
             None => None,
@@ -2186,7 +2190,10 @@ async fn admin_auth_middleware(
         && boot == token
     {
         let no_active_tokens = {
-            let manager = state.manager.lock().unwrap();
+            let manager = match lock_manager(&state) {
+                Ok(m) => m,
+                Err(e) => return e.into_response(),
+            };
             match manager.registry() {
                 Some(registry) => !registry.has_active_tokens().unwrap_or(true),
                 None => false,
@@ -2230,7 +2237,10 @@ async fn admin_auth_middleware(
 
     let token_hash = hash_token(&token);
     let record = {
-        let manager = state.manager.lock().unwrap();
+        let manager = match lock_manager(&state) {
+            Ok(m) => m,
+            Err(e) => return e.into_response(),
+        };
         match manager.registry() {
             Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
             None => None,
