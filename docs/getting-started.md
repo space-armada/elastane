@@ -60,7 +60,32 @@ your coding agent (Claude Code or Cursor) starts elastane.
 ### Avoiding plaintext secrets in your shell profile
 
 If you'd rather not put the key in `~/.zshrc` or `~/.bashrc` in plaintext,
-two common patterns work today without any elastane-specific configuration:
+store it in the OS keychain. Elastane keys the entry by the provider env-var
+name:
+
+```sh
+elastane credential store --env-var OPENAI_API_KEY
+```
+
+The command prompts for the key and writes it to the OS-native keychain
+(Keychain on macOS, Secret Service on Linux). When `OPENAI_API_KEY` is unset,
+the server launched by `elastane connect` falls back to this keychain entry.
+Use the same form for the other API-key providers — `--env-var VOYAGE_API_KEY`
+or `--env-var MISTRAL_API_KEY`.
+
+The environment variable always wins. If `OPENAI_API_KEY` is exported, its
+value is used and the keychain is ignored. Inspect or remove a stored entry
+with:
+
+```sh
+elastane credential show --env-var OPENAI_API_KEY
+elastane credential delete --env-var OPENAI_API_KEY
+```
+
+AWS Bedrock is unaffected. It authenticates through the AWS default credential
+chain rather than an API key, so there's no keychain entry to store.
+
+Two shell-level patterns also work if you prefer them:
 
 - **direnv** — drop a `.envrc` in your project directory that exports
   `OPENAI_API_KEY`, then `direnv allow`. The variable is exported only
@@ -68,10 +93,6 @@ two common patterns work today without any elastane-specific configuration:
 - **1Password CLI** (or similar password-manager CLIs) — wrap your shell
   with `op run -- elastane …` or use `op read` in a small wrapper script
   that exports the key just-in-time before launching the agent.
-
-First-class keychain support for embedding-provider keys is not yet
-implemented; today the keychain is used only for the remote-server access
-token (see [remote-ingestion-setup.md](operations/remote-ingestion-setup.md)).
 
 ## Step 3: Initialize in your project
 
