@@ -692,12 +692,17 @@ pub(crate) async fn build_embedding_provider(
         ))));
     }
 
-    // Only the HTTP-key providers read a single bearer key from the environment.
-    // Bedrock authenticates through the AWS credential chain, so its arm never
-    // touches `api_key_env`.
+    // Only the HTTP-key providers read a single bearer key, resolved env-first
+    // then from the OS keychain keyed by the same `api_key_env` name. Bedrock
+    // authenticates through the AWS credential chain, so its arm never touches
+    // `api_key_env`.
     let api_key = || {
-        std::env::var(&config.api_key_env)
-            .map_err(|_| format!("embedding API key env var `{}` not set", config.api_key_env))
+        crate::credential::resolve_provider_api_key(&config.api_key_env).ok_or_else(|| {
+            format!(
+                "embedding API key not found in env var `{}` or keychain",
+                config.api_key_env
+            )
+        })
     };
 
     let provider: Arc<dyn EmbeddingProvider> = match config.provider.as_str() {
@@ -754,12 +759,17 @@ pub(crate) async fn build_extraction_provider_from_config(
         return Ok(Arc::new(elastane_inference::FakeExtractionProvider));
     }
 
-    // Only the HTTP-key providers read a single bearer key from the environment.
-    // Bedrock authenticates through the AWS credential chain, so its arm never
-    // touches `api_key_env`.
+    // Only the HTTP-key providers read a single bearer key, resolved env-first
+    // then from the OS keychain keyed by the same `api_key_env` name. Bedrock
+    // authenticates through the AWS credential chain, so its arm never touches
+    // `api_key_env`.
     let api_key = || {
-        std::env::var(&config.api_key_env)
-            .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))
+        crate::credential::resolve_provider_api_key(&config.api_key_env).ok_or_else(|| {
+            format!(
+                "extraction API key not found in env var `{}` or keychain",
+                config.api_key_env
+            )
+        })
     };
 
     let provider: Arc<dyn ExtractionProvider> = match config.provider.as_str() {
@@ -802,10 +812,15 @@ pub(crate) async fn build_fact_verifier(registry: &LayerRegistry) -> Result<Opti
     }
 
     // Bedrock rides the AWS credential chain; only the HTTP-key providers read a
-    // bearer key from `api_key_env`.
+    // bearer key, resolved env-first then from the OS keychain keyed by the same
+    // `api_key_env` name.
     let api_key = || {
-        std::env::var(&config.api_key_env)
-            .map_err(|_| format!("extraction API key env var `{}` not set", config.api_key_env))
+        crate::credential::resolve_provider_api_key(&config.api_key_env).ok_or_else(|| {
+            format!(
+                "extraction API key not found in env var `{}` or keychain",
+                config.api_key_env
+            )
+        })
     };
 
     let verifier: Arc<dyn FactVerifier> = match config.provider.as_str() {

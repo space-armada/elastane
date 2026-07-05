@@ -52,6 +52,31 @@ pub(crate) fn resolve_introspection_secret(endpoint: &str, env_var_name: &str) -
     }
 }
 
+/// Resolve a provider API key by its configured env-var name.
+///
+/// Embedding- and extraction-provider credentials follow the same env → keychain
+/// chain as every other secret in the binary. The env-var value wins; when it is
+/// unset, the OS keychain is consulted under an entry keyed by that exact env-var
+/// name (e.g. `OPENAI_API_KEY`). Returns `None` when neither holds a value.
+pub(crate) fn resolve_provider_api_key(env_var_name: &str) -> Option<String> {
+    let env_val = std::env::var(env_var_name).ok();
+    resolve_provider_api_key_with(env_var_name, env_val.as_deref(), keychain_get)
+}
+
+/// Testable core of [`resolve_provider_api_key`] with an injected keychain lookup.
+///
+/// The env-var name doubles as the keychain key (no URL normalization — a
+/// provider key has no server URL), so the lookup receives it verbatim.
+fn resolve_provider_api_key_with(
+    env_var_name: &str,
+    env_val: Option<&str>,
+    keychain: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    match resolve_credential(env_var_name, env_val, keychain)? {
+        Credential::BearerToken(secret) => Some(secret),
+    }
+}
+
 /// Resolve the credential command `elastane connect` runs to mint a token.
 ///
 /// The command line is configuration, not a secret, so it follows the same
@@ -230,6 +255,33 @@ mod tests {
         if let Some(val) = original {
             unsafe { std::env::set_var(CREDENTIAL_COMMAND_ENV, val) };
         }
+    }
+
+    #[test]
+    fn resolve_provider_api_key_prefers_env_var() {
+        let key = resolve_provider_api_key_with("OPENAI_API_KEY", Some("env-key"), |_| Some("keychain-key".into()));
+        assert_eq!(key.as_deref(), Some("env-key"));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_falls_back_to_keychain() {
+        let key = resolve_provider_api_key_with("OPENAI_API_KEY", None, |name| {
+            assert_eq!(name, "OPENAI_API_KEY");
+            Some("keychain-key".into())
+        });
+        assert_eq!(key.as_deref(), Some("keychain-key"));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_ignores_empty_env_var() {
+        let key = resolve_provider_api_key_with("OPENAI_API_KEY", Some(""), |_| Some("keychain-key".into()));
+        assert_eq!(key.as_deref(), Some("keychain-key"));
+    }
+
+    #[test]
+    fn resolve_provider_api_key_none_when_nothing_available() {
+        let key = resolve_provider_api_key_with("OPENAI_API_KEY", None, |_| None);
+        assert_eq!(key, None);
     }
 
     #[test]
