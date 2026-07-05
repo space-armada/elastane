@@ -424,10 +424,21 @@ fn value_as_str(v: &Value) -> Option<&str> {
     }
 }
 
+/// Number of columns [`RETURN_COLUMNS`] projects. [`entry_from_row`] reads the
+/// row by fixed position, so it verifies this width before indexing.
+const EXPECTED_COLUMN_COUNT: usize = 11;
+
 /// Reconstructs a `ChangelogEntry` from a query result row.
 ///
 /// Expects columns in the order defined by [`RETURN_COLUMNS`].
 fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
+    if row.len() < EXPECTED_COLUMN_COUNT {
+        return Err(Error::MalformedRow {
+            expected: EXPECTED_COLUMN_COUNT,
+            actual: row.len(),
+        });
+    }
+
     let id = match &row[0] {
         Value::Int64(n) => *n as u64,
         _ => 0,
@@ -481,6 +492,26 @@ mod tests {
 
     fn test_layer_id(name: &str) -> LayerId {
         LayerId::new(name).unwrap()
+    }
+
+    #[test]
+    fn return_columns_width_matches_expected_count() {
+        let actual = RETURN_COLUMNS.split(',').count();
+        assert_eq!(
+            actual, EXPECTED_COLUMN_COUNT,
+            "RETURN_COLUMNS projects {actual} columns but entry_from_row reads {EXPECTED_COLUMN_COUNT}; keep them in sync"
+        );
+    }
+
+    #[test]
+    fn entry_from_row_rejects_short_row() {
+        let row: Vec<Value> = vec![Value::Int64(1); EXPECTED_COLUMN_COUNT - 1];
+        let err = entry_from_row(&row).unwrap_err();
+        assert!(
+            matches!(err, Error::MalformedRow { expected, actual }
+                if expected == EXPECTED_COLUMN_COUNT && actual == EXPECTED_COLUMN_COUNT - 1),
+            "expected MalformedRow, got {err:?}"
+        );
     }
 
     #[test]

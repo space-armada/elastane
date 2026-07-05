@@ -29,6 +29,12 @@ pub enum Error {
     /// An unrecognized entity kind string was encountered.
     #[error("invalid entity kind: {0}")]
     InvalidEntityKind(String),
+
+    /// A changelog query row had fewer columns than the fixed projection
+    /// expects. Reconstructing the entry reads columns by position, so a short
+    /// row is refused rather than indexed out of bounds.
+    #[error("malformed changelog row: expected {expected} columns, got {actual}")]
+    MalformedRow { expected: usize, actual: usize },
 }
 
 #[cfg(test)]
