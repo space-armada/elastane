@@ -64,7 +64,7 @@ use elastane_protocol::{
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::Timeline;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
@@ -1833,7 +1833,14 @@ async fn resolve_bearer_token(state: &AppState, token: &str) -> Result<Authentic
     let record = {
         let manager = lock_manager(state).map_err(|e| e.into_response())?;
         match manager.registry() {
-            Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
+            // A registry read fault is a server error, not "no such token".
+            // Collapsing it to a 401 hides an operational failure from the
+            // operator; log it and surface a generic 500 instead. The body
+            // stays fixed so no registry detail leaks to the caller.
+            Some(registry) => registry.lookup_token_by_hash(&token_hash).map_err(|e| {
+                error!(error = %e, "registry token lookup failed during bearer auth");
+                (StatusCode::INTERNAL_SERVER_ERROR, "token lookup failed").into_response()
+            })?,
             None => None,
         }
     };
@@ -2242,7 +2249,16 @@ async fn admin_auth_middleware(
             Err(e) => return e.into_response(),
         };
         match manager.registry() {
-            Some(registry) => registry.lookup_token_by_hash(&token_hash).ok().flatten(),
+            // A registry read fault is a server error, not "no such token".
+            // Log it and return a generic 500 rather than a misleading 401; the
+            // fixed body leaks no registry detail.
+            Some(registry) => match registry.lookup_token_by_hash(&token_hash) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    error!(error = %e, "registry token lookup failed during admin auth");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "token lookup failed").into_response();
+                }
+            },
             None => None,
         }
     };
