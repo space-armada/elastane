@@ -113,6 +113,10 @@ pub enum Error {
         source: elastane_secret_scanner::Error,
     },
 
+    /// A `_decree_strength` property carried a value outside the known vocabulary.
+    #[error("invalid _decree_strength value `{value}`; expected `advisory` or `binding`")]
+    InvalidDecreeStrength { value: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -289,6 +293,17 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "activation policy violation for tier `contributor`: selector values not allowed under mapped scope: [bob]"
+        );
+    }
+
+    #[test]
+    fn invalid_decree_strength_display() {
+        let err = Error::InvalidDecreeStrength {
+            value: "mandatory".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid _decree_strength value `mandatory`; expected `advisory` or `binding`"
         );
     }
 

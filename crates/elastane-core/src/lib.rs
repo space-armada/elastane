@@ -37,10 +37,10 @@ pub use registry::{
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, CrossLayerFusionExplain, DiversityPolicy, ExpansionExplain, ExpansionPolicy,
-    ExpansionRequest, GraphExpansionConfig, HitClassification, HitExplain, ImportMetadata, ImportResult, LayerId,
-    LayerRegistration, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion,
-    PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit,
-    SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap,
+    ConsensusConfig, ConsensusDecision, CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain,
+    ExpansionPolicy, ExpansionRequest, GraphExpansionConfig, HitClassification, HitExplain, ImportMetadata,
+    ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult, MaterializationStrategy,
+    PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome,
+    SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery, TierConfig, TierConfigMap,
     TierHierarchy, TierName, VectorQuery, decompose_fusion_contributions,
 };
