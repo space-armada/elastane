@@ -190,6 +190,7 @@ dimensions a model supports on its OpenRouter page before configuring.
 | `openai/text-embedding-3-small` | 1536 | Distinct lock tuple from native OpenAI |
 | `google/gemini-embedding-001` | variable | Matryoshka; dimension fixed at config time |
 | `qwen/qwen3-embedding-8b` | variable | Matryoshka; dimension fixed at config time |
+| `baai/bge-m3` | 1024 | Open-weight; broad multilingual coverage |
 
 The configured `--dimensions` must match a width the chosen model actually
 supports. Variable-dimension ("Matryoshka") models accept a range, but the value
@@ -197,6 +198,22 @@ you set is fixed at configuration time and locked thereafter — every stored
 vector must share it. A mismatch between the configured dimensions and what the
 model returns is rejected loudly rather than silently corrupting the vector
 space.
+
+### Multilingual embeddings
+
+For corpora that span multiple languages, two OpenRouter models are good
+starting points:
+
+- `google/gemini-embedding-001` — strong cross-lingual retrieval across many
+  languages. Matryoshka dimensions.
+- `baai/bge-m3` — open-weight, trained on a very broad language set. Reaches
+  lower-resource languages that English-centric models miss. 1024 dimensions,
+  8K context.
+
+Retrieval quality varies by language. Published benchmark scores are averages
+and may not reflect any single language, especially a lower-resource one.
+Evaluate a candidate on a representative sample of your own content before
+committing.
 
 ### OpenRouter extraction
 
@@ -218,10 +235,24 @@ through OpenRouter with native `json_object` support.
 | `openai/gpt-5-mini` | OpenAI | High (native `json_object`) | Recommended default; OpenAI's current small tier |
 | `anthropic/claude-haiku-4.5` | Anthropic | Medium (emulated via OpenRouter) | Strong extractor; confirm JSON mode before relying on it |
 | `google/gemini-3.5-flash` | Google / Gemini | High | Cheap secondary option |
+| `z-ai/glm-5.2` | Z.ai (GLM) | Confirm before relying | Coding/reasoning model with a large context window; validate `json_object` output first |
 
 Model slugs use OpenRouter's `provider/model` format. The list above is a curated
 starting set, not a frozen one — confirm the current slug and JSON-mode behavior
 against each model's card on the OpenRouter models page.
+
+To configure GLM 5.2 through OpenRouter, pass the `z-ai/glm-5.2` slug and the
+OpenRouter key variable:
+
+```sh
+elastane db extraction openrouter z-ai/glm-5.2 --api-key-env OPENROUTER_API_KEY
+```
+
+This needs no new code. It rides the existing `openrouter` arm and its
+OpenAI-compatible endpoint. Elastane passes only the provider and model, so
+GLM's reasoning-effort levels are not configurable from here. Z.ai's
+first-party `glm-5.2` endpoint is a separate host and is not reachable through
+this arm.
 
 Two caveats:
 
