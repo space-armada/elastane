@@ -145,6 +145,10 @@ endpoints can be resolved. `--client-secret-env` names the environment variable
 holding the client secret; the secret itself is never stored on disk. Omit it for
 a public (PKCE-only) client. See [Browser sessions](#browser-sessions-operator-ui).
 
+For an operator setup walkthrough — configuring an IdP, the provider-specific
+values for Google, Okta, and Auth0, and the matching `elastane idp` commands —
+see [operations/oidc-setup.md](../operations/oidc-setup.md).
+
 ### Revocation and token lifetime
 
 Self-contained JWTs cannot be revoked by a registry lookup the way static keys

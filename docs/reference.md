@@ -135,6 +135,12 @@ the data it operates on:
 | `policy get` | Local-or-remote |
 | `policy list` | Local-or-remote |
 | `policy delete` | Local-or-remote |
+| `idp set` | Local-or-remote |
+| `idp get` | Local-or-remote |
+| `idp list` | Local-or-remote |
+| `idp delete` | Local-or-remote |
+| `idp revoke` | Local-or-remote |
+| `idp revocations` | Local-or-remote |
 | `secret-allowlist <action>` | Local-or-remote |
 | `secret-policy <action>` | Local-or-remote |
 | `secret-rules <action>` | Local-only (bundled ruleset, no DB) |
@@ -654,6 +660,92 @@ Remove a tier-level authorization policy (reverts to defaults).
 
 ```
 elastane policy delete --db-dir PATH TIER
+```
+
+### elastane idp
+
+Manage trusted OIDC/JWT issuers for token authentication. This is server-side
+config: an admin action that writes to the server's `_registry.db`, read at
+startup — restart `elastane serve` after a change. Clients that present tokens
+never run it. Run it on the server host (`--db-dir`) or remotely via the
+`/admin/idp/*` API (`--instance`, with an `admin` token). For the end-to-end setup
+flow and provider-specific values, see
+[operations/oidc-setup.md](operations/oidc-setup.md).
+
+#### idp set
+
+Register or replace an issuer's trust configuration.
+
+```
+elastane idp set --db-dir PATH ISSUER --discovery-url URL --audience AUD [flags...]
+```
+
+| Flag | Description |
+|------|-------------|
+| `ISSUER` | Expected `iss` claim value; also the config key (positional) |
+| `--discovery-url` | OIDC discovery URL (`.../.well-known/openid-configuration`); mutually exclusive with `--jwks-url` and `--introspection-url` |
+| `--jwks-url` | Direct JWKS URL, when there is no discovery document |
+| `--introspection-url` | RFC 7662 endpoint; selects introspection validation for opaque tokens instead of local signature checks |
+| `--introspection-client-id` / `--introspection-client-secret-env` | Client credentials for the introspection endpoint; the secret is read from the named env var, never stored |
+| `--introspection-cache-max-secs` | Upper bound on caching a positive introspection result |
+| `--audience` | Accepted `aud` value (repeatable) |
+| `--no-audience-required` | Relax the secure default and accept tokens without a matching `aud` |
+| `--algorithm` | Accepted asymmetric signing algorithm (repeatable; default `RS256`). HMAC and `none` are always rejected |
+| `--leeway-secs` | Tolerated clock skew for `exp`/`nbf`/`iat` (default 60) |
+| `--identity-claim` | `email` (default, requires `email_verified=true`), `sub`, or `preferred-username` |
+| `--principal-type-rule` | Elevation rule `claim=value:type` (repeatable), e.g. `roles=elastane-admin:admin` |
+| `--attribute-claim` | Allow-listed attribute claim `name[:delimiter]` (repeatable), e.g. `groups` |
+| `--max-token-lifetime-secs` | Reject a token whose `exp - iat` exceeds this cap |
+| `--client-id` | OAuth client id enabling browser (Authorization Code) login; requires `--discovery-url` |
+| `--client-secret-env` | Env var holding the browser-login client secret; omit for a public (PKCE) client |
+| `--redirect-url` | Absolute redirect URI (`.../ui/callback`) registered at the IdP |
+| `--scope` | OAuth scope requested during browser login (repeatable; default `openid email profile`) |
+
+#### idp get
+
+Show one issuer's trust configuration.
+
+```
+elastane idp get --db-dir PATH ISSUER
+```
+
+#### idp list
+
+List all configured issuers.
+
+```
+elastane idp list --db-dir PATH
+```
+
+#### idp delete
+
+Remove an issuer's trust configuration.
+
+```
+elastane idp delete --db-dir PATH ISSUER
+```
+
+#### idp revoke
+
+Revoke a still-valid token by its `jti`, adding it to the denylist.
+
+```
+elastane idp revoke --db-dir PATH ISSUER JTI [--expires-at EPOCH] [--reason NOTE]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `ISSUER` | The issuer (`iss`) that minted the token |
+| `JTI` | The token's `jti` claim |
+| `--expires-at` | Epoch seconds after which the denylist entry may be reclaimed; pass the token's `exp`. Defaults to the issuer's max lifetime (or 24h) |
+| `--reason` | Optional note recorded with the revocation |
+
+#### idp revocations
+
+List active (not-yet-expired) token revocations.
+
+```
+elastane idp revocations --db-dir PATH
 ```
 
 ### elastane secret-allowlist
