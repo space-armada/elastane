@@ -59,6 +59,8 @@ Workflows:
 - [Operator Inspection](docs/workflows/operator-inspection.md) — diagnosing
   ingestion runs, explaining search results, and tracing/reviewing graph
   knowledge
+- [Central Knowledge Base](docs/workflows/central-knowledge-base.md) — running a
+  shared central server with authoritative decrees and cross-database sync
 
 Architecture:
 
