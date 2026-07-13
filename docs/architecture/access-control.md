@@ -27,7 +27,10 @@ Elastane's access control model is per-tier, not per-identity:
   when it is not. Auth is required on the default (no `--insecure`) path.
 - **Writes** are gated by each tier's `write_scope`. The default is `own` for
   the identity tier (writer must own the target layer), and `service-only` for
-  ancestor tiers (only `service` or `engine-autonomous` principals may write).
+  ancestor tiers (only `service` or `engine-autonomous` principals may write). A
+  tier may instead be set `explicit`, which gates each layer in it behind a
+  per-layer grant list. This is how an authority/policy layer names designated
+  editors — see [Explicit and group-scoped editors](#explicit-and-group-scoped-editors).
 - **Session creation** validates requested selectors against each tier's
   `activate_scope`. The default `mapped` rejects any selector value not
   derivable from the authenticated identity.
@@ -237,6 +240,10 @@ token's `exp` and is dropped early if the ID token's `jti` is revoked.
 | `SessionState`      | elastane-cli  | `src/serve.rs` | Pre-computed writable layer and activation |
 | `TierPolicy`        | elastane-core | `src/policy.rs` | Per-tier `activate_scope` / `read_scope` / `write_scope` |
 | `_TierPolicyEntry`  | elastane-core | registry | Persisted policy node in `_registry.db` |
+| `LayerGrant`        | elastane-core | `src/registry.rs` | An explicit write grant on one authority layer (grant ID + match tuple + audit fields) |
+| `GranteeKind`       | elastane-core | `src/registry.rs` | `Identity` or `Attribute` — how a grant names its grantee |
+| `_LayerGrantEntry`  | elastane-core | registry | Persisted write-grant node in `_registry.db` |
+| `WriteProvenance`   | elastane-timeline | `src/types.rs` | Matched-grant provenance snapshotted on a changelog entry for an explicit-grant write |
 | `OidcValidator`     | elastane-cli  | `src/oidc/validate.rs` | Validates OIDC tokens (local JWT or introspection) into `AuthenticatedUser` |
 | `OidcConfig` / `IssuerConfig` | elastane-cli | `src/oidc/config.rs` | In-memory per-issuer trust config (keyed by issuer) |
 | `JwksCache`         | elastane-cli  | `src/oidc/jwks.rs` | Cached, kid-matched JWKS with rotation refresh |
@@ -251,8 +258,9 @@ token's `exp` and is dropped early if the ID token's `jti` is revoked.
 | `admin_auth_middleware` | elastane-cli | `src/serve.rs` | Gates `/admin/*`. Bootstrap path is `/admin/token/create`, accessible without auth only when the registry holds zero active admin tokens; otherwise requires a token whose principal type is `Admin`. |
 | `resolve_identity_selectors` | elastane-core | `src/auth.rs` | Maps identity to layer selectors (3-level resolution) |
 | `resolve_identity_writable_layer` | elastane-cli | `src/serve.rs` | Picks the writable layer from resolved selectors |
-| `check_write_authorization` | elastane-cli | `src/serve.rs` | Enforces write-to-own-layer on every mutation |
-| `check_write_scope_policy` | elastane-cli | `src/serve.rs` | Enforces the target tier's `write_scope` (own / service-only) |
+| `check_write_authorization` | elastane-cli | `src/serve.rs` | Enforces write authorization on every mutation; returns the matched grant's provenance for the `explicit` path |
+| `check_write_scope_policy` | elastane-cli | `src/serve.rs` | Enforces the target tier's `write_scope` (own / service-only / explicit-grant match) |
+| `grant_matches` | elastane-cli | `src/serve.rs` | Tests whether an authenticated user matches a layer write grant (identity or attribute) |
 | `evaluate_activation_selectors` | elastane-core | `src/policy.rs` | Enforces `activate_scope` during session creation |
 | `filter_layers_by_read_scope` | elastane-core | `src/policy.rs` | Filters the active layer set by each tier's `read_scope` |
 | `resolve_effective_policy` | elastane-core | `src/policy.rs` | Returns explicit policy if set, else computes defaults from tier position + auth state |
@@ -443,7 +451,11 @@ ancestor tiers and other policy decisions, each tier carries an explicit
     `principal_type` is `Service` or `EngineAutonomous` may write here. This
     is what allows hooks and CI to ingest into project/team/shared layers
     while still blocking interactive users from writing past their own layer.
-  - `explicit`: not yet implemented.
+  - `explicit`: writes to a layer in this tier are allowed only for a principal
+    that matches a per-layer write grant. Grants name an identity or an
+    attribute value (a group). No principal type bypasses a grant. This is the
+    scope authority/policy layers use to name their editors — see [Explicit and
+    group-scoped editors](#explicit-and-group-scoped-editors).
 
 ### Default resolution
 
@@ -484,10 +496,140 @@ classes from above retain their exemptions:
 
 ### Not yet implemented
 
-The `explicit` variant of each scope (allow-list of identities or selectors)
-is parsed but rejected at runtime. Per-identity write/read overrides that
-don't fit the tier model are also out of scope; the policy unit is a tier,
-not an individual user.
+`write_scope = explicit` is implemented (see [Explicit and group-scoped
+editors](#explicit-and-group-scoped-editors)). The `explicit` variant of
+`activate_scope` and `read_scope` is still parsed but rejected at runtime.
+General per-identity write/read overrides that don't fit the tier or the
+per-layer grant model are out of scope; the policy unit is a tier, and grants
+are reserved for a small set of authority layers rather than a per-user ACL.
+
+## Explicit and Group-Scoped Editors
+
+Most tiers are all-or-nothing per identity: you write your own layer (`own`) or
+you must be a service principal (`service-only`). Some knowledge, though, is
+authored directly and may be edited only by specific people. "Terraform is the
+IaC tool" should be revisable only by the infrastructure team. `write_scope =
+explicit` supplies this: a named set of identities, or an attribute-matched
+group, may edit a specific layer while everyone else is refused.
+
+### Authority layers, not knowledge layers
+
+Explicit grants target **authority/policy layers** — directly-authored layers
+that host [decrees](#decrees). They are never applied to consensus-participating
+source layers. This boundary is deliberate. Consensus counts independent
+attestations across distinct owned source layers; letting a group co-write a
+shared *knowledge* layer would collapse N attestations into one mutable store and
+destroy the signal consensus measures. A granted layer is authored directly and
+is not a consensus target, so the consensus invariant stays intact.
+
+Because authority layers are few — a handful of policy tiers — per-layer grants
+stay well clear of the per-user, per-layer ACL blow-up that the tier model exists
+to avoid. Grants are for a small set of authority layers, not a general ACL
+system.
+
+### Grant storage
+
+A grant is a node stored in `_registry.db`, alongside tokens, identity mappings,
+and tier policies. It is runtime-queryable and editable without a restart. Each
+grant carries:
+
+- `grant_id` — a stable UUID that survives revocation, so historical audit
+  records stay intelligible after the grant is gone.
+- `layer_id` — the single authority layer the grant authorizes.
+- `grantee_kind` — `identity` or `attribute`.
+- `grantee_key` / `grantee_value` — the match tuple (see below).
+- `created_at` / `created_by` — the server-derived administrator who created it.
+
+The uniqueness tuple is `(layer_id, grantee_kind, grantee_key, grantee_value)`,
+so creating the same grant twice is idempotent and returns the existing
+`grant_id`. A grant authorizes ordinary writes to its layer — decree create,
+revise, and clear — with no per-operation capability split.
+
+### Identity and attribute grants
+
+- An **identity grant** matches the authenticated identity directly. Its
+  `grantee_key` is the reserved literal `identity` and its `grantee_value` is the
+  identity string (for example `alice@corp.com`).
+- An **attribute grant** matches a value under a named attribute key. Its
+  `grantee_key` is the attribute key (for example `groups`) and its
+  `grantee_value` is the value to match (for example `infra`). "Group grant" is
+  the common description, but storage and matching use the general attribute form
+  rather than a hard-coded `groups` claim.
+
+Matching (`grant_matches`) checks the identity string for identity grants and the
+`AuthenticatedUser.attributes` map for attribute grants. Only attribute-providing
+protocols populate `attributes` — see the [OIDC / JWT authentication
+path](#oidc--jwt-authentication-path). A static API key carries no attributes, so
+it can satisfy identity grants only; attribute grants become live under OIDC.
+
+### Enforcement and composition
+
+`check_write_scope_policy` resolves the target layer's tier policy and, for an
+`explicit` scope, admits only a principal that matches a grant on that layer. The
+three write scopes remain mutually exclusive:
+
+- `own` authorizes only the principal's personal writable layer.
+- `service-only` authorizes `Service` and `EngineAutonomous` principals.
+- `explicit` authorizes only a matching identity or attribute grant.
+
+No principal type implicitly bypasses `explicit`. An administrator may *manage*
+grants but may *edit* an explicitly protected layer only when separately granted.
+A service identity likewise needs its own grant. This keeps a marked-`explicit`
+layer meaningful: there is no hidden universal-writer path. (System-autonomous
+engine writes — consensus materialization and the like — remain exempt from user
+write-scope enforcement as always; that exemption does not turn an ordinary
+decree edit into a system-autonomous operation.)
+
+### An additional target, not a new default
+
+A grant adds an explicitly-named write target. It does not change the principal's
+default `writable_layer_id` or session activation. `check_write_authorization`
+routes an `explicit` (or `service-only`) target straight through on a matching
+grant, without the personal writable-layer comparison that `own` still requires.
+A write that omits a target continues to select the personal writable layer, so
+an authority-layer edit cannot happen by accident — the request must name the
+layer. `memory update`, `clear-decree`, and similar operations locate the owning
+layer from the canonical ID and then apply the same grant check.
+
+### Audit
+
+Every authority-layer edit is recorded in the timeline. The actor is always
+derived server-side from the verified `AuthenticatedUser.identity`; a
+caller-supplied `actor` is never trusted for attribution. A write authorized by
+a grant additionally snapshots a `WriteProvenance` on the changelog entry: the
+acting `principal_type`, the stable `grant_id`, and the match tuple
+(`grantee_kind` / `grantee_key` / `grantee_value`). Snapshotting the tuple keeps
+a historical entry intelligible even after the grant is revoked. Grant creation
+and revocation are themselves audited admin-plane changes with server-derived
+administrator identity.
+
+### Management
+
+Grants extend the `elastane policy` surface and its admin API. `write=explicit`
+is a tier policy, so it is set on the authority *tier*; grants are then attached
+to individual authority *layers* in that tier:
+
+```bash
+# Set the scope on the authority tier (here `shared`).
+elastane policy set    shared write=explicit
+# Attach editors to a specific layer in it (here `infra-policy`).
+elastane policy grant  infra-policy --attribute groups=infra
+elastane policy grant  infra-policy --identity alice@corp.com
+elastane policy grants infra-policy
+elastane policy revoke infra-policy --attribute groups=infra
+```
+
+`--identity` and `--attribute key=value` are mutually exclusive; exactly one is
+required. Remote grant management requires an authenticated `Admin` principal,
+matching the rest of the policy surface, and responses include the stable
+`grant_id` and full match tuple. See [Admin API](admin-api.md).
+
+### Layer deletion
+
+Deleting a layer removes its attached grants as an explicit part of the
+operation, so no authorization record orphans behind a layer that no longer
+exists. A grant cannot be attached to a nonexistent layer in the first place —
+grant creation rejects an unknown layer.
 
 ## Decrees
 
@@ -573,7 +715,9 @@ operations:
   `ClearDecree` timeline action so the audit shows an explicit un-decree rather
   than a silent property edit.
 
-*Who* may create, revise, or clear a decree is a separate authorization concern
-and is not yet enforced beyond the authority tier's `write_scope`. These
-operations are gated only by that `write_scope` today — typically `service-only`,
-so a `service` or `engine-autonomous` principal seeds them.
+*Who* may create, revise, or clear a decree is governed by the host layer's
+`write_scope`. A `service-only` authority tier lets a `service` or
+`engine-autonomous` principal seed decrees. An `explicit` tier restricts editing
+to the layer's named identities or groups — see [Explicit and group-scoped
+editors](#explicit-and-group-scoped-editors). Either way, the create, revise, and
+clear operations are audited in the timeline with the server-derived actor.

@@ -24,6 +24,9 @@ The admin router registers these endpoints:
 | `POST` | `/admin/policy/get` | `elastane policy get` |
 | `POST` | `/admin/policy/list` | `elastane policy list` |
 | `POST` | `/admin/policy/delete` | `elastane policy delete` |
+| `POST` | `/admin/grant/add` | `elastane policy grant` |
+| `POST` | `/admin/grant/list` | `elastane policy grants` |
+| `POST` | `/admin/grant/revoke` | `elastane policy revoke` |
 
 All admin endpoints accept and return JSON. Request and response shapes are
 defined in the protocol crate.
