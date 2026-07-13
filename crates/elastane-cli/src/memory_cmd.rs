@@ -8,14 +8,15 @@ use serde::Serialize;
 
 use elastane_core::LayerId;
 use elastane_protocol::{
-    CertifyRequest, CertifyResponse, ClearDecreeRequest, ClearDecreeResponse, DiversityPolicyDto, InternalizeRequest,
-    InternalizeResponse, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
-    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListRequest,
-    MemoryListResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto,
-    RankingPolicyDto, RevokeCertificationRequest, RevokeCertificationResponse, TextQueryDto,
+    CertificationStatusDto, CertifyRequest, CertifyResponse, ClearDecreeRequest, ClearDecreeResponse,
+    DiversityPolicyDto, InternalizeRequest, InternalizeResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
+    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
+    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
+    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
+    MemoryImportResponse, MemoryListRequest, MemoryListResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, PerLayerFusionDto, RankingPolicyDto, RevokeCertificationRequest, RevokeCertificationResponse,
+    TextQueryDto,
 };
 
 use crate::transport::{Transport, connect_transport_with_instance, destroy_session, post_json, resolve_user_identity};
@@ -135,6 +136,10 @@ pub(crate) enum MemoryAction {
         /// Include derived/materialized memories.
         #[arg(long)]
         include_derivations: bool,
+
+        /// Return only facts with a current certification.
+        #[arg(long)]
+        certified_only: bool,
 
         /// Cross-layer ranking: "rrf", "priority-weighted", or "relevance-only".
         #[arg(long)]
@@ -576,6 +581,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             diversity_fetch_k,
             per_layer_fusion,
             include_derivations,
+            certified_only,
             ranking,
             explain,
             output,
@@ -592,6 +598,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 diversity_fetch_k,
                 per_layer_fusion.as_deref(),
                 include_derivations,
+                certified_only,
                 ranking.as_deref(),
                 explain,
                 output,
@@ -841,6 +848,7 @@ async fn cmd_search(
     diversity_fetch_k: Option<usize>,
     per_layer_fusion: Option<&str>,
     include_derivations: bool,
+    certified_only: bool,
     ranking: Option<&str>,
     explain: bool,
     output: OutputFormat,
@@ -911,6 +919,7 @@ async fn cmd_search(
         tier_names: tier,
         min_score,
         explain,
+        certified_only,
     };
 
     let bytes = post_json(transport, "/search", &request, session_id)
@@ -926,16 +935,22 @@ async fn cmd_search(
             }
         }
         OutputFormat::Table => {
-            let headers = &["ID", "SCORE", "LAYER", "CONTENT"];
+            let headers = &["ID", "SCORE", "LAYER", "CERT", "CONTENT"];
             let rows: Vec<Vec<String>> = response
                 .hits
                 .iter()
                 .map(|hit| {
                     let content = hit.properties.get("body").and_then(|v| v.as_str()).unwrap_or("-");
+                    let cert = match hit.certification {
+                        Some(CertificationStatusDto::Current) => "current",
+                        Some(CertificationStatusDto::Stale) => "stale",
+                        None => "-",
+                    };
                     vec![
                         hit.canonical_id.as_deref().unwrap_or("-").to_owned(),
                         format!("{:.4}", hit.score),
                         hit.source_layer.as_str().to_owned(),
+                        cert.to_owned(),
                         truncate(content, 60),
                     ]
                 })

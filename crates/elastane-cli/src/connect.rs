@@ -467,6 +467,7 @@ async fn handle_memory_search(
         // Explain mode is an operator/CLI debugging surface (`memory search
         // --explain`), not exposed to agents through this MCP tool.
         explain: false,
+        certified_only: false,
     };
 
     let response_bytes = post_json(transport, "/search", &search_request, session_id)
@@ -1678,6 +1679,7 @@ mod tests {
             source_layer: elastane_core::LayerId::new("alice").unwrap(),
             source_priority: 1,
             explain: None,
+            certification: None,
         };
 
         let formatted = format_hit(&hit);

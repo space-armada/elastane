@@ -5111,6 +5111,7 @@ pub(crate) async fn run_search(
 
     let tier_names = request.tier_names.take();
     let min_score = request.min_score.take();
+    let certified_only = request.certified_only;
     let explain = request.explain;
 
     let engine_request = request.into_engine_request();
@@ -5153,32 +5154,29 @@ pub(crate) async fn run_search(
     // per-source lookups instead of one opaque fused call) that captures the
     // per-stage breakdown during the real scoring pass. Normal search stays
     // on the lean hot path above.
+    // Post-fusion predicates. `min_score` drops low-relevance hits;
+    // `certified_only` keeps only current certifications. A malformed
+    // certification counts as not-current here rather than failing the query.
+    let keeps = |score: f64, certified_current: bool| -> bool {
+        min_score.is_none_or(|threshold| score >= threshold) && (!certified_only || certified_current)
+    };
+
     let dto_hits: Vec<RankedHitDto> = if explain {
         let hits = stack
             .search_with_expansion_explained(&engine_request, expansion.as_ref())
             .map_err(map_error)?;
-        if let Some(threshold) = min_score {
-            hits.into_iter()
-                .filter(|(hit, _)| hit.score >= threshold)
-                .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
-                .collect()
-        } else {
-            hits.into_iter()
-                .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
-                .collect()
-        }
+        hits.into_iter()
+            .filter(|(hit, _)| keeps(hit.score, hit.certification_is_current().unwrap_or(false)))
+            .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
+            .collect()
     } else {
         let hits = stack
             .search_with_expansion(&engine_request, expansion.as_ref())
             .map_err(map_error)?;
-        if let Some(threshold) = min_score {
-            hits.into_iter()
-                .filter(|h| h.score >= threshold)
-                .map(RankedHitDto::from)
-                .collect()
-        } else {
-            hits.into_iter().map(RankedHitDto::from).collect()
-        }
+        hits.into_iter()
+            .filter(|h| keeps(h.score, h.certification_is_current().unwrap_or(false)))
+            .map(RankedHitDto::from)
+            .collect()
     };
     Ok(dto_hits)
 }
@@ -9632,6 +9630,126 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 400);
+    }
+
+    /// Inserts a searchable Memory node already carrying certification
+    /// properties. `fingerprint` is stored verbatim: pass the body's content
+    /// fingerprint for a current certification, or a mismatched value for a
+    /// stale one.
+    fn insert_certified_node(layer: &dyn Layer, canonical_id: &str, body: &str, fingerprint: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        props.insert(
+            elastane_core::CERTIFICATION_FINGERPRINT.to_owned(),
+            Value::String(fingerprint.into()),
+        );
+        props.insert(
+            elastane_core::CERTIFICATION_CERTIFIED_BY.to_owned(),
+            Value::String("reviewer@example".into()),
+        );
+        props.insert(elastane_core::CERTIFICATION_CERTIFIED_AT.to_owned(), Value::Int64(0));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    /// The content fingerprint a node with only `body` hashes to, matching what
+    /// `certification_is_current` recomputes from a returned hit.
+    fn body_fingerprint(body: &str) -> String {
+        let mut content = HashMap::new();
+        content.insert("body".to_owned(), Value::String(body.into()));
+        elastane_core::content_fingerprint("Memory", &content)
+    }
+
+    /// Maps each hit's `canonical_id` to its `certification` badge value. A
+    /// missing badge (uncertified) maps to `None`.
+    fn certification_badges(hits: &[serde_json::Value]) -> HashMap<String, Option<String>> {
+        hits.iter()
+            .map(|hit| {
+                let id = hit["canonical_id"].as_str().unwrap().to_owned();
+                let badge = hit.get("certification").and_then(|v| v.as_str()).map(str::to_owned);
+                (id, badge)
+            })
+            .collect()
+    }
+
+    fn search_certification_db(dir: &Path) -> TestServer {
+        init_search_db(dir);
+        with_layer(dir, "shared", |layer| {
+            let current = "failover runbook alpha";
+            insert_certified_node(layer, "mem-current", current, &body_fingerprint(current));
+            insert_certified_node(
+                layer,
+                "mem-stale",
+                "failover runbook beta",
+                "not-the-current-fingerprint",
+            );
+            insert_searchable_node(layer, "mem-plain", "failover runbook gamma");
+        });
+        spawn_server_with_setup(dir.to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn memory_search_surfaces_current_and_stale_certification() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = search_certification_db(dir.path());
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "failover" },
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let badges = certification_badges(body["hits"].as_array().unwrap());
+
+        assert_eq!(badges.get("mem-current"), Some(&Some("current".to_owned())));
+        assert_eq!(badges.get("mem-stale"), Some(&Some("stale".to_owned())));
+        assert_eq!(
+            badges.get("mem-plain"),
+            Some(&None),
+            "uncertified hit must omit the certification badge"
+        );
+    }
+
+    #[test]
+    fn memory_search_certified_only_returns_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = search_certification_db(dir.path());
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "failover" },
+                "k": 10,
+                "certified_only": true
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        let badges = certification_badges(body["hits"].as_array().unwrap());
+
+        assert_eq!(
+            badges.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["mem-current"],
+            "certified_only must keep only the current certification; got {badges:?}"
+        );
     }
 
     // ── memory_related tests ─────────────────────────────────────────

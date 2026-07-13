@@ -358,6 +358,7 @@ struct HitView {
     score: String,
     source_layer: String,
     source_priority: i32,
+    certification: String,
     classification: String,
     text_score: String,
     vector_score: String,
@@ -372,6 +373,16 @@ fn classification(kind: elastane_protocol::HitClassificationDto) -> String {
         C::Direct => "direct",
         C::Derived => "derived",
         C::Expanded => "expanded",
+    }
+    .to_string()
+}
+
+fn certification(status: Option<elastane_protocol::CertificationStatusDto>) -> String {
+    use elastane_protocol::CertificationStatusDto as S;
+    match status {
+        Some(S::Current) => "current",
+        Some(S::Stale) => "stale",
+        None => EMPTY,
     }
     .to_string()
 }
@@ -483,6 +494,7 @@ impl HitView {
             score: score(hit.score),
             source_layer,
             source_priority: hit.source_priority,
+            certification: certification(hit.certification),
             classification: classification_s,
             text_score: text_s,
             vector_score: vector_s,
@@ -516,6 +528,7 @@ async fn search(State(state): State<AppState>, headers: HeaderMap, Query(params)
             tier_names: None,
             min_score: None,
             explain,
+            certified_only: false,
         };
         run_search(&state, &headers, request)
             .await?

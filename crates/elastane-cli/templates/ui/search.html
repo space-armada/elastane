@@ -14,7 +14,7 @@
   {% else %}
   <table>
     <thead>
-      <tr><th>#</th><th>Score</th><th>Label</th><th>Layer</th><th>Class</th><th></th></tr>
+      <tr><th>#</th><th>Score</th><th>Label</th><th>Layer</th><th>Cert</th><th>Class</th><th></th></tr>
     </thead>
     <tbody>
     {% for h in hits %}
@@ -23,11 +23,12 @@
         <td>{{ h.score }}</td>
         <td>{{ h.label }}<div class="muted mono">{{ h.canonical_id }}</div></td>
         <td class="mono">{{ h.source_layer }} <span class="muted">(p{{ h.source_priority }})</span></td>
+        <td>{{ h.certification }}</td>
         <td>{{ h.classification }}</td>
         <td>{% if h.provenance_href.is_empty() %}{% else %}<a href="{{ h.provenance_href }}">provenance →</a>{% endif %}</td>
       </tr>
       <tr>
-        <td colspan="6">
+        <td colspan="7">
           <div class="muted">
             text {{ h.text_score }} · vector {{ h.vector_score }}
             {% if h.per_layer.is_empty() %}{% else %} · within-layer: {{ h.per_layer }}{% endif %}

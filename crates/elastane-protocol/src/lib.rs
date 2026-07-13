@@ -814,6 +814,17 @@ pub enum HitClassificationDto {
     Expanded,
 }
 
+/// Certification status of a search hit. Absent when the fact carries no
+/// certification. `Current` when the stored fingerprint matches the fact's
+/// content; `Stale` when the content changed after review. Certification is
+/// informational and never boosts rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificationStatusDto {
+    Current,
+    Stale,
+}
+
 /// Stage-1 (within-layer) fusion breakdown for a search-explain hit. See
 /// [`PerLayerFusionExplain`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -935,6 +946,11 @@ pub struct MemorySearchRequest {
     /// hot path when this is `false` (the default).
     #[serde(default)]
     pub explain: bool,
+    /// Return only hits whose certification is current. Stale and uncertified
+    /// hits are dropped. Applied server-side after fusion, so it is not carried
+    /// into the engine query.
+    #[serde(default)]
+    pub certified_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -950,6 +966,10 @@ pub struct RankedHitDto {
     /// Present only when the request set [`MemorySearchRequest::explain`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explain: Option<HitExplainDto>,
+    /// Certification status of the hit, or absent when the fact is not
+    /// certified. Never influences rank.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certification: Option<CertificationStatusDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1282,6 +1302,19 @@ impl MemorySearchRequest {
 
 impl From<RankedHit> for RankedHitDto {
     fn from(hit: RankedHit) -> Self {
+        // Derive the certification badge before the properties are consumed. A
+        // malformed certification is treated as not-current for display; such
+        // data is rejected at certify time, and search must not fail a whole
+        // query over one bad hit.
+        let certification = if hit.is_certified() {
+            Some(if hit.certification_is_current().unwrap_or(false) {
+                CertificationStatusDto::Current
+            } else {
+                CertificationStatusDto::Stale
+            })
+        } else {
+            None
+        };
         Self {
             canonical_id: hit.canonical_id,
             node_id: hit.node_id.0,
@@ -1295,6 +1328,7 @@ impl From<RankedHit> for RankedHitDto {
             source_layer: hit.source_layer,
             source_priority: hit.source_priority.value(),
             explain: None,
+            certification,
         }
     }
 }
