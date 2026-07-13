@@ -44,24 +44,25 @@ use elastane_protocol::{
     AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
     AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
     AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
-    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, ChainRoundDto,
-    ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
-    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
-    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
-    IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport,
-    IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest,
-    ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest, MemoryAddBatchResponse,
-    MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest,
-    MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse,
-    MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest,
-    MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest,
-    MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse,
-    MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto,
-    OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse,
-    TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, CertifyRequest,
+    CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto,
+    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
+    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
+    IdentityMappingDto, IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse,
+    IngestionRunReport, IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    LatestEntryResponse, LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
+    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
+    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
+    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -380,6 +381,8 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/extract",
     "/memory/update",
     "/memory/clear-decree",
+    "/memory/certify",
+    "/memory/revoke-certification",
     "/memory/list",
     "/memory/history",
     "/memory/config",
@@ -1014,6 +1017,8 @@ pub(crate) async fn router(
         .route("/memory/extract", post(memory_extract))
         .route("/memory/update", post(memory_update))
         .route("/memory/clear-decree", post(memory_clear_decree))
+        .route("/memory/certify", post(memory_certify))
+        .route("/memory/revoke-certification", post(memory_revoke_certification))
         .route("/memory/list", post(memory_list))
         .route("/memory/history", post(memory_history))
         .route("/ingest/runs/list", post(ingestion_run_list))
@@ -2850,6 +2855,7 @@ fn layer_grant_to_dto(grant: &elastane_core::LayerGrant) -> LayerGrantDto {
     LayerGrantDto {
         grant_id: grant.grant_id.clone(),
         layer_id: grant.layer_id.as_str().to_owned(),
+        capability: grant.capability.to_string(),
         grantee_kind: grant.grantee_kind.to_string(),
         grantee_key: grant.grantee_key.clone(),
         grantee_value: grant.grantee_value.clone(),
@@ -2871,12 +2877,19 @@ fn parse_grantee_kind_400(kind: &str) -> HandlerResult<elastane_core::GranteeKin
         .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
+fn parse_grant_capability_400(capability: &str) -> HandlerResult<elastane_core::GrantCapability> {
+    capability
+        .parse::<elastane_core::GrantCapability>()
+        .map_err(|e: elastane_core::Error| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn admin_grant_add(
     State(state): State<AppState>,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(req): Json<AdminGrantAddRequest>,
 ) -> ApiResult<AdminGrantAddResponse> {
     let layer_id = parse_layer_400(&req.layer)?;
+    let capability = parse_grant_capability_400(&req.capability)?;
     let grantee_kind = parse_grantee_kind_400(&req.grantee_kind)?;
     if req.grantee_key.trim().is_empty() || req.grantee_value.trim().is_empty() {
         return Err((
@@ -2904,6 +2917,7 @@ async fn admin_grant_add(
         registry
             .store_layer_grant(
                 &layer_id,
+                capability,
                 grantee_kind,
                 &req.grantee_key,
                 &req.grantee_value,
@@ -2941,6 +2955,7 @@ async fn admin_grant_revoke(
     Json(req): Json<AdminGrantRevokeRequest>,
 ) -> ApiResult<AdminGrantRevokeResponse> {
     let layer_id = parse_layer_400(&req.layer)?;
+    let capability = parse_grant_capability_400(&req.capability)?;
     let grantee_kind = parse_grantee_kind_400(&req.grantee_kind)?;
 
     let removed = {
@@ -2949,7 +2964,13 @@ async fn admin_grant_revoke(
             .registry()
             .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
         registry
-            .delete_layer_grant(&layer_id, grantee_kind, &req.grantee_key, &req.grantee_value)
+            .delete_layer_grant(
+                &layer_id,
+                capability,
+                grantee_kind,
+                &req.grantee_key,
+                &req.grantee_value,
+            )
             .map_err(map_core_error)?
     };
 
@@ -4210,6 +4231,47 @@ fn check_write_authorization(
     Ok(None)
 }
 
+/// Authorizes a certify or revoke-certification action on `target_layer_id`.
+///
+/// Certification is orthogonal to write: it requires a dedicated layer-scoped
+/// `certifier` grant, independent of the tier's `write_scope`. Ordinary writers,
+/// administrators, and services receive no implicit bypass — only a matching
+/// `Certify`-capability grant admits the caller. Returns the matched-grant
+/// provenance for the timeline audit, or `None` when auth is not required.
+fn check_certify_authorization(
+    state: &AppState,
+    manager: &DatabaseManager,
+    target_layer_id: &str,
+    auth_user: Option<&AuthenticatedUser>,
+) -> HandlerResult<Option<WriteProvenance>> {
+    if !state.auth_required.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+
+    let user = auth_user.ok_or_else(|| (StatusCode::FORBIDDEN, "authentication required to certify".to_string()))?;
+
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let target_lid =
+        LayerId::new(target_layer_id).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
+    let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
+
+    match grants
+        .into_iter()
+        .find(|g| g.capability == elastane_core::GrantCapability::Certify && grant_matches(g, user))
+    {
+        Some(grant) => Ok(Some(provenance_from_grant(&grant, user))),
+        None => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "access denied: principal `{}` has no certifier grant on layer `{}`",
+                user.identity, target_layer_id
+            ),
+        )),
+    }
+}
+
 /// Returns true when a layer write grant admits the authenticated user.
 ///
 /// An identity grant matches the user's identity string. An attribute grant
@@ -4315,7 +4377,12 @@ fn check_write_scope_policy(
         }
         elastane_core::WriteScope::Explicit => {
             let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
-            match grants.into_iter().find(|g| grant_matches(g, user)) {
+            // Only write-capability grants authorize a write; a certify-only
+            // grant confers no content-write authority.
+            match grants
+                .into_iter()
+                .find(|g| g.capability == elastane_core::GrantCapability::Write && grant_matches(g, user))
+            {
                 Some(grant) => Ok(WriteScopeDecision::Authorized(Some(grant))),
                 None => Err((
                     StatusCode::FORBIDDEN,
@@ -6095,6 +6162,77 @@ async fn memory_clear_decree(
     }))
 }
 
+async fn memory_certify(
+    State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<CertifyRequest>,
+) -> ApiResult<CertifyResponse> {
+    let mut manager = lock_manager(&state)?;
+    let layer_id_str = request.layer_id.as_str().to_owned();
+
+    // Certification requires a dedicated certifier grant on the target layer,
+    // independent of write scope. No principal type bypasses it.
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    // A certification can attach to any fact in any layer, so certify against the
+    // full layer stack rather than the session-active subset.
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(certify_provenance);
+
+    // The certifier identity is always server-derived from the verified identity.
+    let certified_by = resolve_operator_identity(auth).identity;
+    let certification = stack
+        .certify(
+            &request.canonical_id,
+            &layer_id_str,
+            &certified_by,
+            request.reference.as_deref(),
+        )
+        .map_err(map_error)?;
+
+    Ok(Json(CertifyResponse {
+        canonical_id: request.canonical_id,
+        layer_id: request.layer_id,
+        certified_by: certification.certified_by,
+        certified_at: certification.certified_at,
+        reference: certification.reference,
+    }))
+}
+
+async fn memory_revoke_certification(
+    State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<RevokeCertificationRequest>,
+) -> ApiResult<RevokeCertificationResponse> {
+    let mut manager = lock_manager(&state)?;
+    let layer_id_str = request.layer_id.as_str().to_owned();
+
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+
+    let mut stack = manager.build_layer_stack().map_err(map_error)?;
+    stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(certify_provenance);
+
+    let actor = resolve_operator_identity(auth).identity;
+    stack
+        .revoke_certification(&request.canonical_id, &layer_id_str, &actor)
+        .map_err(map_error)?;
+
+    Ok(Json(RevokeCertificationResponse {
+        canonical_id: request.canonical_id,
+        layer_id: request.layer_id,
+    }))
+}
+
 async fn memory_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7258,6 +7396,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
             StatusCode::CONFLICT
         }
         elastane_engine::Error::NotADecree { .. } => StatusCode::CONFLICT,
+        elastane_engine::Error::NotCertified { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -7451,6 +7590,7 @@ mod tests {
             .unwrap()
             .store_layer_grant(
                 &LayerId::new("infra-policy").unwrap(),
+                elastane_core::GrantCapability::Write,
                 elastane_core::GranteeKind::Identity,
                 "identity",
                 "alice@corp.com",
@@ -7481,6 +7621,7 @@ mod tests {
             .unwrap()
             .store_layer_grant(
                 &LayerId::new("infra-policy").unwrap(),
+                elastane_core::GrantCapability::Write,
                 elastane_core::GranteeKind::Attribute,
                 "groups",
                 "infra",
@@ -8983,6 +9124,8 @@ mod tests {
                     .route("/memory/extract", post(memory_extract))
                     .route("/memory/update", post(memory_update))
                     .route("/memory/clear-decree", post(memory_clear_decree))
+                    .route("/memory/certify", post(memory_certify))
+                    .route("/memory/revoke-certification", post(memory_revoke_certification))
                     .route("/memory/list", post(memory_list))
                     .route("/memory/history", post(memory_history))
                     .route("/ingest/runs/list", post(ingestion_run_list))
@@ -15434,11 +15577,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 24, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 26, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            31,
-            "total data-plane endpoint count drifted from audited surface (31)"
+            33,
+            "total data-plane endpoint count drifted from audited surface (33)"
         );
     }
 
@@ -16746,6 +16889,23 @@ mod tests {
         registry
             .store_layer_grant(
                 &LayerId::new(layer).unwrap(),
+                elastane_core::GrantCapability::Write,
+                elastane_core::GranteeKind::Identity,
+                "identity",
+                identity,
+                "admin@test.com",
+            )
+            .unwrap();
+    }
+
+    /// Seeds an identity certify grant on `layer` for `identity` in the registry.
+    fn store_identity_certify_grant(dir: &Path, layer: &str, identity: &str) {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        registry
+            .store_layer_grant(
+                &LayerId::new(layer).unwrap(),
+                elastane_core::GrantCapability::Certify,
                 elastane_core::GranteeKind::Identity,
                 "identity",
                 identity,
@@ -16763,6 +16923,7 @@ mod tests {
         registry
             .store_layer_grant(
                 &LayerId::new(layer).unwrap(),
+                elastane_core::GrantCapability::Write,
                 elastane_core::GranteeKind::Attribute,
                 key,
                 value,
@@ -17021,6 +17182,179 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 403);
         let body = resp.text().unwrap();
         assert!(body.contains("explicit"), "expected explicit-scope denial: {body}");
+    }
+
+    #[test]
+    fn ac_certify_requires_certifier_grant_and_records_action() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        timeline_insert_memory(dir.path(), "infra-policy", "cert-fact-1", "failover runbook");
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_certify_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = client
+            .post(format!("{}/memory/certify", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({
+                "layer_id": "infra-policy",
+                "canonical_id": "cert-fact-1",
+                "reference": "https://tracker/REVIEW-1"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "granted certify failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["certified_by"], "alice@test.com");
+        assert_eq!(body["reference"], "https://tracker/REVIEW-1");
+
+        // The timeline records CertifyFact with the server-derived actor and the
+        // matched certifier grant as provenance.
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({ "canonical_id": "cert-fact-1" }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        let last = entries.last().unwrap();
+        assert_eq!(last["action"], "CertifyFact");
+        assert_eq!(last["actor"], "alice@test.com");
+        assert_eq!(last["provenance"]["grantee_value"], "alice@test.com");
+    }
+
+    #[test]
+    fn ac_certify_denied_without_certifier_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        timeline_insert_memory(dir.path(), "infra-policy", "cert-fact-2", "runbook");
+        // Bob is authenticated but holds no certifier grant.
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &bob_token, "bob@test.com");
+
+        let resp = client
+            .post(format!("{}/memory/certify", server.base_url))
+            .header("Authorization", format!("Bearer {bob_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-fact-2" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body = resp.text().unwrap();
+        assert!(body.contains("certifier grant"), "expected certifier denial: {body}");
+    }
+
+    #[test]
+    fn ac_write_grant_does_not_authorize_certify() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        timeline_insert_memory(dir.path(), "infra-policy", "cert-fact-3", "runbook");
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        // Alice holds an ordinary write grant, but certification is a separate
+        // capability she was not granted.
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = client
+            .post(format!("{}/memory/certify", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-fact-3" }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "an ordinary write grant must not authorize certification"
+        );
+    }
+
+    #[test]
+    fn ac_revoke_certification_with_grant_and_loud_on_uncertified() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        timeline_insert_memory(dir.path(), "infra-policy", "cert-fact-4", "runbook");
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_certify_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let certify = |token: &str, session: &str| {
+            client
+                .post(format!("{}/memory/certify", server.base_url))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", session)
+                .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-fact-4" }))
+                .send()
+                .unwrap()
+        };
+        let revoke = |token: &str, session: &str| {
+            client
+                .post(format!("{}/memory/revoke-certification", server.base_url))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", session)
+                .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-fact-4" }))
+                .send()
+                .unwrap()
+        };
+
+        assert_eq!(certify(&alice_token, &session_id).status().as_u16(), 200);
+        assert_eq!(revoke(&alice_token, &session_id).status().as_u16(), 200);
+        // Revoking again is a loud conflict: there is no certification to remove.
+        assert_eq!(
+            revoke(&alice_token, &session_id).status().as_u16(),
+            409,
+            "revoking an uncertified fact must be a loud error"
+        );
+    }
+
+    #[test]
+    fn certify_without_auth_stamps_and_revokes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        timeline_insert_memory(dir.path(), "infra-policy", "cert-noauth", "runbook");
+        // No token seeded: auth is not required, so no certifier grant is needed.
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/certify", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-noauth" }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "no-auth certify failed: {}",
+            resp.text().unwrap()
+        );
+
+        let resp = client
+            .post(format!("{}/memory/revoke-certification", server.base_url))
+            .json(&serde_json::json!({ "layer_id": "infra-policy", "canonical_id": "cert-noauth" }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
     }
 
     #[test]

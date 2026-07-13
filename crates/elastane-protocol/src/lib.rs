@@ -261,6 +261,49 @@ pub struct ClearDecreeResponse {
     pub previous_strength: String,
 }
 
+/// Certifies a fact in a named layer: stamps or replaces the reviewed-and-
+/// validated attestation. The certifier identity is derived by the server from
+/// the authenticated caller and is never taken from the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertifyRequest {
+    pub layer_id: LayerId,
+    pub canonical_id: String,
+    /// Optional non-secret external review reference (a ticket ID or URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertifyResponse {
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+    /// Server-derived identity of the certifier.
+    pub certified_by: String,
+    /// When the certification was stamped (UTC milliseconds since Unix epoch).
+    pub certified_at: i64,
+    /// The external review reference, echoed back when one was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+}
+
+/// Removes the certification from a fact in a named layer. The fact survives;
+/// only the `_certification_*` properties are stripped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeCertificationRequest {
+    pub layer_id: LayerId,
+    pub canonical_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeCertificationResponse {
+    pub canonical_id: String,
+    pub layer_id: LayerId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryDeleteRequest {
@@ -1577,6 +1620,9 @@ pub struct AdminPolicyDeleteResponse {
 pub struct LayerGrantDto {
     pub grant_id: String,
     pub layer_id: String,
+    /// What the grant authorizes: `write` or `certify`.
+    #[serde(default = "default_grant_capability")]
+    pub capability: String,
     pub grantee_kind: String,
     pub grantee_key: String,
     pub grantee_value: String,
@@ -1584,10 +1630,19 @@ pub struct LayerGrantDto {
     pub created_by: String,
 }
 
+/// The default grant capability when a request or record omits it: ordinary
+/// write. Keeps older clients and pre-capability grant rows meaning `write`.
+fn default_grant_capability() -> String {
+    "write".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminGrantAddRequest {
     pub layer: String,
+    /// What the grant authorizes: `write` (default) or `certify`.
+    #[serde(default = "default_grant_capability")]
+    pub capability: String,
     pub grantee_kind: String,
     pub grantee_key: String,
     pub grantee_value: String,
@@ -1615,6 +1670,9 @@ pub struct AdminGrantListResponse {
 #[serde(deny_unknown_fields)]
 pub struct AdminGrantRevokeRequest {
     pub layer: String,
+    /// Which capability grant to revoke: `write` (default) or `certify`.
+    #[serde(default = "default_grant_capability")]
+    pub capability: String,
     pub grantee_kind: String,
     pub grantee_key: String,
     pub grantee_value: String,

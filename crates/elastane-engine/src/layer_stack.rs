@@ -8,12 +8,13 @@ use grafeo_core::index::vector::{DistanceMetric, compute_distance, mmr_select};
 use rayon::prelude::*;
 
 use elastane_core::{
-    AgreementGroup, CascadeMaterializationResult, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate,
-    ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain, DecreeStrength,
-    DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata, ImportResult,
-    Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority, Provenance,
-    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
-    decompose_fusion_contributions,
+    AgreementGroup, CERTIFICATION_CERTIFIED_AT, CERTIFICATION_CERTIFIED_BY, CERTIFICATION_FINGERPRINT,
+    CERTIFICATION_REF, CascadeMaterializationResult, Certification, ConflictPolicy, ConflictReport, ConflictResolver,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain,
+    DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
+    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority,
+    Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    content_fingerprint, decompose_fusion_contributions,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
@@ -2798,6 +2799,144 @@ impl LayerStack {
         );
 
         Ok(strength)
+    }
+
+    /// Certifies a fact in `layer_id`: stamps or replaces the reviewed-and-
+    /// validated attestation. Writes only the reserved `_certification_*`
+    /// properties, so the fact and its resolution behavior are unchanged. The
+    /// stored fingerprint pins the reviewed content, so a later content edit
+    /// makes the certification stale. Re-certifying overwrites the singular
+    /// current certification. Records a [`ChangeAction::CertifyFact`] entry.
+    ///
+    /// `certified_by` is the server-derived certifier identity. A missing node
+    /// is a loud [`Error::NodeNotFound`].
+    pub fn certify(
+        &self,
+        canonical_id: &str,
+        layer_id: &str,
+        certified_by: &str,
+        reference: Option<&str>,
+    ) -> Result<Certification> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: layer_id.to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        let before = serde_json::to_value(&subgraph.properties).ok();
+
+        // Fingerprint the reviewed semantic content. `content_fingerprint`
+        // excludes reserved (`_`-prefixed) and engine-metadata keys, so a prior
+        // certification stamp does not affect the hash.
+        let fingerprint = content_fingerprint(&subgraph.label, &subgraph.properties);
+        let now_millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+
+        // Overwrite any existing certification with the singular current one.
+        let mut properties = subgraph.properties.clone();
+        properties.retain(|k, _| !k.starts_with("_certification_"));
+        properties.insert(
+            CERTIFICATION_FINGERPRINT.to_owned(),
+            Value::String(fingerprint.clone().into()),
+        );
+        properties.insert(
+            CERTIFICATION_CERTIFIED_BY.to_owned(),
+            Value::String(certified_by.into()),
+        );
+        properties.insert(CERTIFICATION_CERTIFIED_AT.to_owned(), Value::Int64(now_millis));
+        if let Some(reference) = reference {
+            properties.insert(CERTIFICATION_REF.to_owned(), Value::String(reference.into()));
+        }
+        // `canonical_id` lives outside `Subgraph.properties`; re-add it for the rewrite.
+        properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+
+        // Full-overwrite rewrite in place on the raw layer, mirroring
+        // `clear_decree`, so this same-layer rewrite does not trip write guards.
+        layer.remove_node(canonical_id)?;
+        layer.insert_node(&subgraph.label, properties)?;
+
+        self.record_timeline_entry(
+            certified_by,
+            layer.id(),
+            ChangeAction::CertifyFact,
+            canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+        );
+
+        Ok(Certification {
+            certified_by: certified_by.to_owned(),
+            certified_at: now_millis,
+            fingerprint,
+            reference: reference.map(str::to_owned),
+            source_instance: None,
+        })
+    }
+
+    /// Removes the certification from a fact in `layer_id`. Strips every
+    /// reserved `_certification_*` property, keeps all other properties (the
+    /// fact survives — this is not a delete), and records a dedicated
+    /// [`ChangeAction::RevokeCertification`] entry.
+    ///
+    /// A fact that carries no certification is a loud [`Error::NotCertified`];
+    /// a missing node is [`Error::NodeNotFound`].
+    pub fn revoke_certification(&self, canonical_id: &str, layer_id: &str, actor: &str) -> Result<()> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
+            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: layer_id.to_owned(),
+            },
+            other => Error::Core(other),
+        })?;
+
+        if !subgraph.properties.contains_key(CERTIFICATION_FINGERPRINT) {
+            return Err(Error::NotCertified {
+                canonical_id: canonical_id.to_owned(),
+                layer_id: layer_id.to_owned(),
+            });
+        }
+
+        let before = serde_json::to_value(&subgraph.properties).ok();
+
+        let mut properties = subgraph.properties.clone();
+        properties.retain(|k, _| !k.starts_with("_certification_"));
+        properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+
+        layer.remove_node(canonical_id)?;
+        layer.insert_node(&subgraph.label, properties)?;
+
+        self.record_timeline_entry(
+            actor,
+            layer.id(),
+            ChangeAction::RevokeCertification,
+            canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+        );
+
+        Ok(())
     }
 }
 

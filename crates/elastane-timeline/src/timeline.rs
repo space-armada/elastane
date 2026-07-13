@@ -405,6 +405,8 @@ fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<
         "Update" => Ok(ChangeAction::Update),
         "Delete" => Ok(ChangeAction::Delete),
         "ClearDecree" => Ok(ChangeAction::ClearDecree),
+        "CertifyFact" => Ok(ChangeAction::CertifyFact),
+        "RevokeCertification" => Ok(ChangeAction::RevokeCertification),
         "Promote" => {
             let from = LayerId::new(from_layer.unwrap_or_default())?;
             let to = LayerId::new(to_layer.unwrap_or_default())?;

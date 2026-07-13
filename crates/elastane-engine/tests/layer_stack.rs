@@ -6699,3 +6699,148 @@ fn clear_decree_records_changelog_entry() {
     assert!(entry.before.is_some());
     assert!(entry.after.is_some());
 }
+
+// ── Certification lifecycle tests ──────────────────────────────
+
+/// Certifying stamps the reserved `_certification_*` properties with a
+/// content-matching fingerprint and leaves the fact's own properties intact.
+#[test]
+fn certify_stamps_current_certification() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-1", "Memory", "runbook");
+
+    let cert = stack.certify("cert-1", "shared", "alice", None).unwrap();
+    assert_eq!(cert.certified_by, "alice");
+    assert_eq!(cert.reference, None);
+    assert_eq!(cert.source_instance, None);
+
+    let sg = stack.get_layer("shared").unwrap().export_subgraph("cert-1").unwrap();
+    assert_eq!(
+        sg.properties.get("name"),
+        Some(&Value::String("runbook".into())),
+        "the fact's own properties must survive certification"
+    );
+    let read = elastane_core::certification_from(&sg.properties).unwrap().unwrap();
+    assert_eq!(read.certified_by, "alice");
+    assert_eq!(read.fingerprint, cert.fingerprint);
+    // The stored fingerprint matches the current content: the certification is
+    // current, not stale.
+    assert_eq!(
+        read.fingerprint,
+        elastane_core::content_fingerprint(&sg.label, &sg.properties)
+    );
+}
+
+/// An optional external review reference is stored when supplied.
+#[test]
+fn certify_records_optional_reference() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-ref", "Memory", "api contract");
+
+    stack
+        .certify("cert-ref", "shared", "bob", Some("https://tracker/REVIEW-9"))
+        .unwrap();
+
+    let sg = stack.get_layer("shared").unwrap().export_subgraph("cert-ref").unwrap();
+    let read = elastane_core::certification_from(&sg.properties).unwrap().unwrap();
+    assert_eq!(read.reference.as_deref(), Some("https://tracker/REVIEW-9"));
+}
+
+/// Re-certifying overwrites the singular current certification rather than
+/// accumulating markers.
+#[test]
+fn certify_replaces_existing_certification() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-2", "Memory", "policy");
+
+    stack.certify("cert-2", "shared", "alice", Some("REVIEW-1")).unwrap();
+    let second = stack.certify("cert-2", "shared", "bob", None).unwrap();
+
+    let sg = stack.get_layer("shared").unwrap().export_subgraph("cert-2").unwrap();
+    let read = elastane_core::certification_from(&sg.properties).unwrap().unwrap();
+    assert_eq!(read.certified_by, "bob");
+    assert_eq!(read.certified_at, second.certified_at);
+    // The prior reference is gone: the certification is singular and current.
+    assert_eq!(read.reference, None);
+}
+
+/// Certifying a fact does not change resolution: a lower-layer write for the
+/// same canonical_id still succeeds.
+#[test]
+fn certify_is_inert_to_resolution() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-3", "Memory", "shared fact");
+
+    stack.certify("cert-3", "shared", "alice", None).unwrap();
+
+    let (_, outcome) = stack
+        .upsert_node("private", "Memory", upsert_props("cert-3", "override"), &[], "carol")
+        .unwrap();
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
+}
+
+/// Revoking strips every `_certification_*` property and keeps the fact.
+#[test]
+fn revoke_certification_strips_marker_and_keeps_fact() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-4", "Memory", "runbook");
+    stack.certify("cert-4", "shared", "alice", Some("REVIEW-1")).unwrap();
+
+    stack.revoke_certification("cert-4", "shared", "alice").unwrap();
+
+    let sg = stack.get_layer("shared").unwrap().export_subgraph("cert-4").unwrap();
+    assert!(
+        !sg.properties.keys().any(|k| k.starts_with("_certification_")),
+        "certification properties must be stripped"
+    );
+    assert_eq!(
+        sg.properties.get("name"),
+        Some(&Value::String("runbook".into())),
+        "the fact must survive revocation"
+    );
+    assert!(elastane_core::certification_from(&sg.properties).unwrap().is_none());
+}
+
+/// Revoking a fact that carries no certification is a loud error.
+#[test]
+fn revoke_certification_on_uncertified_is_a_loud_error() {
+    let stack = build_stack();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-5", "Memory", "plain");
+
+    let err = stack.revoke_certification("cert-5", "shared", "alice").unwrap_err();
+    assert!(err.to_string().contains("not certified"), "got: {err}");
+}
+
+/// Revoking a certification on a missing node surfaces a not-found error.
+#[test]
+fn revoke_certification_missing_node_is_not_found() {
+    let stack = build_stack();
+
+    let err = stack
+        .revoke_certification("cert-missing", "shared", "alice")
+        .unwrap_err();
+    assert!(err.to_string().contains("node not found"), "got: {err}");
+}
+
+/// Certify and revoke each record a dedicated timeline entry with the
+/// server-derived actor and before/after snapshots.
+#[test]
+fn certify_and_revoke_record_changelog_entries() {
+    let (stack, timeline) = build_stack_with_timeline();
+    insert_named_node(stack.get_layer("shared").unwrap(), "cert-6", "Memory", "runbook");
+
+    stack.certify("cert-6", "shared", "alice", None).unwrap();
+    let after_certify = timeline.query_entity("cert-6").unwrap();
+    let entry = after_certify.last().expect("a certify entry should exist");
+    assert_eq!(entry.actor, "alice");
+    assert_eq!(entry.action, ChangeAction::CertifyFact);
+    assert_eq!(entry.layer, LayerId::new("shared").unwrap());
+    assert!(entry.before.is_some());
+    assert!(entry.after.is_some());
+
+    stack.revoke_certification("cert-6", "shared", "bob").unwrap();
+    let after_revoke = timeline.query_entity("cert-6").unwrap();
+    let entry = after_revoke.last().expect("a revoke entry should exist");
+    assert_eq!(entry.actor, "bob");
+    assert_eq!(entry.action, ChangeAction::RevokeCertification);
+}

@@ -286,6 +286,12 @@ pub enum Error {
     #[error("not a decree: canonical_id={canonical_id} in layer={layer_id} carries no decree to clear")]
     NotADecree { canonical_id: String, layer_id: String },
 
+    /// A revoke-certification operation named a node that carries no
+    /// certification. Refused loudly rather than treated as a silent no-op, so
+    /// the caller learns there was no certification to remove.
+    #[error("not certified: canonical_id={canonical_id} in layer={layer_id} carries no certification to revoke")]
+    NotCertified { canonical_id: String, layer_id: String },
+
     /// Conflict resolution found a decree for `canonical_id` but the winning
     /// decree layer was absent from that id's grouped candidates. This can only
     /// happen if layers in one fan-out disagree on result column shape, so the

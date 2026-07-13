@@ -63,20 +63,59 @@ impl std::str::FromStr for GranteeKind {
     }
 }
 
-/// An explicit write grant on a single authority layer, stored in the registry.
+/// What a layer grant authorizes its grantee to do.
 ///
-/// A grant authorizes ordinary writes to `layer_id` for a principal that
+/// `Write` is ordinary content authorship (create/update/delete). `Certify` is
+/// the separate attestation capability: it permits certifying and revoking the
+/// certification of a fact in the layer, and grants no content-write authority.
+/// The two are independent — a grantee may hold either, both, or neither on a
+/// given layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GrantCapability {
+    #[default]
+    Write,
+    Certify,
+}
+
+impl std::fmt::Display for GrantCapability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Write => f.write_str("write"),
+            Self::Certify => f.write_str("certify"),
+        }
+    }
+}
+
+impl std::str::FromStr for GrantCapability {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "write" => Ok(Self::Write),
+            "certify" => Ok(Self::Certify),
+            _ => Err(Error::InvalidPolicyScope {
+                field: "capability".to_string(),
+                value: s.to_string(),
+            }),
+        }
+    }
+}
+
+/// An explicit grant on a single layer, stored in the registry.
+///
+/// A grant authorizes its `capability` on `layer_id` for a principal that
 /// matches its grantee. The uniqueness tuple is
-/// `(layer_id, grantee_kind, grantee_key, grantee_value)`; the `grant_id` is a
-/// stable UUID that survives revocation so historical audit records stay
-/// intelligible. For an `Identity` grant, `grantee_key` is the reserved value
-/// `"identity"` and `grantee_value` is the identity string. For an `Attribute`
-/// grant, `grantee_key` is the attribute key (e.g. `"groups"`) and
-/// `grantee_value` is the value to match.
+/// `(layer_id, capability, grantee_kind, grantee_key, grantee_value)`; the
+/// `grant_id` is a stable UUID that survives revocation so historical audit
+/// records stay intelligible. For an `Identity` grant, `grantee_key` is the
+/// reserved value `"identity"` and `grantee_value` is the identity string. For
+/// an `Attribute` grant, `grantee_key` is the attribute key (e.g. `"groups"`)
+/// and `grantee_value` is the value to match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerGrant {
     pub grant_id: String,
     pub layer_id: LayerId,
+    pub capability: GrantCapability,
     pub grantee_kind: GranteeKind,
     pub grantee_key: String,
     pub grantee_value: String,
@@ -1654,18 +1693,20 @@ impl LayerRegistry {
     pub fn store_layer_grant(
         &self,
         layer_id: &LayerId,
+        capability: GrantCapability,
         grantee_kind: GranteeKind,
         grantee_key: &str,
         grantee_value: &str,
         created_by: &str,
     ) -> Result<LayerGrant> {
-        if let Some(existing) = self.find_layer_grant(layer_id, grantee_kind, grantee_key, grantee_value)? {
+        if let Some(existing) = self.find_layer_grant(layer_id, capability, grantee_kind, grantee_key, grantee_value)? {
             return Ok(existing);
         }
 
         let grant = LayerGrant {
             grant_id: uuid::Uuid::new_v4().to_string(),
             layer_id: layer_id.clone(),
+            capability,
             grantee_kind,
             grantee_key: grantee_key.to_string(),
             grantee_value: grantee_value.to_string(),
@@ -1682,11 +1723,13 @@ impl LayerRegistry {
         params.insert("p4".to_owned(), Value::String(grant.grantee_value.as_str().into()));
         params.insert("p5".to_owned(), Value::Int64(grant.created_at));
         params.insert("p6".to_owned(), Value::String(grant.created_by.as_str().into()));
+        params.insert("p7".to_owned(), Value::String(grant.capability.to_string().into()));
 
         session.execute_with_params(
             "INSERT (:_LayerGrantEntry {\
                 grant_id: $p0, layer_id: $p1, grantee_kind: $p2, \
-                grantee_key: $p3, grantee_value: $p4, created_at: $p5, created_by: $p6\
+                grantee_key: $p3, grantee_value: $p4, created_at: $p5, created_by: $p6, \
+                capability: $p7\
              })",
             params,
         )?;
@@ -1712,9 +1755,14 @@ impl LayerRegistry {
     }
 
     /// Returns the grant matching the uniqueness tuple, if one exists.
+    ///
+    /// The grantee tuple is matched in the query; the capability is filtered in
+    /// memory so a grant row written before the capability column existed still
+    /// resolves as a `Write` grant (see [`layer_grant_from_row`]).
     fn find_layer_grant(
         &self,
         layer_id: &LayerId,
+        capability: GrantCapability,
         grantee_kind: GranteeKind,
         grantee_key: &str,
         grantee_value: &str,
@@ -1735,10 +1783,13 @@ impl LayerRegistry {
             params,
         )?;
 
-        match result.rows().first() {
-            Some(row) => Ok(Some(layer_grant_from_row(row)?)),
-            None => Ok(None),
+        for row in result.rows() {
+            let grant = layer_grant_from_row(row)?;
+            if grant.capability == capability {
+                return Ok(Some(grant));
+            }
         }
+        Ok(None)
     }
 
     /// Removes the grant matching the uniqueness tuple. Returns the removed
@@ -1747,29 +1798,25 @@ impl LayerRegistry {
     pub fn delete_layer_grant(
         &self,
         layer_id: &LayerId,
+        capability: GrantCapability,
         grantee_kind: GranteeKind,
         grantee_key: &str,
         grantee_value: &str,
     ) -> Result<Option<LayerGrant>> {
-        let existing = self.find_layer_grant(layer_id, grantee_kind, grantee_key, grantee_value)?;
-        if existing.is_none() {
-            return Ok(None);
-        }
+        let existing = match self.find_layer_grant(layer_id, capability, grantee_kind, grantee_key, grantee_value)? {
+            Some(g) => g,
+            None => return Ok(None),
+        };
 
+        // Delete by the stable grant_id so a sibling grant for the same grantee
+        // under a different capability is left intact.
         let session = self.db.session();
         let mut params = HashMap::new();
-        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
-        params.insert("p1".to_owned(), Value::String(grantee_kind.to_string().into()));
-        params.insert("p2".to_owned(), Value::String(grantee_key.into()));
-        params.insert("p3".to_owned(), Value::String(grantee_value.into()));
+        params.insert("p0".to_owned(), Value::String(existing.grant_id.as_str().into()));
 
-        session.execute_with_params(
-            "MATCH (n:_LayerGrantEntry WHERE n.layer_id = $p0 AND n.grantee_kind = $p1 \
-             AND n.grantee_key = $p2 AND n.grantee_value = $p3) DELETE n",
-            params,
-        )?;
+        session.execute_with_params("MATCH (n:_LayerGrantEntry WHERE n.grant_id = $p0) DELETE n", params)?;
 
-        Ok(existing)
+        Ok(Some(existing))
     }
 
     /// Removes every write grant attached to a layer and returns the count
@@ -2064,9 +2111,9 @@ const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_sou
 /// Columns returned by OIDC jti-revocation queries, in fixed order.
 const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
 
-/// Columns returned by layer write-grant queries, in fixed order.
+/// Columns returned by layer grant queries, in fixed order.
 const LAYER_GRANT_RETURN_COLUMNS: &str =
-    "n.grant_id, n.layer_id, n.grantee_kind, n.grantee_key, n.grantee_value, n.created_at, n.created_by";
+    "n.grant_id, n.layer_id, n.grantee_kind, n.grantee_key, n.grantee_value, n.created_at, n.created_by, n.capability";
 
 /// Columns returned by allowlist queries, in fixed order.
 const ALLOWLIST_RETURN_COLUMNS: &str =
@@ -2132,10 +2179,17 @@ fn layer_grant_from_row(row: &[Value]) -> Result<LayerGrant> {
         _ => 0,
     };
     let created_by = value_as_str(&row[6]).unwrap_or_default().to_string();
+    // A grant row written before the capability column existed reads as a
+    // `Write` grant, preserving its original meaning.
+    let capability = match value_as_str(&row[7]) {
+        Some(s) if !s.is_empty() => s.parse()?,
+        _ => GrantCapability::Write,
+    };
 
     Ok(LayerGrant {
         grant_id,
         layer_id,
+        capability,
         grantee_kind,
         grantee_key,
         grantee_value,
@@ -3944,6 +3998,7 @@ mod tests {
         let grant = reg
             .store_layer_grant(
                 &layer,
+                GrantCapability::Write,
                 GranteeKind::Identity,
                 "identity",
                 "alice@corp.com",
@@ -3953,6 +4008,7 @@ mod tests {
 
         assert!(!grant.grant_id.is_empty());
         assert_eq!(grant.layer_id, layer);
+        assert_eq!(grant.capability, GrantCapability::Write);
         assert_eq!(grant.grantee_kind, GranteeKind::Identity);
         assert_eq!(grant.grantee_value, "alice@corp.com");
         assert_eq!(grant.created_by, "admin@corp.com");
@@ -3967,10 +4023,24 @@ mod tests {
         let layer = LayerId::new("infra-policy").unwrap();
 
         let first = reg
-            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+                "admin@corp.com",
+            )
             .unwrap();
         let second = reg
-            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "other@corp.com")
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+                "other@corp.com",
+            )
             .unwrap();
 
         // Same tuple returns the original grant unchanged, including its id.
@@ -3986,6 +4056,7 @@ mod tests {
         let by_identity = reg
             .store_layer_grant(
                 &layer,
+                GrantCapability::Write,
                 GranteeKind::Identity,
                 "identity",
                 "alice@corp.com",
@@ -3993,10 +4064,24 @@ mod tests {
             )
             .unwrap();
         let by_group = reg
-            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+                "admin@corp.com",
+            )
             .unwrap();
         let other_group = reg
-            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "security", "admin@corp.com")
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "security",
+                "admin@corp.com",
+            )
             .unwrap();
 
         assert_ne!(by_identity.grant_id, by_group.grant_id);
@@ -4005,15 +4090,68 @@ mod tests {
     }
 
     #[test]
+    fn store_layer_grant_distinguishes_capabilities() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        // The same grantee may hold a write grant and a certify grant on one
+        // layer independently.
+        let write = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        let certify = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Certify,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+
+        assert_ne!(write.grant_id, certify.grant_id);
+        assert_eq!(certify.capability, GrantCapability::Certify);
+        assert_eq!(reg.load_layer_grants(&layer).unwrap().len(), 2);
+
+        // Revoking one capability leaves the other intact.
+        reg.delete_layer_grant(
+            &layer,
+            GrantCapability::Certify,
+            GranteeKind::Identity,
+            "identity",
+            "alice@corp.com",
+        )
+        .unwrap();
+        let remaining = reg.load_layer_grants(&layer).unwrap();
+        assert_eq!(remaining, vec![write]);
+    }
+
+    #[test]
     fn load_layer_grants_scopes_to_one_layer() {
         let reg = LayerRegistry::in_memory().unwrap();
         let infra = LayerId::new("infra-policy").unwrap();
         let security = LayerId::new("security-policy").unwrap();
 
-        reg.store_layer_grant(&infra, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
-            .unwrap();
+        reg.store_layer_grant(
+            &infra,
+            GrantCapability::Write,
+            GranteeKind::Attribute,
+            "groups",
+            "infra",
+            "admin@corp.com",
+        )
+        .unwrap();
         reg.store_layer_grant(
             &security,
+            GrantCapability::Write,
             GranteeKind::Attribute,
             "groups",
             "security",
@@ -4032,11 +4170,24 @@ mod tests {
         let layer = LayerId::new("infra-policy").unwrap();
 
         let stored = reg
-            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+                "admin@corp.com",
+            )
             .unwrap();
 
         let removed = reg
-            .delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
+            .delete_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+            )
             .unwrap();
 
         assert_eq!(removed, Some(stored));
@@ -4049,7 +4200,13 @@ mod tests {
         let layer = LayerId::new("infra-policy").unwrap();
 
         let removed = reg
-            .delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
+            .delete_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Attribute,
+                "groups",
+                "infra",
+            )
             .unwrap();
 
         assert_eq!(removed, None);
@@ -4060,11 +4217,19 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let layer = LayerId::new("infra-policy").unwrap();
 
-        reg.store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
-            .unwrap();
+        reg.store_layer_grant(
+            &layer,
+            GrantCapability::Write,
+            GranteeKind::Attribute,
+            "groups",
+            "infra",
+            "admin@corp.com",
+        )
+        .unwrap();
         let keep = reg
             .store_layer_grant(
                 &layer,
+                GrantCapability::Write,
                 GranteeKind::Identity,
                 "identity",
                 "alice@corp.com",
@@ -4072,8 +4237,14 @@ mod tests {
             )
             .unwrap();
 
-        reg.delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
-            .unwrap();
+        reg.delete_layer_grant(
+            &layer,
+            GrantCapability::Write,
+            GranteeKind::Attribute,
+            "groups",
+            "infra",
+        )
+        .unwrap();
 
         assert_eq!(reg.load_layer_grants(&layer).unwrap(), vec![keep]);
     }
@@ -4084,10 +4255,18 @@ mod tests {
         let infra = LayerId::new("infra-policy").unwrap();
         let security = LayerId::new("security-policy").unwrap();
 
-        reg.store_layer_grant(&infra, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
-            .unwrap();
         reg.store_layer_grant(
             &infra,
+            GrantCapability::Write,
+            GranteeKind::Attribute,
+            "groups",
+            "infra",
+            "admin@corp.com",
+        )
+        .unwrap();
+        reg.store_layer_grant(
+            &infra,
+            GrantCapability::Write,
             GranteeKind::Identity,
             "identity",
             "alice@corp.com",
@@ -4096,6 +4275,7 @@ mod tests {
         .unwrap();
         reg.store_layer_grant(
             &security,
+            GrantCapability::Write,
             GranteeKind::Attribute,
             "groups",
             "security",
@@ -4116,6 +4296,15 @@ mod tests {
         let reg = LayerRegistry::in_memory().unwrap();
         let layer = LayerId::new("infra-policy").unwrap();
         assert_eq!(reg.delete_layer_grants(&layer).unwrap(), 0);
+    }
+
+    #[test]
+    fn grant_capability_parses_and_displays() {
+        assert_eq!("write".parse::<GrantCapability>().unwrap(), GrantCapability::Write);
+        assert_eq!("certify".parse::<GrantCapability>().unwrap(), GrantCapability::Certify);
+        assert_eq!(GrantCapability::Write.to_string(), "write");
+        assert_eq!(GrantCapability::Certify.to_string(), "certify");
+        assert!("owner".parse::<GrantCapability>().is_err());
     }
 
     // ── OIDC issuer trust config ─────────────────────────────────

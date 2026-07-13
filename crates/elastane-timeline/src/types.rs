@@ -30,6 +30,12 @@ pub enum ChangeAction {
     /// layer. The affected layer is the entry's `layer` field; no source or
     /// target is carried.
     ClearDecree,
+    /// A fact was certified: a reviewed-and-validated attestation was stamped or
+    /// replaced. The affected layer is the entry's `layer` field.
+    CertifyFact,
+    /// A fact's certification was removed. The affected layer is the entry's
+    /// `layer` field.
+    RevokeCertification,
 }
 
 impl fmt::Display for ChangeAction {
@@ -44,6 +50,8 @@ impl fmt::Display for ChangeAction {
             Self::Materialize { .. } => write!(f, "Materialize"),
             Self::Internalize { .. } => write!(f, "Internalize"),
             Self::ClearDecree => write!(f, "ClearDecree"),
+            Self::CertifyFact => write!(f, "CertifyFact"),
+            Self::RevokeCertification => write!(f, "RevokeCertification"),
         }
     }
 }
@@ -142,6 +150,8 @@ mod tests {
         assert_eq!(ChangeAction::Update.to_string(), "Update");
         assert_eq!(ChangeAction::Delete.to_string(), "Delete");
         assert_eq!(ChangeAction::ClearDecree.to_string(), "ClearDecree");
+        assert_eq!(ChangeAction::CertifyFact.to_string(), "CertifyFact");
+        assert_eq!(ChangeAction::RevokeCertification.to_string(), "RevokeCertification");
         assert_eq!(
             ChangeAction::Promote {
                 from: test_layer_id("a"),
