@@ -76,6 +76,27 @@ impl FromStr for EntityKind {
     }
 }
 
+/// Why an otherwise non-default authority-layer write was allowed.
+///
+/// Recorded on a changelog entry when an explicit write grant authorized the
+/// mutation. It snapshots the matched grant so a historical record stays
+/// intelligible after the grant is revoked: the stable `grant_id` plus the match
+/// tuple (`grantee_kind` / `grantee_key` / `grantee_value`) and the principal
+/// type of the acting identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteProvenance {
+    /// The principal type of the acting identity (e.g. `interactive`, `service`).
+    pub principal_type: String,
+    /// The stable ID of the grant that authorized the write.
+    pub grant_id: String,
+    /// The matched grant's grantee kind (`identity` or `attribute`).
+    pub grantee_kind: String,
+    /// The matched grant's grantee key (`identity` or an attribute key).
+    pub grantee_key: String,
+    /// The matched grant's grantee value.
+    pub grantee_value: String,
+}
+
 /// A single entry in the timeline changelog.
 ///
 /// Records a mutation with application-level context: who performed it, which
@@ -100,6 +121,10 @@ pub struct ChangelogEntry {
     pub before: Option<serde_json::Value>,
     /// Property snapshot after the mutation, if applicable.
     pub after: Option<serde_json::Value>,
+    /// Grant provenance, present when an explicit write grant authorized the
+    /// mutation. `None` for ordinary own-layer or system-autonomous writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<WriteProvenance>,
 }
 
 #[cfg(test)]
@@ -169,6 +194,7 @@ mod tests {
             entity_id: "node-1".to_string(),
             before: None,
             after: Some(serde_json::json!({"name": "Alice"})),
+            provenance: None,
         };
 
         assert_eq!(entry.id, 1);

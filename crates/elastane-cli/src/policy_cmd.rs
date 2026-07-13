@@ -3,12 +3,17 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 
-use elastane_core::{ActivateScope, ReadScope, TierName, TierPolicy, WriteScope, resolve_effective_policy};
+use elastane_core::{
+    ActivateScope, GranteeKind, LayerId, ReadScope, TierName, TierPolicy, WriteScope, resolve_effective_policy,
+    resolve_operator_identity,
+};
 #[cfg(test)]
 use elastane_engine::DatabaseManager;
 use elastane_protocol::{
-    AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
-    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
+    AdminGrantAddRequest, AdminGrantAddResponse, AdminGrantListRequest, AdminGrantListResponse,
+    AdminGrantRevokeRequest, AdminGrantRevokeResponse, AdminPolicyDeleteRequest, AdminPolicyDeleteResponse,
+    AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListResponse, AdminPolicySetRequest,
+    AdminPolicySetResponse, LayerGrantDto,
 };
 
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
@@ -91,6 +96,77 @@ pub(crate) enum PolicyAction {
         /// Tier name.
         tier: String,
     },
+
+    /// Grant explicit write authority on an authority layer to an identity or
+    /// attribute group (e.g. `policy grant team:infra-policy --attribute groups=infra`).
+    Grant {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Authority layer ID to grant write access on.
+        layer: String,
+
+        /// Grant to a specific authenticated identity (e.g. `alice@corp.com`).
+        #[arg(long, conflicts_with = "attribute")]
+        identity: Option<String>,
+
+        /// Grant to an attribute value in `key=value` form (e.g. `groups=infra`).
+        #[arg(long)]
+        attribute: Option<String>,
+    },
+
+    /// List the write grants on an authority layer.
+    Grants {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Authority layer ID.
+        layer: String,
+    },
+
+    /// Revoke a write grant on an authority layer.
+    Revoke {
+        /// Database directory path (local escape hatch; conflicts with --instance).
+        #[arg(long, conflicts_with = "instance")]
+        db_dir: Option<PathBuf>,
+
+        /// Path to .elastane.toml for instance resolution.
+        #[arg(short, long)]
+        project: Option<PathBuf>,
+
+        /// Instance URI override.
+        #[arg(short, long)]
+        instance: Option<String>,
+
+        /// Authority layer ID.
+        layer: String,
+
+        /// Revoke a specific identity grant (e.g. `alice@corp.com`).
+        #[arg(long, conflicts_with = "attribute")]
+        identity: Option<String>,
+
+        /// Revoke an attribute grant in `key=value` form (e.g. `groups=infra`).
+        #[arg(long)]
+        attribute: Option<String>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +239,54 @@ async fn run_policy_async(action: PolicyAction) -> CliResult<()> {
                 AdminTarget::Remote(transport) => cmd_delete_remote(&transport, &tier).await,
             }
         }
+        PolicyAction::Grant {
+            db_dir,
+            project,
+            instance,
+            layer,
+            identity,
+            attribute,
+        } => {
+            let grantee = resolve_grantee(identity.as_deref(), attribute.as_deref())?;
+            if let Some(dir) = db_dir {
+                return cmd_grant_local(&dir, &layer, &grantee);
+            }
+            match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+                AdminTarget::Local { db_dir } => cmd_grant_local(&db_dir, &layer, &grantee),
+                AdminTarget::Remote(transport) => cmd_grant_remote(&transport, &layer, &grantee).await,
+            }
+        }
+        PolicyAction::Grants {
+            db_dir,
+            project,
+            instance,
+            layer,
+        } => {
+            if let Some(dir) = db_dir {
+                return cmd_grants_local(&dir, &layer);
+            }
+            match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+                AdminTarget::Local { db_dir } => cmd_grants_local(&db_dir, &layer),
+                AdminTarget::Remote(transport) => cmd_grants_remote(&transport, &layer).await,
+            }
+        }
+        PolicyAction::Revoke {
+            db_dir,
+            project,
+            instance,
+            layer,
+            identity,
+            attribute,
+        } => {
+            let grantee = resolve_grantee(identity.as_deref(), attribute.as_deref())?;
+            if let Some(dir) = db_dir {
+                return cmd_revoke_local(&dir, &layer, &grantee);
+            }
+            match connect_admin_transport(project.as_deref(), instance.as_deref()).await? {
+                AdminTarget::Local { db_dir } => cmd_revoke_local(&db_dir, &layer, &grantee),
+                AdminTarget::Remote(transport) => cmd_revoke_remote(&transport, &layer, &grantee).await,
+            }
+        }
     }
 }
 
@@ -201,6 +325,60 @@ fn parse_scopes(scopes: &[String]) -> CliResult<ScopeAssignments> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Grantee parsing
+// ---------------------------------------------------------------------------
+
+/// A resolved grantee for a write grant: an identity or an attribute key/value.
+#[derive(Debug, Clone)]
+struct Grantee {
+    kind: GranteeKind,
+    key: String,
+    value: String,
+}
+
+/// Resolves the grantee from the mutually exclusive `--identity` / `--attribute`
+/// flags. Exactly one must be supplied. An identity uses the reserved key
+/// `identity`; an attribute is given as `key=value`.
+fn resolve_grantee(identity: Option<&str>, attribute: Option<&str>) -> CliResult<Grantee> {
+    match (identity, attribute) {
+        (Some(_), Some(_)) => Err(CliError::Validation {
+            reason: "--identity and --attribute are mutually exclusive".to_string(),
+        }),
+        (None, None) => Err(CliError::Validation {
+            reason: "one of --identity or --attribute is required".to_string(),
+        }),
+        (Some(value), None) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(CliError::Validation {
+                    reason: "--identity must not be empty".to_string(),
+                });
+            }
+            Ok(Grantee {
+                kind: GranteeKind::Identity,
+                key: "identity".to_string(),
+                value: value.to_string(),
+            })
+        }
+        (None, Some(pair)) => {
+            let (key, value) = pair.split_once('=').ok_or_else(|| CliError::Validation {
+                reason: format!("--attribute must be in key=value format (e.g., groups=infra), got `{pair}`"),
+            })?;
+            if key.trim().is_empty() || value.trim().is_empty() {
+                return Err(CliError::Validation {
+                    reason: format!("--attribute key and value must not be empty, got `{pair}`"),
+                });
+            }
+            Ok(Grantee {
+                kind: GranteeKind::Attribute,
+                key: key.trim().to_string(),
+                value: value.trim().to_string(),
+            })
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -336,6 +514,57 @@ fn cmd_delete_local(db_dir: &Path, tier: &str) -> CliResult<()> {
     report_delete(deleted, tier)
 }
 
+fn cmd_grant_local(db_dir: &Path, layer: &str, grantee: &Grantee) -> CliResult<()> {
+    let layer_id = LayerId::new(layer).map_err(CliError::Core)?;
+
+    let manager = open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    if registry.get_layer(&layer_id).map_err(CliError::Core)?.is_none() {
+        return Err(CliError::Validation {
+            reason: format!("layer `{layer}` does not exist in the database"),
+        });
+    }
+
+    let created_by = resolve_operator_identity(None).identity;
+    let grant = registry
+        .store_layer_grant(&layer_id, grantee.kind, &grantee.key, &grantee.value, &created_by)
+        .map_err(CliError::Core)?;
+
+    print_grant_added(&layer_grant_dto_from_core(&grant));
+    Ok(())
+}
+
+fn cmd_grants_local(db_dir: &Path, layer: &str) -> CliResult<()> {
+    let layer_id = LayerId::new(layer).map_err(CliError::Core)?;
+
+    let manager = open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    let grants = registry.load_layer_grants(&layer_id).map_err(CliError::Core)?;
+    let dtos: Vec<LayerGrantDto> = grants.iter().map(layer_grant_dto_from_core).collect();
+    print_grants_list(layer, &dtos);
+    Ok(())
+}
+
+fn cmd_revoke_local(db_dir: &Path, layer: &str, grantee: &Grantee) -> CliResult<()> {
+    let layer_id = LayerId::new(layer).map_err(CliError::Core)?;
+
+    let manager = open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+
+    let removed = registry
+        .delete_layer_grant(&layer_id, grantee.kind, &grantee.key, &grantee.value)
+        .map_err(CliError::Core)?;
+    report_revoke(layer, grantee, removed.map(|g| g.grant_id))
+}
+
 // ---------------------------------------------------------------------------
 // Remote handlers (admin API over HTTP)
 // ---------------------------------------------------------------------------
@@ -415,6 +644,56 @@ async fn cmd_delete_remote(transport: &Transport, tier: &str) -> CliResult<()> {
     report_delete(response.deleted, tier)
 }
 
+async fn cmd_grant_remote(transport: &Transport, layer: &str, grantee: &Grantee) -> CliResult<()> {
+    let request = AdminGrantAddRequest {
+        layer: layer.to_string(),
+        grantee_kind: grantee.kind.to_string(),
+        grantee_key: grantee.key.clone(),
+        grantee_value: grantee.value.clone(),
+    };
+    let body = post_json(transport, "/admin/grant/add", &request, None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminGrantAddResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin grant-add response: {e}"),
+    })?;
+
+    print_grant_added(&response.grant);
+    Ok(())
+}
+
+async fn cmd_grants_remote(transport: &Transport, layer: &str) -> CliResult<()> {
+    let request = AdminGrantListRequest {
+        layer: layer.to_string(),
+    };
+    let body = post_json(transport, "/admin/grant/list", &request, None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminGrantListResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin grant-list response: {e}"),
+    })?;
+
+    print_grants_list(layer, &response.grants);
+    Ok(())
+}
+
+async fn cmd_revoke_remote(transport: &Transport, layer: &str, grantee: &Grantee) -> CliResult<()> {
+    let request = AdminGrantRevokeRequest {
+        layer: layer.to_string(),
+        grantee_kind: grantee.kind.to_string(),
+        grantee_key: grantee.key.clone(),
+        grantee_value: grantee.value.clone(),
+    };
+    let body = post_json(transport, "/admin/grant/revoke", &request, None)
+        .await
+        .map_err(|reason| CliError::Server { reason })?;
+    let response: AdminGrantRevokeResponse = serde_json::from_slice(&body).map_err(|e| CliError::Server {
+        reason: format!("failed to parse admin grant-revoke response: {e}"),
+    })?;
+
+    report_revoke(layer, grantee, if response.revoked { response.grant_id } else { None })
+}
+
 // ---------------------------------------------------------------------------
 // Shared rendering helpers
 // ---------------------------------------------------------------------------
@@ -456,6 +735,60 @@ fn report_delete(deleted: bool, tier: &str) -> CliResult<()> {
     } else {
         eprintln!("No explicit policy found for tier `{tier}`.");
         std::process::exit(1);
+    }
+}
+
+fn layer_grant_dto_from_core(grant: &elastane_core::LayerGrant) -> LayerGrantDto {
+    LayerGrantDto {
+        grant_id: grant.grant_id.clone(),
+        layer_id: grant.layer_id.as_str().to_owned(),
+        grantee_kind: grant.grantee_kind.to_string(),
+        grantee_key: grant.grantee_key.clone(),
+        grantee_value: grant.grantee_value.clone(),
+        created_at: grant.created_at,
+        created_by: grant.created_by.clone(),
+    }
+}
+
+fn print_grant_added(grant: &LayerGrantDto) {
+    eprintln!("Grant added on layer `{}`:", grant.layer_id);
+    eprintln!("  grant id: {}", grant.grant_id);
+    eprintln!("  grantee:  {}={}", grant.grantee_key, grant.grantee_value);
+    eprintln!("  kind:     {}", grant.grantee_kind);
+}
+
+fn print_grants_list(layer: &str, grants: &[LayerGrantDto]) {
+    if grants.is_empty() {
+        println!("No write grants on layer `{layer}`.");
+        return;
+    }
+    println!("{:<38} {:<10} {:<20} GRANTEE", "GRANT ID", "KIND", "CREATED BY");
+    for grant in grants {
+        println!(
+            "{:<38} {:<10} {:<20} {}={}",
+            grant.grant_id, grant.grantee_kind, grant.created_by, grant.grantee_key, grant.grantee_value
+        );
+    }
+}
+
+// "miss" path exits the process to preserve the CLI exit-code contract, matching
+// `report_delete`; it is intentionally not exercised by unit tests.
+fn report_revoke(layer: &str, grantee: &Grantee, grant_id: Option<String>) -> CliResult<()> {
+    match grant_id {
+        Some(id) => {
+            eprintln!(
+                "Revoked grant `{id}` ({}={}) on layer `{layer}`.",
+                grantee.key, grantee.value
+            );
+            Ok(())
+        }
+        None => {
+            eprintln!(
+                "No grant matching {}={} found on layer `{layer}`.",
+                grantee.key, grantee.value
+            );
+            std::process::exit(1);
+        }
     }
 }
 
@@ -733,6 +1066,56 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_grant_grants_revoke_roundtrip() {
+        let _env = EnvOverride::new();
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+        let tier = first_tier(dir.path());
+        // Seed the target layer before the server takes the exclusive lock.
+        seed_layer(dir.path(), "infra-policy", &tier);
+
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = build_remote_transport(server.base_url.clone(), Some(bearer));
+
+        let grantee = resolve_grantee(None, Some("groups=infra")).unwrap();
+        cmd_grant_remote(&transport, "infra-policy", &grantee).await.unwrap();
+
+        // List reflects the grant.
+        let body = post_json(
+            &transport,
+            "/admin/grant/list",
+            &AdminGrantListRequest {
+                layer: "infra-policy".to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let listed: AdminGrantListResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(listed.grants.len(), 1);
+        assert_eq!(listed.grants[0].grantee_value, "infra");
+
+        // Print path runs without error.
+        cmd_grants_remote(&transport, "infra-policy").await.unwrap();
+
+        // Revoke empties the list.
+        cmd_revoke_remote(&transport, "infra-policy", &grantee).await.unwrap();
+        let body = post_json(
+            &transport,
+            "/admin/grant/list",
+            &AdminGrantListRequest {
+                layer: "infra-policy".to_string(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let after: AdminGrantListResponse = serde_json::from_slice(&body).unwrap();
+        assert!(after.grants.is_empty());
+    }
+
     #[test]
     fn parse_scopes_rejects_empty() {
         let err = parse_scopes(&[]).unwrap_err();
@@ -758,6 +1141,108 @@ mod tests {
             panic!("expected Validation error");
         };
         assert!(reason.contains("key=value"));
+    }
+
+    #[test]
+    fn resolve_grantee_identity() {
+        let g = resolve_grantee(Some("alice@corp.com"), None).unwrap();
+        assert_eq!(g.kind, GranteeKind::Identity);
+        assert_eq!(g.key, "identity");
+        assert_eq!(g.value, "alice@corp.com");
+    }
+
+    #[test]
+    fn resolve_grantee_attribute() {
+        let g = resolve_grantee(None, Some("groups=infra")).unwrap();
+        assert_eq!(g.kind, GranteeKind::Attribute);
+        assert_eq!(g.key, "groups");
+        assert_eq!(g.value, "infra");
+    }
+
+    #[test]
+    fn resolve_grantee_rejects_both() {
+        let err = resolve_grantee(Some("alice"), Some("groups=infra")).unwrap_err();
+        let CliError::Validation { reason } = err else {
+            panic!("expected Validation error");
+        };
+        assert!(reason.contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn resolve_grantee_rejects_neither() {
+        let err = resolve_grantee(None, None).unwrap_err();
+        let CliError::Validation { reason } = err else {
+            panic!("expected Validation error");
+        };
+        assert!(reason.contains("required"));
+    }
+
+    #[test]
+    fn resolve_grantee_rejects_attribute_without_equals() {
+        let err = resolve_grantee(None, Some("groups")).unwrap_err();
+        let CliError::Validation { reason } = err else {
+            panic!("expected Validation error");
+        };
+        assert!(reason.contains("key=value"));
+    }
+
+    /// Registers a layer so grant commands have a real target to attach to.
+    fn seed_layer(dir: &Path, layer_id: &str, tier: &str) {
+        let hierarchy = serve::load_locked_hierarchy(dir).unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new(layer_id).unwrap(),
+                layer_id,
+                &TierName::new(tier).unwrap(),
+                None,
+                &std::collections::BTreeMap::new(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn local_grant_grants_revoke_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+        let tier = first_tier(dir.path());
+        seed_layer(dir.path(), "infra-policy", &tier);
+
+        let grantee = resolve_grantee(None, Some("groups=infra")).unwrap();
+        cmd_grant_local(dir.path(), "infra-policy", &grantee).unwrap();
+
+        // The grant is persisted and idempotent.
+        let hierarchy = serve::load_locked_hierarchy(dir.path()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+        let registry = manager.registry().unwrap();
+        let layer_id = LayerId::new("infra-policy").unwrap();
+        let grants = registry.load_layer_grants(&layer_id).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].grantee_value, "infra");
+        drop(manager);
+
+        // grants/list path runs without error.
+        cmd_grants_local(dir.path(), "infra-policy").unwrap();
+
+        // Revoke removes it.
+        cmd_revoke_local(dir.path(), "infra-policy", &grantee).unwrap();
+        let hierarchy = serve::load_locked_hierarchy(dir.path()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+        let registry = manager.registry().unwrap();
+        assert!(registry.load_layer_grants(&layer_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_grant_rejects_unknown_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+
+        let grantee = resolve_grantee(Some("alice@corp.com"), None).unwrap();
+        let err = cmd_grant_local(dir.path(), "does-not-exist", &grantee).unwrap_err();
+        let CliError::Validation { reason } = err else {
+            panic!("expected Validation error, got {err:?}");
+        };
+        assert!(reason.contains("does not exist"));
     }
 }
 

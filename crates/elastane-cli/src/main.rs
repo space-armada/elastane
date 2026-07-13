@@ -4500,10 +4500,11 @@ fn apply_migration(manager: &mut DatabaseManager, migration: &ValidatedMigration
                     .update_layer_registration(&action.layer_id, new_tier, new_parent_layer_id.as_ref())?;
             }
             ValidatedActionKind::Delete => {
-                let removed = manager
-                    .registry()
-                    .expect("manager opened with registry")
-                    .delete_layer_registration(&action.layer_id)?;
+                let registry = manager.registry().expect("manager opened with registry");
+                // Remove any write grants attached to the layer so authorization
+                // records do not orphan after the layer is gone.
+                registry.delete_layer_grants(&action.layer_id)?;
+                let removed = registry.delete_layer_registration(&action.layer_id)?;
                 deleted_files.push((action.layer_id.clone(), removed.filename));
             }
         }

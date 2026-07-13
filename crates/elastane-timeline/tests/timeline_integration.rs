@@ -32,6 +32,7 @@ fn record_after_node_insert() {
             "int-node",
             None,
             Some(serde_json::json!({"name": "Integration"})),
+            None,
         )
         .unwrap();
 
@@ -65,6 +66,7 @@ fn record_populates_epoch_map() {
         "n1",
         None,
         None,
+        None,
     )
     .unwrap();
 
@@ -87,6 +89,7 @@ fn multiple_records_are_queryable() {
             ChangeAction::Create,
             EntityKind::Node,
             &cid,
+            None,
             None,
             None,
         )
@@ -123,6 +126,7 @@ fn query_range_returns_entries_in_time_window() {
         "qr-node-1",
         None,
         Some(serde_json::json!({"name": "one"})),
+        None,
     )
     .unwrap();
 
@@ -134,6 +138,7 @@ fn query_range_returns_entries_in_time_window() {
         "qr-node-1",
         Some(serde_json::json!({"name": "one"})),
         Some(serde_json::json!({"name": "ONE"})),
+        None,
     )
     .unwrap();
 
@@ -160,6 +165,7 @@ fn query_range_excludes_outside_window() {
         ChangeAction::Create,
         EntityKind::Node,
         "qr-excl",
+        None,
         None,
         None,
     )
@@ -189,6 +195,7 @@ fn query_layer_filters_by_layer() {
         "ql-1",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -199,6 +206,7 @@ fn query_layer_filters_by_layer() {
         "ql-2",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -207,6 +215,7 @@ fn query_layer_filters_by_layer() {
         ChangeAction::Update,
         EntityKind::Node,
         "ql-1",
+        None,
         None,
         None,
     )
@@ -230,6 +239,7 @@ fn query_layer_after_entry_id_returns_only_newer_entries() {
         "n-1",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -240,6 +250,7 @@ fn query_layer_after_entry_id_returns_only_newer_entries() {
         "n-1",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -248,6 +259,7 @@ fn query_layer_after_entry_id_returns_only_newer_entries() {
         ChangeAction::Create,
         EntityKind::Node,
         "n-2",
+        None,
         None,
         None,
     )
@@ -274,6 +286,7 @@ fn open_resumes_monotonic_entry_ids() {
         "n-1",
         None,
         None,
+        None,
     )
     .unwrap();
     drop(tl);
@@ -286,6 +299,7 @@ fn open_resumes_monotonic_entry_ids() {
             ChangeAction::Create,
             EntityKind::Node,
             "n-2",
+            None,
             None,
             None,
         )
@@ -308,6 +322,7 @@ fn query_actor_filters_by_actor() {
         "qa-1",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -318,6 +333,7 @@ fn query_actor_filters_by_actor() {
         "qa-2",
         None,
         None,
+        None,
     )
     .unwrap();
     tl.record(
@@ -326,6 +342,7 @@ fn query_actor_filters_by_actor() {
         ChangeAction::Update,
         EntityKind::Node,
         "qa-1",
+        None,
         None,
         None,
     )
@@ -349,6 +366,7 @@ fn query_entity_returns_full_history() {
         "qe-target",
         None,
         Some(serde_json::json!({"v": 1})),
+        None,
     )
     .unwrap();
     tl.record(
@@ -357,6 +375,7 @@ fn query_entity_returns_full_history() {
         ChangeAction::Create,
         EntityKind::Node,
         "qe-other",
+        None,
         None,
         None,
     )
@@ -369,6 +388,7 @@ fn query_entity_returns_full_history() {
         "qe-target",
         Some(serde_json::json!({"v": 1})),
         Some(serde_json::json!({"v": 2})),
+        None,
     )
     .unwrap();
     tl.record(
@@ -378,6 +398,7 @@ fn query_entity_returns_full_history() {
         EntityKind::Node,
         "qe-target",
         Some(serde_json::json!({"v": 2})),
+        None,
         None,
     )
     .unwrap();
@@ -421,6 +442,7 @@ fn query_range_preserves_promote_demote_layers() {
         "promo-node",
         None,
         None,
+        None,
     )
     .unwrap();
 
@@ -433,6 +455,7 @@ fn query_range_preserves_promote_demote_layers() {
         },
         EntityKind::Node,
         "demo-node",
+        None,
         None,
         None,
     )

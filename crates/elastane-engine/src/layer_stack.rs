@@ -16,7 +16,7 @@ use elastane_core::{
     decompose_fusion_contributions,
 };
 use elastane_protocol::UpsertOutcome;
-use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
 use tracing::warn;
 
 use crate::error::{Error, Result};
@@ -31,6 +31,11 @@ pub struct LayerStack {
     layers: HashMap<String, Box<dyn Layer>>,
     conflict_policy: ConflictPolicy,
     timeline: Option<Arc<Timeline>>,
+    /// Grant provenance to stamp on the changelog entries of the next mutation,
+    /// set by the caller when an explicit write grant authorized the write.
+    /// Request-scoped: the stack is rebuilt per request, so this never leaks
+    /// across requests.
+    write_provenance: Option<WriteProvenance>,
     tier_configs: TierConfigMap,
     layer_tier_map: HashMap<String, TierName>,
     context_tree: Option<ContextTree>,
@@ -77,6 +82,7 @@ impl LayerStack {
             layers: HashMap::new(),
             conflict_policy: ConflictPolicy::default(),
             timeline: None,
+            write_provenance: None,
             tier_configs: TierConfigMap::new(),
             layer_tier_map: HashMap::new(),
             context_tree: None,
@@ -92,6 +98,13 @@ impl LayerStack {
     /// Sets the timeline for recording changelog entries during transfers.
     pub fn set_timeline(&mut self, timeline: Arc<Timeline>) {
         self.timeline = Some(timeline);
+    }
+
+    /// Sets the grant provenance stamped on the changelog entries of subsequent
+    /// mutations. Call before a write authorized by an explicit grant so the
+    /// audit record carries the matched grant. Pass `None` to clear it.
+    pub fn set_write_provenance(&mut self, provenance: Option<WriteProvenance>) {
+        self.write_provenance = provenance;
     }
 
     /// Sets the per-tier configuration map for tier-aware consensus evaluation.
@@ -549,7 +562,16 @@ impl LayerStack {
         F: FnOnce() -> Option<serde_json::Value>,
     {
         if let Some(ref timeline) = self.timeline
-            && let Err(e) = timeline.record(actor, layer_id, action, EntityKind::Node, entity_id, before, after())
+            && let Err(e) = timeline.record(
+                actor,
+                layer_id,
+                action,
+                EntityKind::Node,
+                entity_id,
+                before,
+                after(),
+                self.write_provenance.clone(),
+            )
         {
             warn!(error = %e, "failed to record changelog entry");
         }
@@ -752,6 +774,9 @@ impl LayerStack {
                 canonical_id,
                 before,
                 after,
+                // System-autonomous transfer (promote/demote/materialize/
+                // internalize); no explicit grant authorized it.
+                None,
             ) {
                 warn!(error = %e, "failed to record changelog entry");
             }
@@ -1061,6 +1086,9 @@ impl LayerStack {
                 canonical_id,
                 before,
                 after,
+                // System-autonomous transfer (promote/demote/materialize/
+                // internalize); no explicit grant authorized it.
+                None,
             ) {
                 warn!(error = %e, "failed to record changelog entry");
             }
@@ -1304,6 +1332,9 @@ impl LayerStack {
                 canonical_id,
                 before,
                 after,
+                // System-autonomous transfer (promote/demote/materialize/
+                // internalize); no explicit grant authorized it.
+                None,
             ) {
                 warn!(error = %e, "failed to record changelog entry");
             }
@@ -2292,7 +2323,9 @@ impl LayerStack {
                 let best = candidates
                     .into_iter()
                     .find(|c| c.layer.as_str() == win.as_str())
-                    .ok_or_else(|| Error::DecreeWinnerUnresolved { canonical_id: cid.clone() })?;
+                    .ok_or_else(|| Error::DecreeWinnerUnresolved {
+                        canonical_id: cid.clone(),
+                    })?;
                 entities.push(best);
                 continue;
             }
@@ -2329,7 +2362,9 @@ impl LayerStack {
                 let best = candidates
                     .into_iter()
                     .find(|c| c.layer.as_str() == win.as_str())
-                    .ok_or_else(|| Error::DecreeWinnerUnresolved { canonical_id: cid.clone() })?;
+                    .ok_or_else(|| Error::DecreeWinnerUnresolved {
+                        canonical_id: cid.clone(),
+                    })?;
                 entities.push(best);
             } else if candidates.len() == 1 {
                 entities.extend(candidates);
@@ -2580,6 +2615,9 @@ impl LayerStack {
                 canonical_id,
                 before,
                 after,
+                // System-autonomous transfer (promote/demote/materialize/
+                // internalize); no explicit grant authorized it.
+                None,
             ) {
                 warn!(error = %e, "failed to record changelog entry");
             }
@@ -2688,6 +2726,9 @@ impl LayerStack {
                 canonical_id,
                 before,
                 after,
+                // System-autonomous transfer (promote/demote/materialize/
+                // internalize); no explicit grant authorized it.
+                None,
             ) {
                 warn!(error = %e, "failed to record changelog entry");
             }

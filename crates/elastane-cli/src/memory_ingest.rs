@@ -222,6 +222,9 @@ pub(crate) fn persist_batch(
     default_layer_id: &LayerId,
     ingestion_run: Option<&IngestionRunMeta>,
     operator: Option<&OperatorIdentity>,
+    // Server-derived audit actor for every timeline entry this batch writes. The
+    // per-item `actor` on the wire is never trusted for attribution.
+    actor: &str,
     embedding_config_id: Option<i64>,
     policy: SecretScanPolicy,
     dry_run: bool,
@@ -259,7 +262,7 @@ pub(crate) fn persist_batch(
             if record_report {
                 layer_actors
                     .entry(layer_id.clone())
-                    .or_insert_with(|| item.actor.clone());
+                    .or_insert_with(|| actor.to_string());
                 layer_reports
                     .entry(layer_id.clone())
                     .or_default()
@@ -385,7 +388,7 @@ pub(crate) fn persist_batch(
             "Memory",
             properties,
             &["embedding", "last_ingested_at"],
-            &item.actor,
+            actor,
         )?;
 
         // The primitive returns Unchanged without writing, so the bumped
@@ -406,7 +409,7 @@ pub(crate) fn persist_batch(
         if record_report {
             layer_actors
                 .entry(layer_id.clone())
-                .or_insert_with(|| item.actor.clone());
+                .or_insert_with(|| actor.to_string());
             let report = layer_reports.entry(layer_id.clone()).or_default();
             match outcome {
                 UpsertOutcome::Created => report.created += 1,
@@ -428,7 +431,7 @@ pub(crate) fn persist_batch(
                     .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
                 if run_layer.node_by_canonical_id(&run_cid)?.is_none() {
                     let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
-                    stack.insert_node(layer_id.as_str(), "IngestionRun", run_props, &item.actor)?;
+                    stack.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
                 }
                 runs_created.insert(layer_id.clone());
             }
@@ -663,6 +666,7 @@ mod tests {
             layer,
             Some(meta),
             Some(operator),
+            &operator.identity,
             None,
             SecretScanPolicy::default(),
             dry_run,

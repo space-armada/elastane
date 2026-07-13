@@ -1741,6 +1741,54 @@ impl LayerRegistry {
         }
     }
 
+    /// Removes the grant matching the uniqueness tuple. Returns the removed
+    /// grant so the caller can report its stable `grant_id`, or `None` if no
+    /// grant matched.
+    pub fn delete_layer_grant(
+        &self,
+        layer_id: &LayerId,
+        grantee_kind: GranteeKind,
+        grantee_key: &str,
+        grantee_value: &str,
+    ) -> Result<Option<LayerGrant>> {
+        let existing = self.find_layer_grant(layer_id, grantee_kind, grantee_key, grantee_value)?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(grantee_kind.to_string().into()));
+        params.insert("p2".to_owned(), Value::String(grantee_key.into()));
+        params.insert("p3".to_owned(), Value::String(grantee_value.into()));
+
+        session.execute_with_params(
+            "MATCH (n:_LayerGrantEntry WHERE n.layer_id = $p0 AND n.grantee_kind = $p1 \
+             AND n.grantee_key = $p2 AND n.grantee_value = $p3) DELETE n",
+            params,
+        )?;
+
+        Ok(existing)
+    }
+
+    /// Removes every write grant attached to a layer and returns the count
+    /// removed. Used to keep authorization records from orphaning when a layer
+    /// is deleted.
+    pub fn delete_layer_grants(&self, layer_id: &LayerId) -> Result<usize> {
+        let count = self.load_layer_grants(layer_id)?.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        session.execute_with_params("MATCH (n:_LayerGrantEntry WHERE n.layer_id = $p0) DELETE n", params)?;
+
+        Ok(count)
+    }
+
     // ── OIDC issuer trust config operations ──────────────────────
 
     /// Stores per-issuer OIDC trust configuration. Upserts on issuer.
@@ -3976,6 +4024,98 @@ mod tests {
         let infra_grants = reg.load_layer_grants(&infra).unwrap();
         assert_eq!(infra_grants.len(), 1);
         assert_eq!(infra_grants[0].grantee_value, "infra");
+    }
+
+    #[test]
+    fn delete_layer_grant_removes_and_returns_grant() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        let stored = reg
+            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+
+        let removed = reg
+            .delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
+            .unwrap();
+
+        assert_eq!(removed, Some(stored));
+        assert!(reg.load_layer_grants(&layer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn delete_layer_grant_returns_none_when_missing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        let removed = reg
+            .delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
+            .unwrap();
+
+        assert_eq!(removed, None);
+    }
+
+    #[test]
+    fn delete_layer_grant_leaves_other_tuples() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        reg.store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+        let keep = reg
+            .store_layer_grant(
+                &layer,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+
+        reg.delete_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra")
+            .unwrap();
+
+        assert_eq!(reg.load_layer_grants(&layer).unwrap(), vec![keep]);
+    }
+
+    #[test]
+    fn delete_layer_grants_removes_all_for_layer() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let infra = LayerId::new("infra-policy").unwrap();
+        let security = LayerId::new("security-policy").unwrap();
+
+        reg.store_layer_grant(&infra, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+        reg.store_layer_grant(
+            &infra,
+            GranteeKind::Identity,
+            "identity",
+            "alice@corp.com",
+            "admin@corp.com",
+        )
+        .unwrap();
+        reg.store_layer_grant(
+            &security,
+            GranteeKind::Attribute,
+            "groups",
+            "security",
+            "admin@corp.com",
+        )
+        .unwrap();
+
+        let removed = reg.delete_layer_grants(&infra).unwrap();
+
+        assert_eq!(removed, 2);
+        assert!(reg.load_layer_grants(&infra).unwrap().is_empty());
+        // A different layer's grants are untouched.
+        assert_eq!(reg.load_layer_grants(&security).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_layer_grants_returns_zero_when_none() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+        assert_eq!(reg.delete_layer_grants(&layer).unwrap(), 0);
     }
 
     // ── OIDC issuer trust config ─────────────────────────────────

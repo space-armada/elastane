@@ -9,7 +9,7 @@ use grafeo::{Config, GrafeoDB, Value};
 use elastane_core::LayerId;
 
 use crate::epoch_map::EpochTimestampMap;
-use crate::types::{ChangeAction, ChangelogEntry, EntityKind};
+use crate::types::{ChangeAction, ChangelogEntry, EntityKind, WriteProvenance};
 use crate::{Error, Result};
 
 /// Manages the timeline of changelog entries.
@@ -98,6 +98,7 @@ impl Timeline {
         entity_id: &str,
         before: Option<serde_json::Value>,
         after: Option<serde_json::Value>,
+        provenance: Option<WriteProvenance>,
     ) -> Result<ChangelogEntry> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let timestamp = SystemTime::now();
@@ -224,6 +225,17 @@ impl Timeline {
             );
         }
 
+        if let Some(ref p) = provenance {
+            let json_str = serde_json::to_string(p)?;
+            add_param(
+                &mut prop_parts,
+                &mut params,
+                &mut param_idx,
+                "provenance_json",
+                Value::String(json_str.into()),
+            );
+        }
+
         let props_str = prop_parts.join(", ");
         let query = format!("INSERT (:ChangelogEntry {{{props_str}}})");
 
@@ -246,6 +258,7 @@ impl Timeline {
             entity_id: entity_id.to_string(),
             before,
             after,
+            provenance,
         })
     }
 
@@ -361,7 +374,7 @@ impl Timeline {
 /// Columns returned by all query methods, in fixed order.
 const RETURN_COLUMNS: &str = "n.entry_id, n.timestamp_ms, n.actor, n.layer, n.action, \
                               n.entity_kind, n.entity_id, n.before_json, n.after_json, \
-                              n.action_from_layer, n.action_to_layer";
+                              n.action_from_layer, n.action_to_layer, n.provenance_json";
 
 /// Converts a `SystemTime` to milliseconds since the Unix epoch.
 fn timestamp_to_ms(t: SystemTime) -> i64 {
@@ -426,7 +439,7 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 /// Number of columns [`RETURN_COLUMNS`] projects. [`entry_from_row`] reads the
 /// row by fixed position, so it verifies this width before indexing.
-const EXPECTED_COLUMN_COUNT: usize = 11;
+const EXPECTED_COLUMN_COUNT: usize = 12;
 
 /// Reconstructs a `ChangelogEntry` from a query result row.
 ///
@@ -470,6 +483,12 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
     let from_layer = value_as_str(&row[9]);
     let to_layer = value_as_str(&row[10]);
 
+    // A row written before the provenance column existed reads as `None`.
+    let provenance = match value_as_str(&row[11]) {
+        Some(s) => Some(serde_json::from_str(s)?),
+        None => None,
+    };
+
     let action = parse_change_action(action_str, from_layer, to_layer)?;
     let entity_kind: EntityKind = entity_kind_str.parse()?;
 
@@ -483,6 +502,7 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
         entity_id,
         before,
         after,
+        provenance,
     })
 }
 
@@ -528,6 +548,7 @@ mod tests {
                 "node-1",
                 None,
                 None,
+                None,
             )
             .unwrap();
         let e2 = tl
@@ -537,6 +558,7 @@ mod tests {
                 ChangeAction::Update,
                 EntityKind::Node,
                 "node-1",
+                None,
                 None,
                 None,
             )
@@ -560,6 +582,7 @@ mod tests {
             "node-x",
             None,
             Some(serde_json::json!({"name": "Bob"})),
+            None,
         )
         .unwrap();
 
@@ -597,6 +620,7 @@ mod tests {
                 "edge-42",
                 Some(serde_json::json!({"weight": 1})),
                 Some(serde_json::json!({"weight": 2})),
+                None,
             )
             .unwrap();
 
@@ -631,6 +655,61 @@ mod tests {
     }
 
     #[test]
+    fn record_persists_and_roundtrips_provenance() {
+        let tl = Timeline::in_memory().unwrap();
+        let layer = test_layer_id("infra-policy");
+
+        let provenance = WriteProvenance {
+            principal_type: "interactive".to_string(),
+            grant_id: "grant-123".to_string(),
+            grantee_kind: "attribute".to_string(),
+            grantee_key: "groups".to_string(),
+            grantee_value: "infra".to_string(),
+        };
+
+        let entry = tl
+            .record(
+                "alice@corp.com",
+                &layer,
+                ChangeAction::Update,
+                EntityKind::Node,
+                "node-prov",
+                None,
+                None,
+                Some(provenance.clone()),
+            )
+            .unwrap();
+        assert_eq!(entry.provenance.as_ref(), Some(&provenance));
+
+        // The provenance survives a read back through the query path.
+        let entries = tl.query_entity("node-prov").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].provenance.as_ref(), Some(&provenance));
+    }
+
+    #[test]
+    fn record_without_provenance_reads_back_none() {
+        let tl = Timeline::in_memory().unwrap();
+        let layer = test_layer_id("scratch");
+
+        tl.record(
+            "bob",
+            &layer,
+            ChangeAction::Create,
+            EntityKind::Node,
+            "node-noprov",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let entries = tl.query_entity("node-noprov").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].provenance.is_none());
+    }
+
+    #[test]
     fn record_promote_includes_layer_ids() {
         let tl = Timeline::in_memory().unwrap();
 
@@ -644,6 +723,7 @@ mod tests {
                 },
                 EntityKind::Node,
                 "node-p",
+                None,
                 None,
                 None,
             )
@@ -687,6 +767,7 @@ mod tests {
                 "node-d",
                 None,
                 None,
+                None,
             )
             .unwrap();
 
@@ -725,6 +806,7 @@ mod tests {
                 },
                 EntityKind::Node,
                 "node-cp",
+                None,
                 None,
                 None,
             )
@@ -767,6 +849,7 @@ mod tests {
             "node-rt",
             None,
             None,
+            None,
         )
         .unwrap();
 
@@ -793,6 +876,7 @@ mod tests {
                 ChangeAction::Delete,
                 EntityKind::Node,
                 "node-del",
+                None,
                 None,
                 None,
             )
@@ -834,6 +918,7 @@ mod tests {
             ChangeAction::Create,
             EntityKind::Node,
             "node-e",
+            None,
             None,
             None,
         )

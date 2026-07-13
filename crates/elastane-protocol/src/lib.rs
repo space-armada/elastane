@@ -1565,6 +1565,70 @@ pub struct AdminPolicyDeleteResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Admin API — authority-layer write grant DTOs
+// ---------------------------------------------------------------------------
+
+/// A layer write grant on the wire. `grantee_kind` is `identity` or `attribute`.
+/// For an identity grant, `grantee_key` is the reserved value `identity` and
+/// `grantee_value` is the identity string. For an attribute grant, `grantee_key`
+/// is the attribute key (e.g. `groups`) and `grantee_value` is the value to match.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerGrantDto {
+    pub grant_id: String,
+    pub layer_id: String,
+    pub grantee_kind: String,
+    pub grantee_key: String,
+    pub grantee_value: String,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantAddRequest {
+    pub layer: String,
+    pub grantee_kind: String,
+    pub grantee_key: String,
+    pub grantee_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantAddResponse {
+    pub grant: LayerGrantDto,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantListRequest {
+    pub layer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantListResponse {
+    pub grants: Vec<LayerGrantDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantRevokeRequest {
+    pub layer: String,
+    pub grantee_kind: String,
+    pub grantee_key: String,
+    pub grantee_value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGrantRevokeResponse {
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Admin API — OIDC issuer trust config (idp) management DTOs
 // ---------------------------------------------------------------------------
 

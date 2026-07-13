@@ -1473,6 +1473,7 @@ pub(crate) fn persist_documents_local(
         &layer_id,
         Some(ingestion_run),
         Some(&operator),
+        &operator.identity,
         embedding_config_id,
         policy,
         false,
