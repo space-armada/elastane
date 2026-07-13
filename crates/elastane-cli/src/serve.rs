@@ -4079,11 +4079,28 @@ fn check_write_authorization(
     Ok(())
 }
 
+/// Returns true when a layer write grant admits the authenticated user.
+///
+/// An identity grant matches the user's identity string. An attribute grant
+/// matches when the user carries the grant's value under the grant's attribute
+/// key; only attribute-providing auth protocols populate `attributes`, so a
+/// static API key satisfies identity grants only.
+fn grant_matches(grant: &elastane_core::LayerGrant, user: &AuthenticatedUser) -> bool {
+    match grant.grantee_kind {
+        elastane_core::GranteeKind::Identity => grant.grantee_value == user.identity,
+        elastane_core::GranteeKind::Attribute => user
+            .attributes
+            .get(&grant.grantee_key)
+            .is_some_and(|values| values.iter().any(|v| v == &grant.grantee_value)),
+    }
+}
+
 /// Checks the tier-level write_scope policy for the target layer.
 ///
 /// - `Own`: defers to the existing writable-layer check (no additional restriction).
 /// - `ServiceOnly`: rejects interactive (non-service) users.
-/// - `Explicit`: not yet implemented (returns error).
+/// - `Explicit`: admits only a principal matching a write grant on the target
+///   layer (by identity or attribute). No principal type bypasses this.
 fn check_write_scope_policy(
     manager: &DatabaseManager,
     target_layer_id: &str,
@@ -4138,13 +4155,21 @@ fn check_write_scope_policy(
                 ))
             }
         }
-        elastane_core::WriteScope::Explicit => Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "access denied: tier `{}` write_scope is explicit (not yet implemented)",
-                target_tier
-            ),
-        )),
+        elastane_core::WriteScope::Explicit => {
+            let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
+            if grants.iter().any(|g| grant_matches(g, user)) {
+                Ok(())
+            } else {
+                Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "access denied: tier `{}` write_scope is explicit; \
+                         principal `{}` has no matching grant on layer `{}`",
+                        target_tier, user.identity, target_layer_id
+                    ),
+                ))
+            }
+        }
     }
 }
 
@@ -7174,6 +7199,137 @@ mod tests {
             props.insert("updated_at".to_owned(), Value::Int64(updated_at));
         }
         layer.insert_node("Concept", props).unwrap();
+    }
+
+    // ── Explicit write-scope grant enforcement ─────────────────────
+
+    /// Opens a manager whose `shared` tier is `write_scope = explicit`, with a
+    /// single authority layer (`infra-policy`) registered in it. The `user`
+    /// tier remains the identity tier.
+    fn explicit_scope_manager(dir: &Path) -> DatabaseManager {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("infra-policy").unwrap(),
+                "infra-policy",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .registry()
+            .unwrap()
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new("shared").unwrap(),
+                activate_scope: elastane_core::ActivateScope::Mapped,
+                read_scope: elastane_core::ReadScope::Ancestors,
+                write_scope: elastane_core::WriteScope::Explicit,
+            })
+            .unwrap();
+        manager
+    }
+
+    fn user_with_attributes(
+        identity: &str,
+        principal_type: PrincipalType,
+        attrs: &[(&str, &[&str])],
+    ) -> AuthenticatedUser {
+        let mut attributes = HashMap::new();
+        for (key, values) in attrs {
+            attributes.insert((*key).to_string(), values.iter().map(|v| (*v).to_string()).collect());
+        }
+        AuthenticatedUser {
+            identity: identity.to_string(),
+            principal_type,
+            attributes,
+        }
+    }
+
+    #[test]
+    fn explicit_scope_rejects_principal_without_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = explicit_scope_manager(dir.path());
+        let user = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[]);
+
+        let err = check_write_scope_policy(&manager, "infra-policy", &user).unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn explicit_scope_admits_matching_identity_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = explicit_scope_manager(dir.path());
+        manager
+            .registry()
+            .unwrap()
+            .store_layer_grant(
+                &LayerId::new("infra-policy").unwrap(),
+                elastane_core::GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+
+        let alice = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[]);
+        assert!(check_write_scope_policy(&manager, "infra-policy", &alice).is_ok());
+
+        // A different identity without a grant is still refused.
+        let bob = user_with_attributes("bob@corp.com", PrincipalType::Interactive, &[]);
+        assert_eq!(
+            check_write_scope_policy(&manager, "infra-policy", &bob).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn explicit_scope_admits_matching_attribute_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = explicit_scope_manager(dir.path());
+        manager
+            .registry()
+            .unwrap()
+            .store_layer_grant(
+                &LayerId::new("infra-policy").unwrap(),
+                elastane_core::GranteeKind::Attribute,
+                "groups",
+                "infra",
+                "admin@corp.com",
+            )
+            .unwrap();
+
+        let in_group = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[("groups", &["infra"])]);
+        assert!(check_write_scope_policy(&manager, "infra-policy", &in_group).is_ok());
+
+        // Same attribute key, non-matching value.
+        let wrong_group = user_with_attributes(
+            "carol@corp.com",
+            PrincipalType::Interactive,
+            &[("groups", &["security"])],
+        );
+        assert_eq!(
+            check_write_scope_policy(&manager, "infra-policy", &wrong_group)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn explicit_scope_gives_no_bypass_to_privileged_principals() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = explicit_scope_manager(dir.path());
+
+        // Neither Admin nor Service principals bypass the grant requirement.
+        for principal in [PrincipalType::Admin, PrincipalType::Service] {
+            let user = user_with_attributes("root@corp.com", principal, &[]);
+            assert_eq!(
+                check_write_scope_policy(&manager, "infra-policy", &user).unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "principal {principal} must not bypass explicit scope"
+            );
+        }
     }
 
     // ── Operator browser UI read-endpoint tests (`ui` feature) ─────────

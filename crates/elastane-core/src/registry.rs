@@ -27,6 +27,63 @@ pub struct AttributeMapping {
     pub selector_key: String,
 }
 
+/// How a layer write grant identifies its grantee.
+///
+/// An `Identity` grant matches the authenticated identity directly. An
+/// `Attribute` grant matches a value under a named attribute key (e.g. a
+/// `groups` claim), which only carries values once an attribute-providing auth
+/// protocol is in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GranteeKind {
+    Identity,
+    Attribute,
+}
+
+impl std::fmt::Display for GranteeKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Identity => f.write_str("identity"),
+            Self::Attribute => f.write_str("attribute"),
+        }
+    }
+}
+
+impl std::str::FromStr for GranteeKind {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "identity" => Ok(Self::Identity),
+            "attribute" => Ok(Self::Attribute),
+            _ => Err(Error::InvalidPolicyScope {
+                field: "grantee_kind".to_string(),
+                value: s.to_string(),
+            }),
+        }
+    }
+}
+
+/// An explicit write grant on a single authority layer, stored in the registry.
+///
+/// A grant authorizes ordinary writes to `layer_id` for a principal that
+/// matches its grantee. The uniqueness tuple is
+/// `(layer_id, grantee_kind, grantee_key, grantee_value)`; the `grant_id` is a
+/// stable UUID that survives revocation so historical audit records stay
+/// intelligible. For an `Identity` grant, `grantee_key` is the reserved value
+/// `"identity"` and `grantee_value` is the identity string. For an `Attribute`
+/// grant, `grantee_key` is the attribute key (e.g. `"groups"`) and
+/// `grantee_value` is the value to match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerGrant {
+    pub grant_id: String,
+    pub layer_id: LayerId,
+    pub grantee_kind: GranteeKind,
+    pub grantee_key: String,
+    pub grantee_value: String,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
 /// A principal-type elevation rule within an OIDC issuer trust config.
 ///
 /// The `principal_type` is the canonical string form (e.g. `interactive`,
@@ -1585,6 +1642,105 @@ impl LayerRegistry {
         Ok(!result.is_empty())
     }
 
+    // ── Layer write grant operations ─────────────────────────────
+
+    /// Stores an explicit write grant on a layer. Idempotent on the tuple
+    /// `(layer_id, grantee_kind, grantee_key, grantee_value)`: if a grant with
+    /// the same tuple already exists it is returned unchanged, preserving its
+    /// stable `grant_id`. Otherwise a new grant with a fresh UUID is inserted.
+    ///
+    /// Grafeo has no unique-constraint mechanism, so the tuple is enforced with
+    /// a read-before-write check.
+    pub fn store_layer_grant(
+        &self,
+        layer_id: &LayerId,
+        grantee_kind: GranteeKind,
+        grantee_key: &str,
+        grantee_value: &str,
+        created_by: &str,
+    ) -> Result<LayerGrant> {
+        if let Some(existing) = self.find_layer_grant(layer_id, grantee_kind, grantee_key, grantee_value)? {
+            return Ok(existing);
+        }
+
+        let grant = LayerGrant {
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            layer_id: layer_id.clone(),
+            grantee_kind,
+            grantee_key: grantee_key.to_string(),
+            grantee_value: grantee_value.to_string(),
+            created_at: crate::auth::now_epoch_secs(),
+            created_by: created_by.to_string(),
+        };
+
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(grant.grant_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(grant.layer_id.as_str().into()));
+        params.insert("p2".to_owned(), Value::String(grant.grantee_kind.to_string().into()));
+        params.insert("p3".to_owned(), Value::String(grant.grantee_key.as_str().into()));
+        params.insert("p4".to_owned(), Value::String(grant.grantee_value.as_str().into()));
+        params.insert("p5".to_owned(), Value::Int64(grant.created_at));
+        params.insert("p6".to_owned(), Value::String(grant.created_by.as_str().into()));
+
+        session.execute_with_params(
+            "INSERT (:_LayerGrantEntry {\
+                grant_id: $p0, layer_id: $p1, grantee_kind: $p2, \
+                grantee_key: $p3, grantee_value: $p4, created_at: $p5, created_by: $p6\
+             })",
+            params,
+        )?;
+
+        Ok(grant)
+    }
+
+    /// Loads every write grant attached to a layer.
+    pub fn load_layer_grants(&self, layer_id: &LayerId) -> Result<Vec<LayerGrant>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_LayerGrantEntry WHERE n.layer_id = $p0) \
+                 RETURN {LAYER_GRANT_RETURN_COLUMNS} ORDER BY n.created_at"
+            ),
+            params,
+        )?;
+
+        result.rows().iter().map(|row| layer_grant_from_row(row)).collect()
+    }
+
+    /// Returns the grant matching the uniqueness tuple, if one exists.
+    fn find_layer_grant(
+        &self,
+        layer_id: &LayerId,
+        grantee_kind: GranteeKind,
+        grantee_key: &str,
+        grantee_value: &str,
+    ) -> Result<Option<LayerGrant>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(grantee_kind.to_string().into()));
+        params.insert("p2".to_owned(), Value::String(grantee_key.into()));
+        params.insert("p3".to_owned(), Value::String(grantee_value.into()));
+
+        let result = session.execute_with_params(
+            &format!(
+                "MATCH (n:_LayerGrantEntry WHERE n.layer_id = $p0 AND n.grantee_kind = $p1 \
+                 AND n.grantee_key = $p2 AND n.grantee_value = $p3) \
+                 RETURN {LAYER_GRANT_RETURN_COLUMNS}"
+            ),
+            params,
+        )?;
+
+        match result.rows().first() {
+            Some(row) => Ok(Some(layer_grant_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
     // ── OIDC issuer trust config operations ──────────────────────
 
     /// Stores per-issuer OIDC trust configuration. Upserts on issuer.
@@ -1860,6 +2016,10 @@ const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_sou
 /// Columns returned by OIDC jti-revocation queries, in fixed order.
 const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
 
+/// Columns returned by layer write-grant queries, in fixed order.
+const LAYER_GRANT_RETURN_COLUMNS: &str =
+    "n.grant_id, n.layer_id, n.grantee_kind, n.grantee_key, n.grantee_value, n.created_at, n.created_by";
+
 /// Columns returned by allowlist queries, in fixed order.
 const ALLOWLIST_RETURN_COLUMNS: &str =
     "n.entry_id, n.rule_id, n.pattern, n.pattern_kind, n.scope, n.reason, n.created_at, n.expires_at";
@@ -1907,6 +2067,32 @@ fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
         activate_scope,
         read_scope,
         write_scope,
+    })
+}
+
+/// Reconstructs a [`LayerGrant`] from a query result row.
+///
+/// Expects columns in the order defined by [`LAYER_GRANT_RETURN_COLUMNS`].
+fn layer_grant_from_row(row: &[Value]) -> Result<LayerGrant> {
+    let grant_id = value_as_str(&row[0]).unwrap_or_default().to_string();
+    let layer_id = LayerId::new(value_as_str(&row[1]).unwrap_or_default())?;
+    let grantee_kind: GranteeKind = value_as_str(&row[2]).unwrap_or_default().parse()?;
+    let grantee_key = value_as_str(&row[3]).unwrap_or_default().to_string();
+    let grantee_value = value_as_str(&row[4]).unwrap_or_default().to_string();
+    let created_at = match &row[5] {
+        Value::Int64(n) => *n,
+        _ => 0,
+    };
+    let created_by = value_as_str(&row[6]).unwrap_or_default().to_string();
+
+    Ok(LayerGrant {
+        grant_id,
+        layer_id,
+        grantee_kind,
+        grantee_key,
+        grantee_value,
+        created_at,
+        created_by,
     })
 }
 
@@ -3698,6 +3884,98 @@ mod tests {
     fn delete_tier_policy_returns_false_when_missing() {
         let reg = LayerRegistry::in_memory().unwrap();
         assert!(!reg.delete_tier_policy(&TierName::new("nonexistent").unwrap()).unwrap());
+    }
+
+    // ── Layer write grants ───────────────────────────────────────
+
+    #[test]
+    fn store_and_load_layer_grant_roundtrip() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        let grant = reg
+            .store_layer_grant(
+                &layer,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+
+        assert!(!grant.grant_id.is_empty());
+        assert_eq!(grant.layer_id, layer);
+        assert_eq!(grant.grantee_kind, GranteeKind::Identity);
+        assert_eq!(grant.grantee_value, "alice@corp.com");
+        assert_eq!(grant.created_by, "admin@corp.com");
+
+        let loaded = reg.load_layer_grants(&layer).unwrap();
+        assert_eq!(loaded, vec![grant]);
+    }
+
+    #[test]
+    fn store_layer_grant_is_idempotent_on_tuple() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        let first = reg
+            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+        let second = reg
+            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "other@corp.com")
+            .unwrap();
+
+        // Same tuple returns the original grant unchanged, including its id.
+        assert_eq!(first, second);
+        assert_eq!(reg.load_layer_grants(&layer).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn store_layer_grant_distinguishes_tuples() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+
+        let by_identity = reg
+            .store_layer_grant(
+                &layer,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        let by_group = reg
+            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+        let other_group = reg
+            .store_layer_grant(&layer, GranteeKind::Attribute, "groups", "security", "admin@corp.com")
+            .unwrap();
+
+        assert_ne!(by_identity.grant_id, by_group.grant_id);
+        assert_ne!(by_group.grant_id, other_group.grant_id);
+        assert_eq!(reg.load_layer_grants(&layer).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn load_layer_grants_scopes_to_one_layer() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let infra = LayerId::new("infra-policy").unwrap();
+        let security = LayerId::new("security-policy").unwrap();
+
+        reg.store_layer_grant(&infra, GranteeKind::Attribute, "groups", "infra", "admin@corp.com")
+            .unwrap();
+        reg.store_layer_grant(
+            &security,
+            GranteeKind::Attribute,
+            "groups",
+            "security",
+            "admin@corp.com",
+        )
+        .unwrap();
+
+        let infra_grants = reg.load_layer_grants(&infra).unwrap();
+        assert_eq!(infra_grants.len(), 1);
+        assert_eq!(infra_grants[0].grantee_value, "infra");
     }
 
     // ── OIDC issuer trust config ─────────────────────────────────
