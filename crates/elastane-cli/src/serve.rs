@@ -16371,6 +16371,23 @@ mod tests {
             .unwrap();
     }
 
+    /// Seeds an attribute write grant on `layer` matching `key`=`value` (e.g.
+    /// `groups`=`infra`) in the registry. Only attribute-providing auth (OIDC)
+    /// populates the attributes such a grant matches against.
+    fn store_attribute_grant(dir: &Path, layer: &str, key: &str, value: &str) {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        registry
+            .store_layer_grant(
+                &LayerId::new(layer).unwrap(),
+                elastane_core::GranteeKind::Attribute,
+                key,
+                value,
+                "admin@test.com",
+            )
+            .unwrap();
+    }
+
     /// Creates a database with an authority layer alongside two identity layers:
     ///   shared       (shared tier, root, no selectors)
     ///   ├── infra-policy (shared tier, parent shared — active for everyone)
@@ -16621,6 +16638,117 @@ mod tests {
         );
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["layer_id"].as_str().unwrap(), "infra-policy");
+    }
+
+    /// Under OIDC, an attribute (group) grant authorizes a targeted write to an
+    /// authority layer when the JWT carries the matching group claim. This
+    /// closes the loop from the attribute pipeline to explicit-grant
+    /// enforcement: the grant is evaluated against the group claim the
+    /// middleware placed on `AuthenticatedUser.attributes`.
+    #[test]
+    fn ac_explicit_attribute_grant_authorizes_jwt_group_write() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        store_attribute_grant(dir.path(), "infra-policy", "groups", "infra");
+
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            store_issuer_trust(registry, &setup_issuer);
+        });
+
+        let client = reqwest::blocking::Client::new();
+        // The JWT carries `groups=[infra]`, matching the attribute grant. Alice
+        // targets the authority layer explicitly; the grant authorizes the write
+        // even though it is not her personal writable layer.
+        let token = mint_jwt(&issuer, "elastane", &["infra"]);
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "content": "OpenTofu is the infrastructure-management tool",
+                "actor": "alice",
+                "layer_id": "infra-policy"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "group-granted write failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(
+            body["layer_id"].as_str().unwrap(),
+            "infra-policy",
+            "the write must land in the authority layer"
+        );
+    }
+
+    /// A JWT whose group claim does not match the attribute grant is refused,
+    /// even though the same issuer and layer would authorize a matching group.
+    #[test]
+    fn ac_explicit_attribute_grant_denies_jwt_without_group() {
+        let idp = spawn_mock_idp();
+        let issuer = idp.base_url.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        store_attribute_grant(dir.path(), "infra-policy", "groups", "infra");
+
+        let setup_issuer = issuer.clone();
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), move |manager| {
+            let registry = manager.registry().expect("registry");
+            store_issuer_trust(registry, &setup_issuer);
+        });
+
+        let client = reqwest::blocking::Client::new();
+        // The JWT's only group is `platform`; the grant requires `infra`.
+        let token = mint_jwt(&issuer, "elastane", &["platform"]);
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "content": "sneaking into infra policy",
+                "actor": "mallory",
+                "layer_id": "infra-policy"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body = resp.text().unwrap();
+        assert!(body.contains("explicit"), "expected explicit-scope denial: {body}");
+    }
+
+    /// A static API key carries no attributes, so an attribute grant can never
+    /// admit it. Static-key deployments must use identity grants instead.
+    #[test]
+    fn ac_explicit_attribute_grant_denies_static_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        // Only an attribute grant exists on the authority layer.
+        store_attribute_grant(dir.path(), "infra-policy", "groups", "infra");
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({
+                "content": "a static key cannot ride an attribute grant",
+                "actor": "alice",
+                "layer_id": "infra-policy"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body = resp.text().unwrap();
+        assert!(body.contains("explicit"), "expected explicit-scope denial: {body}");
     }
 
     #[test]
