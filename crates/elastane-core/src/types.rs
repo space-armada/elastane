@@ -603,6 +603,169 @@ pub fn decree_strength_from(properties: &HashMap<String, Value>) -> crate::Resul
     }
 }
 
+// ---------------------------------------------------------------------------
+// Certification: a reviewed-and-validated attestation about a fact.
+//
+// A certification records that a specific fact was independently reviewed and
+// confirmed correct. It is orthogonal to authority: it does not change who wins
+// a conflict and is inert to resolution. Following the `_decree_*` convention,
+// it is one or more reserved flat scalar `_certification_*` properties on an
+// ordinary fact node, marked by the presence of `_certification_fingerprint`
+// and read back through presence-check accessors. No new node kind is
+// introduced.
+// ---------------------------------------------------------------------------
+
+/// The certifier identity that stamped the certification (server-derived).
+pub const CERTIFICATION_CERTIFIED_BY: &str = "_certification_certified_by";
+/// When the certification was stamped (UTC milliseconds since Unix epoch).
+pub const CERTIFICATION_CERTIFIED_AT: &str = "_certification_certified_at";
+/// SHA-256 hex fingerprint of the reviewed semantic content. Its presence marks
+/// the node as certified; a mismatch against the current content means stale.
+pub const CERTIFICATION_FINGERPRINT: &str = "_certification_fingerprint";
+/// Optional non-secret external review reference (a ticket ID or URL).
+pub const CERTIFICATION_REF: &str = "_certification_ref";
+/// Optional source instance a certification arrived from over cross-database
+/// sync, so a remote certifier is not presented as locally authorized.
+pub const CERTIFICATION_SOURCE_INSTANCE: &str = "_certification_source_instance";
+
+/// A parsed certification read off a fact node's reserved `_certification_*`
+/// properties.
+///
+/// A certification is an attestation that a fact was independently reviewed and
+/// validated. It is inert to resolution — retrieval, ranking, dedup, consensus,
+/// and decree behavior are unchanged whether or not a fact is certified. The
+/// `fingerprint` pins the reviewed content: a certification is *current* while
+/// the fact's content still hashes to it and *stale* once the content changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certification {
+    /// Server-derived identity of the certifier.
+    pub certified_by: String,
+    /// When the certification was stamped (UTC milliseconds since Unix epoch).
+    pub certified_at: i64,
+    /// SHA-256 hex fingerprint of the reviewed semantic content.
+    pub fingerprint: String,
+    /// Optional non-secret external review reference (a ticket ID or URL).
+    pub reference: Option<String>,
+    /// Optional source instance recorded when the certification arrived over
+    /// cross-database sync.
+    pub source_instance: Option<String>,
+}
+
+/// Reads and validates the certification off a fact node's property map.
+///
+/// Returns `Ok(None)` when the node carries no `_certification_fingerprint`
+/// (the presence marker). A present marker with a missing or wrong-typed field
+/// is a loud error at the read boundary, not a silently-dropped certification.
+///
+/// Callers holding a [`SearchHit`] or [`RankedHit`] should use the accessors on
+/// those types; this reads the certification off a raw property map, such as a
+/// node subgraph exported during query resolution.
+pub fn certification_from(properties: &HashMap<String, Value>) -> crate::Result<Option<Certification>> {
+    let fingerprint = match properties.get(CERTIFICATION_FINGERPRINT) {
+        None => return Ok(None),
+        Some(Value::String(s)) => s.to_string(),
+        Some(other) => {
+            return Err(Error::InvalidCertification {
+                reason: format!("`{CERTIFICATION_FINGERPRINT}` is not a string: {other:?}"),
+            });
+        }
+    };
+
+    let certified_by = match properties.get(CERTIFICATION_CERTIFIED_BY) {
+        Some(Value::String(s)) => s.to_string(),
+        Some(other) => {
+            return Err(Error::InvalidCertification {
+                reason: format!("`{CERTIFICATION_CERTIFIED_BY}` is not a string: {other:?}"),
+            });
+        }
+        None => {
+            return Err(Error::InvalidCertification {
+                reason: format!("`{CERTIFICATION_CERTIFIED_BY}` is missing"),
+            });
+        }
+    };
+
+    let certified_at = match properties.get(CERTIFICATION_CERTIFIED_AT) {
+        Some(Value::Int64(n)) => *n,
+        Some(other) => {
+            return Err(Error::InvalidCertification {
+                reason: format!("`{CERTIFICATION_CERTIFIED_AT}` is not an integer: {other:?}"),
+            });
+        }
+        None => {
+            return Err(Error::InvalidCertification {
+                reason: format!("`{CERTIFICATION_CERTIFIED_AT}` is missing"),
+            });
+        }
+    };
+
+    let reference = optional_certification_string(properties, CERTIFICATION_REF)?;
+    let source_instance = optional_certification_string(properties, CERTIFICATION_SOURCE_INSTANCE)?;
+
+    Ok(Some(Certification {
+        certified_by,
+        certified_at,
+        fingerprint,
+        reference,
+        source_instance,
+    }))
+}
+
+/// Reads an optional string-valued certification property, erroring loudly if
+/// it is present with a non-string value.
+fn optional_certification_string(properties: &HashMap<String, Value>, key: &str) -> crate::Result<Option<String>> {
+    match properties.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.to_string())),
+        Some(other) => Err(Error::InvalidCertification {
+            reason: format!("`{key}` is not a string: {other:?}"),
+        }),
+    }
+}
+
+/// Returns `true` when a property key or value is excluded from the content
+/// fingerprint. Excluded are every reserved (`_`-prefixed) property, the
+/// non-prefixed engine metadata (`canonical_id` and the lifecycle timestamps),
+/// and embedding vectors (engine-derived, and floats hash poorly).
+fn is_fingerprint_excluded(key: &str, value: &Value) -> bool {
+    key.starts_with('_')
+        || matches!(key, "canonical_id" | "created_at" | "updated_at" | "retired_at")
+        || matches!(value, Value::Vector(_))
+}
+
+/// Computes a deterministic SHA-256 hex fingerprint of a fact's reviewed
+/// semantic content.
+///
+/// The fingerprint excludes engine metadata and the certification properties
+/// themselves (see [`is_fingerprint_excluded`]), so stamping, re-stamping, or
+/// revoking a certification never changes it, and neither do provenance, decree,
+/// or embedding edits. Included properties are hashed in sorted key order (via a
+/// `BTreeMap`) so insertion order does not matter. A change to any content
+/// property changes the fingerprint, which is what makes a stored certification
+/// go stale.
+pub fn content_fingerprint(label: &str, properties: &HashMap<String, Value>) -> String {
+    use sha2::{Digest, Sha256};
+
+    let included: BTreeMap<&str, &Value> = properties
+        .iter()
+        .filter(|(k, v)| !is_fingerprint_excluded(k, v))
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+
+    let mut hasher = Sha256::new();
+    hasher.update(label.as_bytes());
+    for (key, value) in included {
+        hasher.update(b"\n");
+        hasher.update(key.as_bytes());
+        hasher.update(b"\x00");
+        // grafeo `Value::Map` serializes from a `BTreeMap`, so JSON output is
+        // stable across runs; excluded vectors keep floats out of the digest.
+        let encoded = serde_json::to_vec(value).unwrap_or_default();
+        hasher.update(&encoded);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// A single search result from vector, text, or hybrid search.
 ///
 /// Score semantics differ by search type: distance for vector search,
@@ -659,6 +822,32 @@ impl SearchHit {
     /// than silently answering `false`.
     pub fn is_binding(&self) -> crate::Result<bool> {
         Ok(matches!(self.decree_strength()?, Some(DecreeStrength::Binding)))
+    }
+
+    /// Returns `true` if this hit carries a certification (the reviewed-and-
+    /// validated attestation), regardless of whether it is current or stale.
+    pub fn is_certified(&self) -> bool {
+        matches!(self.properties.get(CERTIFICATION_FINGERPRINT), Some(Value::String(_)))
+    }
+
+    /// Returns the parsed certification, or `None` if this hit is not certified.
+    ///
+    /// A present but malformed certification is a loud error.
+    pub fn certification(&self) -> crate::Result<Option<Certification>> {
+        certification_from(&self.properties)
+    }
+
+    /// Returns `true` when this hit is certified and its stored fingerprint
+    /// still matches the current content — i.e. the certification is current,
+    /// not stale. Recomputes the fingerprint from this hit's own content.
+    ///
+    /// Fallible so a malformed certification surfaces loudly rather than
+    /// silently answering `false`.
+    pub fn certification_is_current(&self) -> crate::Result<bool> {
+        match self.certification()? {
+            Some(cert) => Ok(cert.fingerprint == content_fingerprint(&self.label, &self.properties)),
+            None => Ok(false),
+        }
     }
 }
 
@@ -1022,6 +1211,32 @@ impl RankedHit {
     /// than silently answering `false`.
     pub fn is_binding(&self) -> crate::Result<bool> {
         Ok(matches!(self.decree_strength()?, Some(DecreeStrength::Binding)))
+    }
+
+    /// Returns `true` if this hit carries a certification (the reviewed-and-
+    /// validated attestation), regardless of whether it is current or stale.
+    pub fn is_certified(&self) -> bool {
+        matches!(self.properties.get(CERTIFICATION_FINGERPRINT), Some(Value::String(_)))
+    }
+
+    /// Returns the parsed certification, or `None` if this hit is not certified.
+    ///
+    /// A present but malformed certification is a loud error.
+    pub fn certification(&self) -> crate::Result<Option<Certification>> {
+        certification_from(&self.properties)
+    }
+
+    /// Returns `true` when this hit is certified and its stored fingerprint
+    /// still matches the current content — i.e. the certification is current,
+    /// not stale. Recomputes the fingerprint from this hit's own content.
+    ///
+    /// Fallible so a malformed certification surfaces loudly rather than
+    /// silently answering `false`.
+    pub fn certification_is_current(&self) -> crate::Result<bool> {
+        match self.certification()? {
+            Some(cert) => Ok(cert.fingerprint == content_fingerprint(&self.label, &self.properties)),
+            None => Ok(false),
+        }
     }
 }
 
@@ -2065,6 +2280,173 @@ mod tests {
         assert!(!hit.is_decree());
         assert!(hit.decree_strength().is_err());
         assert!(hit.is_binding().is_err());
+    }
+
+    // ── Certification tests ─────────────────────────────────────────
+
+    /// Builds a content-only property map plus a matching certification stamp,
+    /// with the fingerprint computed over just the content (label + content
+    /// props), mirroring what a `certify` handler would store.
+    fn certified_props(label: &str, content: &[(&str, Value)], certified_by: &str, at: i64) -> HashMap<String, Value> {
+        let mut props: HashMap<String, Value> = content.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let fingerprint = content_fingerprint(label, &props);
+        props.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String(fingerprint.into()));
+        props.insert(
+            CERTIFICATION_CERTIFIED_BY.to_owned(),
+            Value::String(certified_by.into()),
+        );
+        props.insert(CERTIFICATION_CERTIFIED_AT.to_owned(), Value::Int64(at));
+        props
+    }
+
+    #[test]
+    fn plain_hit_is_not_certified() {
+        let hit = search_hit_with_props(HashMap::new());
+        assert!(!hit.is_certified());
+        assert_eq!(hit.certification().unwrap(), None);
+        assert!(!hit.certification_is_current().unwrap());
+    }
+
+    #[test]
+    fn search_hit_reads_current_certification() {
+        let props = certified_props(
+            "Memory",
+            &[("content", Value::String("failover runbook".into()))],
+            "alice",
+            1_700,
+        );
+        let hit = search_hit_with_props(props);
+        assert!(hit.is_certified());
+        let cert = hit.certification().unwrap().unwrap();
+        assert_eq!(cert.certified_by, "alice");
+        assert_eq!(cert.certified_at, 1_700);
+        assert_eq!(cert.reference, None);
+        assert_eq!(cert.source_instance, None);
+        assert!(hit.certification_is_current().unwrap());
+    }
+
+    #[test]
+    fn ranked_hit_reads_optional_certification_fields() {
+        let mut props = certified_props(
+            "Memory",
+            &[("content", Value::String("api contract".into()))],
+            "bob",
+            2_000,
+        );
+        props.insert(
+            CERTIFICATION_REF.to_owned(),
+            Value::String("https://tracker/REVIEW-1".into()),
+        );
+        props.insert(
+            CERTIFICATION_SOURCE_INSTANCE.to_owned(),
+            Value::String("https://elastane.corp".into()),
+        );
+        let hit = ranked_hit_with_props(props);
+        let cert = hit.certification().unwrap().unwrap();
+        assert_eq!(cert.reference.as_deref(), Some("https://tracker/REVIEW-1"));
+        assert_eq!(cert.source_instance.as_deref(), Some("https://elastane.corp"));
+        assert!(hit.certification_is_current().unwrap());
+    }
+
+    #[test]
+    fn certification_goes_stale_when_content_changes() {
+        let mut props = certified_props(
+            "Memory",
+            &[("content", Value::String("old claim".into()))],
+            "alice",
+            1_700,
+        );
+        // The certification is current as stamped.
+        let hit = search_hit_with_props(props.clone());
+        assert!(hit.certification_is_current().unwrap());
+        // Edit the content: the stored fingerprint no longer matches, so the
+        // certification is retained but stale.
+        props.insert("content".to_owned(), Value::String("new claim".into()));
+        let edited = search_hit_with_props(props);
+        assert!(edited.is_certified());
+        assert!(!edited.certification_is_current().unwrap());
+    }
+
+    #[test]
+    fn missing_required_certification_field_is_a_loud_error() {
+        let mut props = HashMap::new();
+        props.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String("abc".into()));
+        // `_certification_certified_by` and `_certification_certified_at` are absent.
+        let hit = search_hit_with_props(props);
+        assert!(hit.is_certified());
+        let err = hit.certification().unwrap_err();
+        assert!(err.to_string().contains("_certification_certified_by"));
+        assert!(hit.certification_is_current().is_err());
+    }
+
+    #[test]
+    fn wrong_typed_certification_field_is_a_loud_error() {
+        let mut props = HashMap::new();
+        props.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String("abc".into()));
+        props.insert(CERTIFICATION_CERTIFIED_BY.to_owned(), Value::String("alice".into()));
+        // Timestamp stored as a string, not an integer.
+        props.insert(CERTIFICATION_CERTIFIED_AT.to_owned(), Value::String("nope".into()));
+        let hit = ranked_hit_with_props(props);
+        let err = hit.certification().unwrap_err();
+        assert!(err.to_string().contains("_certification_certified_at"));
+    }
+
+    #[test]
+    fn non_string_fingerprint_is_not_read_as_certified() {
+        let mut props = HashMap::new();
+        // A non-string value in the presence slot is corruption, not a marker.
+        props.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::Int64(1));
+        let hit = search_hit_with_props(props);
+        assert!(!hit.is_certified());
+        assert!(hit.certification().is_err());
+    }
+
+    #[test]
+    fn content_fingerprint_ignores_insertion_order() {
+        let mut a = HashMap::new();
+        a.insert("content".to_owned(), Value::String("x".into()));
+        a.insert("memory_type".to_owned(), Value::String("semantic".into()));
+        let mut b = HashMap::new();
+        b.insert("memory_type".to_owned(), Value::String("semantic".into()));
+        b.insert("content".to_owned(), Value::String("x".into()));
+        assert_eq!(content_fingerprint("Memory", &a), content_fingerprint("Memory", &b));
+    }
+
+    #[test]
+    fn content_fingerprint_excludes_engine_metadata() {
+        let mut base = HashMap::new();
+        base.insert("content".to_owned(), Value::String("db failover".into()));
+        let baseline = content_fingerprint("Memory", &base);
+
+        // Reserved, timestamp, canonical_id, and embedding-vector edits must not
+        // move the fingerprint — only semantic content does.
+        let mut decorated = base.clone();
+        decorated.insert("canonical_id".to_owned(), Value::String("fact-1".into()));
+        decorated.insert("created_at".to_owned(), Value::Int64(10));
+        decorated.insert("updated_at".to_owned(), Value::Int64(20));
+        decorated.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
+        decorated.insert("_decree_strength".to_owned(), Value::String("binding".into()));
+        decorated.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String("stamp".into()));
+        decorated.insert(CERTIFICATION_CERTIFIED_BY.to_owned(), Value::String("alice".into()));
+        decorated.insert("embedding".to_owned(), Value::Vector(vec![0.1, 0.2, 0.3].into()));
+        assert_eq!(content_fingerprint("Memory", &decorated), baseline);
+
+        // A real content change does move it.
+        let mut changed = base.clone();
+        changed.insert("content".to_owned(), Value::String("db recovery".into()));
+        assert_ne!(content_fingerprint("Memory", &changed), baseline);
+
+        // The label is part of the fingerprint.
+        assert_ne!(content_fingerprint("Fact", &base), baseline);
+    }
+
+    #[test]
+    fn content_fingerprint_is_sha256_hex() {
+        let mut props = HashMap::new();
+        props.insert("content".to_owned(), Value::String("x".into()));
+        let fp = content_fingerprint("Memory", &props);
+        assert_eq!(fp.len(), 64);
+        assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

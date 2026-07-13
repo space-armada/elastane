@@ -117,6 +117,11 @@ pub enum Error {
     #[error("invalid _decree_strength value `{value}`; expected `advisory` or `binding`")]
     InvalidDecreeStrength { value: String },
 
+    /// A `_certification_*` property was present but malformed (wrong type or a
+    /// missing required field), so the certification cannot be read back.
+    #[error("invalid certification: {reason}")]
+    InvalidCertification { reason: String },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),
@@ -304,6 +309,17 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "invalid _decree_strength value `mandatory`; expected `advisory` or `binding`"
+        );
+    }
+
+    #[test]
+    fn invalid_certification_display() {
+        let err = Error::InvalidCertification {
+            reason: "`_certification_certified_at` is not an integer".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "invalid certification: `_certification_certified_at` is not an integer"
         );
     }
 
