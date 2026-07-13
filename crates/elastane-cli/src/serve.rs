@@ -4019,8 +4019,10 @@ fn resolve_identity_writable_layer(user: &AuthenticatedUser, manager: &DatabaseM
 /// Checks whether a write to `target_layer_id` is authorized for the current request.
 ///
 /// Returns `Ok(())` when auth is not required, when no authenticated user is present
-/// (middleware already rejected if auth was required), or when the target layer matches
-/// the user's writable layer and the tier's write_scope allows it.
+/// (middleware already rejected if auth was required), or when the tier's write_scope
+/// authorizes the write. Authorization composes by scope: `own` requires the target to
+/// match the principal's personal writable layer; `service-only` and `explicit` authorize
+/// their permitted target directly, without a writable-layer match.
 /// Returns 403 FORBIDDEN otherwise.
 fn check_write_authorization(
     state: &AppState,
@@ -4038,8 +4040,13 @@ fn check_write_authorization(
         None => return Ok(()),
     };
 
-    // Check tier-level write_scope policy for the target layer.
-    check_write_scope_policy(manager, target_layer_id, user)?;
+    // Check tier-level write_scope policy for the target layer. A `service-only`
+    // or `explicit` scope authorizes the target directly; only `own` still
+    // requires the writable-layer comparison below.
+    match check_write_scope_policy(manager, target_layer_id, user)? {
+        WriteScopeDecision::Authorized => return Ok(()),
+        WriteScopeDecision::RequireOwnLayer => {}
+    }
 
     // Session path: use pre-computed writable_layer_id.
     if let Some(sid) = extract_session_id(headers) {
@@ -4095,37 +4102,52 @@ fn grant_matches(grant: &elastane_core::LayerGrant, user: &AuthenticatedUser) ->
     }
 }
 
+/// Outcome of the tier-level write_scope check for a target layer.
+#[derive(Debug)]
+enum WriteScopeDecision {
+    /// The scope fully authorizes the write. No writable-layer match is
+    /// required: `service-only` for a service/engine principal, or `explicit`
+    /// with a matching grant.
+    Authorized,
+    /// Scope is `own` (or a defer-to-existing case). The caller must still
+    /// confirm the target is the principal's personal writable layer.
+    RequireOwnLayer,
+}
+
 /// Checks the tier-level write_scope policy for the target layer.
 ///
-/// - `Own`: defers to the existing writable-layer check (no additional restriction).
-/// - `ServiceOnly`: rejects interactive (non-service) users.
+/// - `Own`: defers to the existing writable-layer check (`RequireOwnLayer`).
+/// - `ServiceOnly`: rejects interactive (non-service) users; a service or engine
+///   principal is `Authorized` without a writable-layer match.
 /// - `Explicit`: admits only a principal matching a write grant on the target
-///   layer (by identity or attribute). No principal type bypasses this.
+///   layer (by identity or attribute), returning `Authorized`. No principal type
+///   bypasses this.
 fn check_write_scope_policy(
     manager: &DatabaseManager,
     target_layer_id: &str,
     user: &AuthenticatedUser,
-) -> HandlerResult<()> {
+) -> HandlerResult<WriteScopeDecision> {
     let registry = match manager.registry() {
         Some(r) => r,
-        None => return Ok(()),
+        None => return Ok(WriteScopeDecision::RequireOwnLayer),
     };
     let hierarchy = match manager.hierarchy() {
         Some(h) => h,
-        None => return Ok(()),
+        None => return Ok(WriteScopeDecision::RequireOwnLayer),
     };
 
     let target_lid =
         LayerId::new(target_layer_id).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
     let layer_reg = registry.get_layer(&target_lid).map_err(map_core_error)?;
     let target_tier = match layer_reg {
+        // Layer not in registry — defer to existing checks.
         Some(reg) => reg.tier,
-        None => return Ok(()), // Layer not in registry — defer to existing checks.
+        None => return Ok(WriteScopeDecision::RequireOwnLayer),
     };
 
     let identity_tier = match hierarchy.tiers().last() {
         Some(t) => t.clone(),
-        None => return Ok(()),
+        None => return Ok(WriteScopeDecision::RequireOwnLayer),
     };
 
     let explicit_policy = registry.load_tier_policy(&target_tier).map_err(map_core_error)?;
@@ -4139,11 +4161,11 @@ fn check_write_scope_policy(
     match effective.write_scope {
         elastane_core::WriteScope::Own => {
             // Deferred to the existing writable-layer comparison.
-            Ok(())
+            Ok(WriteScopeDecision::RequireOwnLayer)
         }
         elastane_core::WriteScope::ServiceOnly => {
             if user.principal_type.is_service_or_engine() {
-                Ok(())
+                Ok(WriteScopeDecision::Authorized)
             } else {
                 Err((
                     StatusCode::FORBIDDEN,
@@ -4158,7 +4180,7 @@ fn check_write_scope_policy(
         elastane_core::WriteScope::Explicit => {
             let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
             if grants.iter().any(|g| grant_matches(g, user)) {
-                Ok(())
+                Ok(WriteScopeDecision::Authorized)
             } else {
                 Err((
                     StatusCode::FORBIDDEN,
@@ -7273,7 +7295,10 @@ mod tests {
             .unwrap();
 
         let alice = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[]);
-        assert!(check_write_scope_policy(&manager, "infra-policy", &alice).is_ok());
+        assert!(matches!(
+            check_write_scope_policy(&manager, "infra-policy", &alice),
+            Ok(WriteScopeDecision::Authorized)
+        ));
 
         // A different identity without a grant is still refused.
         let bob = user_with_attributes("bob@corp.com", PrincipalType::Interactive, &[]);
@@ -7300,7 +7325,10 @@ mod tests {
             .unwrap();
 
         let in_group = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[("groups", &["infra"])]);
-        assert!(check_write_scope_policy(&manager, "infra-policy", &in_group).is_ok());
+        assert!(matches!(
+            check_write_scope_policy(&manager, "infra-policy", &in_group),
+            Ok(WriteScopeDecision::Authorized)
+        ));
 
         // Same attribute key, non-matching value.
         let wrong_group = user_with_attributes(
@@ -7330,6 +7358,73 @@ mod tests {
                 "principal {principal} must not bypass explicit scope"
             );
         }
+    }
+
+    /// Opens a manager with one layer in the `shared` tier and that tier's
+    /// `write_scope` set to `write`. The `user` (identity) tier keeps its
+    /// default `Own` scope.
+    fn scoped_shared_manager(dir: &Path, layer: &str, write: elastane_core::WriteScope) -> DatabaseManager {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new(layer).unwrap(),
+                layer,
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .registry()
+            .unwrap()
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new("shared").unwrap(),
+                activate_scope: elastane_core::ActivateScope::Mapped,
+                read_scope: elastane_core::ReadScope::Ancestors,
+                write_scope: write,
+            })
+            .unwrap();
+        manager
+    }
+
+    #[test]
+    fn own_scope_requires_writable_layer_match() {
+        let dir = tempfile::tempdir().unwrap();
+        // A layer under the identity (`user`) tier, whose default scope is `Own`.
+        let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "alice",
+                &TierName::new("user").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let alice = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[]);
+        assert!(matches!(
+            check_write_scope_policy(&manager, "alice", &alice),
+            Ok(WriteScopeDecision::RequireOwnLayer)
+        ));
+    }
+
+    #[test]
+    fn service_only_scope_authorizes_service_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = scoped_shared_manager(dir.path(), "shared", elastane_core::WriteScope::ServiceOnly);
+
+        // A service principal is authorized without any writable-layer match.
+        let service = user_with_attributes("ci@corp.com", PrincipalType::Service, &[]);
+        assert!(matches!(
+            check_write_scope_policy(&manager, "shared", &service),
+            Ok(WriteScopeDecision::Authorized)
+        ));
+
+        // An interactive user is refused.
+        let human = user_with_attributes("alice@corp.com", PrincipalType::Interactive, &[]);
+        let err = check_write_scope_policy(&manager, "shared", &human).unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
     }
 
     // ── Operator browser UI read-endpoint tests (`ui` feature) ─────────
@@ -16249,6 +16344,106 @@ mod tests {
         raw_token
     }
 
+    /// Stores a token whose principal type is `Service`, for service-only tests.
+    fn store_service_token(dir: &Path, identity: &str) -> String {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        let raw_token = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw_token);
+        registry
+            .store_token(&hash, &format!("svc-{identity}"), identity, PrincipalType::Service)
+            .unwrap();
+        raw_token
+    }
+
+    /// Seeds an identity write grant on `layer` for `identity` in the registry.
+    fn store_identity_grant(dir: &Path, layer: &str, identity: &str) {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        registry
+            .store_layer_grant(
+                &LayerId::new(layer).unwrap(),
+                elastane_core::GranteeKind::Identity,
+                "identity",
+                identity,
+                "admin@test.com",
+            )
+            .unwrap();
+    }
+
+    /// Creates a database with an authority layer alongside two identity layers:
+    ///   shared       (shared tier, root, no selectors)
+    ///   ├── infra-policy (shared tier, parent shared — active for everyone)
+    ///   ├── alice        (user tier, user=alice@test.com)
+    ///   └── bob          (user tier, user=bob@test.com)
+    ///
+    /// The `shared` tier is `write=explicit`, so `infra-policy` is an authority
+    /// layer editable only through a grant. The `user` tier is `read=all` so an
+    /// interactive user sees the authority layer in their active session.
+    fn init_authority_db(dir: &Path) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("infra-policy").unwrap(),
+                "infra-policy",
+                &TierName::new("shared").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let mut alice_sel = BTreeMap::new();
+        alice_sel.insert("user".to_string(), "alice@test.com".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "alice",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &alice_sel,
+            )
+            .unwrap();
+
+        let mut bob_sel = BTreeMap::new();
+        bob_sel.insert("user".to_string(), "bob@test.com".to_string());
+        manager
+            .create_layer(
+                &LayerId::new("bob").unwrap(),
+                "bob",
+                &TierName::new("user").unwrap(),
+                Some(&LayerId::new("shared").unwrap()),
+                &bob_sel,
+            )
+            .unwrap();
+
+        let registry = manager.registry().unwrap();
+        registry
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new("user").unwrap(),
+                activate_scope: elastane_core::ActivateScope::Mapped,
+                read_scope: elastane_core::ReadScope::All,
+                write_scope: elastane_core::WriteScope::Own,
+            })
+            .unwrap();
+        registry
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new("shared").unwrap(),
+                activate_scope: elastane_core::ActivateScope::Mapped,
+                read_scope: elastane_core::ReadScope::Ancestors,
+                write_scope: elastane_core::WriteScope::Explicit,
+            })
+            .unwrap();
+    }
+
     /// Creates a two-user database with a shared root layer and one identity
     /// layer per user:
     ///   shared (shared tier, no selectors)
@@ -16289,6 +16484,175 @@ mod tests {
                 &bob_sel,
             )
             .unwrap();
+    }
+
+    /// Opens a session for `identity` (authenticated with `token`) against
+    /// `server`, returning the session id.
+    fn open_session(server: &TestServer, client: &reqwest::blocking::Client, token: &str, identity: &str) -> String {
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "selectors": { "user": [identity] } }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "session create failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        body["session_id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn ac_explicit_grant_allows_targeted_write_to_authority_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        // Alice targets the authority layer explicitly. It is not her writable
+        // layer, but her grant authorizes the write.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({
+                "content": "OpenTofu is the infrastructure-management tool",
+                "actor": "alice",
+                "layer_id": "infra-policy"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "granted write failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(
+            body["layer_id"].as_str().unwrap(),
+            "infra-policy",
+            "the write must land in the authority layer, not alice's own layer"
+        );
+    }
+
+    #[test]
+    fn ac_explicit_grant_denies_ungranted_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        // Bob is authenticated but holds no grant on the authority layer.
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &bob_token, "bob@test.com");
+
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {bob_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({
+                "content": "sneaking into infra policy",
+                "actor": "bob",
+                "layer_id": "infra-policy"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+        let body = resp.text().unwrap();
+        assert!(body.contains("explicit"), "expected explicit-scope denial: {body}");
+    }
+
+    #[test]
+    fn ac_explicit_grant_allows_update_to_authority_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        // Seed a node into the authority layer to revise.
+        timeline_insert_memory(dir.path(), "infra-policy", "policy-1", "original policy");
+
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // Bob (ungranted) cannot revise a node owned by the authority layer.
+        let bob_session = open_session(&server, &client, &bob_token, "bob@test.com");
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .header("Authorization", format!("Bearer {bob_token}"))
+            .header("x-elastane-session", &bob_session)
+            .json(&serde_json::json!({
+                "canonical_id": "policy-1",
+                "content": "bob's revision",
+                "actor": "bob"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+
+        // Alice's grant authorizes the revision of the same node.
+        let alice_session = open_session(&server, &client, &alice_token, "alice@test.com");
+        let resp = client
+            .post(format!("{}/memory/update", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &alice_session)
+            .json(&serde_json::json!({
+                "canonical_id": "policy-1",
+                "content": "revised policy",
+                "actor": "alice"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "granted update failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"].as_str().unwrap(), "infra-policy");
+    }
+
+    #[test]
+    fn ac_service_only_service_writes_non_writable_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        // Default shared-tier scope is service-only when auth is enabled.
+        init_two_user_db(dir.path());
+        let service_token = store_service_token(dir.path(), "ci@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // A service principal writes to the shared layer, which is not its
+        // writable layer. The service-only scope authorizes it directly.
+        let resp = client
+            .post(format!("{}/memory/add", server.base_url))
+            .header("Authorization", format!("Bearer {service_token}"))
+            .json(&serde_json::json!({
+                "content": "seeded by CI",
+                "actor": "ci",
+                "layer_id": "shared"
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "service write failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"].as_str().unwrap(), "shared");
     }
 
     #[test]
