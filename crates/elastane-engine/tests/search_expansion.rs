@@ -260,12 +260,16 @@ fn mmr_reranks_the_union_including_injected_neighbors() {
     fact_vec(&stack, "fact:1", "alpha anchor", &[1.0, 0.0, 0.0]);
     mention(&stack, "fact:1", "entity:a");
 
-    // Enough near-query fillers to push the neighbor outside the vector fetch
-    // window (effective_k = k * 4 with diversity), so it can only enter via
-    // expansion rather than as a direct hit.
+    // Enough fillers near the query vector to push the neighbor outside the
+    // vector fetch window (effective_k = k * 4 with diversity), so it can only
+    // enter via expansion rather than as a direct hit. Their body avoids the
+    // query token "alpha" so they occupy the vector window only. That leaves
+    // fact:1 the sole text hit, so it always tops fusion and stays an anchor —
+    // fillers that also matched "alpha" could tie-break past fact:1 out of the
+    // top-k anchor set on some runs, dropping the neighbor from the union.
     for i in 0..12 {
         let cid = format!("fact:filler{i}");
-        fact_vec(&stack, &cid, "alpha filler", &[0.8, 0.2, 0.0]);
+        fact_vec(&stack, &cid, "beta filler", &[0.8, 0.2, 0.0]);
     }
 
     // The injected neighbor: no text match, vector orthogonal (far), reachable
