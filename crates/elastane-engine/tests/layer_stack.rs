@@ -6844,3 +6844,161 @@ fn certify_and_revoke_record_changelog_entries() {
     assert_eq!(entry.actor, "bob");
     assert_eq!(entry.action, ChangeAction::RevokeCertification);
 }
+
+// ── Certification staleness across materialization ─────────────
+
+/// Reports whether a layer's node carries a current certification. `None` means
+/// uncertified; `Some(true)` current; `Some(false)` stale (present but the
+/// content no longer hashes to the stored fingerprint).
+fn certification_state(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> Option<bool> {
+    let sg = stack
+        .get_layer(layer_id)
+        .unwrap()
+        .export_subgraph(canonical_id)
+        .unwrap();
+    let cert = elastane_core::certification_from(&sg.properties).unwrap()?;
+    Some(cert.fingerprint == elastane_core::content_fingerprint(&sg.label, &sg.properties))
+}
+
+/// Certifying one source must not change consensus grouping: a certified fact
+/// and an uncertified sibling with the same content still agree.
+#[test]
+fn certifying_a_source_does_not_break_consensus() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node_with_properties(l, "cert-consensus", "Concept", &[("name", Value::String("v1".into()))]);
+    }
+    stack.certify("cert-consensus", "alice", "reviewer", None).unwrap();
+
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
+    let decision = stack
+        .evaluate_consensus_in_context("cert-consensus", "alice", config)
+        .unwrap();
+    assert!(
+        decision.quorum_met,
+        "a certified source must still reach consensus with an uncertified sibling"
+    );
+}
+
+/// A materialized fact starts uncertified: a source's certification is not
+/// silently inherited by the derived fact.
+#[test]
+fn materialize_does_not_inherit_source_certification() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node_with_properties(l, "mat-cert", "Concept", &[("name", Value::String("v1".into()))]);
+    }
+    // Certify both sources so the winner carries a certification regardless of
+    // agreeing-layer ordering.
+    stack.certify("mat-cert", "alice", "reviewer", None).unwrap();
+    stack.certify("mat-cert", "bob", "reviewer", None).unwrap();
+
+    stack
+        .materialize_by_consensus("mat-cert", "alice", "test-actor", None)
+        .unwrap()
+        .expect("consensus should materialize the fact");
+
+    let sg = stack
+        .get_layer("team-foo")
+        .unwrap()
+        .export_subgraph("mat-cert")
+        .unwrap();
+    assert!(
+        !sg.properties.keys().any(|k| k.starts_with("_certification_")),
+        "the materialized fact must not inherit a source's certification; got {:?}",
+        sg.properties.keys().collect::<Vec<_>>()
+    );
+}
+
+/// Re-materializing with semantically unchanged content keeps the materialized
+/// fact's own certification current.
+#[test]
+fn rematerialize_keeps_certification_current_when_content_unchanged() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node_with_properties(l, "remat-cert-cur", "Concept", &[("name", Value::String("v1".into()))]);
+    }
+    stack
+        .materialize_by_consensus("remat-cert-cur", "alice", "test-actor", None)
+        .unwrap();
+
+    // A reviewer certifies the materialized fact itself.
+    stack.certify("remat-cert-cur", "team-foo", "reviewer", None).unwrap();
+    assert_eq!(certification_state(&stack, "team-foo", "remat-cert-cur"), Some(true));
+
+    // Touch only an excluded field on the winner, so the semantic content is
+    // unchanged and consensus still holds.
+    let alice = stack.get_layer("alice").unwrap();
+    alice.remove_node("remat-cert-cur").unwrap();
+    insert_node_with_properties(
+        alice,
+        "remat-cert-cur",
+        "Concept",
+        &[("name", Value::String("v1".into())), ("updated_at", Value::Int64(999))],
+    );
+
+    stack
+        .rematerialize_on_update("remat-cert-cur", "alice", "test-actor", None)
+        .unwrap();
+
+    assert_eq!(
+        certification_state(&stack, "team-foo", "remat-cert-cur"),
+        Some(true),
+        "unchanged content must keep the materialized certification current"
+    );
+}
+
+/// Re-materializing with changed content keeps the certification metadata but
+/// marks it stale: the fingerprint no longer matches the refreshed content.
+#[test]
+fn rematerialize_marks_certification_stale_when_content_changes() {
+    let stack = build_context_stack();
+
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        insert_node_with_properties(
+            l,
+            "remat-cert-stale",
+            "Concept",
+            &[("name", Value::String("v1".into()))],
+        );
+    }
+    stack
+        .materialize_by_consensus("remat-cert-stale", "alice", "test-actor", None)
+        .unwrap();
+
+    stack.certify("remat-cert-stale", "team-foo", "reviewer", None).unwrap();
+    assert_eq!(certification_state(&stack, "team-foo", "remat-cert-stale"), Some(true));
+
+    // Change the semantic content on both sources so consensus still holds but
+    // the materialized fact now carries different content.
+    for id in ["alice", "bob"] {
+        let l = stack.get_layer(id).unwrap();
+        l.remove_node("remat-cert-stale").unwrap();
+        insert_node_with_properties(
+            l,
+            "remat-cert-stale",
+            "Concept",
+            &[("name", Value::String("v2".into()))],
+        );
+    }
+
+    stack
+        .rematerialize_on_update("remat-cert-stale", "alice", "test-actor", None)
+        .unwrap();
+
+    assert_eq!(
+        certification_state(&stack, "team-foo", "remat-cert-stale"),
+        Some(false),
+        "changed content must mark the materialized certification stale while retaining it"
+    );
+}

@@ -6021,15 +6021,21 @@ async fn memory_update(
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
+    // Read the existing node once. A plain revise must not silently drop the
+    // reserved properties it does not restate, so the existing node is reused to
+    // preserve the decree strength and the certification below.
+    let existing = stack
+        .get_layer(&owning_layer_id)
+        .and_then(|l| l.export_subgraph(&request.canonical_id).ok());
+
     // Decide the decree strength to carry onto the revised node. A supplied
     // strength (advisory↔binding, or promoting an ordinary fact) wins; absent
     // one, an existing decree is preserved so a plain revise never silently
     // demotes it. Clearing a decree is the separate clear-decree operation.
     let effective_decree_strength = match request.decree_strength.as_deref() {
         Some(s) => Some(elastane_core::DecreeStrength::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?),
-        None => stack
-            .get_layer(&owning_layer_id)
-            .and_then(|l| l.export_subgraph(&request.canonical_id).ok())
+        None => existing
+            .as_ref()
             .map(|sg| elastane_core::decree_strength_from(&sg.properties))
             .transpose()
             .map_err(map_core_error)?
@@ -6063,6 +6069,19 @@ async fn memory_update(
             "_decree_strength".to_owned(),
             grafeo::Value::String(strength.as_str().into()),
         );
+    }
+
+    // Carry the certification onto the revised node. Because `upsert_node`
+    // fully replaces properties, omitting these would drop the review marker
+    // outright. Preserving them lets the content fingerprint speak: an edit that
+    // changes content no longer matches the stored fingerprint, so the
+    // certification goes stale with its metadata retained rather than vanishing.
+    if let Some(ref sg) = existing {
+        for (k, v) in &sg.properties {
+            if k.starts_with("_certification_") {
+                properties.insert(k.clone(), v.clone());
+            }
+        }
     }
 
     let (_returned_cid, outcome) = stack

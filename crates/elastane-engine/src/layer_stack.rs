@@ -1163,6 +1163,7 @@ impl LayerStack {
             tier_config.materialization_strategy,
             synthesizer,
             actor,
+            &HashMap::new(),
         );
 
         // Always release the guard.
@@ -1212,6 +1213,7 @@ impl LayerStack {
                 cascade_tier_config.materialization_strategy,
                 synthesizer,
                 actor,
+                &HashMap::new(),
             );
 
             {
@@ -1241,11 +1243,12 @@ impl LayerStack {
         strategy: MaterializationStrategy,
         synthesizer: Option<&dyn ContentSynthesizer>,
         actor: &str,
+        preserved_certification: &HashMap<String, Value>,
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
         let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
 
         // Build the subgraph content based on strategy.
-        let subgraph = match strategy {
+        let mut subgraph = match strategy {
             MaterializationStrategy::CopyWinner => {
                 let source_layer_id = decision
                     .agreeing_layers
@@ -1285,6 +1288,17 @@ impl LayerStack {
                 synth.synthesize(&refs).map_err(Error::Core)?
             }
         };
+
+        // A materialized fact carries only its own certification, never a
+        // source's. Strip any `_certification_*` copied in from the winning
+        // source, then re-apply the target's preserved certification (empty on
+        // first materialization). The content fingerprint then decides whether a
+        // preserved certification stays current or goes stale against the
+        // refreshed content.
+        subgraph.properties.retain(|k, _| !k.starts_with("_certification_"));
+        for (k, v) in preserved_certification {
+            subgraph.properties.insert(k.clone(), v.clone());
+        }
 
         let target = self
             .layers
@@ -1399,7 +1413,10 @@ impl LayerStack {
 
             if decision.quorum_met {
                 // Consensus still holds — replace the materialized entity with
-                // fresh content and cascade upward.
+                // fresh content and cascade upward. Capture the materialized
+                // fact's own certification before retiring it so the rebuild can
+                // restore it; the fingerprint then decides current vs. stale.
+                let preserved = certification_properties(parent_layer.as_ref(), canonical_id);
                 parent_layer.remove_node(canonical_id)?;
 
                 let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
@@ -1416,6 +1433,7 @@ impl LayerStack {
                     tier_config.materialization_strategy,
                     synthesizer,
                     actor,
+                    &preserved,
                 );
 
                 {
@@ -1445,9 +1463,13 @@ impl LayerStack {
                         Some(p) => p.clone(),
                         None => break,
                     };
+                    // Preserve this tier's own certification before retiring the
+                    // materialized entity, mirroring the initial re-materialize.
+                    let mut cascade_preserved = HashMap::new();
                     if let Some(pl) = self.layers.get(cascade_parent.as_str())
                         && pl.node_by_canonical_id(canonical_id)?.is_some()
                     {
+                        cascade_preserved = certification_properties(pl.as_ref(), canonical_id);
                         pl.remove_node(canonical_id)?;
                     }
 
@@ -1474,6 +1496,7 @@ impl LayerStack {
                         cascade_tier_config.materialization_strategy,
                         synthesizer,
                         actor,
+                        &cascade_preserved,
                     );
 
                     {
@@ -3097,7 +3120,27 @@ fn consensus_properties(_label: &str, properties: &HashMap<String, Value>) -> Ve
 }
 
 fn is_consensus_system_property(key: &str) -> bool {
-    matches!(key, "canonical_id" | "retired_at" | "created_at" | "updated_at") || key.starts_with("_provenance_")
+    matches!(key, "canonical_id" | "retired_at" | "created_at" | "updated_at")
+        || key.starts_with("_provenance_")
+        // Certification is an attestation about a fact, not part of its content.
+        // Excluding it keeps consensus inert to certification: a certified fact
+        // and an uncertified sibling with the same content still agree.
+        || key.starts_with("_certification_")
+}
+
+/// Reads a node's reserved `_certification_*` properties off `layer`, returning
+/// an empty map when the node is absent or uncertified. Used to carry a
+/// materialized fact's own certification across a re-materialization rebuild.
+fn certification_properties(layer: &dyn Layer, canonical_id: &str) -> HashMap<String, Value> {
+    layer
+        .export_subgraph(canonical_id)
+        .map(|sg| {
+            sg.properties
+                .into_iter()
+                .filter(|(k, _)| k.starts_with("_certification_"))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Attempts to extract an `updated_at` timestamp from a query result row.
