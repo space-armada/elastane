@@ -10,6 +10,9 @@ Read this if you want a team-wide source of reviewed, authoritative knowledge,
 with a path for personal knowledge to flow up into it and shared knowledge to
 flow back down to individual machines.
 
+To mark specific shared facts as independently reviewed — distinct from authoring
+them as decrees — see [Reviewed Knowledge](reviewed-knowledge.md).
+
 ## The shape
 
 - A **central server** runs `elastane serve` and holds the shared layers.

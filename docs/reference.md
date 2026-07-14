@@ -961,8 +961,13 @@ elastane memory search QUERY [flags]
 | `--diversity-fetch-k N` | MMR candidate pool size |
 | `--per-layer-fusion S` | `rrf` or `weighted:TEXT_W,VEC_W` |
 | `--include-derivations` | Include materialized memories |
+| `--certified-only` | Return only hits with a current certification; stale and uncertified hits are dropped. See [Certification](architecture/access-control.md#certification) |
 | `--ranking S` | Cross-layer ranking: `rrf`, `priority-weighted`, `relevance-only` |
 | `--explain` | Emit a per-hit scoring breakdown (text/vector scores, per-layer and cross-layer fusion method+contributions, graph-expansion anchor/decay/discount, `direct`/`derived`/`expanded` classification), captured during the actual scoring pass. Table mode prints it to stderr; `--output json` threads it into the response. See [workflows/operator-inspection.md](workflows/operator-inspection.md#explaining-why-a-result-ranked-where-it-did) |
+
+The table output includes a `CERT` column showing each hit's certification status:
+`current`, `stale`, or `-` when the fact is not certified. Certification never
+affects rank.
 
 #### memory history
 
@@ -1032,6 +1037,36 @@ longer wins the decree pre-pass or blocks contradicting writes. Records a
 ```
 elastane memory clear-decree ID [--actor NAME]
 ```
+
+#### memory certify
+
+Mark a memory as reviewed and validated. Stamps or replaces the certification
+with a server-derived certifier identity. Requires a `certifier` grant on the
+layer. Records a `CertifyFact` timeline action. See
+[Certification](architecture/access-control.md#certification).
+
+```
+elastane memory certify ID --layer ID [--ref REFERENCE]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | Layer holding the fact to certify (required) |
+| `--ref` | Optional non-secret external review reference (a ticket ID or URL) |
+
+#### memory revoke-certification
+
+Remove a memory's certification. The fact survives; only the review marker is
+removed. Revoking an uncertified fact is a loud error. Records a
+`RevokeCertification` timeline action.
+
+```
+elastane memory revoke-certification ID --layer ID
+```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | Layer holding the certified fact (required) |
 
 #### memory delete
 

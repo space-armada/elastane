@@ -61,6 +61,8 @@ Workflows:
   knowledge
 - [Central Knowledge Base](docs/workflows/central-knowledge-base.md) — running a
   shared central server with authoritative decrees and cross-database sync
+- [Reviewed Knowledge](docs/workflows/reviewed-knowledge.md) — certifying facts as
+  reviewed and validated, and retrieving only the reviewed subset
 
 Architecture:
 

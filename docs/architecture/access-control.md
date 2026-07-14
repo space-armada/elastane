@@ -540,10 +540,18 @@ grant carries:
 - `grantee_key` / `grantee_value` — the match tuple (see below).
 - `created_at` / `created_by` — the server-derived administrator who created it.
 
-The uniqueness tuple is `(layer_id, grantee_kind, grantee_key, grantee_value)`,
-so creating the same grant twice is idempotent and returns the existing
-`grant_id`. A grant authorizes ordinary writes to its layer — decree create,
-revise, and clear — with no per-operation capability split.
+The uniqueness tuple is `(capability, layer_id, grantee_kind, grantee_key,
+grantee_value)`, so creating the same grant twice is idempotent and returns the
+existing `grant_id`. Each grant carries a `capability` that names what it
+authorizes:
+
+- `write` — ordinary writes to the layer: decree create, revise, and clear. This
+  is the default when a request omits the capability.
+- `certify` — certification and revocation on the layer, and nothing else. See
+  [Certification](#certification).
+
+The two are independent. A `write` grant confers no certification power, and a
+`certifier` grant confers no write power.
 
 ### Identity and attribute grants
 
@@ -617,6 +625,17 @@ elastane policy grant  infra-policy --attribute groups=infra
 elastane policy grant  infra-policy --identity alice@corp.com
 elastane policy grants infra-policy
 elastane policy revoke infra-policy --attribute groups=infra
+```
+
+`--capability` selects what the grant authorizes. It defaults to `write`; pass
+`--capability certify` to grant certification instead. A `certify` grant needs no
+`write=explicit` tier policy and may target any layer holding facts, including a
+shared consensus layer:
+
+```bash
+# Let the infra group certify facts in the shared `team:infra` layer.
+elastane policy grant  team:infra --capability certify --attribute groups=infra
+elastane policy revoke team:infra --capability certify --attribute groups=infra
 ```
 
 `--identity` and `--attribute key=value` are mutually exclusive; exactly one is
@@ -721,3 +740,103 @@ operations:
 to the layer's named identities or groups — see [Explicit and group-scoped
 editors](#explicit-and-group-scoped-editors). Either way, the create, revise, and
 clear operations are audited in the timeline with the server-derived actor.
+
+## Certification
+
+A **certification** marks that a fact was independently reviewed and validated. It
+records that a person or an external process looked at the fact and confirmed it
+is correct. Certification is an attestation *about* a fact. It is orthogonal to
+authority: it does not change who wins a conflict, and it attaches to a fact in
+any layer.
+
+### What a certification is
+
+A certification is a set of reserved `_certification_*` properties on an ordinary
+fact node, read through an `is_certified()` accessor. Its presence marks the node
+as certified. This mirrors the `_decree_*` and `_provenance_*` conventions: flat
+scalar properties on a normal fact node, no distinct node kind. The metadata
+records the certifier identity and the certified-at time. It carries an optional
+external review reference — a ticket ID or URL. The reference is plain, non-secret
+text. Certification never stores credential or PII material.
+
+A certification attaches to any fact in any layer. Unlike a decree, which lives
+only in an authority layer, a certification can mark an ordinary fact in a user
+layer or a consensus-materialized fact in a shared layer. Certifying an emergent
+shared fact is the primary use case.
+
+### Attestation, not authority
+
+A certified fact wins nothing it would not already win. Certification does not run
+in the decree pre-pass. It does not change the conflict policy. It does not block
+any write. Retrieval, ranking, dedup, consensus, and decree behavior are unchanged
+whether or not a fact is certified. Certification is strictly additive: a badge
+that resolution ignores.
+
+It fills a gap the two existing trust signals leave open:
+
+- **Consensus is not review.** Consensus materialization discovers emergent
+  agreement — when K layers independently assert a fact, the engine materializes
+  it. Independent agreement is a signal, but it is not a human confirming
+  correctness. K agents can agree on something wrong.
+- **A decree is authority, not attestation.** A [decree](#decrees) wins resolution
+  by fiat and can block lower-layer writes. Rewriting an emergent fact as a decree
+  to mark it "reviewed" overloads the decree channel and changes conflict
+  resolution. Certifying leaves the fact exactly where it is, with the same
+  resolution behavior, and adds a reviewed-and-validated badge.
+
+### Staleness
+
+A certification stores a fingerprint of the reviewed content. The fingerprint
+covers the fact's label and its semantic properties. It excludes engine metadata,
+embeddings, and the reserved `_`-prefixed properties — including the
+`_certification_*` properties themselves. Stamping or revoking a certification
+therefore never changes the fingerprint.
+
+A certification is **current** while the stored content still matches the
+fingerprint. It is **stale** when the content has changed. Editing a certified
+fact's content retains the marker but flips it stale, so the review history
+survives while the badge stops vouching for unreviewed content. Only an explicit
+revoke removes the marker.
+
+Consensus re-materialization follows the same rule. A materialized fact carries
+only its own certification, never one copied from a source. When an update reaches
+a tier and consensus still holds, the rebuild preserves that tier's certification:
+current if the content is unchanged, stale if it changed. When consensus breaks
+and the materialized fact is retired, its certification is retired with it.
+
+### Who may certify
+
+Certification uses a dedicated layer-scoped `certifier` grant, separate from
+ordinary write. It reuses the same [grant storage and
+matching](#explicit-and-group-scoped-editors) as write grants, but authorizes only
+certification and revocation — not content create, update, or delete. Ordinary
+writers, administrators, and services receive no implicit bypass. Only a matching
+`certifier` grant admits the caller.
+
+A write grant targets an authority layer. A `certifier` grant is not so
+restricted: because a certification can mark any fact, a `certifier` grant can
+attach to any layer holding facts, including a shared consensus layer. The
+capability is selected with `--capability certify` on `elastane policy grant` (see
+[Management](#management)).
+
+A certification is stored as node properties, so it travels with the fact across
+cross-database sync. The fingerprint is recomputed on read wherever the fact
+lands. After a sync conflict resolves, a certification whose reviewed content
+changed shows stale, exactly as a local edit would make it stale.
+
+### Lifecycle
+
+Certification is created and removed through audited, timeline-recorded
+operations:
+
+- **Certify** — `memory certify ID --layer L` stamps or replaces the current
+  certification. The server derives the certifier from the authenticated identity
+  rather than trusting a caller-supplied reviewer. An optional `--ref` records a
+  non-secret external review reference. This emits a `CertifyFact` timeline action.
+- **Revoke** — `memory revoke-certification ID --layer L` removes the marker. The
+  fact survives; only the review badge is removed. This emits a distinct
+  `RevokeCertification` timeline action. Revoking an uncertified fact is a loud
+  error.
+
+Both actions are attributed to the server-derived identity, and each records the
+matched `certifier` grant as provenance on the timeline entry.
