@@ -33,8 +33,10 @@ pub(crate) mod test_support;
 // (always compiled), so the module itself is feature-independent.
 #[allow(unused_imports)]
 pub use authcode::{
-    AuthCodeTransport, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce, TokenExchangeParams, TokenExchanger,
-    TokenResponse, build_authorize_url, generate_pkce, pkce_challenge, random_token,
+    AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceAuthorizer, DeviceFlowTransport,
+    DeviceTokenParams, DeviceTokenPoller, DeviceTokenStatus, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce,
+    TokenExchangeParams, TokenExchanger, TokenResponse, build_authorize_url, generate_pkce, pkce_challenge,
+    random_token,
 };
 
 // The engine's public surface. A handful of the re-exports below are consumed

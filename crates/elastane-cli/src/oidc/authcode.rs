@@ -79,10 +79,16 @@ pub fn build_authorize_url(
 }
 
 /// The authorize and token endpoints resolved from an issuer's discovery document.
+///
+/// `device_authorization_endpoint` is present only when the issuer advertises the
+/// Device Authorization Grant (RFC 8628); the loopback flow ignores it and the
+/// device flow errors clearly when it is absent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OidcEndpoints {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
+    #[serde(default)]
+    pub device_authorization_endpoint: Option<String>,
 }
 
 /// Resolves an issuer's Authorization Code endpoints from its discovery document.
@@ -135,11 +141,79 @@ pub trait TokenExchanger: Send + Sync {
 pub trait AuthCodeTransport: DiscoveryProvider + TokenExchanger {}
 impl<T: DiscoveryProvider + TokenExchanger> AuthCodeTransport for T {}
 
-/// The minimal slice of a discovery document the Authorization Code flow needs.
+/// Parameters for a Device Authorization Grant request (RFC 8628 §3.1).
+pub struct DeviceAuthorizationParams<'a> {
+    pub device_authorization_endpoint: &'a str,
+    pub client_id: &'a str,
+    pub scopes: &'a [String],
+}
+
+/// The device authorization endpoint's response (RFC 8628 §3.2). `user_code` and
+/// `verification_uri` are shown to the user; `device_code` is polled at the token
+/// endpoint. The `verification_url*` aliases accept the pre-RFC field names some
+/// providers still emit, without a provider branch in the core.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceAuthorization {
+    pub device_code: String,
+    pub user_code: String,
+    #[serde(alias = "verification_url")]
+    pub verification_uri: String,
+    #[serde(default, alias = "verification_url_complete")]
+    pub verification_uri_complete: Option<String>,
+    /// Lifetime of the device/user code in seconds.
+    pub expires_in: i64,
+    /// Minimum seconds between token-endpoint polls; defaults to 5 when omitted.
+    #[serde(default)]
+    pub interval: Option<i64>,
+}
+
+/// Parameters for a device-code poll at the token endpoint (RFC 8628 §3.4).
+pub struct DeviceTokenParams<'a> {
+    pub token_endpoint: &'a str,
+    pub device_code: &'a str,
+    pub client_id: &'a str,
+}
+
+/// The outcome of one device-code poll. `Pending` and `SlowDown` are the RFC 8628
+/// keep-polling signals; a terminal failure (`access_denied`, `expired_token`, or
+/// an unrecognized error) comes back as an [`OidcError`] instead.
+#[derive(Debug)]
+pub enum DeviceTokenStatus {
+    /// The user approved; tokens are available.
+    Complete(Box<TokenResponse>),
+    /// `authorization_pending`: keep polling at the current interval.
+    Pending,
+    /// `slow_down`: keep polling, but lengthen the interval.
+    SlowDown,
+}
+
+/// Requests a device/user code pair from the issuer's device authorization
+/// endpoint. Abstracted like [`DiscoveryProvider`] so the flow is testable.
+#[async_trait]
+pub trait DeviceAuthorizer: Send + Sync {
+    async fn authorize_device(&self, params: DeviceAuthorizationParams<'_>) -> Result<DeviceAuthorization, OidcError>;
+}
+
+/// Polls the token endpoint for a device-code grant. Abstracted so the polling
+/// loop is testable against a fake IdP without a live network.
+#[async_trait]
+pub trait DeviceTokenPoller: Send + Sync {
+    async fn poll_device_token(&self, params: DeviceTokenParams<'_>) -> Result<DeviceTokenStatus, OidcError>;
+}
+
+/// Convenience bound for a transport that drives the whole device flow.
+pub trait DeviceFlowTransport: DiscoveryProvider + DeviceAuthorizer + DeviceTokenPoller {}
+impl<T: DiscoveryProvider + DeviceAuthorizer + DeviceTokenPoller> DeviceFlowTransport for T {}
+
+/// The minimal slice of a discovery document the client flows need. The device
+/// endpoint is optional: issuers that do not support the Device Authorization
+/// Grant simply omit it.
 #[derive(Deserialize)]
 struct AuthCodeDiscoveryDocument {
     authorization_endpoint: String,
     token_endpoint: String,
+    #[serde(default)]
+    device_authorization_endpoint: Option<String>,
 }
 
 /// Production HTTP client for the Authorization Code flow, backed by a
@@ -178,6 +252,7 @@ impl DiscoveryProvider for HttpOidcClient {
         Ok(OidcEndpoints {
             authorization_endpoint: doc.authorization_endpoint,
             token_endpoint: doc.token_endpoint,
+            device_authorization_endpoint: doc.device_authorization_endpoint,
         })
     }
 }
@@ -207,6 +282,91 @@ impl TokenExchanger for HttpOidcClient {
         resp.json::<TokenResponse>()
             .await
             .map_err(|e| OidcError::IntrospectionFailed(format!("token response was invalid: {e}")))
+    }
+}
+
+#[async_trait]
+impl DeviceAuthorizer for HttpOidcClient {
+    async fn authorize_device(&self, params: DeviceAuthorizationParams<'_>) -> Result<DeviceAuthorization, OidcError> {
+        let scope = params.scopes.join(" ");
+        let form = [("client_id", params.client_id), ("scope", scope.as_str())];
+        let resp = self
+            .client
+            .post(params.device_authorization_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("device authorization request failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| {
+                OidcError::IntrospectionFailed(format!("device authorization endpoint returned an error: {e}"))
+            })?;
+        resp.json::<DeviceAuthorization>()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("device authorization response was invalid: {e}")))
+    }
+}
+
+#[async_trait]
+impl DeviceTokenPoller for HttpOidcClient {
+    async fn poll_device_token(&self, params: DeviceTokenParams<'_>) -> Result<DeviceTokenStatus, OidcError> {
+        let form = [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", params.device_code),
+            ("client_id", params.client_id),
+        ];
+        // A device poll must read the body on a 4xx: RFC 8628 delivers
+        // `authorization_pending` / `slow_down` as an HTTP 400 with an `error`
+        // field, so `error_for_status()` would discard the signal we need.
+        let resp = self
+            .client
+            .post(params.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("device token poll failed: {e}")))?;
+        let is_success = resp.status().is_success();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("device token response was unreadable: {e}")))?;
+        classify_device_token_response(is_success, &body)
+    }
+}
+
+/// The `error` field of an OAuth error response (RFC 6749 §5.2 / RFC 8628 §3.5).
+#[derive(Deserialize)]
+struct OAuthErrorBody {
+    error: String,
+}
+
+/// Map a device-poll HTTP response to a [`DeviceTokenStatus`].
+///
+/// A success body is the token response. A failure body's `error` code drives the
+/// loop: `authorization_pending` and `slow_down` keep it polling; `access_denied`,
+/// `expired_token`, and anything else are terminal. Kept pure (status + body in,
+/// status out) so the RFC 8628 mapping is unit-testable without a network.
+fn classify_device_token_response(is_success: bool, body: &str) -> Result<DeviceTokenStatus, OidcError> {
+    if is_success {
+        let token = serde_json::from_str::<TokenResponse>(body)
+            .map_err(|e| OidcError::IntrospectionFailed(format!("device token response was invalid: {e}")))?;
+        return Ok(DeviceTokenStatus::Complete(Box::new(token)));
+    }
+    let error = serde_json::from_str::<OAuthErrorBody>(body)
+        .map(|b| b.error)
+        .map_err(|e| OidcError::IntrospectionFailed(format!("device token error response was invalid: {e}")))?;
+    match error.as_str() {
+        "authorization_pending" => Ok(DeviceTokenStatus::Pending),
+        "slow_down" => Ok(DeviceTokenStatus::SlowDown),
+        "access_denied" => Err(OidcError::Validation(
+            "the login request was denied at the identity provider".to_string(),
+        )),
+        "expired_token" => Err(OidcError::Validation(
+            "the device code expired before the login was approved".to_string(),
+        )),
+        other => Err(OidcError::Validation(format!(
+            "the identity provider rejected the device login: {other}"
+        ))),
     }
 }
 
@@ -273,5 +433,55 @@ mod tests {
     fn authorize_url_rejects_a_bad_endpoint() {
         let err = build_authorize_url("not a url", "c", "r", &[], "s", "n", "ch").unwrap_err();
         assert!(matches!(err, OidcError::KeyResolution(_)));
+    }
+
+    #[test]
+    fn device_token_success_yields_the_token_response() {
+        let body = r#"{"access_token":"acc","refresh_token":"ref","expires_in":3600,"token_type":"Bearer"}"#;
+        let status = classify_device_token_response(true, body).unwrap();
+        match status {
+            DeviceTokenStatus::Complete(token) => {
+                assert_eq!(token.access_token.as_deref(), Some("acc"));
+                assert_eq!(token.refresh_token.as_deref(), Some("ref"));
+                assert_eq!(token.expires_in, Some(3600));
+            }
+            _ => panic!("expected a completed token response"),
+        }
+    }
+
+    #[test]
+    fn device_token_pending_and_slow_down_keep_polling() {
+        assert!(matches!(
+            classify_device_token_response(false, r#"{"error":"authorization_pending"}"#).unwrap(),
+            DeviceTokenStatus::Pending
+        ));
+        assert!(matches!(
+            classify_device_token_response(false, r#"{"error":"slow_down"}"#).unwrap(),
+            DeviceTokenStatus::SlowDown
+        ));
+    }
+
+    #[test]
+    fn device_token_terminal_errors_surface() {
+        for code in ["access_denied", "expired_token", "unsupported_grant_type"] {
+            let body = format!(r#"{{"error":"{code}"}}"#);
+            let err = classify_device_token_response(false, &body).unwrap_err();
+            assert!(matches!(err, OidcError::Validation(_)), "code {code} gave {err:?}");
+        }
+    }
+
+    #[test]
+    fn device_authorization_accepts_pre_rfc_field_names() {
+        // Some providers emit `verification_url` rather than the RFC 8628 spelling.
+        let body = r#"{
+            "device_code": "dev-1",
+            "user_code": "WDJB-MJHT",
+            "verification_url": "https://idp.example.com/device",
+            "expires_in": 600
+        }"#;
+        let auth: DeviceAuthorization = serde_json::from_str(body).unwrap();
+        assert_eq!(auth.verification_uri, "https://idp.example.com/device");
+        assert_eq!(auth.user_code, "WDJB-MJHT");
+        assert_eq!(auth.interval, None);
     }
 }

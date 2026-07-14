@@ -15,7 +15,9 @@ use base64::Engine;
 
 use crate::credential::{LoginSession, store_login_session};
 use crate::oidc::{
-    AuthCodeTransport, HttpOidcClient, TokenExchangeParams, build_authorize_url, generate_pkce, random_token,
+    AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceFlowTransport, DeviceTokenParams,
+    DeviceTokenStatus, HttpOidcClient, TokenExchangeParams, TokenResponse, build_authorize_url, generate_pkce,
+    random_token,
 };
 use crate::{CliError, CliResult};
 
@@ -50,9 +52,15 @@ pub(crate) struct LoginArgs {
     #[arg(long = "scope")]
     pub scope: Vec<String>,
 
+    /// Use the Device Authorization Grant instead of the loopback browser flow.
+    /// Prints a verification URL and user code, then polls until you approve —
+    /// the path for SSH sessions, containers, and headless hosts.
+    #[arg(long)]
+    pub device: bool,
+
     /// Bind the loopback redirect listener to this fixed port instead of an
     /// ephemeral one. Use it when the issuer requires an exact registered
-    /// redirect URI.
+    /// redirect URI. Ignored with `--device`.
     #[arg(long)]
     pub redirect_port: Option<u16>,
 }
@@ -92,6 +100,12 @@ enum LoginError {
     Authorize(String),
     #[error("the identity provider returned an error: {0}")]
     Idp(String),
+    #[error("the issuer does not advertise a device authorization endpoint; use the browser flow (omit --device)")]
+    DeviceUnsupported,
+    #[error("could not start the device login: {0}")]
+    DeviceAuthorize(String),
+    #[error("device login timed out before it was approved; run `elastane login` again")]
+    DeviceExpired,
     #[error("login callback did not complete: {0}")]
     Callback(String),
     #[error("callback state did not match; a login response was replayed or forged")]
@@ -130,19 +144,25 @@ async fn run_login_async(args: LoginArgs) -> CliResult<()> {
     let transport = HttpOidcClient::new().map_err(|e| CliError::Login {
         reason: format!("could not build the OAuth client: {e}"),
     })?;
-    let receiver = LoopbackReceiver::bind(args.redirect_port)
-        .await
-        .map_err(|reason| CliError::Login { reason })?;
-    let receiver: Box<dyn CodeReceiver> = Box::new(receiver);
-
-    let open_browser = |url: &str| {
-        eprintln!("Opening your browser to finish signing in. If it does not open, visit:\n\n    {url}\n");
-        spawn_browser(url);
-    };
     let persist = |session: &LoginSession| store_login_session(&instance, session);
-    let now = elastane_core::now_epoch_secs();
 
-    match run_login_flow(&params, &transport, receiver, &open_browser, now, &persist).await {
+    let outcome = if args.device {
+        let clock = SystemDeviceClock;
+        run_device_flow(&params, &transport, &clock, &print_device_prompt, &persist).await
+    } else {
+        let receiver = LoopbackReceiver::bind(args.redirect_port)
+            .await
+            .map_err(|reason| CliError::Login { reason })?;
+        let receiver: Box<dyn CodeReceiver> = Box::new(receiver);
+        let open_browser = |url: &str| {
+            eprintln!("Opening your browser to finish signing in. If it does not open, visit:\n\n    {url}\n");
+            spawn_browser(url);
+        };
+        let now = elastane_core::now_epoch_secs();
+        run_login_flow(&params, &transport, receiver, &open_browser, now, &persist).await
+    };
+
+    match outcome {
         Ok(session) => {
             print_login_success(&instance, &session);
             Ok(())
@@ -220,14 +240,27 @@ async fn run_login_flow(
         .await
         .map_err(|e| LoginError::Exchange(e.to_string()))?;
 
+    let session = session_from_token(params, endpoints.token_endpoint, token, now)?;
+    persist(&session).map_err(LoginError::Persist)?;
+    Ok(session)
+}
+
+/// Turn a token-endpoint response into a cacheable [`LoginSession`], shared by the
+/// loopback and device flows so session shape is defined once. The access token is
+/// required; expiry and the display identity are best-effort from the response.
+fn session_from_token(
+    params: &FlowParams,
+    token_endpoint: String,
+    token: TokenResponse,
+    now: i64,
+) -> Result<LoginSession, LoginError> {
     let access_token = token.access_token.ok_or(LoginError::NoAccessToken)?;
     let expires_at = token.expires_in.map(|secs| now + secs);
     let identity = token.id_token.as_deref().and_then(identity_from_id_token);
-
-    let session = LoginSession {
+    Ok(LoginSession {
         issuer: params.issuer.clone(),
         client_id: params.client_id.clone(),
-        token_endpoint: endpoints.token_endpoint,
+        token_endpoint,
         scopes: params.scopes.clone(),
         access_token,
         id_token: token.id_token,
@@ -236,9 +269,112 @@ async fn run_login_flow(
         expires_at,
         identity,
         obtained_at: now,
+    })
+}
+
+/// The default seconds between device-code polls when the IdP omits `interval`
+/// (RFC 8628 §3.5). Also the increment applied on a `slow_down` response.
+const DEFAULT_DEVICE_POLL_INTERVAL: i64 = 5;
+
+/// A clock and sleeper for the device polling loop, injected so tests drive the
+/// loop deterministically without real waits.
+#[async_trait::async_trait]
+trait DeviceFlowClock: Send + Sync {
+    fn now_epoch_secs(&self) -> i64;
+    async fn sleep_secs(&self, secs: u64);
+}
+
+/// Production clock: the wall clock plus a real timer.
+struct SystemDeviceClock;
+
+#[async_trait::async_trait]
+impl DeviceFlowClock for SystemDeviceClock {
+    fn now_epoch_secs(&self) -> i64 {
+        elastane_core::now_epoch_secs()
+    }
+
+    async fn sleep_secs(&self, secs: u64) {
+        tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+    }
+}
+
+/// The provider-agnostic core of the Device Authorization Grant (RFC 8628), with
+/// the network, prompt, clock, and keychain injected so it runs end to end in
+/// tests. It requests a device/user code, shows the user where to approve, then
+/// polls the token endpoint until approval, denial, or the code's expiry.
+async fn run_device_flow(
+    params: &FlowParams,
+    transport: &dyn DeviceFlowTransport,
+    clock: &dyn DeviceFlowClock,
+    print_prompt: &dyn Fn(&DeviceAuthorization),
+    persist: &dyn Fn(&LoginSession) -> Result<(), String>,
+) -> Result<LoginSession, LoginError> {
+    let endpoints = transport
+        .fetch_endpoints(&params.discovery_url)
+        .await
+        .map_err(|e| LoginError::Discovery(e.to_string()))?;
+    let device_endpoint = endpoints
+        .device_authorization_endpoint
+        .as_deref()
+        .ok_or(LoginError::DeviceUnsupported)?;
+
+    let authorization = transport
+        .authorize_device(DeviceAuthorizationParams {
+            device_authorization_endpoint: device_endpoint,
+            client_id: &params.client_id,
+            scopes: &params.scopes,
+        })
+        .await
+        .map_err(|e| LoginError::DeviceAuthorize(e.to_string()))?;
+
+    print_prompt(&authorization);
+
+    // The user/device code is valid only until `deadline`; stop polling then.
+    let deadline = clock.now_epoch_secs() + authorization.expires_in;
+    let mut interval = authorization
+        .interval
+        .unwrap_or(DEFAULT_DEVICE_POLL_INTERVAL)
+        .max(DEFAULT_DEVICE_POLL_INTERVAL);
+
+    let token = loop {
+        clock.sleep_secs(interval as u64).await;
+        if clock.now_epoch_secs() >= deadline {
+            return Err(LoginError::DeviceExpired);
+        }
+        match transport
+            .poll_device_token(DeviceTokenParams {
+                token_endpoint: &endpoints.token_endpoint,
+                device_code: &authorization.device_code,
+                client_id: &params.client_id,
+            })
+            .await
+            .map_err(|e| LoginError::Exchange(e.to_string()))?
+        {
+            DeviceTokenStatus::Complete(token) => break *token,
+            DeviceTokenStatus::Pending => {}
+            // Back off on the IdP's request to avoid a rate-limit rejection.
+            DeviceTokenStatus::SlowDown => interval += DEFAULT_DEVICE_POLL_INTERVAL,
+        }
     };
+
+    let now = clock.now_epoch_secs();
+    let session = session_from_token(params, endpoints.token_endpoint, token, now)?;
     persist(&session).map_err(LoginError::Persist)?;
     Ok(session)
+}
+
+/// Print the device-flow verification URL and user code to stderr so the user can
+/// approve the sign-in from any browser.
+fn print_device_prompt(auth: &DeviceAuthorization) {
+    eprintln!(
+        "To sign in, open this page in a browser:\n\n    {}\n",
+        auth.verification_uri
+    );
+    eprintln!("and enter the code:\n\n    {}\n", auth.user_code);
+    if let Some(complete) = &auth.verification_uri_complete {
+        eprintln!("Or open this URL, which has the code filled in:\n\n    {complete}\n");
+    }
+    eprintln!("Waiting for you to approve the sign-in...");
 }
 
 /// Extract a display-only identity from an ID token's claims.
@@ -424,7 +560,8 @@ async fn write_callback_response(stream: &mut tokio::net::TcpStream, params: &Ca
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oidc::{OidcEndpoints, TokenResponse};
+    use crate::oidc::{DeviceAuthorizer, DeviceTokenPoller, OidcEndpoints, TokenResponse};
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
     fn fake_id_token(payload: serde_json::Value) -> String {
@@ -513,6 +650,7 @@ mod tests {
         OidcEndpoints {
             authorization_endpoint: "https://idp.example.com/authorize".to_string(),
             token_endpoint: "https://idp.example.com/token".to_string(),
+            device_authorization_endpoint: Some("https://idp.example.com/device".to_string()),
         }
     }
 
@@ -686,5 +824,229 @@ mod tests {
         let response = client.await.unwrap();
         assert!(response.contains("200 OK"), "got {response}");
         assert!(response.contains("Login complete"), "got {response}");
+    }
+
+    /// One scripted outcome for a device-code poll.
+    enum PollScript {
+        Pending,
+        SlowDown,
+        Complete(TokenResponse),
+        /// A terminal IdP error (e.g. `access_denied`), surfaced as an `OidcError`.
+        Failed(String),
+    }
+
+    /// A fake device-flow transport: canned endpoints and authorization, plus a
+    /// queue of poll outcomes consumed one per poll.
+    struct DeviceFakeTransport {
+        endpoints: OidcEndpoints,
+        authorization: DeviceAuthorization,
+        polls: Mutex<VecDeque<PollScript>>,
+        seen_authorize: Mutex<Option<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::oidc::DiscoveryProvider for DeviceFakeTransport {
+        async fn fetch_endpoints(&self, _discovery_url: &str) -> Result<OidcEndpoints, crate::oidc::OidcError> {
+            Ok(self.endpoints.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceAuthorizer for DeviceFakeTransport {
+        async fn authorize_device(
+            &self,
+            params: DeviceAuthorizationParams<'_>,
+        ) -> Result<DeviceAuthorization, crate::oidc::OidcError> {
+            *self.seen_authorize.lock().unwrap() = Some((
+                params.device_authorization_endpoint.to_string(),
+                params.client_id.to_string(),
+            ));
+            Ok(self.authorization.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceTokenPoller for DeviceFakeTransport {
+        async fn poll_device_token(
+            &self,
+            _params: DeviceTokenParams<'_>,
+        ) -> Result<DeviceTokenStatus, crate::oidc::OidcError> {
+            let next = self
+                .polls
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("polled more times than scripted");
+            match next {
+                PollScript::Pending => Ok(DeviceTokenStatus::Pending),
+                PollScript::SlowDown => Ok(DeviceTokenStatus::SlowDown),
+                PollScript::Complete(token) => Ok(DeviceTokenStatus::Complete(Box::new(token))),
+                PollScript::Failed(reason) => Err(crate::oidc::OidcError::Validation(reason)),
+            }
+        }
+    }
+
+    /// A fake clock that never really sleeps: it records each requested duration
+    /// and advances its own `now` by it, so a poll deadline is reached in tests
+    /// without wall-clock waits.
+    struct FakeClock {
+        now: Mutex<i64>,
+        slept: Mutex<Vec<u64>>,
+    }
+
+    impl FakeClock {
+        fn new(now: i64) -> Self {
+            Self {
+                now: Mutex::new(now),
+                slept: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceFlowClock for FakeClock {
+        fn now_epoch_secs(&self) -> i64 {
+            *self.now.lock().unwrap()
+        }
+        async fn sleep_secs(&self, secs: u64) {
+            self.slept.lock().unwrap().push(secs);
+            *self.now.lock().unwrap() += secs as i64;
+        }
+    }
+
+    fn device_authorization(expires_in: i64, interval: Option<i64>) -> DeviceAuthorization {
+        DeviceAuthorization {
+            device_code: "device-code-abc".to_string(),
+            user_code: "WDJB-MJHT".to_string(),
+            verification_uri: "https://idp.example.com/device".to_string(),
+            verification_uri_complete: None,
+            expires_in,
+            interval,
+        }
+    }
+
+    fn no_prompt(_: &DeviceAuthorization) {}
+
+    #[tokio::test]
+    async fn device_flow_stores_session_after_pending_polls() {
+        let now = 1_700_000_000;
+        let transport = DeviceFakeTransport {
+            endpoints: endpoints(),
+            authorization: device_authorization(600, None),
+            polls: Mutex::new(VecDeque::from([
+                PollScript::Pending,
+                PollScript::Pending,
+                PollScript::Complete(token_response()),
+            ])),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(now);
+        let stored: Arc<Mutex<Option<LoginSession>>> = Arc::new(Mutex::new(None));
+        let sink = stored.clone();
+        let persist = move |session: &LoginSession| {
+            *sink.lock().unwrap() = Some(session.clone());
+            Ok(())
+        };
+
+        let session = run_device_flow(&params(), &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap();
+
+        assert_eq!(session.access_token, "acc-token");
+        assert_eq!(session.refresh_token.as_deref(), Some("ref-token"));
+        assert_eq!(session.identity.as_deref(), Some("user@example.com"));
+        // Three 5s sleeps ran before the completing poll; obtained_at is the clock
+        // after those, and the expiry is derived from that same instant.
+        assert_eq!(*clock.slept.lock().unwrap(), vec![5, 5, 5]);
+        assert_eq!(session.obtained_at, now + 15);
+        assert_eq!(session.expires_at, Some(now + 15 + 3600));
+
+        // The device authorize call saw the discovered endpoint and client id.
+        let seen = transport.seen_authorize.lock().unwrap().clone().unwrap();
+        assert_eq!(seen.0, "https://idp.example.com/device");
+        assert_eq!(seen.1, "cli-client");
+        assert_eq!(stored.lock().unwrap().as_ref().unwrap().access_token, "acc-token");
+    }
+
+    #[tokio::test]
+    async fn device_flow_backs_off_on_slow_down() {
+        let transport = DeviceFakeTransport {
+            endpoints: endpoints(),
+            authorization: device_authorization(600, Some(5)),
+            polls: Mutex::new(VecDeque::from([
+                PollScript::SlowDown,
+                PollScript::Pending,
+                PollScript::Complete(token_response()),
+            ])),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(0);
+        let persist = |_: &LoginSession| Ok(());
+
+        run_device_flow(&params(), &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap();
+
+        // The first poll (after a 5s wait) returns slow_down, lengthening the
+        // interval to 10s for the remaining polls.
+        assert_eq!(*clock.slept.lock().unwrap(), vec![5, 10, 10]);
+    }
+
+    #[tokio::test]
+    async fn device_flow_times_out_when_the_code_expires() {
+        let transport = DeviceFakeTransport {
+            endpoints: endpoints(),
+            authorization: device_authorization(12, Some(5)),
+            polls: Mutex::new(VecDeque::from([PollScript::Pending, PollScript::Pending])),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(0);
+        let persist = |_: &LoginSession| Ok(());
+
+        let err = run_device_flow(&params(), &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::DeviceExpired), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn device_flow_surfaces_a_denied_login() {
+        let transport = DeviceFakeTransport {
+            endpoints: endpoints(),
+            authorization: device_authorization(600, Some(5)),
+            polls: Mutex::new(VecDeque::from([PollScript::Failed(
+                "the login request was denied at the identity provider".to_string(),
+            )])),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(0);
+        let persist = |_: &LoginSession| Ok(());
+
+        let err = run_device_flow(&params(), &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LoginError::Exchange(ref reason) if reason.contains("denied")),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn device_flow_errors_without_a_device_endpoint() {
+        let mut endpoints = endpoints();
+        endpoints.device_authorization_endpoint = None;
+        let transport = DeviceFakeTransport {
+            endpoints,
+            authorization: device_authorization(600, None),
+            polls: Mutex::new(VecDeque::new()),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(0);
+        let persist = |_: &LoginSession| Ok(());
+
+        let err = run_device_flow(&params(), &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::DeviceUnsupported), "got {err:?}");
     }
 }
