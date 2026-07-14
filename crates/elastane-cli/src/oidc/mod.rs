@@ -35,8 +35,8 @@ pub(crate) mod test_support;
 pub use authcode::{
     AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceAuthorizer, DeviceFlowTransport,
     DeviceTokenParams, DeviceTokenPoller, DeviceTokenStatus, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce,
-    TokenExchangeParams, TokenExchanger, TokenResponse, build_authorize_url, generate_pkce, pkce_challenge,
-    random_token,
+    RefreshTokenParams, TokenExchangeParams, TokenExchanger, TokenRefreshExchanger, TokenResponse, build_authorize_url,
+    generate_pkce, pkce_challenge, random_token,
 };
 
 // The engine's public surface. A handful of the re-exports below are consumed
@@ -132,4 +132,9 @@ pub enum OidcError {
     /// No introspection-mode issuer reported the token as `active`.
     #[error("token is not active per introspection")]
     IntrospectionInactive,
+
+    /// A refresh-token grant was rejected with `invalid_grant`: the refresh token
+    /// is expired or revoked, so the session cannot be renewed without a new login.
+    #[error("the refresh token is expired or revoked")]
+    InvalidGrant,
 }

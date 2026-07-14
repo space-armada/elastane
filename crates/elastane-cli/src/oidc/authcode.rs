@@ -141,6 +141,26 @@ pub trait TokenExchanger: Send + Sync {
 pub trait AuthCodeTransport: DiscoveryProvider + TokenExchanger {}
 impl<T: DiscoveryProvider + TokenExchanger> AuthCodeTransport for T {}
 
+/// Parameters for a refresh-token grant at the token endpoint (RFC 6749 §6).
+pub struct RefreshTokenParams<'a> {
+    pub token_endpoint: &'a str,
+    pub client_id: &'a str,
+    pub refresh_token: &'a str,
+    /// Scopes to re-request; joined with spaces when non-empty. Some issuers want
+    /// the original scope echoed on refresh, so it is passed through rather than
+    /// hardcoded. An empty slice omits the `scope` parameter.
+    pub scopes: &'a [String],
+}
+
+/// Exchanges a refresh token for a fresh access token (and possibly a rotated
+/// refresh token). Abstracted like [`TokenExchanger`] so the credential-refresh
+/// path is testable against a fake IdP. A revoked or expired refresh token comes
+/// back as [`OidcError::InvalidGrant`]; other failures are generic errors.
+#[async_trait]
+pub trait TokenRefreshExchanger: Send + Sync {
+    async fn refresh_token(&self, params: RefreshTokenParams<'_>) -> Result<TokenResponse, OidcError>;
+}
+
 /// Parameters for a Device Authorization Grant request (RFC 8628 §3.1).
 pub struct DeviceAuthorizationParams<'a> {
     pub device_authorization_endpoint: &'a str,
@@ -282,6 +302,60 @@ impl TokenExchanger for HttpOidcClient {
         resp.json::<TokenResponse>()
             .await
             .map_err(|e| OidcError::IntrospectionFailed(format!("token response was invalid: {e}")))
+    }
+}
+
+#[async_trait]
+impl TokenRefreshExchanger for HttpOidcClient {
+    async fn refresh_token(&self, params: RefreshTokenParams<'_>) -> Result<TokenResponse, OidcError> {
+        let scope = params.scopes.join(" ");
+        let mut form = vec![
+            ("grant_type", "refresh_token"),
+            ("refresh_token", params.refresh_token),
+            ("client_id", params.client_id),
+        ];
+        if !scope.is_empty() {
+            form.push(("scope", scope.as_str()));
+        }
+        // A refresh grant must read the body on a 4xx: RFC 6749 §5.2 delivers
+        // `invalid_grant` (the token is expired or revoked) as an HTTP 400 with an
+        // `error` field, and that code drives the "run `elastane login`" path, so
+        // `error_for_status()` would discard the signal we need.
+        let resp = self
+            .client
+            .post(params.token_endpoint)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("token refresh request failed: {e}")))?;
+        let is_success = resp.status().is_success();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("token refresh response was unreadable: {e}")))?;
+        classify_refresh_token_response(is_success, &body)
+    }
+}
+
+/// Map a refresh-grant HTTP response to a [`TokenResponse`].
+///
+/// A success body is the token response. On failure, `invalid_grant` becomes
+/// [`OidcError::InvalidGrant`] (the caller turns it into a re-login prompt); every
+/// other `error` code is a generic failure. Kept pure (status + body in, result
+/// out) so the RFC 6749 §5.2 mapping is unit-testable without a network.
+fn classify_refresh_token_response(is_success: bool, body: &str) -> Result<TokenResponse, OidcError> {
+    if is_success {
+        return serde_json::from_str::<TokenResponse>(body)
+            .map_err(|e| OidcError::IntrospectionFailed(format!("token refresh response was invalid: {e}")));
+    }
+    let error = serde_json::from_str::<OAuthErrorBody>(body)
+        .map(|b| b.error)
+        .map_err(|e| OidcError::IntrospectionFailed(format!("token refresh error response was invalid: {e}")))?;
+    match error.as_str() {
+        "invalid_grant" => Err(OidcError::InvalidGrant),
+        other => Err(OidcError::IntrospectionFailed(format!(
+            "the identity provider rejected the token refresh: {other}"
+        ))),
     }
 }
 
@@ -468,6 +542,27 @@ mod tests {
             let err = classify_device_token_response(false, &body).unwrap_err();
             assert!(matches!(err, OidcError::Validation(_)), "code {code} gave {err:?}");
         }
+    }
+
+    #[test]
+    fn refresh_token_success_yields_the_token_response() {
+        let body = r#"{"access_token":"new-acc","refresh_token":"new-ref","expires_in":3600,"token_type":"Bearer"}"#;
+        let token = classify_refresh_token_response(true, body).unwrap();
+        assert_eq!(token.access_token.as_deref(), Some("new-acc"));
+        assert_eq!(token.refresh_token.as_deref(), Some("new-ref"));
+        assert_eq!(token.expires_in, Some(3600));
+    }
+
+    #[test]
+    fn refresh_token_invalid_grant_maps_to_invalid_grant_error() {
+        let err = classify_refresh_token_response(false, r#"{"error":"invalid_grant"}"#).unwrap_err();
+        assert!(matches!(err, OidcError::InvalidGrant), "got {err:?}");
+    }
+
+    #[test]
+    fn refresh_token_other_errors_are_generic() {
+        let err = classify_refresh_token_response(false, r#"{"error":"invalid_client"}"#).unwrap_err();
+        assert!(matches!(err, OidcError::IntrospectionFailed(_)), "got {err:?}");
     }
 
     #[test]

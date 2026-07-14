@@ -14835,7 +14835,7 @@ mod tests {
             client: reqwest::Client::new(),
             base_url: server.base_url.clone(),
             bearer_token: tokio::sync::Mutex::new(Some("stale-token".to_string())),
-            refresher: Some(refresher),
+            refresher: Some(Box::new(refresher)),
         };
 
         let result = crate::transport::post_json(&transport, "/session/create", &serde_json::json!({}), None).await;

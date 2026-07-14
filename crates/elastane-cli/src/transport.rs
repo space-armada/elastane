@@ -25,6 +25,35 @@ pub(crate) const DEFAULT_INSTANCE: &str = "local://default";
 const SERVER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const SERVER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Erase a concrete refresher into the trait object the transport stores.
+fn box_refresher(refresher: crate::credential::CredentialRefresher) -> Box<dyn crate::credential::BearerRefresher> {
+    Box::new(refresher)
+}
+
+/// The winning credential source for a remote instance's primary bearer.
+///
+/// [`Fallback`](PrimaryCredential::Fallback) covers the lower half of the
+/// resolution order — a stored static key, then a credential command — which the
+/// caller resolves only when neither higher source is present.
+#[derive(Debug, PartialEq, Eq)]
+enum PrimaryCredential {
+    EnvKey,
+    LoginSession,
+    Fallback,
+}
+
+/// Pick the primary credential source by precedence: `ELASTANE_API_KEY`, then a
+/// cached login session, then the static-key / credential-command fallback.
+fn select_primary_credential(has_env_key: bool, has_login_session: bool) -> PrimaryCredential {
+    if has_env_key {
+        PrimaryCredential::EnvKey
+    } else if has_login_session {
+        PrimaryCredential::LoginSession
+    } else {
+        PrimaryCredential::Fallback
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Unix socket HTTP connector
 // ---------------------------------------------------------------------------
@@ -72,9 +101,10 @@ pub(crate) enum Transport {
         /// refresh path can swap in a freshly-minted token mid-session without
         /// rebuilding the transport.
         bearer_token: tokio::sync::Mutex<Option<String>>,
-        /// When set, `post_json` re-runs this command and retries once on a 401,
-        /// keeping interactive sessions alive across short-lived IdP tokens.
-        refresher: Option<crate::credential::CredentialRefresher>,
+        /// When set, `post_json` re-mints the bearer and retries once on a 401,
+        /// keeping interactive sessions alive across short-lived IdP tokens. Either
+        /// a credential command or a login session drives this seam.
+        refresher: Option<Box<dyn crate::credential::BearerRefresher>>,
     },
 }
 
@@ -340,7 +370,7 @@ pub(crate) async fn post_json(
             // not end an interactive session.
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 if let Some(refresher) = refresher {
-                    let new_token = refresher.fetch().await?;
+                    let new_token = refresher.refresh().await?;
                     *bearer_token.lock().await = Some(new_token.clone());
                     let retry = send(Some(new_token))
                         .await
@@ -473,27 +503,76 @@ pub(crate) async fn connect_transport_with_instance(
             info!(base_url = %base_url, "connecting to remote instance");
 
             // A configured credential command both refreshes the token on a 401
-            // and seeds the initial token when no static credential is present.
-            let refresher = crate::credential::resolve_credential_command(project_config_path)?
+            // and seeds the initial token when no higher-precedence credential is
+            // present.
+            let command_refresher = crate::credential::resolve_credential_command(project_config_path)?
                 .map(crate::credential::CredentialRefresher::new);
 
-            let static_token = crate::credential::resolve_remote_credential(&base_url).map(|c| match c {
-                elastane_core::Credential::BearerToken(t) => t,
-            });
+            // Resolution order: ELASTANE_API_KEY, then a cached login session,
+            // then a stored static key, then a credential command.
+            let env_key = std::env::var("ELASTANE_API_KEY").ok().filter(|v| !v.is_empty());
+            let login_session = crate::credential::get_login_session(&base_url);
 
-            let bearer_token = match (static_token, &refresher) {
-                (Some(token), _) => {
-                    debug!(base_url = %base_url, "using stored credential");
-                    Some(token)
-                }
-                (None, Some(refresher)) => {
-                    debug!(base_url = %base_url, "minting initial credential via credential command");
-                    Some(refresher.fetch().await.map_err(|reason| CliError::Server {
-                        reason: format!("failed to obtain initial credential: {reason}"),
-                    })?)
-                }
-                (None, None) => None,
-            };
+            let (bearer_token, refresher): (Option<String>, Option<Box<dyn crate::credential::BearerRefresher>>) =
+                match select_primary_credential(env_key.is_some(), login_session.is_some()) {
+                    PrimaryCredential::EnvKey => {
+                        // Top override for CI and per-invocation use. A credential
+                        // command, if configured, still renews on a 401.
+                        debug!(base_url = %base_url, "using ELASTANE_API_KEY");
+                        (env_key, command_refresher.map(box_refresher))
+                    }
+                    PrimaryCredential::LoginSession => {
+                        let session = login_session.expect("login session present per selection");
+                        // A login session is the primary interactive credential.
+                        // Warn when a credential command is also configured so the
+                        // shadowing is visible rather than silent.
+                        if command_refresher.is_some() {
+                            eprintln!(
+                                "warning: a login session and a credential command are both configured for \
+                                 {base_url}; using the login session (run `elastane logout` to fall back to \
+                                 the command)"
+                            );
+                        }
+                        debug!(base_url = %base_url, "using login session");
+                        let exchanger =
+                            std::sync::Arc::new(crate::oidc::HttpOidcClient::new().map_err(|e| CliError::Login {
+                                reason: format!("could not build the OAuth client: {e}"),
+                            })?);
+                        let instance_key = base_url.clone();
+                        let persist = Box::new(move |s: &crate::credential::LoginSession| {
+                            crate::credential::store_login_session(&instance_key, s)
+                        });
+                        let refresher = crate::credential::LoginSessionRefresher::new(session, exchanger, persist);
+                        // Proactively refresh a bearer that is missing or near
+                        // expiry before the first request; the 401 retry is the
+                        // reactive fallback.
+                        let now = elastane_core::now_epoch_secs();
+                        let bearer = refresher
+                            .initial_bearer(now)
+                            .await
+                            .map_err(|e| CliError::Login { reason: e.to_string() })?;
+                        (Some(bearer), Some(Box::new(refresher)))
+                    }
+                    PrimaryCredential::Fallback => {
+                        // No env key and no login session: the existing static-key-
+                        // then-credential-command behavior, unchanged.
+                        let static_token = crate::credential::keychain_static_credential(&base_url);
+                        match (static_token, command_refresher) {
+                            (Some(token), cmd) => {
+                                debug!(base_url = %base_url, "using stored credential");
+                                (Some(token), cmd.map(box_refresher))
+                            }
+                            (None, Some(cmd)) => {
+                                debug!(base_url = %base_url, "minting initial credential via credential command");
+                                let token = cmd.fetch().await.map_err(|reason| CliError::Server {
+                                    reason: format!("failed to obtain initial credential: {reason}"),
+                                })?;
+                                (Some(token), Some(Box::new(cmd)))
+                            }
+                            (None, None) => (None, None),
+                        }
+                    }
+                };
 
             Transport::Remote {
                 client: reqwest::Client::new(),
@@ -660,6 +739,26 @@ instance = "local://from-config"
         if let Some(val) = original {
             unsafe { std::env::set_var("ELASTANE_INSTANCE", val) };
         }
+    }
+
+    #[test]
+    fn primary_credential_prefers_env_key_over_a_login_session() {
+        // ELASTANE_API_KEY keeps its top-override role even when a login session
+        // and everything below it are also present.
+        assert_eq!(select_primary_credential(true, true), PrimaryCredential::EnvKey);
+        assert_eq!(select_primary_credential(true, false), PrimaryCredential::EnvKey);
+    }
+
+    #[test]
+    fn primary_credential_prefers_a_login_session_over_the_fallback() {
+        // With no env key, a cached login session wins over the static-key /
+        // credential-command fallback.
+        assert_eq!(select_primary_credential(false, true), PrimaryCredential::LoginSession);
+    }
+
+    #[test]
+    fn primary_credential_falls_back_when_neither_is_present() {
+        assert_eq!(select_primary_credential(false, false), PrimaryCredential::Fallback);
     }
 
     #[test]

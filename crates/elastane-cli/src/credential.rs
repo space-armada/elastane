@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use elastane_core::auth::{Credential, resolve_credential};
 use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
+use crate::oidc::{OidcError, RefreshTokenParams, TokenRefreshExchanger};
 
 const SERVICE_NAME: &str = "elastane";
 const ENV_VAR_NAME: &str = "ELASTANE_API_KEY";
@@ -152,6 +155,150 @@ impl CredentialRefresher {
     }
 }
 
+/// A source that mints a fresh bearer token for the transport's refresh seam.
+///
+/// The transport calls it on an HTTP 401 to renew a rejected token and retry the
+/// request once. Both a configured credential command and an interactive login
+/// session implement it, so a single seam keeps interactive sessions alive across
+/// short-lived IdP tokens without a parallel refresh subsystem.
+#[async_trait::async_trait]
+pub(crate) trait BearerRefresher: Send + Sync {
+    async fn refresh(&self) -> Result<String, String>;
+}
+
+#[async_trait::async_trait]
+impl BearerRefresher for CredentialRefresher {
+    async fn refresh(&self) -> Result<String, String> {
+        self.fetch().await
+    }
+}
+
+/// The proactive-refresh leeway. A cached bearer within this many seconds of its
+/// expiry is renewed before use rather than risking a request that arrives just
+/// after the token lapses.
+const REFRESH_LEEWAY_SECS: i64 = 60;
+
+/// A failure encountered while refreshing a login session.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RefreshError {
+    #[error("the login session has no refresh token; run `elastane login` to sign in again")]
+    NoRefreshToken,
+    #[error("login session expired — run `elastane login` to sign in again")]
+    SessionExpired,
+    #[error("the identity provider returned no access token when refreshing the session")]
+    NoAccessToken,
+    #[error("could not refresh the login session: {0}")]
+    Exchange(String),
+    #[error("could not cache the refreshed login session: {0}")]
+    Persist(String),
+}
+
+/// Sink that writes a refreshed session back to durable storage (the keychain in
+/// production). Injected so [`LoginSessionRefresher`] is testable without one.
+type SessionPersist = Box<dyn Fn(&LoginSession) -> Result<(), String> + Send + Sync>;
+
+/// A [`BearerRefresher`] backed by an interactive login session.
+///
+/// It renews the session's short-lived bearer with the OAuth refresh-token grant
+/// (RFC 6749 §6) and persists a rotated refresh token back to the keychain. The
+/// session sits behind a mutex because a refresh mutates it — a new access token,
+/// a new expiry, and possibly a new refresh token. The persist hook is injected so
+/// the refresher is testable without a live keychain; production stores the session
+/// with [`store_login_session`].
+pub(crate) struct LoginSessionRefresher {
+    exchanger: Arc<dyn TokenRefreshExchanger>,
+    session: tokio::sync::Mutex<LoginSession>,
+    persist: SessionPersist,
+}
+
+impl LoginSessionRefresher {
+    pub(crate) fn new(
+        session: LoginSession,
+        exchanger: Arc<dyn TokenRefreshExchanger>,
+        persist: SessionPersist,
+    ) -> Self {
+        Self {
+            exchanger,
+            session: tokio::sync::Mutex::new(session),
+            persist,
+        }
+    }
+
+    /// The bearer to seed a fresh transport with.
+    ///
+    /// Returns the cached access token unless it is missing or within
+    /// [`REFRESH_LEEWAY_SECS`] of its expiry, in which case it refreshes first.
+    /// This is the proactive half of the refresh policy; the transport's 401 retry
+    /// is the reactive fallback.
+    pub(crate) async fn initial_bearer(&self, now: i64) -> Result<String, RefreshError> {
+        {
+            let session = self.session.lock().await;
+            if !session.access_token.is_empty() && !bearer_near_expiry(session.expires_at, now) {
+                return Ok(session.access_token.clone());
+            }
+        }
+        self.refresh_now(now).await
+    }
+
+    /// Run the refresh-token grant, merge and persist the renewed session, and
+    /// return the new access token. Forces a refresh regardless of the cached
+    /// token's expiry, so it is also the body of [`BearerRefresher::refresh`].
+    async fn refresh_now(&self, now: i64) -> Result<String, RefreshError> {
+        let mut session = self.session.lock().await;
+        let refresh_token = session.refresh_token.clone().ok_or(RefreshError::NoRefreshToken)?;
+        let response = self
+            .exchanger
+            .refresh_token(RefreshTokenParams {
+                token_endpoint: &session.token_endpoint,
+                client_id: &session.client_id,
+                refresh_token: &refresh_token,
+                scopes: &session.scopes,
+            })
+            .await
+            .map_err(|e| match e {
+                OidcError::InvalidGrant => RefreshError::SessionExpired,
+                other => RefreshError::Exchange(other.to_string()),
+            })?;
+
+        let access_token = response.access_token.ok_or(RefreshError::NoAccessToken)?;
+        session.access_token = access_token.clone();
+        session.expires_at = response.expires_in.map(|secs| now + secs);
+        // An IdP may rotate the refresh token on use; keep the old one when it does not.
+        if let Some(rotated) = response.refresh_token {
+            session.refresh_token = Some(rotated);
+        }
+        if let Some(id_token) = response.id_token {
+            session.id_token = Some(id_token);
+        }
+        if response.token_type.is_some() {
+            session.token_type = response.token_type;
+        }
+
+        (self.persist)(&session).map_err(RefreshError::Persist)?;
+        Ok(access_token)
+    }
+}
+
+#[async_trait::async_trait]
+impl BearerRefresher for LoginSessionRefresher {
+    async fn refresh(&self) -> Result<String, String> {
+        self.refresh_now(elastane_core::now_epoch_secs())
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Whether a bearer with the given expiry is close enough to `exp` to renew now.
+///
+/// A session with no known expiry is treated as not near expiry — the reactive
+/// 401 retry still covers a token the server rejects.
+fn bearer_near_expiry(expires_at: Option<i64>, now: i64) -> bool {
+    match expires_at {
+        Some(exp) => now + REFRESH_LEEWAY_SECS >= exp,
+        None => false,
+    }
+}
+
 /// Store a credential in the system keychain, keyed by normalized server URL.
 pub(crate) fn keychain_store(server_url: &str, token: &str) -> Result<(), String> {
     let normalized = normalize_server_url(server_url);
@@ -175,6 +322,18 @@ pub(crate) fn keychain_delete(server_url: &str) -> Result<(), String> {
 fn keychain_get(server_url: &str) -> Option<String> {
     let entry = keyring::Entry::new(SERVICE_NAME, server_url).ok()?;
     entry.get_password().ok()
+}
+
+/// Look up a stored static API key for a server URL, skipping the env var.
+///
+/// [`resolve_remote_credential`] bundles the env var and the keychain. The login
+/// session must sit *between* those two in the resolution order, so this exposes
+/// the keychain-only half for the resolution path to use below it.
+pub(crate) fn keychain_static_credential(server_url: &str) -> Option<String> {
+    let normalized = normalize_server_url(server_url);
+    match resolve_credential(&normalized, None, keychain_get)? {
+        Credential::BearerToken(token) => Some(token),
+    }
 }
 
 /// A cached interactive OAuth login session for one instance.
@@ -232,9 +391,6 @@ pub(crate) fn store_login_session(instance_url: &str, session: &LoginSession) ->
 }
 
 /// Fetch the stored login session for an instance, if one is cached and parses.
-// Consumed by credential resolution and `logout`, which read the session back;
-// kept ready ahead of them, the same staged-scaffold pattern above.
-#[allow(dead_code)]
 pub(crate) fn get_login_session(instance_url: &str) -> Option<LoginSession> {
     let normalized = normalize_server_url(instance_url);
     let entry = keyring::Entry::new(LOGIN_SERVICE_NAME, &normalized).ok()?;
@@ -328,6 +484,178 @@ mod tests {
     #[test]
     fn normalize_strips_multiple_trailing_slashes() {
         assert_eq!(normalize_server_url("https://example.com///"), "https://example.com");
+    }
+
+    // ── LoginSessionRefresher ─────────────────────────────────────────
+
+    use crate::oidc::TokenResponse;
+    use std::sync::{Arc, Mutex};
+
+    /// A scripted outcome for one refresh-token exchange.
+    enum RefreshOutcome {
+        Ok(TokenResponse),
+        InvalidGrant,
+    }
+
+    /// A fake [`TokenRefreshExchanger`] with a canned outcome that records the
+    /// refresh token it was handed.
+    struct FakeRefreshExchanger {
+        outcome: Mutex<RefreshOutcome>,
+        seen_refresh_token: Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl TokenRefreshExchanger for FakeRefreshExchanger {
+        async fn refresh_token(&self, params: RefreshTokenParams<'_>) -> Result<TokenResponse, OidcError> {
+            *self.seen_refresh_token.lock().unwrap() = Some(params.refresh_token.to_string());
+            match &*self.outcome.lock().unwrap() {
+                RefreshOutcome::Ok(token) => Ok(token.clone()),
+                RefreshOutcome::InvalidGrant => Err(OidcError::InvalidGrant),
+            }
+        }
+    }
+
+    fn session_with(access_token: &str, expires_at: Option<i64>, refresh_token: Option<&str>) -> LoginSession {
+        LoginSession {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "cli-client".to_string(),
+            token_endpoint: "https://idp.example.com/token".to_string(),
+            scopes: vec!["openid".to_string(), "offline_access".to_string()],
+            access_token: access_token.to_string(),
+            id_token: None,
+            refresh_token: refresh_token.map(str::to_string),
+            token_type: Some("Bearer".to_string()),
+            expires_at,
+            identity: Some("user@example.com".to_string()),
+            obtained_at: 1_700_000_000,
+        }
+    }
+
+    /// Build a refresher plus the sink that captures the persisted session.
+    fn refresher_with(
+        session: LoginSession,
+        outcome: RefreshOutcome,
+    ) -> (
+        LoginSessionRefresher,
+        Arc<FakeRefreshExchanger>,
+        Arc<Mutex<Option<LoginSession>>>,
+    ) {
+        let exchanger = Arc::new(FakeRefreshExchanger {
+            outcome: Mutex::new(outcome),
+            seen_refresh_token: Mutex::new(None),
+        });
+        let sink: Arc<Mutex<Option<LoginSession>>> = Arc::new(Mutex::new(None));
+        let persisted = sink.clone();
+        let persist = Box::new(move |s: &LoginSession| {
+            *persisted.lock().unwrap() = Some(s.clone());
+            Ok(())
+        });
+        let refresher = LoginSessionRefresher::new(session, exchanger.clone(), persist);
+        (refresher, exchanger, sink)
+    }
+
+    #[tokio::test]
+    async fn initial_bearer_returns_cached_token_far_from_expiry() {
+        let now = 1_700_000_000;
+        let session = session_with("cached-token", Some(now + 3600), Some("r1"));
+        let dummy = TokenResponse {
+            id_token: None,
+            access_token: Some("should-not-be-used".to_string()),
+            refresh_token: None,
+            token_type: None,
+            expires_in: None,
+        };
+        let (refresher, exchanger, sink) = refresher_with(session, RefreshOutcome::Ok(dummy));
+
+        let bearer = refresher.initial_bearer(now).await.unwrap();
+        assert_eq!(bearer, "cached-token");
+        // The cached token was fresh, so no refresh and no re-persist happened.
+        assert!(exchanger.seen_refresh_token.lock().unwrap().is_none());
+        assert!(sink.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn initial_bearer_refreshes_and_persists_rotated_token_near_expiry() {
+        let now = 1_700_000_000;
+        // Expiry within the leeway forces a proactive refresh.
+        let session = session_with("old-token", Some(now + 30), Some("r1"));
+        let response = TokenResponse {
+            id_token: Some("new-id".to_string()),
+            access_token: Some("new-token".to_string()),
+            refresh_token: Some("r2".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_in: Some(3600),
+        };
+        let (refresher, exchanger, sink) = refresher_with(session, RefreshOutcome::Ok(response));
+
+        let bearer = refresher.initial_bearer(now).await.unwrap();
+        assert_eq!(bearer, "new-token");
+        // The grant used the stored refresh token.
+        assert_eq!(exchanger.seen_refresh_token.lock().unwrap().as_deref(), Some("r1"));
+        // The renewed session was persisted with the rotated refresh token and new expiry.
+        let persisted = sink.lock().unwrap().clone().unwrap();
+        assert_eq!(persisted.access_token, "new-token");
+        assert_eq!(persisted.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(persisted.expires_at, Some(now + 3600));
+        assert_eq!(persisted.id_token.as_deref(), Some("new-id"));
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_old_refresh_token_when_idp_omits_a_new_one() {
+        let now = 1_700_000_000;
+        let session = session_with("old-token", Some(now + 30), Some("r1"));
+        let response = TokenResponse {
+            id_token: None,
+            access_token: Some("new-token".to_string()),
+            refresh_token: None,
+            token_type: None,
+            expires_in: Some(3600),
+        };
+        let (refresher, _exchanger, sink) = refresher_with(session, RefreshOutcome::Ok(response));
+
+        refresher.initial_bearer(now).await.unwrap();
+        let persisted = sink.lock().unwrap().clone().unwrap();
+        // No rotation: the original refresh token is retained.
+        assert_eq!(persisted.refresh_token.as_deref(), Some("r1"));
+    }
+
+    #[tokio::test]
+    async fn refresh_maps_invalid_grant_to_an_actionable_error() {
+        let now = 1_700_000_000;
+        let session = session_with("old-token", Some(now + 30), Some("r1"));
+        let (refresher, _exchanger, _sink) = refresher_with(session, RefreshOutcome::InvalidGrant);
+
+        let err = refresher.initial_bearer(now).await.unwrap_err();
+        assert!(matches!(err, RefreshError::SessionExpired), "got {err:?}");
+        assert!(err.to_string().contains("elastane login"), "got {err}");
+    }
+
+    #[tokio::test]
+    async fn refresh_errors_when_the_session_has_no_refresh_token() {
+        let now = 1_700_000_000;
+        // Near expiry but no refresh token: renewal is impossible.
+        let session = session_with("old-token", Some(now + 30), None);
+        let dummy = TokenResponse {
+            id_token: None,
+            access_token: Some("unused".to_string()),
+            refresh_token: None,
+            token_type: None,
+            expires_in: None,
+        };
+        let (refresher, _exchanger, _sink) = refresher_with(session, RefreshOutcome::Ok(dummy));
+
+        let err = refresher.initial_bearer(now).await.unwrap_err();
+        assert!(matches!(err, RefreshError::NoRefreshToken), "got {err:?}");
+    }
+
+    #[test]
+    fn bearer_near_expiry_honors_the_leeway() {
+        let now = 1_700_000_000;
+        // Just inside the leeway → near expiry; just outside → not.
+        assert!(bearer_near_expiry(Some(now + REFRESH_LEEWAY_SECS - 1), now));
+        assert!(!bearer_near_expiry(Some(now + REFRESH_LEEWAY_SECS + 1), now));
+        // An unknown expiry is never treated as near expiry.
+        assert!(!bearer_near_expiry(None, now));
     }
 
     #[tokio::test]
