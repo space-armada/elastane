@@ -1,9 +1,16 @@
 use elastane_core::auth::{Credential, resolve_credential};
+use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
 
 const SERVICE_NAME: &str = "elastane";
 const ENV_VAR_NAME: &str = "ELASTANE_API_KEY";
+
+/// Keychain service under which an interactive `elastane login` session is
+/// stored. It is deliberately distinct from [`SERVICE_NAME`] so a login session
+/// and a `credential store` static key can coexist for the same instance URL
+/// without colliding.
+const LOGIN_SERVICE_NAME: &str = "elastane-login";
 
 /// Env var naming the shell command `elastane connect` runs to mint a bearer
 /// token. The value is a command line (config, not a secret), so it may also
@@ -170,6 +177,83 @@ fn keychain_get(server_url: &str) -> Option<String> {
     entry.get_password().ok()
 }
 
+/// A cached interactive OAuth login session for one instance.
+///
+/// The whole session — the current short-lived bearer, its refresh token, and
+/// the non-secret metadata needed to refresh it — is one keychain entry keyed by
+/// instance URL. It is never written to a plaintext file. `client_id`,
+/// `token_endpoint`, and `scopes` are the metadata a later refresh needs; they
+/// carry no secret. `identity` is a best-effort, display-only label taken from
+/// the ID token and is not a trust decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoginSession {
+    /// The OIDC issuer that authenticated the user.
+    pub issuer: String,
+    /// The OAuth client id used for the flow (needed to refresh).
+    pub client_id: String,
+    /// The issuer's token endpoint (needed to refresh).
+    pub token_endpoint: String,
+    /// The scopes the flow requested.
+    pub scopes: Vec<String>,
+    /// The bearer presented to the server (the access token by default).
+    pub access_token: String,
+    /// The ID token, when the flow requested `openid`.
+    #[serde(default)]
+    pub id_token: Option<String>,
+    /// The refresh token, present only when offline access was granted.
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// The token type reported by the IdP (typically `Bearer`).
+    #[serde(default)]
+    pub token_type: Option<String>,
+    /// When the bearer expires, in epoch seconds, when the IdP reports a lifetime.
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    /// A display-only identity label (email or subject) from the ID token.
+    #[serde(default)]
+    pub identity: Option<String>,
+    /// When the session was obtained, in epoch seconds.
+    pub obtained_at: i64,
+}
+
+/// Store a login session in the system keychain, keyed by normalized instance URL.
+///
+/// The session is serialized to JSON and written to a single keychain slot under
+/// the login service. A keychain failure is returned to the caller; there is no
+/// plaintext fallback.
+pub(crate) fn store_login_session(instance_url: &str, session: &LoginSession) -> Result<(), String> {
+    let normalized = normalize_server_url(instance_url);
+    let entry = keyring::Entry::new(LOGIN_SERVICE_NAME, &normalized)
+        .map_err(|e| format!("failed to create keychain entry: {e}"))?;
+    let payload = serde_json::to_string(session).map_err(|e| format!("failed to serialize login session: {e}"))?;
+    entry
+        .set_password(&payload)
+        .map_err(|e| format!("failed to store login session in keychain: {e}"))
+}
+
+/// Fetch the stored login session for an instance, if one is cached and parses.
+// Consumed by credential resolution and `logout`, which read the session back;
+// kept ready ahead of them, the same staged-scaffold pattern above.
+#[allow(dead_code)]
+pub(crate) fn get_login_session(instance_url: &str) -> Option<LoginSession> {
+    let normalized = normalize_server_url(instance_url);
+    let entry = keyring::Entry::new(LOGIN_SERVICE_NAME, &normalized).ok()?;
+    let payload = entry.get_password().ok()?;
+    serde_json::from_str(&payload).ok()
+}
+
+/// Delete the stored login session for an instance.
+// Consumed by `logout`; kept ready ahead of it, the same staged-scaffold pattern.
+#[allow(dead_code)]
+pub(crate) fn delete_login_session(instance_url: &str) -> Result<(), String> {
+    let normalized = normalize_server_url(instance_url);
+    let entry = keyring::Entry::new(LOGIN_SERVICE_NAME, &normalized)
+        .map_err(|e| format!("failed to create keychain entry: {e}"))?;
+    entry
+        .delete_credential()
+        .map_err(|e| format!("failed to delete login session from keychain: {e}"))
+}
+
 /// Normalize a server URL for consistent keychain keys: strip trailing slashes.
 fn normalize_server_url(url: &str) -> String {
     url.trim_end_matches('/').to_owned()
@@ -178,6 +262,58 @@ fn normalize_server_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_session() -> LoginSession {
+        LoginSession {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "cli-client".to_string(),
+            token_endpoint: "https://idp.example.com/token".to_string(),
+            scopes: vec!["openid".to_string(), "offline_access".to_string()],
+            access_token: "access-abc".to_string(),
+            id_token: Some("id-xyz".to_string()),
+            refresh_token: Some("refresh-123".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_at: Some(1_700_003_600),
+            identity: Some("user@example.com".to_string()),
+            obtained_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn login_session_round_trips_through_json() {
+        let session = sample_session();
+        let json = serde_json::to_string(&session).unwrap();
+        let parsed: LoginSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, session);
+    }
+
+    #[test]
+    fn login_session_tolerates_absent_optional_fields() {
+        // A minimal payload (no id/refresh token, no expiry, no identity) must
+        // still parse so a session from an IdP that omits them is usable.
+        let json = r#"{
+            "issuer": "https://idp.example.com",
+            "client_id": "cli-client",
+            "token_endpoint": "https://idp.example.com/token",
+            "scopes": ["openid"],
+            "access_token": "access-abc",
+            "obtained_at": 1700000000
+        }"#;
+        let parsed: LoginSession = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.access_token, "access-abc");
+        assert!(parsed.refresh_token.is_none());
+        assert!(parsed.expires_at.is_none());
+        assert!(parsed.identity.is_none());
+    }
+
+    #[test]
+    fn store_login_session_writes_without_error_under_mock_backend() {
+        // Route keychain I/O through the in-memory mock. The mock persists only
+        // within a single `Entry`, so this asserts the store path (serialize +
+        // keychain write) succeeds, not a cross-`Entry` read-back.
+        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        store_login_session("https://store.example.com", &sample_session()).unwrap();
+    }
 
     #[test]
     fn normalize_strips_trailing_slash() {

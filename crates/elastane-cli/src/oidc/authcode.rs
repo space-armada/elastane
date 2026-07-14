@@ -1,12 +1,13 @@
-//! Browser OAuth 2.0 / OIDC Authorization Code login mechanics.
+//! OAuth 2.0 / OIDC Authorization Code login mechanics.
 //!
-//! Compiled only under the `ui` feature. This is the OIDC *client* half — the
-//! rest of the module is a token *validator*. It resolves an issuer's authorize
-//! and token endpoints from its discovery document, builds the authorize-redirect
-//! URL with PKCE + state + nonce, and exchanges the returned code for tokens. The
-//! ID token that comes back is validated by [`OidcValidator::validate_id_token`],
-//! so no trust decision lives here — this module only moves the browser through
-//! the standard redirect handshake.
+//! This is the OIDC *client* half — the rest of the module is a token
+//! *validator*. It resolves an issuer's authorize and token endpoints from its
+//! discovery document, builds the authorize-redirect URL with PKCE + state +
+//! nonce, and exchanges the returned code for tokens. It backs both the browser
+//! UI login (behind the `ui` feature) and the CLI `elastane login` command, so
+//! it is feature-independent. The ID token that comes back is validated by
+//! [`OidcValidator::validate_id_token`], so no trust decision lives here — this
+//! module only drives the standard redirect handshake.
 //!
 //! The network steps are behind traits ([`DiscoveryProvider`], [`TokenExchanger`])
 //! so the login handlers are testable against a fake IdP without a live network.
@@ -104,14 +105,19 @@ pub struct TokenExchangeParams<'a> {
     pub code_verifier: &'a str,
 }
 
-/// The token endpoint's response. Only `id_token` is consumed by browser login;
-/// the rest are accepted so a spec-complete response deserializes.
+/// The token endpoint's response. Browser login consumes `id_token`; CLI login
+/// also reads `access_token`, `refresh_token`, and `expires_in`. The remaining
+/// fields are accepted so a spec-complete response deserializes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenResponse {
     #[serde(default)]
     pub id_token: Option<String>,
     #[serde(default)]
     pub access_token: Option<String>,
+    /// The refresh token, present only when the request carried a scope that
+    /// grants offline access (e.g. `offline_access`).
+    #[serde(default)]
+    pub refresh_token: Option<String>,
     #[serde(default)]
     pub token_type: Option<String>,
     #[serde(default)]

@@ -8368,6 +8368,7 @@ mod tests {
             Ok(crate::oidc::TokenResponse {
                 id_token: self.id_token.lock().unwrap().clone(),
                 access_token: None,
+                refresh_token: None,
                 token_type: Some("Bearer".to_string()),
                 expires_in: Some(3600),
             })

@@ -1,0 +1,690 @@
+//! `elastane login` — client-driven OAuth login.
+//!
+//! Runs the standard OAuth 2.0 Authorization Code + PKCE flow over a loopback
+//! redirect (RFC 8252) against whatever OIDC issuer the server trusts, then
+//! caches the resulting session in the OS keychain. It reuses the shared client
+//! mechanics in [`crate::oidc`] (PKCE, state/nonce, discovery, token exchange);
+//! the parts unique to a CLI are the loopback listener that catches the redirect
+//! and writing the session to the keychain rather than a browser cookie.
+//!
+//! The network and code-acquisition steps are behind seams (the
+//! [`AuthCodeTransport`] trait and the [`CodeReceiver`] trait) so the flow is
+//! testable against a fake IdP and a fake redirect without a live network.
+
+use base64::Engine;
+
+use crate::credential::{LoginSession, store_login_session};
+use crate::oidc::{
+    AuthCodeTransport, HttpOidcClient, TokenExchangeParams, build_authorize_url, generate_pkce, random_token,
+};
+use crate::{CliError, CliResult};
+
+/// Scopes requested when the caller passes none. `offline_access` asks the IdP
+/// for a refresh token so the session can be renewed without another browser
+/// round trip; `openid` yields the ID token used for the identity label.
+const DEFAULT_LOGIN_SCOPES: [&str; 4] = ["openid", "email", "profile", "offline_access"];
+
+/// Arguments for `elastane login`.
+///
+/// `--issuer` and `--client-id` are required here because the server-advertised
+/// login hints are not available yet; they become the override and older-server
+/// fallback once that endpoint lands.
+#[derive(Debug, clap::Args)]
+pub(crate) struct LoginArgs {
+    /// The elastane instance to authenticate against (e.g. https://elastane.corp).
+    #[arg(long)]
+    pub instance: String,
+
+    /// The OIDC issuer URL. Its `.well-known/openid-configuration` is fetched to
+    /// discover the authorize and token endpoints.
+    #[arg(long)]
+    pub issuer: String,
+
+    /// The OAuth client id registered at the issuer for this CLI (a public,
+    /// PKCE-only native-app client).
+    #[arg(long)]
+    pub client_id: String,
+
+    /// A scope to request; repeat for several. Defaults to
+    /// `openid email profile offline_access` when omitted.
+    #[arg(long = "scope")]
+    pub scope: Vec<String>,
+
+    /// Bind the loopback redirect listener to this fixed port instead of an
+    /// ephemeral one. Use it when the issuer requires an exact registered
+    /// redirect URI.
+    #[arg(long)]
+    pub redirect_port: Option<u16>,
+}
+
+/// The resolved, non-secret inputs a single login flow needs.
+struct FlowParams {
+    issuer: String,
+    client_id: String,
+    discovery_url: String,
+    scopes: Vec<String>,
+}
+
+/// The query parameters an OAuth redirect carries back to the loopback listener.
+#[derive(Debug, Default, Clone)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// A source of the authorization-code redirect. In production this is the
+/// loopback HTTP listener; tests supply a fake that yields a fixed callback.
+#[async_trait::async_trait]
+trait CodeReceiver: Send {
+    /// The redirect URI the IdP must call back — encoded in the authorize URL.
+    fn redirect_uri(&self) -> &str;
+    /// Await the single redirect and return its parameters.
+    async fn recv(self: Box<Self>) -> Result<CallbackParams, String>;
+}
+
+/// A failure encountered while running the login flow.
+#[derive(Debug, thiserror::Error)]
+enum LoginError {
+    #[error("could not resolve issuer endpoints: {0}")]
+    Discovery(String),
+    #[error("could not build the authorization URL: {0}")]
+    Authorize(String),
+    #[error("the identity provider returned an error: {0}")]
+    Idp(String),
+    #[error("login callback did not complete: {0}")]
+    Callback(String),
+    #[error("callback state did not match; a login response was replayed or forged")]
+    StateMismatch,
+    #[error("token exchange failed: {0}")]
+    Exchange(String),
+    #[error("the token response carried no access token")]
+    NoAccessToken,
+    #[error("could not cache the login session: {0}")]
+    Persist(String),
+}
+
+/// Entry point for `elastane login`. Bridges the sync CLI to the async flow.
+pub(crate) fn run_login(args: LoginArgs) -> CliResult<()> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Login {
+        reason: format!("could not start the async runtime: {e}"),
+    })?;
+    runtime.block_on(run_login_async(args))
+}
+
+async fn run_login_async(args: LoginArgs) -> CliResult<()> {
+    let instance = args.instance.trim_end_matches('/').to_string();
+    let issuer = args.issuer.trim_end_matches('/').to_string();
+    let scopes = if args.scope.is_empty() {
+        DEFAULT_LOGIN_SCOPES.iter().map(|s| s.to_string()).collect()
+    } else {
+        args.scope.clone()
+    };
+    let params = FlowParams {
+        discovery_url: format!("{issuer}/.well-known/openid-configuration"),
+        issuer,
+        client_id: args.client_id.clone(),
+        scopes,
+    };
+
+    let transport = HttpOidcClient::new().map_err(|e| CliError::Login {
+        reason: format!("could not build the OAuth client: {e}"),
+    })?;
+    let receiver = LoopbackReceiver::bind(args.redirect_port)
+        .await
+        .map_err(|reason| CliError::Login { reason })?;
+    let receiver: Box<dyn CodeReceiver> = Box::new(receiver);
+
+    let open_browser = |url: &str| {
+        eprintln!("Opening your browser to finish signing in. If it does not open, visit:\n\n    {url}\n");
+        spawn_browser(url);
+    };
+    let persist = |session: &LoginSession| store_login_session(&instance, session);
+    let now = elastane_core::now_epoch_secs();
+
+    match run_login_flow(&params, &transport, receiver, &open_browser, now, &persist).await {
+        Ok(session) => {
+            print_login_success(&instance, &session);
+            Ok(())
+        }
+        Err(LoginError::Persist(reason)) => Err(CliError::Login {
+            reason: format!(
+                "{reason}. No keychain is available to cache the login session. Set \
+                 ELASTANE_API_KEY or configure a credential command for this instance \
+                 instead; there is no plaintext fallback."
+            ),
+        }),
+        Err(other) => Err(CliError::Login {
+            reason: other.to_string(),
+        }),
+    }
+}
+
+/// The provider-agnostic core of the flow, with the network, browser, clock, and
+/// keychain all injected so it can be exercised end to end in tests.
+async fn run_login_flow(
+    params: &FlowParams,
+    transport: &dyn AuthCodeTransport,
+    receiver: Box<dyn CodeReceiver>,
+    open_browser: &dyn Fn(&str),
+    now: i64,
+    persist: &dyn Fn(&LoginSession) -> Result<(), String>,
+) -> Result<LoginSession, LoginError> {
+    let endpoints = transport
+        .fetch_endpoints(&params.discovery_url)
+        .await
+        .map_err(|e| LoginError::Discovery(e.to_string()))?;
+
+    let pkce = generate_pkce();
+    let state = random_token();
+    let nonce = random_token();
+    let redirect_uri = receiver.redirect_uri().to_string();
+
+    let authorize_url = build_authorize_url(
+        &endpoints.authorization_endpoint,
+        &params.client_id,
+        &redirect_uri,
+        &params.scopes,
+        &state,
+        &nonce,
+        &pkce.challenge,
+    )
+    .map_err(|e| LoginError::Authorize(e.to_string()))?;
+
+    open_browser(&authorize_url);
+
+    let callback = receiver.recv().await.map_err(LoginError::Callback)?;
+    if let Some(err) = callback.error {
+        return Err(LoginError::Idp(err));
+    }
+    let code = callback
+        .code
+        .ok_or_else(|| LoginError::Callback("callback carried no authorization code".to_string()))?;
+    let returned_state = callback
+        .state
+        .ok_or_else(|| LoginError::Callback("callback carried no state".to_string()))?;
+    if returned_state != state {
+        return Err(LoginError::StateMismatch);
+    }
+
+    let token = transport
+        .exchange_code(TokenExchangeParams {
+            token_endpoint: &endpoints.token_endpoint,
+            code: &code,
+            redirect_uri: &redirect_uri,
+            client_id: &params.client_id,
+            // Native-app clients are public PKCE clients; no client secret.
+            client_secret: None,
+            code_verifier: &pkce.verifier,
+        })
+        .await
+        .map_err(|e| LoginError::Exchange(e.to_string()))?;
+
+    let access_token = token.access_token.ok_or(LoginError::NoAccessToken)?;
+    let expires_at = token.expires_in.map(|secs| now + secs);
+    let identity = token.id_token.as_deref().and_then(identity_from_id_token);
+
+    let session = LoginSession {
+        issuer: params.issuer.clone(),
+        client_id: params.client_id.clone(),
+        token_endpoint: endpoints.token_endpoint,
+        scopes: params.scopes.clone(),
+        access_token,
+        id_token: token.id_token,
+        refresh_token: token.refresh_token,
+        token_type: token.token_type,
+        expires_at,
+        identity,
+        obtained_at: now,
+    };
+    persist(&session).map_err(LoginError::Persist)?;
+    Ok(session)
+}
+
+/// Extract a display-only identity from an ID token's claims.
+///
+/// This decodes the token's payload without verifying its signature — the value
+/// is used only to label the session, never for a trust decision (the server
+/// validates the bearer). Prefers `email`, then `preferred_username`, then `sub`.
+fn identity_from_id_token(id_token: &str) -> Option<String> {
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    for key in ["email", "preferred_username", "sub"] {
+        if let Some(value) = claims.get(key).and_then(|v| v.as_str()) {
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn print_login_success(instance: &str, session: &LoginSession) {
+    eprintln!("Logged in to {instance}.");
+    eprintln!("  issuer:   {}", session.issuer);
+    if let Some(identity) = &session.identity {
+        eprintln!("  identity: {identity}");
+    }
+    match session.expires_at {
+        Some(exp) => eprintln!("  expires:  {exp} (epoch seconds)"),
+        None => eprintln!("  expires:  unknown"),
+    }
+}
+
+/// Best-effort launch of the system browser. Failure is ignored: the authorize
+/// URL is always printed, so a headless user can open it by hand.
+fn spawn_browser(url: &str) {
+    let _ = browser_command()
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+#[cfg(target_os = "macos")]
+fn browser_command() -> std::process::Command {
+    std::process::Command::new("open")
+}
+
+#[cfg(target_os = "linux")]
+fn browser_command() -> std::process::Command {
+    std::process::Command::new("xdg-open")
+}
+
+#[cfg(target_os = "windows")]
+fn browser_command() -> std::process::Command {
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/C", "start", ""]);
+    command
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+fn browser_command() -> std::process::Command {
+    // No known opener on this platform; `true` accepts the URL arg and does nothing.
+    std::process::Command::new("true")
+}
+
+/// The loopback HTTP listener that catches the OAuth redirect on `127.0.0.1`.
+struct LoopbackReceiver {
+    listener: tokio::net::TcpListener,
+    redirect_uri: String,
+}
+
+impl LoopbackReceiver {
+    /// Bind the listener. `port` pins a fixed port (for IdPs that require an
+    /// exact registered redirect URI); `None` takes an ephemeral one.
+    async fn bind(port: Option<u16>) -> Result<Self, String> {
+        let addr = format!("127.0.0.1:{}", port.unwrap_or(0));
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("could not bind the loopback redirect listener on {addr}: {e}"))?;
+        let local = listener
+            .local_addr()
+            .map_err(|e| format!("could not read the loopback listener address: {e}"))?;
+        let redirect_uri = format!("http://127.0.0.1:{}/callback", local.port());
+        Ok(Self { listener, redirect_uri })
+    }
+}
+
+#[async_trait::async_trait]
+impl CodeReceiver for LoopbackReceiver {
+    fn redirect_uri(&self) -> &str {
+        &self.redirect_uri
+    }
+
+    async fn recv(self: Box<Self>) -> Result<CallbackParams, String> {
+        let (mut stream, _) = self
+            .listener
+            .accept()
+            .await
+            .map_err(|e| format!("loopback redirect accept failed: {e}"))?;
+        let request_line = read_request_line(&mut stream).await?;
+        let params = parse_callback_query(&request_line)?;
+        write_callback_response(&mut stream, &params).await?;
+        Ok(params)
+    }
+}
+
+/// Read the HTTP request line (the first CRLF-terminated line) from the stream.
+async fn read_request_line(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("loopback redirect read failed: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+            return Ok(String::from_utf8_lossy(&buf[..pos]).into_owned());
+        }
+        // Guard against an unbounded read from a misbehaving client.
+        if buf.len() > 8192 {
+            break;
+        }
+    }
+    Err("did not receive a complete redirect request".to_string())
+}
+
+/// Parse `code`/`state`/`error` from an HTTP request line's target query string.
+fn parse_callback_query(request_line: &str) -> Result<CallbackParams, String> {
+    let target = request_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| "malformed HTTP request line from the redirect".to_string())?;
+    // The target is an origin-form path like `/callback?code=…&state=…`; give it
+    // a dummy authority so it parses as an absolute URL whose query we can read.
+    let url = reqwest::Url::parse(&format!("http://127.0.0.1{target}"))
+        .map_err(|e| format!("could not parse the redirect URL: {e}"))?;
+    let mut params = CallbackParams::default();
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "code" => params.code = Some(value.into_owned()),
+            "state" => params.state = Some(value.into_owned()),
+            "error" => params.error = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(params)
+}
+
+/// Send a small HTML page back to the browser so the user knows to return.
+async fn write_callback_response(stream: &mut tokio::net::TcpStream, params: &CallbackParams) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let body = if params.error.is_some() {
+        "<!doctype html><title>Login failed</title><h1>Login failed</h1>\
+         <p>Return to your terminal for details.</p>"
+    } else {
+        "<!doctype html><title>Login complete</title><h1>Login complete</h1>\
+         <p>You can close this tab and return to your terminal.</p>"
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream
+        .write_all(response.as_bytes())
+        .await
+        .map_err(|e| format!("loopback redirect response write failed: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("loopback redirect response flush failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::oidc::{OidcEndpoints, TokenResponse};
+    use std::sync::{Arc, Mutex};
+
+    fn fake_id_token(payload: serde_json::Value) -> String {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(br#"{"alg":"none"}"#);
+        let claims = engine.encode(serde_json::to_vec(&payload).unwrap());
+        format!("{header}.{claims}.")
+    }
+
+    struct FakeTransport {
+        endpoints: OidcEndpoints,
+        token: TokenResponse,
+        seen: Mutex<Option<SeenExchange>>,
+    }
+
+    #[derive(Clone)]
+    struct SeenExchange {
+        code: String,
+        redirect_uri: String,
+        client_id: String,
+        code_verifier: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::oidc::DiscoveryProvider for FakeTransport {
+        async fn fetch_endpoints(&self, _discovery_url: &str) -> Result<OidcEndpoints, crate::oidc::OidcError> {
+            Ok(self.endpoints.clone())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::oidc::TokenExchanger for FakeTransport {
+        async fn exchange_code(
+            &self,
+            params: TokenExchangeParams<'_>,
+        ) -> Result<TokenResponse, crate::oidc::OidcError> {
+            *self.seen.lock().unwrap() = Some(SeenExchange {
+                code: params.code.to_string(),
+                redirect_uri: params.redirect_uri.to_string(),
+                client_id: params.client_id.to_string(),
+                code_verifier: params.code_verifier.to_string(),
+            });
+            Ok(self.token.clone())
+        }
+    }
+
+    struct FakeReceiver {
+        redirect_uri: String,
+        code: Option<String>,
+        error: Option<String>,
+        // When set, `recv` returns this state; otherwise it echoes whatever the
+        // browser opener captured — i.e. the real state the flow generated.
+        state_override: Option<String>,
+        state_cell: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CodeReceiver for FakeReceiver {
+        fn redirect_uri(&self) -> &str {
+            &self.redirect_uri
+        }
+        async fn recv(self: Box<Self>) -> Result<CallbackParams, String> {
+            let state = self
+                .state_override
+                .clone()
+                .or_else(|| self.state_cell.lock().unwrap().clone());
+            Ok(CallbackParams {
+                code: self.code.clone(),
+                state,
+                error: self.error.clone(),
+            })
+        }
+    }
+
+    fn token_response() -> TokenResponse {
+        TokenResponse {
+            id_token: Some(fake_id_token(serde_json::json!({ "email": "user@example.com" }))),
+            access_token: Some("acc-token".to_string()),
+            refresh_token: Some("ref-token".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_in: Some(3600),
+        }
+    }
+
+    fn endpoints() -> OidcEndpoints {
+        OidcEndpoints {
+            authorization_endpoint: "https://idp.example.com/authorize".to_string(),
+            token_endpoint: "https://idp.example.com/token".to_string(),
+        }
+    }
+
+    fn params() -> FlowParams {
+        FlowParams {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "cli-client".to_string(),
+            discovery_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
+            scopes: vec!["openid".to_string(), "offline_access".to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn flow_stores_session_from_a_successful_exchange() {
+        let now = 1_700_000_000;
+        let captured_state: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let opener_cell = captured_state.clone();
+        let open_browser = move |url: &str| {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            let state = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned());
+            *opener_cell.lock().unwrap() = state;
+        };
+
+        let receiver = Box::new(FakeReceiver {
+            redirect_uri: "http://127.0.0.1:12345/callback".to_string(),
+            code: Some("auth-code-123".to_string()),
+            error: None,
+            state_override: None,
+            state_cell: captured_state.clone(),
+        });
+
+        let transport = FakeTransport {
+            endpoints: endpoints(),
+            token: token_response(),
+            seen: Mutex::new(None),
+        };
+
+        let stored: Arc<Mutex<Option<LoginSession>>> = Arc::new(Mutex::new(None));
+        let sink = stored.clone();
+        let persist = move |session: &LoginSession| {
+            *sink.lock().unwrap() = Some(session.clone());
+            Ok(())
+        };
+
+        let session = run_login_flow(&params(), &transport, receiver, &open_browser, now, &persist)
+            .await
+            .unwrap();
+
+        assert_eq!(session.access_token, "acc-token");
+        assert_eq!(session.refresh_token.as_deref(), Some("ref-token"));
+        assert_eq!(session.expires_at, Some(now + 3600));
+        assert_eq!(session.identity.as_deref(), Some("user@example.com"));
+        assert_eq!(session.token_endpoint, "https://idp.example.com/token");
+        assert_eq!(session.obtained_at, now);
+
+        // The exchange saw the real code, redirect URI, client id, and a PKCE verifier.
+        let seen = transport.seen.lock().unwrap().clone().unwrap();
+        assert_eq!(seen.code, "auth-code-123");
+        assert_eq!(seen.redirect_uri, "http://127.0.0.1:12345/callback");
+        assert_eq!(seen.client_id, "cli-client");
+        assert!(!seen.code_verifier.is_empty());
+
+        // The session was handed to the persist sink.
+        assert_eq!(stored.lock().unwrap().as_ref().unwrap().access_token, "acc-token");
+    }
+
+    #[tokio::test]
+    async fn flow_rejects_a_mismatched_state() {
+        let receiver = Box::new(FakeReceiver {
+            redirect_uri: "http://127.0.0.1:12345/callback".to_string(),
+            code: Some("auth-code-123".to_string()),
+            error: None,
+            state_override: Some("forged-state".to_string()),
+            state_cell: Arc::new(Mutex::new(None)),
+        });
+        let transport = FakeTransport {
+            endpoints: endpoints(),
+            token: token_response(),
+            seen: Mutex::new(None),
+        };
+        let open_browser = |_: &str| {};
+        let persist = |_: &LoginSession| Ok(());
+
+        let err = run_login_flow(&params(), &transport, receiver, &open_browser, 0, &persist)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::StateMismatch), "got {err:?}");
+        // A forged callback must never reach the token endpoint.
+        assert!(transport.seen.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn flow_surfaces_an_idp_error_from_the_callback() {
+        let receiver = Box::new(FakeReceiver {
+            redirect_uri: "http://127.0.0.1:12345/callback".to_string(),
+            code: None,
+            error: Some("access_denied".to_string()),
+            state_override: None,
+            state_cell: Arc::new(Mutex::new(None)),
+        });
+        let transport = FakeTransport {
+            endpoints: endpoints(),
+            token: token_response(),
+            seen: Mutex::new(None),
+        };
+        let open_browser = |_: &str| {};
+        let persist = |_: &LoginSession| Ok(());
+
+        let err = run_login_flow(&params(), &transport, receiver, &open_browser, 0, &persist)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LoginError::Idp(ref reason) if reason == "access_denied"),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn identity_prefers_email_then_username_then_sub() {
+        let email = fake_id_token(serde_json::json!({ "email": "e@x.com", "sub": "s" }));
+        assert_eq!(identity_from_id_token(&email).as_deref(), Some("e@x.com"));
+
+        let username = fake_id_token(serde_json::json!({ "preferred_username": "u", "sub": "s" }));
+        assert_eq!(identity_from_id_token(&username).as_deref(), Some("u"));
+
+        let sub = fake_id_token(serde_json::json!({ "sub": "s" }));
+        assert_eq!(identity_from_id_token(&sub).as_deref(), Some("s"));
+
+        let none = fake_id_token(serde_json::json!({ "unrelated": "x" }));
+        assert_eq!(identity_from_id_token(&none), None);
+        assert_eq!(identity_from_id_token("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn parse_callback_query_reads_code_and_state() {
+        let params = parse_callback_query("GET /callback?code=abc&state=xyz HTTP/1.1").unwrap();
+        assert_eq!(params.code.as_deref(), Some("abc"));
+        assert_eq!(params.state.as_deref(), Some("xyz"));
+        assert!(params.error.is_none());
+
+        let err = parse_callback_query("GET /callback?error=denied HTTP/1.1").unwrap();
+        assert_eq!(err.error.as_deref(), Some("denied"));
+    }
+
+    #[tokio::test]
+    async fn loopback_receiver_captures_the_redirect() {
+        let receiver = LoopbackReceiver::bind(None).await.unwrap();
+        let redirect = receiver.redirect_uri().to_string();
+        assert!(redirect.starts_with("http://127.0.0.1:"));
+        let port = reqwest::Url::parse(&redirect).unwrap().port().unwrap();
+
+        let client = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream
+                .write_all(b"GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+
+        let params = Box::new(receiver).recv().await.unwrap();
+        assert_eq!(params.code.as_deref(), Some("abc"));
+        assert_eq!(params.state.as_deref(), Some("xyz"));
+
+        let response = client.await.unwrap();
+        assert!(response.contains("200 OK"), "got {response}");
+        assert!(response.contains("Login complete"), "got {response}");
+    }
+}

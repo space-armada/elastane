@@ -18,7 +18,6 @@
 //! `dead_code` allow rather than annotating each test-only helper.
 #![allow(dead_code)]
 
-#[cfg(feature = "ui")]
 mod authcode;
 mod claims;
 mod config;
@@ -29,8 +28,9 @@ mod validate;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-// Browser Authorization Code login mechanics, compiled only with the UI.
-#[cfg(feature = "ui")]
+// OAuth 2.0 Authorization Code + PKCE client mechanics. Shared by the browser
+// UI login (behind the `ui` feature) and the CLI `elastane login` command
+// (always compiled), so the module itself is feature-independent.
 #[allow(unused_imports)]
 pub use authcode::{
     AuthCodeTransport, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce, TokenExchangeParams, TokenExchanger,

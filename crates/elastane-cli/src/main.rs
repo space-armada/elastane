@@ -25,6 +25,7 @@ mod init;
 mod instance;
 mod llm_metrics;
 mod logging;
+mod login_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
@@ -427,6 +428,9 @@ enum Command {
         #[command(subcommand)]
         action: CredentialAction,
     },
+
+    /// Log in to an instance via its OIDC provider and cache the session.
+    Login(login_cmd::LoginArgs),
 
     /// Manage identity-to-layer selector mappings.
     Identity {
@@ -1180,6 +1184,9 @@ enum CliError {
     #[error("failed to run server: {reason}")]
     Server { reason: String },
 
+    #[error("login failed: {reason}")]
+    Login { reason: String },
+
     #[error("embedding config is locked: {reason}")]
     EmbeddingLocked { reason: String },
 
@@ -1706,6 +1713,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 Ok(())
             }
         },
+        Command::Login(args) => login_cmd::run_login(args),
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
