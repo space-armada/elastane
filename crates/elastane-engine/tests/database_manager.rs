@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use elastane_core::{
-    ActivationContext, LayerId, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierHierarchy, TierName,
+    ActivationContext, LayerId, PathLanguageContext, ProjectActivationConfig, SyncCursor, TierConfig, TierHierarchy,
+    TierName,
 };
 use elastane_engine::{DatabaseManager, EnsuredLayer};
 
@@ -747,6 +748,87 @@ fn ensure_writable_layer_without_registry_fails() {
         Ok(_) => panic!("expected error"),
     };
     assert!(msg.contains("registry"), "error should mention registry: {msg}");
+}
+
+#[test]
+fn update_tier_config_persists_and_refreshes_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h.clone()).unwrap();
+
+    // Locking the hierarchy (via a first layer) writes the tier entries the
+    // per-tier update targets.
+    mgr.create_layer(
+        &LayerId::new("alice").unwrap(),
+        "Alice",
+        &TierName::new("user").unwrap(),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let shared = TierName::new("shared").unwrap();
+    assert!(
+        !mgr.tier_configs().get(&shared).auto_materialize,
+        "auto_materialize defaults off"
+    );
+
+    mgr.update_tier_config(
+        &shared,
+        TierConfig {
+            auto_materialize: true,
+            ..TierConfig::default()
+        },
+    )
+    .unwrap();
+
+    // In-memory cache reflects the change immediately.
+    assert!(mgr.tier_configs().get(&shared).auto_materialize);
+
+    // And it is durable: a fresh open reads the same value.
+    drop(mgr);
+    let reopened = DatabaseManager::open_existing(tmp.path()).unwrap();
+    assert!(reopened.tier_configs().get(&shared).auto_materialize);
+    assert!(
+        !reopened
+            .tier_configs()
+            .get(&TierName::new("user").unwrap())
+            .auto_materialize,
+        "untouched tiers keep their prior value"
+    );
+}
+
+#[test]
+fn update_tier_config_unknown_tier_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    mgr.create_layer(
+        &LayerId::new("alice").unwrap(),
+        "Alice",
+        &TierName::new("user").unwrap(),
+        None,
+        &BTreeMap::new(),
+    )
+    .unwrap();
+
+    let bogus = TierName::new("nonexistent").unwrap();
+    let result = mgr.update_tier_config(
+        &bogus,
+        TierConfig {
+            auto_materialize: true,
+            ..TierConfig::default()
+        },
+    );
+
+    assert!(result.is_err(), "updating a tier absent from the hierarchy should fail");
+    // The cache is unchanged for real tiers.
+    assert!(
+        !mgr.tier_configs()
+            .get(&TierName::new("shared").unwrap())
+            .auto_materialize
+    );
 }
 
 #[test]

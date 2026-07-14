@@ -18,7 +18,7 @@ use elastane_core::TierHierarchy;
 use elastane_core::{
     ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ContextTree,
     ExtractionConfig, GraphExpansionConfig, ImportMetadata, LayerId, LayerRegistry, PrincipalType,
-    ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
+    ProjectActivationConfig, ReadScope, TierConfig, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
     resolve_local_layer_actor, resolve_operator_identity,
 };
@@ -40,30 +40,32 @@ use elastane_protocol::{
     AdminIdentityDeleteMapResponse, AdminIdentityListResponse, AdminIdentityMapAttributeRequest,
     AdminIdentityMapAttributeResponse, AdminIdentityMapRequest, AdminIdentityMapResponse, AdminIdpDeleteRequest,
     AdminIdpDeleteResponse, AdminIdpGetRequest, AdminIdpGetResponse, AdminIdpListResponse, AdminIdpRevocationsResponse,
-    AdminIdpRevokeRequest, AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse, AdminPolicyDeleteRequest,
-    AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse, AdminPolicyListEntry,
-    AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminSecretPolicyGetResponse,
-    AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
-    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
-    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, CertifyRequest,
-    CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto,
-    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
-    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
-    IdentityMappingDto, IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse,
-    IngestionRunReport, IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
-    LatestEntryResponse, LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
-    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
-    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AdminIdpRevokeRequest, AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse,
+    AdminMaterializeConfigGetResponse, AdminMaterializeConfigSetRequest, AdminMaterializeConfigSetResponse,
+    AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
+    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
+    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest,
+    AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse,
+    AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto,
+    CanonicalIdsResponse, CertifyRequest, CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse,
+    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
+    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
+    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
+    IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport, IngestionRunSummary, InsertEdgeRequest,
+    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerGrantDto,
+    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, MaterializeTierConfigDto, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
+    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
+    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
+    MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
+    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse,
+    OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
+    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto,
+    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
+    VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -2325,6 +2327,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/secret-policy/set", post(admin_secret_policy_set))
         .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
         .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
+        .route("/admin/materialize-config/get", post(admin_materialize_config_get))
+        .route("/admin/materialize-config/set", post(admin_materialize_config_set))
         .route("/admin/extraction/set", post(admin_extraction_set))
         .route("/admin/gc/scan", post(admin_gc_scan))
         .route("/admin/gc/lineage", post(admin_gc_lineage))
@@ -3439,6 +3443,68 @@ async fn admin_graph_expansion_set(
         enabled: config.enabled,
         decay: config.decay,
         max_per_anchor: config.max_per_anchor,
+    }))
+}
+
+/// Reports each tier's automatic-materialization control alongside its consensus
+/// threshold, walking the hierarchy in priority order.
+async fn admin_materialize_config_get(State(state): State<AppState>) -> ApiResult<AdminMaterializeConfigGetResponse> {
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let tier_configs = manager.tier_configs();
+
+    let tiers = hierarchy
+        .iter()
+        .map(|tier_name| {
+            let config = tier_configs.get(tier_name);
+            MaterializeTierConfigDto {
+                tier: tier_name.as_str().to_owned(),
+                auto_materialize: config.auto_materialize,
+                consensus_threshold: config.consensus_threshold,
+            }
+        })
+        .collect();
+
+    Ok(Json(AdminMaterializeConfigGetResponse { tiers }))
+}
+
+/// Sets one tier's automatic-materialization control. The value is
+/// state-preserving: it governs only what future writes do and makes no claim
+/// about already-materialized entities. So the change hot-reloads in place —
+/// [`DatabaseManager::update_tier_config`] persists it and refreshes the
+/// in-memory tier config the on-write gate reads — and carries no
+/// migration-required warning.
+async fn admin_materialize_config_set(
+    State(state): State<AppState>,
+    Json(req): Json<AdminMaterializeConfigSetRequest>,
+) -> ApiResult<AdminMaterializeConfigSetResponse> {
+    let tier = TierName::new(&req.tier).map_err(map_core_error)?;
+
+    let mut manager = lock_manager(&state)?;
+
+    // Reject a tier absent from the hierarchy before touching the registry, so
+    // the error names the real problem instead of a registry not-found.
+    let known = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?
+        .iter()
+        .any(|t| t == &tier);
+    if !known {
+        return Err((StatusCode::BAD_REQUEST, format!("unknown tier: {}", req.tier)));
+    }
+
+    // Preserve the tier's other settings; flip only the control.
+    let config = TierConfig {
+        auto_materialize: req.auto_materialize,
+        ..manager.tier_configs().get(&tier)
+    };
+    manager.update_tier_config(&tier, config).map_err(map_error)?;
+
+    Ok(Json(AdminMaterializeConfigSetResponse {
+        tier: req.tier,
+        auto_materialize: req.auto_materialize,
     }))
 }
 
@@ -5088,6 +5154,7 @@ async fn elastane_list_tiers(
             priority: i as u32,
             layer_count: layers.len(),
             consensus_threshold: config.consensus_threshold,
+            auto_materialize: config.auto_materialize,
         });
     }
 
@@ -9061,6 +9128,8 @@ mod tests {
             .route("/admin/secret-policy/set", post(admin_secret_policy_set))
             .route("/admin/graph-expansion/get", post(admin_graph_expansion_get))
             .route("/admin/graph-expansion/set", post(admin_graph_expansion_set))
+            .route("/admin/materialize-config/get", post(admin_materialize_config_get))
+            .route("/admin/materialize-config/set", post(admin_materialize_config_set))
             .route("/admin/extraction/set", post(admin_extraction_set))
             .route("/admin/gc/scan", post(admin_gc_scan))
             .route("/admin/gc/lineage", post(admin_gc_lineage))

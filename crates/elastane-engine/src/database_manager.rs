@@ -8,8 +8,8 @@ use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
 use elastane_core::{
-    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfigMap,
-    TierHierarchy, TierName, resolve_activation,
+    ActivationContext, LayerId, LayerRegistry, ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfig,
+    TierConfigMap, TierHierarchy, TierName, resolve_activation,
 };
 use elastane_layer::SeparateDbLayer;
 
@@ -534,6 +534,21 @@ impl DatabaseManager {
     /// Returns the per-tier configuration loaded from the registry.
     pub fn tier_configs(&self) -> &TierConfigMap {
         &self.tier_configs
+    }
+
+    /// Persists a per-tier configuration change to the registry and refreshes
+    /// the in-memory cache in the same call.
+    ///
+    /// The cache update matters for a live server: the on-write materialization
+    /// gate reads [`tier_configs`](Self::tier_configs) directly, so updating the
+    /// registry without also updating the cache would leave the running process
+    /// acting on the old value until a reopen. Requires a registry and a locked
+    /// hierarchy — an unknown `tier` surfaces the registry's not-found error.
+    pub fn update_tier_config(&mut self, tier: &TierName, config: TierConfig) -> Result<()> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        registry.update_tier_config(tier, config)?;
+        self.tier_configs.insert(tier.clone(), config);
+        Ok(())
     }
 
     /// Returns the tier hierarchy, or `None` if opened without a registry.

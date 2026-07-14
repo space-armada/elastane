@@ -721,6 +721,10 @@ pub struct TierInfoDto {
     pub priority: u32,
     pub layer_count: usize,
     pub consensus_threshold: usize,
+    /// Whether automatic consensus materialization is enabled for this tier.
+    /// Defaults false so payloads from before the field deserialize cleanly.
+    #[serde(default)]
+    pub auto_materialize: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2150,6 +2154,43 @@ pub struct AdminGraphExpansionSetResponse {
     pub enabled: bool,
     pub decay: f64,
     pub max_per_anchor: usize,
+}
+
+/// One tier's automatic-materialization setting, reported alongside its
+/// consensus threshold so an operator sees both promotion controls together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaterializeTierConfigDto {
+    pub tier: String,
+    pub auto_materialize: bool,
+    pub consensus_threshold: usize,
+}
+
+/// Snapshot of every tier's automatic-materialization setting. Because the
+/// control is state-preserving, a running server hot-reloads the value on
+/// mutation, so this reflects live behavior, not a pending restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminMaterializeConfigGetResponse {
+    pub tiers: Vec<MaterializeTierConfigDto>,
+}
+
+/// Sets one tier's automatic-materialization control. Both fields are required:
+/// the value is a single boolean scoped to a named tier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminMaterializeConfigSetRequest {
+    pub tier: String,
+    pub auto_materialize: bool,
+}
+
+/// Effective setting after the update lands. Mirrors the request so callers can
+/// confirm the persisted value without a follow-up `get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminMaterializeConfigSetResponse {
+    pub tier: String,
+    pub auto_materialize: bool,
 }
 
 /// Full replacement of the per-instance extraction (LLM) provider

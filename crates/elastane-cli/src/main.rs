@@ -25,6 +25,7 @@ mod init;
 mod instance;
 mod llm_metrics;
 mod logging;
+mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
 mod oidc;
@@ -1000,6 +1001,12 @@ enum MaterializeAction {
         #[arg(long, default_value = "cli")]
         actor: String,
     },
+
+    /// Show or set the per-tier automatic-materialization control.
+    Config {
+        #[command(subcommand)]
+        action: materialize_config_cmd::MaterializeConfigAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1575,6 +1582,9 @@ fn run(cli: Cli) -> CliResult<()> {
                     trigger_layer,
                     actor,
                 } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
+                // `config` resolves its target from --db-dir/--project/--instance
+                // (it can reach a remote server), so the `name` slug does not apply.
+                MaterializeAction::Config { action } => materialize_config_cmd::run_materialize_config(action),
             },
             DbAction::Gc { name, action } => gc_cmd::run_gc(&name, action),
             DbAction::Crossref {
@@ -2056,9 +2066,10 @@ fn render_db_info(response: &elastane_protocol::ListTiersResponse, json: bool) -
     println!("\nTiers:");
     for tier in &response.tiers {
         let layer_word = if tier.layer_count == 1 { "layer" } else { "layers" };
+        let auto = if tier.auto_materialize { "on" } else { "off" };
         println!(
-            "  {:<16} (consensus_threshold: {})  {} {}",
-            tier.name, tier.consensus_threshold, tier.layer_count, layer_word,
+            "  {:<16} (consensus_threshold: {}, auto_materialize: {})  {} {}",
+            tier.name, tier.consensus_threshold, auto, tier.layer_count, layer_word,
         );
     }
 
@@ -5542,6 +5553,7 @@ new_parent_layer_id = "shared"
                 priority: 0,
                 layer_count: 2,
                 consensus_threshold: 1,
+                auto_materialize: false,
             }],
         };
         // Render should succeed; we don't capture stdout, but a successful
@@ -5805,6 +5817,43 @@ new_parent_layer_id = "shared"
                 assert_eq!(actor, "ops-team");
             }
             other => panic!("expected db materialize trigger, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_config_set() {
+        // `config` is a subcommand name, so the db-slug positional falls back to
+        // its default and the config action carries its own flags.
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "materialize",
+            "config",
+            "set",
+            "--tier",
+            "shared",
+            "--auto",
+            "on",
+        ]);
+
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action: MaterializeAction::Config { action },
+                    },
+            } => {
+                assert_eq!(name, "default");
+                match action {
+                    materialize_config_cmd::MaterializeConfigAction::Set { tier, auto, .. } => {
+                        assert_eq!(tier, "shared");
+                        assert_eq!(auto, materialize_config_cmd::AutoSetting::On);
+                    }
+                    other => panic!("expected materialize config set, got {other:?}"),
+                }
+            }
+            other => panic!("expected db materialize config, got {other:?}"),
         }
     }
 
