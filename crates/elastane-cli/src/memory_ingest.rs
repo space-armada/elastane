@@ -229,6 +229,11 @@ pub(crate) fn persist_batch(
     policy: SecretScanPolicy,
     dry_run: bool,
     now_ms: i64,
+    // Invoked once per committed write (real run, not rejected) with the target
+    // layer, canonical id, and upsert outcome. Lets the caller fire follow-on
+    // work such as automatic consensus materialization without coupling this
+    // module to it. Not called for dry runs or rejected items.
+    on_committed_write: &mut dyn FnMut(&LayerId, &str, UpsertOutcome),
 ) -> Result<Vec<MemoryAddResponse>, IngestError> {
     let PreparedBatch {
         items: request_items,
@@ -447,6 +452,8 @@ pub(crate) fn persist_batch(
                 .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
             edge_layer.insert_edge(&returned_cid, &run_cid, "PRODUCED_BY", HashMap::new())?;
         }
+
+        on_committed_write(&layer_id, &returned_cid, outcome);
 
         results.push(MemoryAddResponse {
             canonical_id: returned_cid,
@@ -671,6 +678,7 @@ mod tests {
             SecretScanPolicy::default(),
             dry_run,
             now_ms,
+            &mut |_, _, _| {},
         )
         .unwrap_or_else(|e| panic!("persist_batch failed: {e}"))
     }

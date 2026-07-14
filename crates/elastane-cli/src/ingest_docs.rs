@@ -1478,6 +1478,7 @@ pub(crate) fn persist_documents_local(
         policy,
         false,
         now_ms,
+        &mut |_, _, _| {},
     )
     .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
 

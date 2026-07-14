@@ -16,10 +16,11 @@ use axum::{Json, Router};
 #[cfg(test)]
 use elastane_core::TierHierarchy;
 use elastane_core::{
-    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ExtractionConfig,
-    GraphExpansionConfig, ImportMetadata, LayerId, LayerRegistry, PrincipalType, ProjectActivationConfig, ReadScope,
-    TierName, TierPolicy, WriteScope, evaluate_activation_selectors, filter_layers_by_read_scope, hash_token,
-    resolve_effective_policy, resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
+    ActivateScope, ActivationContext, AllowlistRecord, AllowlistScope, AuthenticatedUser, ContextTree,
+    ExtractionConfig, GraphExpansionConfig, ImportMetadata, LayerId, LayerRegistry, PrincipalType,
+    ProjectActivationConfig, ReadScope, TierName, TierPolicy, WriteScope, evaluate_activation_selectors,
+    filter_layers_by_read_scope, hash_token, resolve_effective_policy, resolve_identity_selectors,
+    resolve_local_layer_actor, resolve_operator_identity,
 };
 use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
@@ -4417,6 +4418,64 @@ fn build_stack_for_request(
     }
 }
 
+/// Fires the automatic consensus-materialization trigger for a fact just
+/// written to `layer_id`, gated by the destination tier's `auto_materialize`
+/// control.
+///
+/// Best-effort: any failure is logged and swallowed. Automatic promotion must
+/// never fail the write that triggered it. A tier configured for LLM synthesis
+/// with `auto_materialize` on but no synthesizer surfaces `SynthesizerRequired`
+/// here; it is logged, not propagated.
+///
+/// Cheap when disabled: the destination is the parent tier, so its control is
+/// checked before any layer stack is built or consensus scan is run. The common
+/// default-off deployment pays only one registry read.
+fn trigger_auto_materialize(
+    manager: &DatabaseManager,
+    timeline: Arc<Timeline>,
+    layer_id: &LayerId,
+    canonical_id: &str,
+    actor: &str,
+) {
+    if let Err(e) = run_auto_materialize(manager, timeline, layer_id, canonical_id, actor) {
+        warn!(
+            layer = %layer_id.as_str(),
+            canonical_id,
+            error = %e,
+            "automatic consensus materialization failed; the originating write is unaffected",
+        );
+    }
+}
+
+fn run_auto_materialize(
+    manager: &DatabaseManager,
+    timeline: Arc<Timeline>,
+    layer_id: &LayerId,
+    canonical_id: &str,
+    actor: &str,
+) -> Result<(), elastane_engine::Error> {
+    let (Some(hierarchy), Some(registry)) = (manager.hierarchy(), manager.registry()) else {
+        return Ok(());
+    };
+    let registrations = registry.list_layers()?;
+    let tree = ContextTree::build(&registrations, hierarchy)?;
+
+    // The destination is the parent tier. If it does not accept automatic
+    // materialization, stop before building the stack or scanning for consensus.
+    let Some(parent) = tree.parent_of(layer_id)? else {
+        return Ok(());
+    };
+    if !manager.tier_configs().get(tree.tier_of(parent)?).auto_materialize {
+        return Ok(());
+    }
+
+    let mut stack = manager.build_layer_stack()?;
+    stack.set_context_tree(tree);
+    stack.set_timeline(timeline);
+    stack.auto_materialize_on_write(canonical_id, layer_id.as_str(), actor, None)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Session endpoints
 // ---------------------------------------------------------------------------
@@ -4831,7 +4890,7 @@ async fn import_subgraph(
         }
     }
 
-    let manager = lock_manager(&state)?;
+    let mut manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (
@@ -4842,6 +4901,21 @@ async fn import_subgraph(
     layer
         .import_subgraph(&request.subgraph, &request.metadata)
         .map_err(map_core_error)?;
+    drop(stack);
+
+    // Sync import is an on-write surface too: fire the gated materialization
+    // trigger for the imported node.
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline =
+        Arc::new(Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?);
+    let actor = resolve_operator_identity(auth_user.as_ref().map(|axum::Extension(u)| u)).identity;
+    trigger_auto_materialize(
+        &manager,
+        timeline,
+        &request.layer_id,
+        request.subgraph.canonical_id.as_str(),
+        &actor,
+    );
     Ok(Json(AckResponse { ok: true }))
 }
 
@@ -5724,7 +5798,8 @@ async fn memory_add(
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
 
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = Arc::new(timeline);
+    stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
     if let Some(ref result) = extraction_result {
@@ -5760,7 +5835,10 @@ async fn memory_add(
             }
 
             let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+            properties.insert(
+                "canonical_id".to_owned(),
+                grafeo::Value::String(canonical_id.clone().into()),
+            );
             properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
             // Stamp the assertion time once at first insert. Existence-skip leaves a
             // re-add untouched, so this records when the claim was first asserted —
@@ -5802,6 +5880,8 @@ async fn memory_add(
             stack
                 .insert_node(layer_id.as_str(), "Memory", properties, &actor)
                 .map_err(map_error)?;
+
+            trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor);
         }
 
         persist_entities_relations_and_mentions(
@@ -5870,6 +5950,8 @@ async fn memory_add(
         stack
             .insert_node(layer_id.as_str(), "Memory", properties, &actor)
             .map_err(map_error)?;
+
+        trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor);
 
         Ok(Json(MemoryAddResponse {
             canonical_id,
@@ -6793,7 +6875,8 @@ async fn memory_add_batch(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = Arc::new(timeline);
+    stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
     let now_ms = SystemTime::now()
@@ -6805,6 +6888,13 @@ async fn memory_add_batch(
     // server's authenticated identity riding through as the operator. The audit
     // actor is server-derived, never the caller-supplied per-item `actor`.
     let actor = resolve_operator_identity(auth).identity;
+    // Fire the gated materialization trigger for each item whose content actually
+    // changed. An unchanged upsert wrote nothing new, so it forms no new consensus.
+    let mut on_committed_write = |layer: &LayerId, canonical_id: &str, outcome: UpsertOutcome| {
+        if matches!(outcome, UpsertOutcome::Created | UpsertOutcome::Updated) {
+            trigger_auto_materialize(&manager, timeline.clone(), layer, canonical_id, &actor);
+        }
+    };
     let results = crate::memory_ingest::persist_batch(
         &mut stack,
         prepared,
@@ -6816,6 +6906,7 @@ async fn memory_add_batch(
         policy,
         dry_run,
         now_ms,
+        &mut on_committed_write,
     )
     .map_err(map_ingest_error)?;
 
@@ -12045,6 +12136,101 @@ mod tests {
         // No scanner-authored properties when the scan did not run.
         assert!(stored["properties"].get("secret_scan_action").is_none());
         assert!(stored["properties"].get("secret_scan_hits_json").is_none());
+    }
+
+    /// Initializes a database with a `shared` parent layer and two user-tier
+    /// child layers (`alice`, `bob`) that share it as their parent, so a fact
+    /// present in both forms consensus. The shared tier's `auto_materialize` is
+    /// set to `shared_auto`; both tiers keep the default consensus threshold of 2.
+    fn init_consensus_db(dir: &Path, shared_auto: bool) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let shared_id = LayerId::new("shared").unwrap();
+        let shared_tier = TierName::new("shared").unwrap();
+        let user_tier = TierName::new("user").unwrap();
+        manager
+            .create_layer(&shared_id, "shared", &shared_tier, None, &BTreeMap::new())
+            .unwrap();
+        for user in ["alice", "bob"] {
+            let id = LayerId::new(user).unwrap();
+            // Siblings in one tier under the same parent must differ by selectors
+            // to satisfy the registry branch-identity invariant.
+            let selectors = BTreeMap::from([("handle".to_owned(), user.to_owned())]);
+            manager
+                .create_layer(&id, user, &user_tier, Some(&shared_id), &selectors)
+                .unwrap();
+        }
+        manager
+            .registry()
+            .unwrap()
+            .update_tier_config(
+                &shared_tier,
+                elastane_core::TierConfig {
+                    consensus_threshold: 2,
+                    auto_materialize: shared_auto,
+                    ..elastane_core::TierConfig::default()
+                },
+            )
+            .unwrap();
+    }
+
+    /// Imports the same fact into both `alice` and `bob` over the sync-import
+    /// path, driving the on-write materialization trigger after the second one.
+    fn import_shared_fact(server: &TestServer, client: &reqwest::blocking::Client) {
+        for layer in ["alice", "bob"] {
+            let payload = serde_json::json!({
+                "layer_id": layer,
+                "subgraph": {
+                    "canonical_id": "cfact",
+                    "label": "Memory",
+                    "properties": {
+                        "canonical_id": { "String": "cfact" },
+                        "body": { "String": "shared truth" }
+                    },
+                    "edges": []
+                },
+                "metadata": {}
+            });
+            let resp = client
+                .post(format!("{}/sync/import-subgraph", server.base_url))
+                .json(&payload)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "import failed: {}", resp.text().unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn import_subgraph_auto_materializes_when_destination_tier_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), true);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        import_shared_fact(&server, &client);
+
+        let materialized = export_subgraph_node(&server, &client, "shared", "cfact");
+        assert!(
+            materialized.is_some(),
+            "a consensus fact should be auto-materialized into the shared tier"
+        );
+    }
+
+    #[test]
+    fn import_subgraph_does_not_materialize_when_destination_tier_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), false);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        import_shared_fact(&server, &client);
+
+        // Both user layers still carry the fact, but the shared tier has auto off.
+        assert!(export_subgraph_node(&server, &client, "alice", "cfact").is_some());
+        assert!(export_subgraph_node(&server, &client, "bob", "cfact").is_some());
+        assert!(
+            export_subgraph_node(&server, &client, "shared", "cfact").is_none(),
+            "auto off: nothing should be promoted into the shared tier"
+        );
     }
 
     #[test]

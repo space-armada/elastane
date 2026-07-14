@@ -6093,6 +6093,155 @@ fn cascade_stops_at_root() {
     assert!(root.node_by_canonical_id("casc-4").unwrap().is_some());
 }
 
+// ── Automatic-trigger gating tests ────────────────────────────
+
+/// Builds the cascade stack, overriding tier configs so the team and global
+/// tiers carry the given `auto_materialize` values. The user tier stays off
+/// (it is never a destination in this hierarchy).
+fn build_auto_gate_stack(team_auto: bool, global_auto: bool) -> LayerStack {
+    let mut stack = build_cascade_context_stack();
+    let mut configs = TierConfigMap::new();
+    configs.insert(
+        tier("user"),
+        TierConfig {
+            consensus_threshold: 2,
+            ..TierConfig::default()
+        },
+    );
+    configs.insert(
+        tier("team"),
+        TierConfig {
+            consensus_threshold: 2,
+            auto_materialize: team_auto,
+            ..TierConfig::default()
+        },
+    );
+    configs.insert(
+        tier("global"),
+        TierConfig {
+            consensus_threshold: 2,
+            auto_materialize: global_auto,
+            ..TierConfig::default()
+        },
+    );
+    stack.set_tier_configs(configs);
+    stack
+}
+
+#[test]
+fn auto_materialize_on_write_promotes_when_destination_tier_enabled() {
+    // Destination of a user-tier write is the team tier; enable it.
+    let stack = build_auto_gate_stack(true, false);
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "auto-1", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "auto-1", "Concept");
+
+    let result = stack
+        .auto_materialize_on_write("auto-1", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(
+        result.is_some(),
+        "materialization should fire when team tier is enabled"
+    );
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("auto-1").unwrap().is_some());
+}
+
+#[test]
+fn auto_materialize_on_write_suppressed_when_destination_tier_disabled() {
+    // Team tier (the destination) has auto off — the trigger is suppressed even
+    // though quorum is met.
+    let stack = build_auto_gate_stack(false, false);
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "auto-2", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "auto-2", "Concept");
+
+    let result = stack
+        .auto_materialize_on_write("auto-2", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(
+        result.is_none(),
+        "materialization should be suppressed when team tier is off"
+    );
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(
+        team_foo.node_by_canonical_id("auto-2").unwrap().is_none(),
+        "no entity should be materialized into team-foo"
+    );
+}
+
+#[test]
+fn auto_materialize_per_step_gate_stops_cascade_at_disabled_tier() {
+    // team tier enabled, global tier disabled: the user→team step fires but the
+    // team→global cascade step is blocked.
+    let stack = build_auto_gate_stack(true, false);
+
+    // Populate both team layers so team-tier quorum would otherwise be met, and
+    // both alice/bob so the user-tier step fires.
+    for id in ["alice", "bob"] {
+        insert_node(stack.get_layer(id).unwrap(), "auto-3", "Concept");
+    }
+    insert_node(stack.get_layer("team-bar").unwrap(), "auto-3", "Concept");
+
+    let result = stack
+        .auto_materialize_on_write("auto-3", "alice", "test-actor", None)
+        .unwrap()
+        .expect("first step should materialize");
+    assert_eq!(result.tiers.len(), 1, "cascade should stop after the user→team step");
+
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("auto-3").unwrap().is_some());
+    let global = stack.get_layer("global").unwrap();
+    assert!(
+        global.node_by_canonical_id("auto-3").unwrap().is_none(),
+        "global should not receive the entity (its tier has auto off)"
+    );
+}
+
+#[test]
+fn auto_materialize_per_step_gate_allows_full_cascade_when_all_enabled() {
+    let stack = build_auto_gate_stack(true, true);
+
+    for id in ["alice", "bob"] {
+        insert_node(stack.get_layer(id).unwrap(), "auto-4", "Concept");
+    }
+    insert_node(stack.get_layer("team-bar").unwrap(), "auto-4", "Concept");
+
+    let result = stack
+        .auto_materialize_on_write("auto-4", "alice", "test-actor", None)
+        .unwrap()
+        .expect("cascade should materialize");
+    assert_eq!(result.tiers.len(), 2, "user→team and team→global steps both fire");
+
+    let global = stack.get_layer("global").unwrap();
+    assert!(global.node_by_canonical_id("auto-4").unwrap().is_some());
+}
+
+#[test]
+fn manual_materialize_ignores_auto_gate() {
+    // Both destination tiers have auto off, yet the manual entry still promotes.
+    let stack = build_auto_gate_stack(false, false);
+
+    let alice = stack.get_layer("alice").unwrap();
+    insert_node(alice, "auto-5", "Concept");
+    let bob = stack.get_layer("bob").unwrap();
+    insert_node(bob, "auto-5", "Concept");
+
+    let result = stack
+        .materialize_by_consensus("auto-5", "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_some(), "manual materialization is never gated");
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id("auto-5").unwrap().is_some());
+}
+
 #[test]
 fn cascade_different_strategies_per_tier() {
     let mut stack = build_cascade_context_stack();

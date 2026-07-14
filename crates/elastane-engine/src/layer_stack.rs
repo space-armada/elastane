@@ -1129,6 +1129,11 @@ impl LayerStack {
     /// A per-(canonical_id, tier) re-entrancy guard prevents the same
     /// materialization from being triggered recursively at the same tier.
     ///
+    /// This is the manual, on-demand entry (`elastane db materialize trigger`).
+    /// It is never gated by the per-tier `auto_materialize` control; a deliberate
+    /// operator action always promotes. The automatic on-write trigger is
+    /// [`auto_materialize_on_write`](Self::auto_materialize_on_write).
+    ///
     /// Returns `Ok(None)` when quorum is not met or the guard is already held.
     pub fn materialize_by_consensus(
         &self,
@@ -1137,8 +1142,64 @@ impl LayerStack {
         actor: &str,
         synthesizer: Option<&dyn ContentSynthesizer>,
     ) -> Result<Option<CascadeMaterializationResult>> {
+        self.materialize_by_consensus_inner(canonical_id, trigger_layer_id, actor, synthesizer, false)
+    }
+
+    /// Automatic on-write materialization trigger, gated by the per-tier
+    /// `auto_materialize` control.
+    ///
+    /// Behaves like [`materialize_by_consensus`](Self::materialize_by_consensus)
+    /// but every step — the initial materialization and each cascade step — is
+    /// suppressed unless the tier it would promote *into* has `auto_materialize`
+    /// enabled. The destination tier is the parent tier of the triggering layer,
+    /// so the gate is checked before any consensus scan runs. Disabling an
+    /// intermediate tier stops the cascade at that tier.
+    ///
+    /// Returns `Ok(None)` when the gate is closed, quorum is not met, or the
+    /// guard is already held.
+    pub fn auto_materialize_on_write(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+    ) -> Result<Option<CascadeMaterializationResult>> {
+        self.materialize_by_consensus_inner(canonical_id, trigger_layer_id, actor, synthesizer, true)
+    }
+
+    /// Returns whether automatic materialization is permitted into the tier a
+    /// write to `layer` would promote toward — the tier of that layer's parent
+    /// in the context tree. A root layer has no parent and nowhere to promote,
+    /// so the gate reads closed.
+    fn auto_gate_open(&self, tree: &ContextTree, layer: &LayerId) -> Result<bool> {
+        match tree.parent_of(layer)? {
+            Some(parent) => Ok(self.tier_configs.get(tree.tier_of(parent)?).auto_materialize),
+            None => Ok(false),
+        }
+    }
+
+    /// Shared body of the manual and automatic materialization entries.
+    ///
+    /// When `honor_auto_gate` is set, the initial step and each cascade step are
+    /// gated by the destination tier's `auto_materialize` control; otherwise the
+    /// gate is ignored and every step runs (the manual path).
+    fn materialize_by_consensus_inner(
+        &self,
+        canonical_id: &str,
+        trigger_layer_id: &str,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+        honor_auto_gate: bool,
+    ) -> Result<Option<CascadeMaterializationResult>> {
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
+
+        // Gate the initial step on the destination (parent) tier before running
+        // any consensus scan, so the default-off path stays cheap.
+        if honor_auto_gate && !self.auto_gate_open(tree, &trigger_lid)? {
+            return Ok(None);
+        }
+
         let tier = tree.tier_of(&trigger_lid)?;
         let tier_config = self.tier_configs.get(tier);
         let config = tier_config.to_consensus_config();
@@ -1185,6 +1246,11 @@ impl LayerStack {
         loop {
             // Stop if current_trigger is a root (no parent → nowhere to cascade).
             if tree.parent_of(&current_trigger)?.is_none() {
+                break;
+            }
+
+            // Gate this cascade step on the tier it would promote into.
+            if honor_auto_gate && !self.auto_gate_open(tree, &current_trigger)? {
                 break;
             }
 
