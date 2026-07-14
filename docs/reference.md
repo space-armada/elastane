@@ -385,7 +385,8 @@ Templates:
 
 ### elastane db info
 
-Show tier hierarchy and summary for a database.
+Show tier hierarchy and summary for a database. Each tier line reports its
+`consensus_threshold` and whether automatic promotion (`auto_materialize`) is on.
 
 ```
 elastane db info [NAME]
@@ -511,13 +512,32 @@ workflow, graph vocabulary, and review expectations.
 
 ### elastane db materialize
 
-Inspect or trigger consensus materialization.
+Inspect or trigger consensus materialization, and control whether it runs
+automatically on write.
 
 ```
 elastane db materialize [NAME] status CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] dry-run CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] trigger CANONICAL_ID --trigger-layer ID [--actor NAME]
+elastane db materialize config get [--format text|json]
+elastane db materialize config set --tier TIER --auto on|off
 ```
+
+`status`, `dry-run`, and `trigger` are manual. They work regardless of the
+automatic setting: `status` and `dry-run` inspect without writing, `trigger`
+performs the promotion.
+
+`config get` and `config set` control automatic promotion per tier. It is off by
+default. A `set` applies immediately to a running `elastane serve`; no restart is
+needed, and facts already materialized are untouched. See
+[workflows/automatic-promotion.md](workflows/automatic-promotion.md).
+
+| Flag | Description |
+|------|-------------|
+| `--tier` | Tier to configure (e.g. `shared`); `set` only |
+| `--auto` | `on` or `off`; `set` only |
+| `--format` | `text` (default) or `json`; `get` only |
+| `--instance` / `--db-dir` | Target a running server or a local database directory |
 
 ### elastane token create
 

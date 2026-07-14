@@ -27,6 +27,8 @@ The admin router registers these endpoints:
 | `POST` | `/admin/grant/add` | `elastane policy grant` |
 | `POST` | `/admin/grant/list` | `elastane policy grants` |
 | `POST` | `/admin/grant/revoke` | `elastane policy revoke` |
+| `POST` | `/admin/materialize-config/get` | `elastane db materialize config get` |
+| `POST` | `/admin/materialize-config/set` | `elastane db materialize config set` |
 
 All admin endpoints accept and return JSON. Request and response shapes are
 defined in the protocol crate.

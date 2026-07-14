@@ -345,6 +345,12 @@ write to shared ancestor layers as a consequence of consensus detection; the
 user did not explicitly choose to write there. Requiring the triggering user to
 have write access to the target layer would prevent consensus from working.
 
+Consensus materialization runs automatically only when the write's destination
+tier has `auto_materialize` on. This control is off by default, so no write
+triggers automatic promotion until an operator turns it on. Manual materialization
+is unaffected. See
+[workflows/automatic-promotion.md](../workflows/automatic-promotion.md).
+
 | Operation | Description | Actor | Source |
 |-----------|-------------|-------|--------|
 | Consensus materialization | User writes to own layer; engine detects consensus and materializes to the nearest shared ancestor | Caller-provided actor string | `layer_stack.rs`: `materialize_by_consensus()` |
