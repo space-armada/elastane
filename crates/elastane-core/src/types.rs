@@ -227,6 +227,11 @@ pub struct TierConfig {
     pub consensus_threshold: usize,
     /// Content strategy used when materializing entities at this tier.
     pub materialization_strategy: MaterializationStrategy,
+    /// Whether automatic consensus materialization is enabled for this tier.
+    ///
+    /// Gates the on-write promotion trigger. Defaults off. Manual
+    /// materialization stays available regardless of this value.
+    pub auto_materialize: bool,
 }
 
 impl Default for TierConfig {
@@ -234,6 +239,7 @@ impl Default for TierConfig {
         Self {
             consensus_threshold: 2,
             materialization_strategy: MaterializationStrategy::default(),
+            auto_materialize: false,
         }
     }
 }

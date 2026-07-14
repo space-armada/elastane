@@ -388,9 +388,10 @@ impl LayerRegistry {
             params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
             params.insert("p1".to_owned(), Value::Int64(position as i64));
             params.insert("p2".to_owned(), Value::Int64(config.consensus_threshold as i64));
+            params.insert("p3".to_owned(), Value::Bool(config.auto_materialize));
 
             session.execute_with_params(
-                "INSERT (:_TierEntry {tier_name: $p0, position: $p1, consensus_threshold: $p2})",
+                "INSERT (:_TierEntry {tier_name: $p0, position: $p1, consensus_threshold: $p2, auto_materialize: $p3})",
                 params,
             )?;
         }
@@ -401,12 +402,14 @@ impl LayerRegistry {
     /// Loads the persisted tier hierarchy and per-tier configuration, or
     /// `None` if none has been stored.
     ///
-    /// Missing `consensus_threshold` values (from registries created before
-    /// per-tier config support) default to [`TierConfig::default()`].
+    /// Missing `consensus_threshold` and `auto_materialize` values (from
+    /// registries created before those fields were added) default to
+    /// [`TierConfig::default()`] — a threshold of 2 and automatic
+    /// materialization off.
     pub fn load_hierarchy(&self) -> Result<Option<(TierHierarchy, TierConfigMap)>> {
         let session = self.db.session();
         let result = session.execute(
-            "MATCH (n:_TierEntry) RETURN n.tier_name, n.position, n.consensus_threshold ORDER BY n.position",
+            "MATCH (n:_TierEntry) RETURN n.tier_name, n.position, n.consensus_threshold, n.auto_materialize ORDER BY n.position",
         )?;
 
         if result.is_empty() {
@@ -424,10 +427,16 @@ impl LayerRegistry {
                 _ => TierConfig::default().consensus_threshold,
             };
 
+            let auto_materialize = match &row[3] {
+                Value::Bool(b) => *b,
+                _ => TierConfig::default().auto_materialize,
+            };
+
             configs.insert(
                 tier_name.clone(),
                 TierConfig {
                     consensus_threshold: threshold,
+                    auto_materialize,
                     ..TierConfig::default()
                 },
             );
@@ -445,9 +454,10 @@ impl LayerRegistry {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(tier.as_str().into()));
         params.insert("p1".to_owned(), Value::Int64(config.consensus_threshold as i64));
+        params.insert("p2".to_owned(), Value::Bool(config.auto_materialize));
 
         let result = session.execute_with_params(
-            "MATCH (n:_TierEntry WHERE n.tier_name = $p0) SET n.consensus_threshold = $p1 RETURN n.tier_name",
+            "MATCH (n:_TierEntry WHERE n.tier_name = $p0) SET n.consensus_threshold = $p1, n.auto_materialize = $p2 RETURN n.tier_name",
             params,
         )?;
 
@@ -2954,6 +2964,66 @@ mod tests {
         let (_, configs) = reg.load_hierarchy().unwrap().unwrap();
         assert_eq!(configs.get(&tier("user")).consensus_threshold, 5);
         assert_eq!(configs.get(&tier("shared")).consensus_threshold, 2);
+    }
+
+    #[test]
+    fn store_and_load_auto_materialize() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let h = hierarchy(&["shared", "user"]);
+        let mut configs = TierConfigMap::new();
+        configs.insert(
+            tier("shared"),
+            TierConfig {
+                auto_materialize: true,
+                ..TierConfig::default()
+            },
+        );
+
+        reg.store_hierarchy(&h, &configs).unwrap();
+
+        let (_, loaded_configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert!(loaded_configs.get(&tier("shared")).auto_materialize);
+        // "user" was not in configs — should get the default (off).
+        assert!(!loaded_configs.get(&tier("user")).auto_materialize);
+    }
+
+    #[test]
+    fn update_tier_config_persists_auto_materialize() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let h = hierarchy(&["shared", "user"]);
+        reg.store_hierarchy(&h, &default_configs()).unwrap();
+
+        reg.update_tier_config(
+            &tier("shared"),
+            TierConfig {
+                auto_materialize: true,
+                ..TierConfig::default()
+            },
+        )
+        .unwrap();
+
+        let (_, configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert!(configs.get(&tier("shared")).auto_materialize);
+        assert!(!configs.get(&tier("user")).auto_materialize);
+    }
+
+    #[test]
+    fn load_hierarchy_defaults_missing_auto_materialize() {
+        // Simulate a legacy registry where _TierEntry nodes lack
+        // auto_materialize by inserting nodes without the property.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let session = reg.db().session();
+        session
+            .execute("INSERT (:_TierEntry {tier_name: 'shared', position: 0, consensus_threshold: 2})")
+            .unwrap();
+        session
+            .execute("INSERT (:_TierEntry {tier_name: 'user', position: 1, consensus_threshold: 2})")
+            .unwrap();
+
+        let (h, configs) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(h.tiers().len(), 2);
+        assert!(!configs.get(&tier("shared")).auto_materialize);
+        assert!(!configs.get(&tier("user")).auto_materialize);
     }
 
     #[test]

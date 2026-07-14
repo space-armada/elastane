@@ -5822,6 +5822,7 @@ new_parent_layer_id = "shared"
             elastane_core::TierConfig {
                 consensus_threshold: 2,
                 materialization_strategy: elastane_core::MaterializationStrategy::CopyWinner,
+                auto_materialize: false,
             },
         );
 
@@ -5922,6 +5923,7 @@ new_parent_layer_id = "shared"
             elastane_core::TierConfig {
                 consensus_threshold: 2,
                 materialization_strategy: elastane_core::MaterializationStrategy::CopyWinner,
+                auto_materialize: false,
             },
         );
 

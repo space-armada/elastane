@@ -5772,6 +5772,7 @@ fn materialize_llm_synthesis_calls_synthesizer() {
         TierConfig {
             consensus_threshold: 2,
             materialization_strategy: MaterializationStrategy::LlmSynthesis,
+            auto_materialize: false,
         },
     );
     configs.insert(
@@ -5829,6 +5830,7 @@ fn materialize_rejects_synthesis_without_synthesizer() {
         TierConfig {
             consensus_threshold: 2,
             materialization_strategy: MaterializationStrategy::LlmSynthesis,
+            auto_materialize: false,
         },
     );
     stack.set_tier_configs(configs);
@@ -6109,6 +6111,7 @@ fn cascade_different_strategies_per_tier() {
         TierConfig {
             consensus_threshold: 2,
             materialization_strategy: MaterializationStrategy::LlmSynthesis,
+            auto_materialize: false,
         },
     );
     stack.set_tier_configs(configs);
