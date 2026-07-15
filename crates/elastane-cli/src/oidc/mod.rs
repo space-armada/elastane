@@ -35,8 +35,8 @@ pub(crate) mod test_support;
 pub use authcode::{
     AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceAuthorizer, DeviceFlowTransport,
     DeviceTokenParams, DeviceTokenPoller, DeviceTokenStatus, DiscoveryProvider, HttpOidcClient, OidcEndpoints, Pkce,
-    RefreshTokenParams, TokenExchangeParams, TokenExchanger, TokenRefreshExchanger, TokenResponse, build_authorize_url,
-    generate_pkce, pkce_challenge, random_token,
+    RefreshTokenParams, RevocationParams, TokenExchangeParams, TokenExchanger, TokenRefreshExchanger, TokenResponse,
+    TokenRevoker, build_authorize_url, generate_pkce, pkce_challenge, random_token,
 };
 
 // The engine's public surface. A handful of the re-exports below are consumed

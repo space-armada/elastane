@@ -698,6 +698,7 @@ mod tests {
             authorization_endpoint: "https://idp.example.com/authorize".to_string(),
             token_endpoint: "https://idp.example.com/token".to_string(),
             device_authorization_endpoint: Some("https://idp.example.com/device".to_string()),
+            revocation_endpoint: Some("https://idp.example.com/revoke".to_string()),
         }
     }
 

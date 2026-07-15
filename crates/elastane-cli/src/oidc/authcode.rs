@@ -94,13 +94,17 @@ pub fn build_authorize_url(
 ///
 /// `device_authorization_endpoint` is present only when the issuer advertises the
 /// Device Authorization Grant (RFC 8628); the loopback flow ignores it and the
-/// device flow errors clearly when it is absent.
+/// device flow errors clearly when it is absent. `revocation_endpoint` is present
+/// only when the issuer advertises RFC 7009 token revocation; `elastane logout`
+/// revokes the refresh token there and simply skips revocation when it is absent.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OidcEndpoints {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     #[serde(default)]
     pub device_authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub revocation_endpoint: Option<String>,
 }
 
 /// Resolves an issuer's Authorization Code endpoints from its discovery document.
@@ -171,6 +175,27 @@ pub struct RefreshTokenParams<'a> {
 #[async_trait]
 pub trait TokenRefreshExchanger: Send + Sync {
     async fn refresh_token(&self, params: RefreshTokenParams<'_>) -> Result<TokenResponse, OidcError>;
+}
+
+/// Parameters for an RFC 7009 token-revocation request.
+pub struct RevocationParams<'a> {
+    pub revocation_endpoint: &'a str,
+    /// The token to revoke — the session's refresh token, so the whole grant is
+    /// invalidated at the IdP.
+    pub token: &'a str,
+    /// The `token_type_hint` (RFC 7009 §2.1), e.g. `refresh_token`. A hint only;
+    /// the IdP may revoke regardless.
+    pub token_type_hint: &'a str,
+    pub client_id: &'a str,
+}
+
+/// Revokes a token at the issuer's RFC 7009 revocation endpoint. Abstracted like
+/// [`TokenRefreshExchanger`] so `elastane logout` is testable against a fake IdP
+/// without a live network. Revocation is best-effort at the call site: a failure
+/// still lets logout clear the local session.
+#[async_trait]
+pub trait TokenRevoker: Send + Sync {
+    async fn revoke_token(&self, params: RevocationParams<'_>) -> Result<(), OidcError>;
 }
 
 /// Parameters for a Device Authorization Grant request (RFC 8628 §3.1).
@@ -250,6 +275,8 @@ struct AuthCodeDiscoveryDocument {
     token_endpoint: String,
     #[serde(default)]
     device_authorization_endpoint: Option<String>,
+    #[serde(default)]
+    revocation_endpoint: Option<String>,
 }
 
 /// Production HTTP client for the Authorization Code flow, backed by a
@@ -289,6 +316,7 @@ impl DiscoveryProvider for HttpOidcClient {
             authorization_endpoint: doc.authorization_endpoint,
             token_endpoint: doc.token_endpoint,
             device_authorization_endpoint: doc.device_authorization_endpoint,
+            revocation_endpoint: doc.revocation_endpoint,
         })
     }
 }
@@ -372,6 +400,29 @@ fn classify_refresh_token_response(is_success: bool, body: &str) -> Result<Token
         other => Err(OidcError::IntrospectionFailed(format!(
             "the identity provider rejected the token refresh: {other}"
         ))),
+    }
+}
+
+#[async_trait]
+impl TokenRevoker for HttpOidcClient {
+    async fn revoke_token(&self, params: RevocationParams<'_>) -> Result<(), OidcError> {
+        // A native-app client is a public PKCE client with no secret, so the
+        // client_id goes in the body and there is no Basic auth (mirroring the
+        // refresh grant). RFC 7009 returns 200 with an empty body on success and
+        // also on an already-invalid token, so the body is discarded.
+        self.client
+            .post(params.revocation_endpoint)
+            .form(&[
+                ("token", params.token),
+                ("token_type_hint", params.token_type_hint),
+                ("client_id", params.client_id),
+            ])
+            .send()
+            .await
+            .map_err(|e| OidcError::IntrospectionFailed(format!("token revocation request failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| OidcError::IntrospectionFailed(format!("revocation endpoint returned an error: {e}")))?;
+        Ok(())
     }
 }
 
@@ -626,5 +677,118 @@ mod tests {
         assert_eq!(auth.verification_uri, "https://idp.example.com/device");
         assert_eq!(auth.user_code, "WDJB-MJHT");
         assert_eq!(auth.interval, None);
+    }
+
+    #[test]
+    fn discovery_document_defaults_revocation_endpoint_to_none() {
+        // A document that omits `revocation_endpoint` parses with it absent, so an
+        // issuer without RFC 7009 support simply advertises no endpoint.
+        let body = r#"{
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com/token"
+        }"#;
+        let doc: AuthCodeDiscoveryDocument = serde_json::from_str(body).unwrap();
+        assert_eq!(doc.revocation_endpoint, None);
+    }
+
+    /// Spawn a mock discovery endpoint on an ephemeral port that serves the given
+    /// JSON body. Returns the discovery URL.
+    async fn spawn_mock_discovery(body: serde_json::Value) -> String {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}/.well-known/openid-configuration")
+    }
+
+    #[tokio::test]
+    async fn fetch_endpoints_maps_the_revocation_endpoint() {
+        let discovery_url = spawn_mock_discovery(serde_json::json!({
+            "authorization_endpoint": "https://idp.example.com/authorize",
+            "token_endpoint": "https://idp.example.com/token",
+            "revocation_endpoint": "https://idp.example.com/revoke",
+        }))
+        .await;
+        let client = HttpOidcClient::new().unwrap();
+        let endpoints = client.fetch_endpoints(&discovery_url).await.unwrap();
+        assert_eq!(
+            endpoints.revocation_endpoint.as_deref(),
+            Some("https://idp.example.com/revoke")
+        );
+    }
+
+    /// Spawn a mock RFC 7009 revocation endpoint on an ephemeral port. It records
+    /// the last form body it saw and answers 200 with an empty body. Returns the
+    /// endpoint URL and the shared slot holding the observed body.
+    async fn spawn_mock_revocation() -> (String, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        use axum::{Router, routing::post};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let seen_handler = seen.clone();
+        let app = Router::new().route(
+            "/revoke",
+            post(move |body: String| {
+                let seen = seen_handler.clone();
+                async move {
+                    *seen.lock().unwrap() = Some(body);
+                    ""
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/revoke"), seen)
+    }
+
+    #[tokio::test]
+    async fn revoke_token_posts_the_token_and_hint() {
+        let (endpoint, seen_body) = spawn_mock_revocation().await;
+        let client = HttpOidcClient::new().unwrap();
+        client
+            .revoke_token(RevocationParams {
+                revocation_endpoint: &endpoint,
+                token: "refresh-abc",
+                token_type_hint: "refresh_token",
+                client_id: "cli-client",
+            })
+            .await
+            .unwrap();
+        let body = seen_body.lock().unwrap().clone().expect("revocation body seen");
+        assert!(body.contains("token=refresh-abc"), "got {body}");
+        assert!(body.contains("token_type_hint=refresh_token"), "got {body}");
+        assert!(body.contains("client_id=cli-client"), "got {body}");
+    }
+
+    #[tokio::test]
+    async fn revoke_token_surfaces_a_server_error() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let app = Router::new().route("/revoke", post(|| async { StatusCode::INTERNAL_SERVER_ERROR }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = HttpOidcClient::new().unwrap();
+        let err = client
+            .revoke_token(RevocationParams {
+                revocation_endpoint: &format!("http://{addr}/revoke"),
+                token: "refresh-abc",
+                token_type_hint: "refresh_token",
+                client_id: "cli-client",
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OidcError::IntrospectionFailed(_)), "got {err:?}");
     }
 }

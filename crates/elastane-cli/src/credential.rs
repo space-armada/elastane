@@ -480,8 +480,6 @@ pub(crate) fn get_login_session(instance_url: &str) -> Option<LoginSession> {
 }
 
 /// Delete the stored login session for an instance.
-// Consumed by `logout`; kept ready ahead of it, the same staged-scaffold pattern.
-#[allow(dead_code)]
 pub(crate) fn delete_login_session(instance_url: &str) -> Result<(), String> {
     let normalized = normalize_server_url(instance_url);
     let entry = keyring::Entry::new(LOGIN_SERVICE_NAME, &normalized)

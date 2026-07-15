@@ -8399,6 +8399,7 @@ mod tests {
                 authorization_endpoint: "https://idp.example.com/authorize".to_string(),
                 token_endpoint: "https://idp.example.com/token".to_string(),
                 device_authorization_endpoint: None,
+                revocation_endpoint: None,
             },
             id_token: std::sync::Mutex::new(None),
         });

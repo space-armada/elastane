@@ -26,6 +26,7 @@ mod instance;
 mod llm_metrics;
 mod logging;
 mod login_cmd;
+mod logout_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
@@ -431,6 +432,9 @@ enum Command {
 
     /// Log in to an instance via its OIDC provider and cache the session.
     Login(login_cmd::LoginArgs),
+
+    /// Log out of an instance: clear the cached session and revoke its refresh token.
+    Logout(logout_cmd::LogoutArgs),
 
     /// Manage identity-to-layer selector mappings.
     Identity {
@@ -1088,6 +1092,82 @@ impl CredentialTarget {
     }
 }
 
+/// Render the output of `credential show` for a target.
+///
+/// `found` is whether a static credential resolves (env var or keychain key);
+/// `session` is a cached login session for a server target, when one exists. The
+/// two are independent — a server can have both a static key and a login session,
+/// or a session with no static key. Kept pure (inputs in, string out) so the text
+/// and JSON shapes are unit-testable without a keychain. `Err` only on a JSON
+/// serialization failure.
+fn render_credential_show(
+    target: &CredentialTarget,
+    found: bool,
+    session: Option<&credential::LoginSession>,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        #[derive(Serialize)]
+        struct LoginSessionOutput<'a> {
+            issuer: &'a str,
+            identity: Option<&'a str>,
+            bearer_type: credential::BearerType,
+            expires_at: Option<i64>,
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum CredentialShowOutput<'a> {
+            Server {
+                server: &'a str,
+                found: bool,
+                login_session: Option<LoginSessionOutput<'a>>,
+            },
+            EnvVar {
+                env_var: &'a str,
+                found: bool,
+            },
+        }
+        let output = match target {
+            CredentialTarget::Server(url) => CredentialShowOutput::Server {
+                server: url,
+                found,
+                login_session: session.map(|s| LoginSessionOutput {
+                    issuer: &s.issuer,
+                    identity: s.identity.as_deref(),
+                    bearer_type: s.bearer_type,
+                    expires_at: s.expires_at,
+                }),
+            },
+            CredentialTarget::EnvVar(name) => CredentialShowOutput::EnvVar { env_var: name, found },
+        };
+        return serde_json::to_string_pretty(&output)
+            .map_err(|e| format!("failed to serialize credential lookup as JSON: {e}"));
+    }
+
+    let mut out = if found {
+        format!("Credential found for {}", target.describe())
+    } else {
+        format!("No credential found for {}", target.describe())
+    };
+    if let Some(session) = session {
+        out.push_str("\nLogin session:");
+        out.push_str(&format!("\n  issuer:   {}", session.issuer));
+        if let Some(identity) = &session.identity {
+            out.push_str(&format!("\n  identity: {identity}"));
+        }
+        let bearer = match session.bearer_type {
+            credential::BearerType::Access => "access token",
+            credential::BearerType::Id => "ID token",
+        };
+        out.push_str(&format!("\n  bearer:   {bearer}"));
+        match session.expires_at {
+            Some(exp) => out.push_str(&format!("\n  expires:  {exp} (epoch seconds)")),
+            None => out.push_str("\n  expires:  unknown"),
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[allow(clippy::enum_variant_names)]
 enum SyncConflictArg {
@@ -1186,6 +1266,9 @@ enum CliError {
 
     #[error("login failed: {reason}")]
     Login { reason: String },
+
+    #[error("logout failed: {reason}")]
+    Logout { reason: String },
 
     #[error("embedding config is locked: {reason}")]
     EmbeddingLocked { reason: String },
@@ -1688,32 +1771,20 @@ fn run(cli: Cli) -> CliResult<()> {
                     CredentialTarget::Server(url) => credential::resolve_remote_credential(url).is_some(),
                     CredentialTarget::EnvVar(name) => credential::resolve_provider_api_key(name).is_some(),
                 };
-                if json {
-                    #[derive(Serialize)]
-                    #[serde(untagged)]
-                    enum CredentialShowOutput<'a> {
-                        Server { server: &'a str, found: bool },
-                        EnvVar { env_var: &'a str, found: bool },
-                    }
-                    let output = match &target {
-                        CredentialTarget::Server(url) => CredentialShowOutput::Server { server: url, found },
-                        CredentialTarget::EnvVar(name) => CredentialShowOutput::EnvVar { env_var: name, found },
-                    };
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&output).map_err(|e| CliError::Server {
-                            reason: format!("failed to serialize credential lookup as JSON: {e}"),
-                        })?,
-                    );
-                } else if found {
-                    println!("Credential found for {}", target.describe());
-                } else {
-                    println!("No credential found for {}", target.describe());
-                }
+                // A login session is keyed by instance URL, so it only applies to a
+                // server target. Report it alongside the static-key lookup.
+                let session = match &target {
+                    CredentialTarget::Server(url) => credential::get_login_session(url),
+                    CredentialTarget::EnvVar(_) => None,
+                };
+                let rendered = render_credential_show(&target, found, session.as_ref(), json)
+                    .map_err(|reason| CliError::Server { reason })?;
+                println!("{rendered}");
                 Ok(())
             }
         },
         Command::Login(args) => login_cmd::run_login(args),
+        Command::Logout(args) => logout_cmd::run_logout(args),
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
@@ -6867,5 +6938,91 @@ new_parent_layer_id = "shared"
         assert!(matches!(target, CredentialTarget::EnvVar(_)));
         assert_eq!(target.key(), "OPENAI_API_KEY");
         assert_eq!(target.describe(), "env var OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn clap_parses_logout_with_instance() {
+        let cli = Cli::parse_from(["elastane", "logout", "--instance", "https://elastane.corp"]);
+        match cli.command {
+            Command::Logout(args) => assert_eq!(args.instance, "https://elastane.corp"),
+            other => panic!("expected logout command, got {other:?}"),
+        }
+    }
+
+    fn sample_login_session() -> credential::LoginSession {
+        credential::LoginSession {
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "cli-client".to_string(),
+            token_endpoint: "https://idp.example.com/token".to_string(),
+            scopes: vec!["openid".to_string()],
+            bearer_type: credential::BearerType::Access,
+            access_token: "acc".to_string(),
+            id_token: None,
+            refresh_token: Some("ref".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_at: Some(1_700_003_600),
+            identity: Some("user@example.com".to_string()),
+            obtained_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn render_credential_show_reports_a_static_key_and_a_login_session() {
+        let target = CredentialTarget::Server("https://mem.example.com".to_string());
+        let session = sample_login_session();
+        let text = render_credential_show(&target, true, Some(&session), false).unwrap();
+        assert!(
+            text.contains("Credential found for https://mem.example.com"),
+            "got {text}"
+        );
+        assert!(text.contains("Login session:"), "got {text}");
+        assert!(text.contains("issuer:   https://idp.example.com"), "got {text}");
+        assert!(text.contains("identity: user@example.com"), "got {text}");
+        assert!(text.contains("bearer:   access token"), "got {text}");
+        assert!(text.contains("expires:  1700003600 (epoch seconds)"), "got {text}");
+    }
+
+    #[test]
+    fn render_credential_show_reports_a_session_without_a_static_key() {
+        let target = CredentialTarget::Server("https://mem.example.com".to_string());
+        let session = sample_login_session();
+        let text = render_credential_show(&target, false, Some(&session), false).unwrap();
+        // A login session shows even when no static key resolves.
+        assert!(
+            text.contains("No credential found for https://mem.example.com"),
+            "got {text}"
+        );
+        assert!(text.contains("Login session:"), "got {text}");
+    }
+
+    #[test]
+    fn render_credential_show_without_a_session_is_the_bare_line() {
+        let target = CredentialTarget::Server("https://mem.example.com".to_string());
+        let text = render_credential_show(&target, true, None, false).unwrap();
+        assert_eq!(text, "Credential found for https://mem.example.com");
+    }
+
+    #[test]
+    fn render_credential_show_json_includes_the_login_session() {
+        let target = CredentialTarget::Server("https://mem.example.com".to_string());
+        let session = sample_login_session();
+        let json = render_credential_show(&target, true, Some(&session), true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["server"], "https://mem.example.com");
+        assert_eq!(value["found"], true);
+        assert_eq!(value["login_session"]["issuer"], "https://idp.example.com");
+        assert_eq!(value["login_session"]["identity"], "user@example.com");
+        assert_eq!(value["login_session"]["bearer_type"], "access");
+        assert_eq!(value["login_session"]["expires_at"], 1_700_003_600i64);
+    }
+
+    #[test]
+    fn render_credential_show_json_env_var_has_no_session_field() {
+        let target = CredentialTarget::EnvVar("OPENAI_API_KEY".to_string());
+        let json = render_credential_show(&target, false, None, true).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["env_var"], "OPENAI_API_KEY");
+        assert_eq!(value["found"], false);
+        assert!(value.get("login_session").is_none(), "got {value}");
     }
 }
