@@ -208,6 +208,13 @@ pub(crate) struct AppState {
     /// Snapshotted at startup like [`AppState::secret_scan_policy`]: an issuer
     /// change via the `/admin/idp/*` plane takes effect on the next restart.
     oidc: Option<OidcRuntime>,
+    /// Optional request header carrying the bearer token as a bare value (no
+    /// `Bearer ` prefix), set once at startup from `serve --bearer-header`. When
+    /// present on a request, [`extract_bearer_token`] reads the token from it
+    /// before falling back to `Authorization: Bearer`. Lets an identity-aware
+    /// proxy (e.g. Pomerium's `X-Pomerium-Jwt-Assertion`) inject a signed JWT
+    /// downstream. `None` (default) means only `Authorization: Bearer` is read.
+    bearer_header: Option<Arc<str>>,
     /// Browser UI sessions, keyed by the opaque cookie id. Present only under the
     /// `ui` feature; a browser login inserts here and into [`AppState::sessions`]
     /// under the same id. In-memory, so sessions clear on restart.
@@ -402,6 +409,7 @@ pub(crate) async fn run_server(
     db_dir: PathBuf,
     bind: String,
     insecure: bool,
+    bearer_header: Option<String>,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
     health_bind: Option<String>,
@@ -419,7 +427,7 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let (app, manager) = router(db_dir, backup_dir, insecure).await?;
+    let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // Bind the dedicated health listener before `axum::serve` so a bad
     // `--health-bind` aborts startup rather than failing later.
     let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
@@ -439,9 +447,11 @@ pub(crate) async fn run_server(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_server_unix(
     db_dir: PathBuf,
     insecure: bool,
+    bearer_header: Option<String>,
     backup_dir: Option<PathBuf>,
     metrics_bind: Option<String>,
     health_bind: Option<String>,
@@ -460,7 +470,7 @@ pub(crate) async fn run_server_unix(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
-    let (app, manager) = router(db_dir, backup_dir, insecure).await?;
+    let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // The health listener is always a TCP bind, even when the data plane runs
     // on a Unix socket. Bound before `axum::serve` so a bad bind aborts startup.
     let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
@@ -902,6 +912,7 @@ pub(crate) async fn router(
     db_dir: PathBuf,
     backup_dir: Option<PathBuf>,
     insecure: bool,
+    bearer_header: Option<String>,
 ) -> Result<(Router, Arc<Mutex<DatabaseManager>>), String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
     let manager = open_manager(&db_dir)?;
@@ -1013,6 +1024,10 @@ pub(crate) async fn router(
         graph_expansion: Arc::new(RwLock::new(graph_expansion)),
         backup_root,
         oidc,
+        bearer_header: bearer_header
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .map(Arc::from),
         #[cfg(feature = "ui")]
         ui_sessions: Arc::new(RwLock::new(HashMap::new())),
         #[cfg(feature = "ui")]
@@ -1832,22 +1847,46 @@ const LOCKED_DATA_PLANE_401_BODY: &str = "authentication required: no active tok
 create a token via /admin/token/create (with ELASTANE_BOOTSTRAP_TOKEN), \
 or restart with --insecure to allow unauthenticated data-plane requests";
 
-/// Validates the `Authorization: Bearer <token>` header on `request`, looks up
-/// the token in the registry, and attaches an [`AuthenticatedUser`] extension.
+/// Extracts the bearer token string from `headers`.
 ///
-/// Shared by [`auth_middleware`] and [`data_plane_always_auth_middleware`] so
-/// the lookup logic and 401 bodies stay identical between the two postures —
-/// the only difference between them is whether `--insecure` is honored.
-async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result<(), axum::response::Response> {
-    let auth_header = request
-        .headers()
+/// When the operator configured a custom bearer header (`serve --bearer-header`),
+/// it is consulted first and its value is the token verbatim — a bare token with
+/// no `Bearer ` prefix. This is the identity-aware-proxy path: a proxy (e.g.
+/// Pomerium) terminates the client's auth and injects a signed JWT downstream in
+/// its own header. The standard `Authorization: Bearer <token>` header is the
+/// fallback, so a directly-presented token still works (bootstrap, tests, or a
+/// proxy that rewrites into `Authorization`). Empty values are treated as absent.
+fn extract_bearer_token(bearer_header: Option<&str>, headers: &HeaderMap) -> Option<String> {
+    if let Some(name) = bearer_header {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let token = value.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+
+    headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
 
-    let token = match auth_header {
-        Some(ref h) if h.starts_with("Bearer ") => &h[7..],
-        _ => {
+/// Validates the bearer token on `request`, looks it up in the registry, and
+/// attaches an [`AuthenticatedUser`] extension.
+///
+/// The token is read via [`extract_bearer_token`], so it honors a configured
+/// `--bearer-header` before `Authorization: Bearer`. Shared by [`auth_middleware`]
+/// and [`data_plane_always_auth_middleware`] so the lookup logic and 401 bodies
+/// stay identical between the two postures — the only difference between them is
+/// whether `--insecure` is honored.
+async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> Result<(), axum::response::Response> {
+    let token = match extract_bearer_token(state.bearer_header.as_deref(), request.headers()) {
+        Some(token) => token,
+        None => {
             return Err(locked_or_generic_unauthorized(
                 state,
                 "missing or invalid Authorization header",
@@ -1855,7 +1894,7 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
         }
     };
 
-    let user = resolve_bearer_token(state, token).await?;
+    let user = resolve_bearer_token(state, &token).await?;
     request.extensions_mut().insert(user);
     Ok(())
 }
@@ -2185,8 +2224,9 @@ async fn ui_session_middleware(
         }
     }
 
-    // 2. Bearer header (a proxy that injects it, or tests).
-    if request.headers().get("authorization").is_some() {
+    // 2. Bearer header (a proxy that injects it, or tests). Honors a configured
+    //    `--bearer-header` as well as `Authorization`.
+    if extract_bearer_token(state.bearer_header.as_deref(), request.headers()).is_some() {
         return match validate_bearer_and_attach(&state, &mut request).await {
             Ok(()) => next.run(request).await,
             Err(resp) => resp,
@@ -2230,16 +2270,9 @@ async fn admin_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> axum::response::Response {
-    let bearer = request
-        .headers()
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
-
-    let token = match bearer {
-        Some(t) if !t.is_empty() => t,
-        _ => {
+    let token = match extract_bearer_token(state.bearer_header.as_deref(), request.headers()) {
+        Some(token) => token,
+        None => {
             return (StatusCode::UNAUTHORIZED, "missing or invalid Authorization header").into_response();
         }
     };
@@ -7978,6 +8011,7 @@ mod tests {
             graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
             backup_root: dir.join("_test_backups"),
             oidc: None,
+            bearer_header: None,
             ui_sessions: Arc::new(RwLock::new(HashMap::new())),
             oidc_pending: Arc::new(RwLock::new(HashMap::new())),
             authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
@@ -9206,7 +9240,17 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, None, setup)
+        spawn_server_with_setup_inner(db_dir, true, None, None, setup)
+    }
+
+    /// Builds a secure (`insecure: false`) test server that reads the bearer
+    /// token from `bearer_header` as a bare value, mirroring an identity-aware
+    /// proxy deployment. The `setup` hook seeds the registry before startup.
+    pub(crate) fn spawn_server_with_bearer_header<F>(db_dir: PathBuf, bearer_header: &str, setup: F) -> TestServer
+    where
+        F: FnOnce(&DatabaseManager) + Send + 'static,
+    {
+        spawn_server_with_setup_inner(db_dir, false, None, Some(Arc::from(bearer_header)), setup)
     }
 
     /// Builds the test server with `insecure: false`, matching the production
@@ -9217,7 +9261,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, None, setup)
+        spawn_server_with_setup_inner(db_dir, false, None, None, setup)
     }
 
     /// Builds the test server with an injected extraction provider, so tests
@@ -9225,7 +9269,7 @@ mod tests {
     /// post-extraction code path without a live OpenAI provider. Mirrors
     /// `spawn_server` semantics (insecure: true, no setup).
     pub(crate) fn spawn_server_with_extraction(db_dir: PathBuf, provider: Arc<dyn ExtractionProvider>) -> TestServer {
-        spawn_server_with_setup_inner(db_dir, true, Some(provider), |_| {})
+        spawn_server_with_setup_inner(db_dir, true, Some(provider), None, |_| {})
     }
 
     /// Builds the test server with both an injected extraction provider and a
@@ -9240,13 +9284,14 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, provider, setup)
+        spawn_server_with_setup_inner(db_dir, true, provider, None, setup)
     }
 
     fn spawn_server_with_setup_inner<F>(
         db_dir: PathBuf,
         insecure: bool,
         extraction_provider: Option<Arc<dyn ExtractionProvider>>,
+        bearer_header: Option<Arc<str>>,
         setup: F,
     ) -> TestServer
     where
@@ -9313,6 +9358,7 @@ mod tests {
                     // sibling `backups/<slug>` from `default_backup_root`.
                     backup_root: db_dir.join("_test_backups"),
                     oidc,
+                    bearer_header,
                     #[cfg(feature = "ui")]
                     ui_sessions: Arc::new(RwLock::new(HashMap::new())),
                     #[cfg(feature = "ui")]
@@ -14670,7 +14716,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
 
-        let result = router(dir.path().to_path_buf(), None, true).await;
+        let result = router(dir.path().to_path_buf(), None, true, None).await;
         assert!(
             result.is_ok(),
             "router should accept insecure=true: {:?}",
@@ -14830,6 +14876,98 @@ mod tests {
         store_test_token(dir.path());
 
         let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn extract_bearer_token_prefers_custom_header_as_bare_value() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-pomerium-jwt-assertion", "  bare.jwt.value  ".parse().unwrap());
+        headers.insert("authorization", "Bearer other-token".parse().unwrap());
+
+        // Custom header wins and is read verbatim (trimmed), with no `Bearer ` prefix.
+        assert_eq!(
+            extract_bearer_token(Some("x-pomerium-jwt-assertion"), &headers).as_deref(),
+            Some("bare.jwt.value")
+        );
+    }
+
+    #[test]
+    fn extract_bearer_token_falls_back_to_authorization() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer standard-token".parse().unwrap());
+
+        // Custom header configured but absent (or empty) → `Authorization: Bearer`.
+        assert_eq!(
+            extract_bearer_token(Some("x-pomerium-jwt-assertion"), &headers).as_deref(),
+            Some("standard-token")
+        );
+        headers.insert("x-pomerium-jwt-assertion", "   ".parse().unwrap());
+        assert_eq!(
+            extract_bearer_token(Some("x-pomerium-jwt-assertion"), &headers).as_deref(),
+            Some("standard-token")
+        );
+    }
+
+    #[test]
+    fn extract_bearer_token_none_when_no_credential() {
+        let headers = HeaderMap::new();
+        assert_eq!(extract_bearer_token(None, &headers), None);
+        assert_eq!(extract_bearer_token(Some("x-pomerium-jwt-assertion"), &headers), None);
+    }
+
+    #[test]
+    fn auth_bearer_header_accepts_bare_token() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let raw_token = store_test_token(dir.path());
+
+        let server = spawn_server_with_bearer_header(dir.path().to_path_buf(), "X-Pomerium-Jwt-Assertion", |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        // A bare token (no `Bearer ` prefix) in the configured header authenticates.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("X-Pomerium-Jwt-Assertion", &raw_token)
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn auth_bearer_header_still_accepts_authorization_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let raw_token = store_test_token(dir.path());
+
+        let server = spawn_server_with_bearer_header(dir.path().to_path_buf(), "X-Pomerium-Jwt-Assertion", |_| {});
+        let client = reqwest::blocking::Client::new();
+
+        // With no custom header present, `Authorization: Bearer` still works.
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {raw_token}"))
+            .json(&serde_json::json!({}))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[test]
+    fn auth_bearer_header_missing_credential_returns_401() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        store_test_token(dir.path());
+
+        let server = spawn_server_with_bearer_header(dir.path().to_path_buf(), "X-Pomerium-Jwt-Assertion", |_| {});
         let client = reqwest::blocking::Client::new();
 
         let resp = client

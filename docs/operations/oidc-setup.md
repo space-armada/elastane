@@ -340,6 +340,78 @@ entry per instance, never plaintext on disk. Where no keychain is
 available, `login` fails with a pointer to `ELASTANE_API_KEY` or a credential
 command rather than falling back to plaintext.
 
+## Behind an identity-aware proxy (Pomerium, oauth2-proxy)
+
+An identity-aware proxy (IAP) sits in front of elastane. It authenticates the
+client itself. Then it forwards the request to elastane with a signed JWT it
+minted. In this topology the **proxy is the IdP** as far as elastane is
+concerned. elastane trusts the proxy's issuer and verifies the proxy-signed JWT
+like any other. `elastane login` and the browser flows are not used; the client
+authenticates to the proxy, not to elastane (see [below](#client-side-behind-a-proxy)).
+
+Two things must line up: how elastane reads the token, and how it verifies it.
+
+**Reading the token.** A proxy injects its assertion in its own header, not
+`Authorization`. Pomerium's default is `X-Pomerium-Jwt-Assertion`. Start the
+server with `--bearer-header` to read a **bare** JWT (no `Bearer ` prefix) from
+that header:
+
+```bash
+elastane serve --db-dir /var/lib/elastane \
+    --bearer-header X-Pomerium-Jwt-Assertion
+```
+
+`Authorization: Bearer` still works as a fallback, so a bootstrap token or a
+proxy that rewrites into `Authorization` is unaffected. The alternative is to
+keep the default and configure the proxy to emit the assertion as
+`Authorization: Bearer` instead — in Pomerium, `set_request_headers` with the
+`${pomerium.jwt}` substitution variable, or by chaining the assertion header. The
+`--bearer-header` path avoids depending on that proxy feature and on the
+`Authorization` slot.
+
+**Verifying the token.** The proxy signs with its own key and exposes a JWKS
+endpoint (no OIDC discovery document). Trust it with `--jwks-url` and match the
+proxy's `iss`, `aud`, and signing algorithm. Pomerium signs with `ES256`; its
+`iss` and `aud` are the route's external hostname:
+
+```bash
+elastane idp set elastane.corp \
+    --instance https://elastane.corp \
+    --jwks-url https://authenticate.corp/.well-known/pomerium/jwks.json \
+    --audience elastane.corp \
+    --algorithm ES256 --algorithm RS256 \
+    --identity-claim email \
+    --attribute-claim groups
+```
+
+The proxy's assertion carries `email`, `sub`, and `groups`, so the identity and
+attribute mapping work unchanged. Elevate a service or admin with a
+`--principal-type-rule` keyed on a claim the proxy forwards.
+
+**Security.** elastane still verifies the JWT signature, so a forged header fails
+unless the attacker can mint a proxy-signed token. Two boundaries still matter.
+Restrict the network so **only the proxy can reach elastane** — otherwise a client
+bypasses the IAP entirely. And ensure the **proxy strips the assertion header
+from inbound client requests** so a client cannot present its own.
+
+### Client-side behind a proxy
+
+The client authenticates to the **proxy**, not to elastane. elastane never sees
+the client's proxy credential; it sees only the assertion the proxy injects. So
+`elastane login`, static keys, and credential commands are bypassed for getting
+past the IAP. Use the proxy's own client access instead:
+
+- **Local auth proxy** — `pomerium-cli` does the browser login and forwards
+  requests with the right header. Point elastane's `--instance` at the local
+  proxy it exposes.
+- **mTLS** — issue client certificates the proxy authenticates. This suits CI and
+  services, since it needs no interactive login.
+
+Pomerium's programmatic token is opaque and user-delegated (an initial browser
+sign-in), and it is presented to the proxy as `Authorization: Pomerium <token>`,
+not `Bearer`. Pure machine-to-machine via client-credentials is a Pomerium
+limitation; mTLS is the usual answer there.
+
 ## After authentication: what a valid token can do
 
 Validating a token only establishes identity. What the holder may do is governed
