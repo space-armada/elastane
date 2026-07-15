@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
+use base64::Engine;
 use elastane_core::auth::{Credential, resolve_credential};
 use serde::{Deserialize, Serialize};
 
 use crate::CliResult;
-use crate::oidc::{OidcError, RefreshTokenParams, TokenRefreshExchanger};
+use crate::oidc::{OidcError, RefreshTokenParams, TokenRefreshExchanger, TokenResponse};
 
 const SERVICE_NAME: &str = "elastane";
 const ENV_VAR_NAME: &str = "ELASTANE_API_KEY";
@@ -187,6 +188,10 @@ pub(crate) enum RefreshError {
     SessionExpired,
     #[error("the identity provider returned no access token when refreshing the session")]
     NoAccessToken,
+    #[error(
+        "the identity provider returned no ID token when refreshing the session; run `elastane login` to sign in again"
+    )]
+    NoIdToken,
     #[error("could not refresh the login session: {0}")]
     Exchange(String),
     #[error("could not cache the refreshed login session: {0}")]
@@ -233,8 +238,10 @@ impl LoginSessionRefresher {
     pub(crate) async fn initial_bearer(&self, now: i64) -> Result<String, RefreshError> {
         {
             let session = self.session.lock().await;
-            if !session.access_token.is_empty() && !bearer_near_expiry(session.expires_at, now) {
-                return Ok(session.access_token.clone());
+            if let Some(bearer) = session.bearer() {
+                if !bearer.is_empty() && !bearer_near_expiry(session.expires_at, now) {
+                    return Ok(bearer.to_string());
+                }
             }
         }
         self.refresh_now(now).await
@@ -260,22 +267,31 @@ impl LoginSessionRefresher {
                 other => RefreshError::Exchange(other.to_string()),
             })?;
 
-        let access_token = response.access_token.ok_or(RefreshError::NoAccessToken)?;
-        session.access_token = access_token.clone();
-        session.expires_at = response.expires_in.map(|secs| now + secs);
-        // An IdP may rotate the refresh token on use; keep the old one when it does not.
-        if let Some(rotated) = response.refresh_token {
-            session.refresh_token = Some(rotated);
+        // Select the fresh bearer for the session's mode. The refresh response
+        // must carry the token being presented; a missing one means the session
+        // cannot be renewed without a new login.
+        let bearer = match session.bearer_type {
+            BearerType::Access => response.access_token.clone().ok_or(RefreshError::NoAccessToken)?,
+            BearerType::Id => response.id_token.clone().ok_or(RefreshError::NoIdToken)?,
+        };
+        session.expires_at = bearer_expiry(session.bearer_type, &response, now);
+        // Merge the renewed tokens, keeping the cached value when the response
+        // omits one. An IdP may rotate the refresh token on use.
+        if let Some(access_token) = response.access_token {
+            session.access_token = access_token;
         }
         if let Some(id_token) = response.id_token {
             session.id_token = Some(id_token);
+        }
+        if let Some(rotated) = response.refresh_token {
+            session.refresh_token = Some(rotated);
         }
         if response.token_type.is_some() {
             session.token_type = response.token_type;
         }
 
         (self.persist)(&session).map_err(RefreshError::Persist)?;
-        Ok(access_token)
+        Ok(bearer)
     }
 }
 
@@ -336,6 +352,53 @@ pub(crate) fn keychain_static_credential(server_url: &str) -> Option<String> {
     }
 }
 
+/// Which token the login session presents to the server as its bearer.
+///
+/// The access token is the OAuth-correct API credential for IdPs that mint a JWT
+/// access token for a configured audience (Okta, Auth0, Entra). The ID token is
+/// the escape hatch for IdPs whose access tokens are opaque (e.g. Google), kept
+/// behind a flag rather than a provider branch in the flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BearerType {
+    /// Present the OAuth access token (the default).
+    #[default]
+    Access,
+    /// Present the OIDC ID token.
+    Id,
+}
+
+/// Decode an ID token's `exp` claim (epoch seconds) without verifying its
+/// signature. The value is used only to schedule a proactive refresh, never for
+/// a trust decision — the server validates the bearer.
+fn id_token_exp(id_token: &str) -> Option<i64> {
+    let payload_b64 = id_token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("exp").and_then(serde_json::Value::as_i64)
+}
+
+/// The expiry to track for the token actually presented as the bearer.
+///
+/// For the access token this is `now + expires_in` (the token response's
+/// lifetime). For the ID token it is the token's own `exp`, since a response's
+/// `expires_in` describes the access token — falling back to `now + expires_in`
+/// when the ID token carries no `exp`. Keeping expiry aligned with the presented
+/// token keeps the proactive-refresh leeway meaningful in either mode.
+pub(crate) fn bearer_expiry(bearer_type: BearerType, token: &TokenResponse, now: i64) -> Option<i64> {
+    let from_expires_in = || token.expires_in.map(|secs| now + secs);
+    match bearer_type {
+        BearerType::Access => from_expires_in(),
+        BearerType::Id => token
+            .id_token
+            .as_deref()
+            .and_then(id_token_exp)
+            .or_else(from_expires_in),
+    }
+}
+
 /// A cached interactive OAuth login session for one instance.
 ///
 /// The whole session — the current short-lived bearer, its refresh token, and
@@ -354,9 +417,15 @@ pub(crate) struct LoginSession {
     pub token_endpoint: String,
     /// The scopes the flow requested.
     pub scopes: Vec<String>,
-    /// The bearer presented to the server (the access token by default).
+    /// Which token this session presents as the bearer. Absent in sessions
+    /// cached before bearer selection existed, which default to the access token.
+    #[serde(default)]
+    pub bearer_type: BearerType,
+    /// The OAuth access token. Presented as the bearer under [`BearerType::Access`];
+    /// may be empty in ID-token mode when the IdP returns no access token.
     pub access_token: String,
-    /// The ID token, when the flow requested `openid`.
+    /// The ID token, when the flow requested `openid`. Presented as the bearer
+    /// under [`BearerType::Id`].
     #[serde(default)]
     pub id_token: Option<String>,
     /// The refresh token, present only when offline access was granted.
@@ -373,6 +442,18 @@ pub(crate) struct LoginSession {
     pub identity: Option<String>,
     /// When the session was obtained, in epoch seconds.
     pub obtained_at: i64,
+}
+
+impl LoginSession {
+    /// The token presented to the server as the bearer: the access token under
+    /// [`BearerType::Access`], the ID token under [`BearerType::Id`]. `None` when
+    /// the selected token is absent (an ID-token session with no cached ID token).
+    pub(crate) fn bearer(&self) -> Option<&str> {
+        match self.bearer_type {
+            BearerType::Access => Some(&self.access_token),
+            BearerType::Id => self.id_token.as_deref(),
+        }
+    }
 }
 
 /// Store a login session in the system keychain, keyed by normalized instance URL.
@@ -425,6 +506,7 @@ mod tests {
             client_id: "cli-client".to_string(),
             token_endpoint: "https://idp.example.com/token".to_string(),
             scopes: vec!["openid".to_string(), "offline_access".to_string()],
+            bearer_type: BearerType::Access,
             access_token: "access-abc".to_string(),
             id_token: Some("id-xyz".to_string()),
             refresh_token: Some("refresh-123".to_string()),
@@ -460,6 +542,66 @@ mod tests {
         assert!(parsed.refresh_token.is_none());
         assert!(parsed.expires_at.is_none());
         assert!(parsed.identity.is_none());
+        // A session cached before bearer selection existed presents the access token.
+        assert_eq!(parsed.bearer_type, BearerType::Access);
+        assert_eq!(parsed.bearer(), Some("access-abc"));
+    }
+
+    #[test]
+    fn bearer_type_serializes_lowercase() {
+        assert_eq!(serde_json::to_string(&BearerType::Access).unwrap(), "\"access\"");
+        assert_eq!(serde_json::to_string(&BearerType::Id).unwrap(), "\"id\"");
+    }
+
+    #[test]
+    fn bearer_selects_the_token_for_the_mode() {
+        let mut session = sample_session();
+        session.bearer_type = BearerType::Access;
+        assert_eq!(session.bearer(), Some("access-abc"));
+        session.bearer_type = BearerType::Id;
+        assert_eq!(session.bearer(), Some("id-xyz"));
+        // ID mode with no cached ID token has no bearer to present.
+        session.id_token = None;
+        assert_eq!(session.bearer(), None);
+    }
+
+    #[test]
+    fn id_token_exp_reads_the_exp_claim() {
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(br#"{"alg":"none"}"#);
+        let claims = engine.encode(serde_json::to_vec(&serde_json::json!({ "exp": 1_700_009_999i64 })).unwrap());
+        let token = format!("{header}.{claims}.");
+        assert_eq!(id_token_exp(&token), Some(1_700_009_999));
+        // A token without an `exp`, or one that is not a JWT, yields nothing.
+        let no_exp = format!("{header}.{}.", engine.encode(br#"{"sub":"s"}"#));
+        assert_eq!(id_token_exp(&no_exp), None);
+        assert_eq!(id_token_exp("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn bearer_expiry_tracks_the_presented_token() {
+        let now = 1_700_000_000;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(br#"{"alg":"none"}"#);
+        let claims = engine.encode(serde_json::to_vec(&serde_json::json!({ "exp": now + 900 })).unwrap());
+        let id_token = format!("{header}.{claims}.");
+        let token = TokenResponse {
+            id_token: Some(id_token),
+            access_token: Some("acc".to_string()),
+            refresh_token: None,
+            token_type: Some("Bearer".to_string()),
+            expires_in: Some(3600),
+        };
+        // Access mode follows the response's `expires_in`.
+        assert_eq!(bearer_expiry(BearerType::Access, &token, now), Some(now + 3600));
+        // ID mode follows the ID token's own `exp`.
+        assert_eq!(bearer_expiry(BearerType::Id, &token, now), Some(now + 900));
+        // ID mode with no `exp` in the ID token falls back to `expires_in`.
+        let no_exp = TokenResponse {
+            id_token: Some(format!("{header}.{}.", engine.encode(br#"{"sub":"s"}"#))),
+            ..token.clone()
+        };
+        assert_eq!(bearer_expiry(BearerType::Id, &no_exp, now), Some(now + 3600));
     }
 
     #[test]
@@ -488,7 +630,6 @@ mod tests {
 
     // ── LoginSessionRefresher ─────────────────────────────────────────
 
-    use crate::oidc::TokenResponse;
     use std::sync::{Arc, Mutex};
 
     /// A scripted outcome for one refresh-token exchange.
@@ -521,6 +662,7 @@ mod tests {
             client_id: "cli-client".to_string(),
             token_endpoint: "https://idp.example.com/token".to_string(),
             scopes: vec!["openid".to_string(), "offline_access".to_string()],
+            bearer_type: BearerType::Access,
             access_token: access_token.to_string(),
             id_token: None,
             refresh_token: refresh_token.map(str::to_string),
@@ -598,6 +740,59 @@ mod tests {
         assert_eq!(persisted.refresh_token.as_deref(), Some("r2"));
         assert_eq!(persisted.expires_at, Some(now + 3600));
         assert_eq!(persisted.id_token.as_deref(), Some("new-id"));
+    }
+
+    #[tokio::test]
+    async fn id_mode_refresh_presents_the_id_token_and_tracks_its_expiry() {
+        let now = 1_700_000_000;
+        let mut session = session_with("old-access", Some(now + 30), Some("r1"));
+        session.bearer_type = BearerType::Id;
+        session.id_token = Some("old-id".to_string());
+
+        // The refreshed ID token carries its own `exp`, distinct from the access
+        // token's `expires_in`, so the tracked expiry must follow the ID token.
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let header = engine.encode(br#"{"alg":"none"}"#);
+        let claims = engine.encode(serde_json::to_vec(&serde_json::json!({ "exp": now + 900 })).unwrap());
+        let new_id = format!("{header}.{claims}.");
+        let response = TokenResponse {
+            id_token: Some(new_id.clone()),
+            access_token: Some("new-access".to_string()),
+            refresh_token: Some("r2".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_in: Some(3600),
+        };
+        let (refresher, _exchanger, sink) = refresher_with(session, RefreshOutcome::Ok(response));
+
+        let bearer = refresher.initial_bearer(now).await.unwrap();
+        // The presented bearer is the ID token, not the access token.
+        assert_eq!(bearer, new_id);
+        let persisted = sink.lock().unwrap().clone().unwrap();
+        assert_eq!(persisted.id_token.as_deref(), Some(new_id.as_str()));
+        assert_eq!(persisted.access_token, "new-access");
+        // Expiry tracks the ID token's `exp`, not `now + expires_in`.
+        assert_eq!(persisted.expires_at, Some(now + 900));
+    }
+
+    #[tokio::test]
+    async fn id_mode_refresh_without_an_id_token_fails() {
+        let now = 1_700_000_000;
+        let mut session = session_with("old-access", Some(now + 30), Some("r1"));
+        session.bearer_type = BearerType::Id;
+        session.id_token = Some("old-id".to_string());
+        let response = TokenResponse {
+            id_token: None,
+            access_token: Some("new-access".to_string()),
+            refresh_token: None,
+            token_type: None,
+            expires_in: Some(3600),
+        };
+        let (refresher, _exchanger, sink) = refresher_with(session, RefreshOutcome::Ok(response));
+
+        let err = refresher.initial_bearer(now).await.unwrap_err();
+        assert!(matches!(err, RefreshError::NoIdToken), "got {err:?}");
+        // Nothing was persisted on a failed renewal.
+        assert!(sink.lock().unwrap().is_none());
     }
 
     #[tokio::test]

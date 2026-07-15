@@ -53,8 +53,13 @@ pub fn random_token() -> String {
 ///
 /// Encodes `response_type=code` plus the client id, redirect URI, requested
 /// scopes (space-joined), the CSRF `state`, the replay-guard `nonce`, and the
-/// PKCE `code_challenge` (S256). Returns an error only if `endpoint` is not a
-/// parseable URL.
+/// PKCE `code_challenge` (S256). `extra_params` are provider-specific pairs
+/// (e.g. `hd`, `prompt`, `resource`/`audience`) appended after the standard
+/// parameters, so a new provider is onboarded by configuration rather than a
+/// branch here. Returns an error only if `endpoint` is not a parseable URL.
+// The parameters are the flat set of standard OAuth authorize fields plus the
+// pass-through extras; a struct would only rename the same positional values.
+#[allow(clippy::too_many_arguments)]
 pub fn build_authorize_url(
     endpoint: &str,
     client_id: &str,
@@ -63,18 +68,25 @@ pub fn build_authorize_url(
     state: &str,
     nonce: &str,
     code_challenge: &str,
+    extra_params: &[(String, String)],
 ) -> Result<String, OidcError> {
     let mut url = reqwest::Url::parse(endpoint)
         .map_err(|e| OidcError::KeyResolution(format!("authorize endpoint is not a valid URL: {e}")))?;
-    url.query_pairs_mut()
-        .append_pair("response_type", "code")
-        .append_pair("client_id", client_id)
-        .append_pair("redirect_uri", redirect_uri)
-        .append_pair("scope", &scopes.join(" "))
-        .append_pair("state", state)
-        .append_pair("nonce", nonce)
-        .append_pair("code_challenge", code_challenge)
-        .append_pair("code_challenge_method", "S256");
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs
+            .append_pair("response_type", "code")
+            .append_pair("client_id", client_id)
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair("scope", &scopes.join(" "))
+            .append_pair("state", state)
+            .append_pair("nonce", nonce)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        for (key, value) in extra_params {
+            pairs.append_pair(key, value);
+        }
+    }
     Ok(url.to_string())
 }
 
@@ -166,6 +178,10 @@ pub struct DeviceAuthorizationParams<'a> {
     pub device_authorization_endpoint: &'a str,
     pub client_id: &'a str,
     pub scopes: &'a [String],
+    /// Provider-specific pairs appended to the device authorization request —
+    /// the device flow's authorize step. Carries the same `--auth-param` extras
+    /// (e.g. `audience`/`resource`) the loopback authorize URL does.
+    pub extra_params: &'a [(String, String)],
 }
 
 /// The device authorization endpoint's response (RFC 8628 §3.2). `user_code` and
@@ -363,7 +379,10 @@ fn classify_refresh_token_response(is_success: bool, body: &str) -> Result<Token
 impl DeviceAuthorizer for HttpOidcClient {
     async fn authorize_device(&self, params: DeviceAuthorizationParams<'_>) -> Result<DeviceAuthorization, OidcError> {
         let scope = params.scopes.join(" ");
-        let form = [("client_id", params.client_id), ("scope", scope.as_str())];
+        let mut form = vec![("client_id", params.client_id), ("scope", scope.as_str())];
+        for (key, value) in params.extra_params {
+            form.push((key.as_str(), value.as_str()));
+        }
         let resp = self
             .client
             .post(params.device_authorization_endpoint)
@@ -485,6 +504,7 @@ mod tests {
             "state-abc",
             "nonce-xyz",
             "challenge-123",
+            &[],
         )
         .unwrap();
         let parsed = reqwest::Url::parse(&url).unwrap();
@@ -504,8 +524,36 @@ mod tests {
     }
 
     #[test]
+    fn authorize_url_appends_extra_params_and_keeps_standard_ones() {
+        let extras = vec![
+            ("hd".to_string(), "corp.example.com".to_string()),
+            ("audience".to_string(), "https://api.example.com".to_string()),
+        ];
+        let url = build_authorize_url(
+            "https://idp.example.com/authorize",
+            "cli-client",
+            "http://127.0.0.1:1234/callback",
+            &["openid".to_string()],
+            "s",
+            "n",
+            "ch",
+            &extras,
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        // The provider-specific extras are present.
+        assert_eq!(params.get("hd").unwrap(), "corp.example.com");
+        assert_eq!(params.get("audience").unwrap(), "https://api.example.com");
+        // And the standard OAuth parameters still come through.
+        assert_eq!(params.get("response_type").unwrap(), "code");
+        assert_eq!(params.get("client_id").unwrap(), "cli-client");
+        assert_eq!(params.get("code_challenge_method").unwrap(), "S256");
+    }
+
+    #[test]
     fn authorize_url_rejects_a_bad_endpoint() {
-        let err = build_authorize_url("not a url", "c", "r", &[], "s", "n", "ch").unwrap_err();
+        let err = build_authorize_url("not a url", "c", "r", &[], "s", "n", "ch", &[]).unwrap_err();
         assert!(matches!(err, OidcError::KeyResolution(_)));
     }
 

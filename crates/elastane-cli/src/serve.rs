@@ -1604,6 +1604,8 @@ async fn start_oidc_login(
         &state_tok,
         &nonce,
         &pkce.challenge,
+        // The browser UI login carries no provider-specific pass-through params.
+        &[],
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 

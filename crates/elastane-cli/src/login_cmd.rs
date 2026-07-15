@@ -13,7 +13,7 @@
 
 use base64::Engine;
 
-use crate::credential::{LoginSession, store_login_session};
+use crate::credential::{BearerType, LoginSession, bearer_expiry, store_login_session};
 use crate::oidc::{
     AuthCodeTransport, DeviceAuthorization, DeviceAuthorizationParams, DeviceFlowTransport, DeviceTokenParams,
     DeviceTokenStatus, HttpOidcClient, TokenExchangeParams, TokenResponse, build_authorize_url, generate_pkce,
@@ -52,6 +52,17 @@ pub(crate) struct LoginArgs {
     #[arg(long = "scope")]
     pub scope: Vec<String>,
 
+    /// Which token to present to the server as the bearer: `access` (default) or
+    /// `id`. Use `id` for IdPs whose access tokens are opaque (e.g. Google).
+    #[arg(long, value_enum, default_value_t = BearerType::Access)]
+    pub bearer: BearerType,
+
+    /// A provider-specific parameter to append to the authorize request, as
+    /// `key=value`; repeat for several. Carries extras such as `hd`, `prompt`, or
+    /// an explicit `resource`/`audience` without a provider branch in the flow.
+    #[arg(long = "auth-param", value_parser = parse_auth_param)]
+    pub auth_param: Vec<(String, String)>,
+
     /// Use the Device Authorization Grant instead of the loopback browser flow.
     /// Prints a verification URL and user code, then polls until you approve —
     /// the path for SSH sessions, containers, and headless hosts.
@@ -65,12 +76,28 @@ pub(crate) struct LoginArgs {
     pub redirect_port: Option<u16>,
 }
 
+/// Parse an `--auth-param key=value` entry into its pair. Splits on the first
+/// `=`, so a value may itself contain `=`. Rejects a missing `=` or an empty key.
+fn parse_auth_param(raw: &str) -> Result<(String, String), String> {
+    let (key, value) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("expected key=value, got `{raw}`"))?;
+    if key.is_empty() {
+        return Err(format!("the parameter name is empty in `{raw}`"));
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
 /// The resolved, non-secret inputs a single login flow needs.
 struct FlowParams {
     issuer: String,
     client_id: String,
     discovery_url: String,
     scopes: Vec<String>,
+    /// Which token to present as the bearer.
+    bearer_type: BearerType,
+    /// Provider-specific pairs appended to the authorize request.
+    auth_params: Vec<(String, String)>,
 }
 
 /// The query parameters an OAuth redirect carries back to the loopback listener.
@@ -114,6 +141,8 @@ enum LoginError {
     Exchange(String),
     #[error("the token response carried no access token")]
     NoAccessToken,
+    #[error("the token response carried no ID token; the issuer must return one for `--bearer id`")]
+    NoIdToken,
     #[error("could not cache the login session: {0}")]
     Persist(String),
 }
@@ -139,6 +168,8 @@ async fn run_login_async(args: LoginArgs) -> CliResult<()> {
         issuer,
         client_id: args.client_id.clone(),
         scopes,
+        bearer_type: args.bearer,
+        auth_params: args.auth_param.clone(),
     };
 
     let transport = HttpOidcClient::new().map_err(|e| CliError::Login {
@@ -208,6 +239,7 @@ async fn run_login_flow(
         &state,
         &nonce,
         &pkce.challenge,
+        &params.auth_params,
     )
     .map_err(|e| LoginError::Authorize(e.to_string()))?;
 
@@ -246,23 +278,32 @@ async fn run_login_flow(
 }
 
 /// Turn a token-endpoint response into a cacheable [`LoginSession`], shared by the
-/// loopback and device flows so session shape is defined once. The access token is
-/// required; expiry and the display identity are best-effort from the response.
+/// loopback and device flows so session shape is defined once. The token for the
+/// selected bearer mode is required; the other token, expiry, and the display
+/// identity are best-effort from the response.
 fn session_from_token(
     params: &FlowParams,
     token_endpoint: String,
     token: TokenResponse,
     now: i64,
 ) -> Result<LoginSession, LoginError> {
-    let access_token = token.access_token.ok_or(LoginError::NoAccessToken)?;
-    let expires_at = token.expires_in.map(|secs| now + secs);
+    // The token being presented must be present; the other is kept when offered.
+    match params.bearer_type {
+        BearerType::Access if token.access_token.is_none() => return Err(LoginError::NoAccessToken),
+        BearerType::Id if token.id_token.is_none() => return Err(LoginError::NoIdToken),
+        _ => {}
+    }
+    let expires_at = bearer_expiry(params.bearer_type, &token, now);
     let identity = token.id_token.as_deref().and_then(identity_from_id_token);
     Ok(LoginSession {
         issuer: params.issuer.clone(),
         client_id: params.client_id.clone(),
         token_endpoint,
         scopes: params.scopes.clone(),
-        access_token,
+        bearer_type: params.bearer_type,
+        // Empty in ID-token mode when the IdP returns no access token; `bearer()`
+        // reads the ID token in that case.
+        access_token: token.access_token.unwrap_or_default(),
         id_token: token.id_token,
         refresh_token: token.refresh_token,
         token_type: token.token_type,
@@ -323,6 +364,7 @@ async fn run_device_flow(
             device_authorization_endpoint: device_endpoint,
             client_id: &params.client_id,
             scopes: &params.scopes,
+            extra_params: &params.auth_params,
         })
         .await
         .map_err(|e| LoginError::DeviceAuthorize(e.to_string()))?;
@@ -404,6 +446,11 @@ fn print_login_success(instance: &str, session: &LoginSession) {
     if let Some(identity) = &session.identity {
         eprintln!("  identity: {identity}");
     }
+    let bearer = match session.bearer_type {
+        BearerType::Access => "access token",
+        BearerType::Id => "ID token",
+    };
+    eprintln!("  bearer:   {bearer}");
     match session.expires_at {
         Some(exp) => eprintln!("  expires:  {exp} (epoch seconds)"),
         None => eprintln!("  expires:  unknown"),
@@ -660,6 +707,8 @@ mod tests {
             client_id: "cli-client".to_string(),
             discovery_url: "https://idp.example.com/.well-known/openid-configuration".to_string(),
             scopes: vec!["openid".to_string(), "offline_access".to_string()],
+            bearer_type: BearerType::Access,
+            auth_params: Vec::new(),
         }
     }
 
@@ -718,6 +767,126 @@ mod tests {
 
         // The session was handed to the persist sink.
         assert_eq!(stored.lock().unwrap().as_ref().unwrap().access_token, "acc-token");
+    }
+
+    #[test]
+    fn parse_auth_param_splits_on_the_first_equals() {
+        assert_eq!(
+            parse_auth_param("hd=corp.example.com").unwrap(),
+            ("hd".to_string(), "corp.example.com".to_string())
+        );
+        // The value may itself contain `=`.
+        assert_eq!(
+            parse_auth_param("resource=https://api/?a=b").unwrap(),
+            ("resource".to_string(), "https://api/?a=b".to_string())
+        );
+        // An empty value is allowed.
+        assert_eq!(
+            parse_auth_param("prompt=").unwrap(),
+            ("prompt".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn parse_auth_param_rejects_malformed_entries() {
+        assert!(parse_auth_param("noequals").is_err());
+        assert!(parse_auth_param("=novalue").is_err());
+    }
+
+    #[tokio::test]
+    async fn flow_appends_auth_params_to_the_authorize_url() {
+        let captured_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let url_cell = captured_url.clone();
+        let open_browser = move |url: &str| {
+            *url_cell.lock().unwrap() = Some(url.to_string());
+        };
+        let receiver = Box::new(FakeReceiver {
+            redirect_uri: "http://127.0.0.1:12345/callback".to_string(),
+            code: Some("auth-code".to_string()),
+            error: None,
+            state_override: None,
+            state_cell: Arc::new(Mutex::new(None)),
+        });
+        let transport = FakeTransport {
+            endpoints: endpoints(),
+            token: token_response(),
+            seen: Mutex::new(None),
+        };
+        let persist = |_: &LoginSession| Ok(());
+
+        let mut flow_params = params();
+        flow_params.auth_params = vec![
+            ("hd".to_string(), "corp.example.com".to_string()),
+            ("prompt".to_string(), "consent".to_string()),
+        ];
+        // The authorize URL is built and handed to the opener before the callback
+        // is read, so the outcome (a state mismatch here) does not matter — the
+        // opener has already captured the URL carrying the appended params.
+        let _ = run_login_flow(
+            &flow_params,
+            &transport,
+            receiver,
+            &open_browser,
+            1_700_000_000,
+            &persist,
+        )
+        .await;
+
+        let url = captured_url.lock().unwrap().clone().expect("browser opener saw a URL");
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        let query: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(query.get("hd").map(String::as_str), Some("corp.example.com"));
+        assert_eq!(query.get("prompt").map(String::as_str), Some("consent"));
+    }
+
+    #[tokio::test]
+    async fn flow_in_id_mode_presents_the_id_token_and_tracks_its_expiry() {
+        let now = 1_700_000_000;
+        let captured_state: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let opener_cell = captured_state.clone();
+        let open_browser = move |url: &str| {
+            let parsed = reqwest::Url::parse(url).unwrap();
+            let state = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned());
+            *opener_cell.lock().unwrap() = state;
+        };
+        let receiver = Box::new(FakeReceiver {
+            redirect_uri: "http://127.0.0.1:12345/callback".to_string(),
+            code: Some("auth-code".to_string()),
+            error: None,
+            state_override: None,
+            state_cell: captured_state.clone(),
+        });
+        // An ID token carrying its own `exp`, distinct from `expires_in`.
+        let id_token = fake_id_token(serde_json::json!({ "email": "user@example.com", "exp": now + 900 }));
+        let token = TokenResponse {
+            id_token: Some(id_token.clone()),
+            access_token: Some("acc-token".to_string()),
+            refresh_token: Some("ref-token".to_string()),
+            token_type: Some("Bearer".to_string()),
+            expires_in: Some(3600),
+        };
+        let transport = FakeTransport {
+            endpoints: endpoints(),
+            token,
+            seen: Mutex::new(None),
+        };
+        let persist = |_: &LoginSession| Ok(());
+
+        let mut flow_params = params();
+        flow_params.bearer_type = BearerType::Id;
+
+        let session = run_login_flow(&flow_params, &transport, receiver, &open_browser, now, &persist)
+            .await
+            .unwrap();
+
+        assert_eq!(session.bearer_type, BearerType::Id);
+        // The presented bearer is the ID token, not the access token.
+        assert_eq!(session.bearer(), Some(id_token.as_str()));
+        // Expiry follows the ID token's `exp`, not `now + expires_in`.
+        assert_eq!(session.expires_at, Some(now + 900));
     }
 
     #[tokio::test]
@@ -841,7 +1010,7 @@ mod tests {
         endpoints: OidcEndpoints,
         authorization: DeviceAuthorization,
         polls: Mutex<VecDeque<PollScript>>,
-        seen_authorize: Mutex<Option<(String, String)>>,
+        seen_authorize: Mutex<Option<(String, String, Vec<(String, String)>)>>,
     }
 
     #[async_trait::async_trait]
@@ -860,6 +1029,7 @@ mod tests {
             *self.seen_authorize.lock().unwrap() = Some((
                 params.device_authorization_endpoint.to_string(),
                 params.client_id.to_string(),
+                params.extra_params.to_vec(),
             ));
             Ok(self.authorization.clone())
         }
@@ -966,6 +1136,32 @@ mod tests {
         assert_eq!(seen.0, "https://idp.example.com/device");
         assert_eq!(seen.1, "cli-client");
         assert_eq!(stored.lock().unwrap().as_ref().unwrap().access_token, "acc-token");
+    }
+
+    #[tokio::test]
+    async fn device_flow_appends_auth_params_to_the_authorization_request() {
+        let transport = DeviceFakeTransport {
+            endpoints: endpoints(),
+            authorization: device_authorization(600, None),
+            polls: Mutex::new(VecDeque::from([PollScript::Complete(token_response())])),
+            seen_authorize: Mutex::new(None),
+        };
+        let clock = FakeClock::new(0);
+        let persist = |_: &LoginSession| Ok(());
+
+        let mut flow_params = params();
+        flow_params.auth_params = vec![("audience".to_string(), "https://api.example.com".to_string())];
+
+        run_device_flow(&flow_params, &transport, &clock, &no_prompt, &persist)
+            .await
+            .unwrap();
+
+        // The device authorization request carried the appended pass-through param.
+        let seen = transport.seen_authorize.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            seen.2,
+            vec![("audience".to_string(), "https://api.example.com".to_string())]
+        );
     }
 
     #[tokio::test]
