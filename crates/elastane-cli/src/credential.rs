@@ -368,6 +368,26 @@ pub(crate) enum BearerType {
     Id,
 }
 
+impl BearerType {
+    /// The wire/config name: `"access"` or `"id"`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            BearerType::Access => "access",
+            BearerType::Id => "id",
+        }
+    }
+
+    /// Parse a wire/config name back into a [`BearerType`]; unknown values yield
+    /// `None` so a caller can fall back to the default.
+    pub(crate) fn from_wire(s: &str) -> Option<BearerType> {
+        match s {
+            "access" => Some(BearerType::Access),
+            "id" => Some(BearerType::Id),
+            _ => None,
+        }
+    }
+}
+
 /// Decode an ID token's `exp` claim (epoch seconds) without verifying its
 /// signature. The value is used only to schedule a proactive refresh, never for
 /// a trust decision — the server validates the bearer.

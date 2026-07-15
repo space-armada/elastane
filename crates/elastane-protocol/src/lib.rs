@@ -1801,6 +1801,41 @@ pub struct IdpIssuerDto {
     /// engine default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
+    /// Recommended bearer token for `elastane login` against this issuer:
+    /// `"access"` or `"id"`. `None` leaves the CLI default (`access`). Advertised
+    /// by the login-hints endpoint so an opaque-access IdP is zero-config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_bearer_type: Option<String>,
+}
+
+/// Public OAuth login metadata for one issuer, returned by the unauthenticated
+/// login-hints endpoint. Carries only public client config so `elastane login`
+/// can run with no local flags; it never includes a client secret or its env-var
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginHintDto {
+    /// The OIDC issuer URL. Its discovery document yields the authorize/token
+    /// endpoints.
+    pub issuer: String,
+    /// The public, PKCE-only OAuth client id registered at the issuer for the CLI.
+    pub client_id: String,
+    /// Scopes to request; empty leaves the CLI default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Recommended bearer token: `"access"` (default) or `"id"`.
+    pub bearer_type: String,
+    /// Recommended token audience/resource, when the deployment sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+}
+
+/// Response of the unauthenticated `GET /login/hints` endpoint: the login-capable
+/// issuers a server advertises. Empty when the server configures none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginHintsResponse {
+    pub issuers: Vec<LoginHintDto>,
 }
 
 /// Default `validation_mode` for a DTO deserialized from a peer that predates
@@ -1896,6 +1931,7 @@ impl From<OidcIssuerRecord> for IdpIssuerDto {
             client_secret_env: r.client_secret_env,
             redirect_url: r.redirect_url,
             scopes: r.scopes,
+            login_bearer_type: r.login_bearer_type,
         }
     }
 }
@@ -1938,6 +1974,7 @@ impl From<IdpIssuerDto> for OidcIssuerRecord {
             client_secret_env: d.client_secret_env,
             redirect_url: d.redirect_url,
             scopes: d.scopes,
+            login_bearer_type: d.login_bearer_type,
         }
     }
 }
@@ -2703,5 +2740,66 @@ mod tests {
         assert!(base.exceptions_truncated);
         assert_eq!(base.total_exceptions, total);
         assert_eq!(base.exceptions.len(), MAX_RUN_REPORT_EXCEPTIONS);
+    }
+
+    #[test]
+    fn login_hints_response_round_trips() {
+        let resp = LoginHintsResponse {
+            issuers: vec![LoginHintDto {
+                issuer: "https://idp.corp".to_string(),
+                client_id: "elastane-cli".to_string(),
+                scopes: vec!["openid".to_string(), "email".to_string()],
+                bearer_type: "id".to_string(),
+                audience: Some("https://elastane.corp/api".to_string()),
+            }],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let round_trip: LoginHintsResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, resp);
+    }
+
+    #[test]
+    fn login_hint_omits_absent_audience_and_scopes() {
+        let hint = LoginHintDto {
+            issuer: "https://idp.corp".to_string(),
+            client_id: "elastane-cli".to_string(),
+            scopes: Vec::new(),
+            bearer_type: "access".to_string(),
+            audience: None,
+        };
+        let json = serde_json::to_string(&hint).unwrap();
+        assert!(!json.contains("audience"), "audience should be omitted, got {json}");
+        assert!(!json.contains("scopes"), "empty scopes should be omitted, got {json}");
+    }
+
+    #[test]
+    fn idp_issuer_dto_round_trips_login_bearer_type() {
+        let dto = IdpIssuerDto {
+            issuer: "https://idp.corp".to_string(),
+            key_source_kind: "discovery".to_string(),
+            key_source_url: "https://idp.corp/.well-known/openid-configuration".to_string(),
+            audiences: Vec::new(),
+            audience_required: false,
+            algorithms: vec!["RS256".to_string()],
+            leeway_secs: 60,
+            identity_claim: "email".to_string(),
+            principal_type_rules: Vec::new(),
+            attribute_claims: Vec::new(),
+            max_token_lifetime_secs: None,
+            validation_mode: "local_jwt".to_string(),
+            introspection_endpoint: String::new(),
+            introspection_client_id: None,
+            introspection_client_secret_env: None,
+            introspection_cache_max_secs: None,
+            client_id: Some("elastane-cli".to_string()),
+            client_secret_env: None,
+            redirect_url: None,
+            scopes: Vec::new(),
+            login_bearer_type: Some("id".to_string()),
+        };
+        let json = serde_json::to_string(&dto).unwrap();
+        assert!(json.contains("\"login_bearer_type\":\"id\""), "got {json}");
+        let round_trip: IdpIssuerDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip, dto);
     }
 }

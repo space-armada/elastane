@@ -221,6 +221,10 @@ pub struct AuthCodeConfig {
     pub redirect_url: Option<String>,
     /// Requested scopes. Empty selects [`DEFAULT_AUTHCODE_SCOPES`].
     pub scopes: Vec<String>,
+    /// Recommended bearer for CLI `elastane login`: `"access"` or `"id"`. `None`
+    /// leaves the CLI default (`access`). Advertised by the login-hints endpoint;
+    /// distinct from the browser flow, which always validates the ID token.
+    pub login_bearer_type: Option<String>,
 }
 
 /// Scopes requested when an issuer configures no explicit scope list.
@@ -494,11 +498,21 @@ impl IssuerConfig {
                             .to_string(),
                     ));
                 }
+                let login_bearer_type = match record.login_bearer_type.as_deref().filter(|s| !s.is_empty()) {
+                    Some(mode) if mode == "access" || mode == "id" => Some(mode.to_string()),
+                    Some(other) => {
+                        return Err(invalid(format!(
+                            "login_bearer_type must be `access` or `id`, got `{other}`"
+                        )));
+                    }
+                    None => None,
+                };
                 Some(AuthCodeConfig {
                     client_id: client_id.to_string(),
                     client_secret_env: record.client_secret_env.clone().filter(|s| !s.is_empty()),
                     redirect_url: record.redirect_url.clone().filter(|s| !s.is_empty()),
                     scopes: record.scopes.clone(),
+                    login_bearer_type,
                 })
             }
             None => None,
@@ -587,6 +601,7 @@ impl IssuerConfig {
             client_secret_env: self.authcode.as_ref().and_then(|a| a.client_secret_env.clone()),
             redirect_url: self.authcode.as_ref().and_then(|a| a.redirect_url.clone()),
             scopes: self.authcode.as_ref().map(|a| a.scopes.clone()).unwrap_or_default(),
+            login_bearer_type: self.authcode.as_ref().and_then(|a| a.login_bearer_type.clone()),
         }
     }
 }
@@ -979,6 +994,7 @@ mod tests {
             client_secret_env: Some("ELASTANE_OIDC_CLIENT_SECRET".to_string()),
             redirect_url: Some("https://mem.example.com/ui/callback".to_string()),
             scopes: vec!["openid".to_string(), "email".to_string()],
+            login_bearer_type: Some("id".to_string()),
         })
     }
 
@@ -993,6 +1009,7 @@ mod tests {
             Some("https://mem.example.com/ui/callback")
         );
         assert_eq!(record.scopes, vec!["openid", "email"]);
+        assert_eq!(record.login_bearer_type.as_deref(), Some("id"));
 
         let rebuilt = IssuerConfig::from_record(&record).unwrap();
         assert!(rebuilt.has_authcode());
@@ -1000,6 +1017,18 @@ mod tests {
         assert_eq!(ac.client_id, "elastane-browser");
         assert_eq!(ac.client_secret_env.as_deref(), Some("ELASTANE_OIDC_CLIENT_SECRET"));
         assert_eq!(ac.effective_scopes(), vec!["openid", "email"]);
+        assert_eq!(ac.login_bearer_type.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn from_record_rejects_bad_login_bearer_type() {
+        let mut record = authcode_config().to_record();
+        record.login_bearer_type = Some("bogus".to_string());
+        let err = IssuerConfig::from_record(&record).unwrap_err();
+        assert!(
+            err.to_string().contains("login_bearer_type"),
+            "expected a login_bearer_type error, got {err}"
+        );
     }
 
     #[test]
@@ -1009,6 +1038,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         };
         assert_eq!(ac.effective_scopes(), vec!["openid", "email", "profile"]);
     }

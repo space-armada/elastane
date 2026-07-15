@@ -55,17 +55,17 @@ use elastane_protocol::{
     InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerGrantDto,
     LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
     LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, MaterializeTierConfigDto, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
-    MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse,
-    MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest,
-    MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse,
-    MemoryListItem, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
-    MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse,
-    OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
-    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SkippedLineageDto,
-    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
-    VectorQueryDto,
+    ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
+    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
+    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -625,6 +625,46 @@ fn health_router(manager: Arc<Mutex<DatabaseManager>>) -> Router {
         .with_state(manager)
 }
 
+/// Public OAuth login hints for `elastane login`. Unauthenticated by design: the
+/// user holds no token yet, and the body carries only public OAuth client
+/// metadata (issuer, client id, scopes, recommended bearer type, audience). It
+/// never includes a client secret or its env-var name. Reads live from the
+/// registry so an `idp set` change is reflected without a restart. Advertises
+/// only login-capable issuers — those with a browser/CLI `client_id` configured.
+async fn login_hints(State(state): State<AppState>) -> ApiResult<LoginHintsResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let issuers = registry
+        .list_oidc_issuers()
+        .map_err(map_core_error)?
+        .into_iter()
+        .filter_map(|record| {
+            let client_id = record.client_id.filter(|s| !s.trim().is_empty())?;
+            Some(LoginHintDto {
+                issuer: record.issuer,
+                client_id,
+                scopes: record.scopes,
+                bearer_type: record.login_bearer_type.unwrap_or_else(|| "access".to_string()),
+                // The validation audience doubles as the recommended login
+                // audience; advertise the first when one is configured.
+                audience: record.audiences.into_iter().next(),
+            })
+        })
+        .collect();
+    Ok(Json(LoginHintsResponse { issuers }))
+}
+
+/// Build the public login-hints sub-router. Like [`health_router`] it carries no
+/// auth middleware, so `GET /login/hints` is unauthenticated by construction. It
+/// is merged into the main app (not a separate listener) so `elastane login
+/// --instance <url>` reaches it on the data-plane port. It sits outside the two
+/// data-plane posture arrays, mirroring the `ui` sub-router.
+fn login_hints_router(state: AppState) -> Router {
+    Router::new().route("/login/hints", get(login_hints)).with_state(state)
+}
+
 /// Bind the dedicated health listener and spawn its serve task, or `Ok(None)`
 /// when no `--health-bind` is supplied. The bind happens eagerly so an invalid
 /// address aborts startup the same way `--metrics-bind` does. The listener is
@@ -1078,8 +1118,14 @@ pub(crate) async fn router(
     #[cfg(feature = "ui")]
     let ui = ui_read_router(state.clone());
 
+    // Public login-hints endpoint. Unauthenticated by construction (its own
+    // no-auth sub-router), outside the two data-plane posture arrays like the ui
+    // router. Built before `state` is moved into `admin_router`.
+    let login_hints = login_hints_router(state.clone());
+
     let app = always_auth_data_plane
         .merge(opt_out_data_plane)
+        .merge(login_hints)
         .merge(admin_router(state));
 
     #[cfg(feature = "ui")]
@@ -8392,6 +8438,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: Some("https://mem.test/ui/callback".to_string()),
             scopes: Vec::new(),
+            login_bearer_type: None,
         });
         let config = crate::oidc::OidcConfig::from_iter([issuer_cfg]);
         let fake = Arc::new(FakeAuthCode {
@@ -9333,8 +9380,12 @@ mod tests {
                 // pages are reachable in tests under the `ui` feature.
                 #[cfg(feature = "ui")]
                 let ui_state = state.clone();
+                // Public login-hints sub-router, mirroring production so the
+                // unauthenticated endpoint is reachable in tests.
+                let login_hints = login_hints_router(state.clone());
                 let app = always_auth_data_plane
                     .merge(opt_out_data_plane)
+                    .merge(login_hints)
                     .merge(test_admin_router(state));
                 #[cfg(feature = "ui")]
                 let app = app.merge(ui_read_router(ui_state));
@@ -15218,6 +15269,106 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // ── Login-hints endpoint tests ────────────────────────────────────
+
+    #[test]
+    fn login_hints_advertises_login_capable_issuers_unauthenticated() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        // Auth-required server: reaching /login/hints without a token proves the
+        // endpoint is unauthenticated by construction.
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().expect("registry");
+            // A login-capable issuer: has a client_id, a recommended bearer, an
+            // audience, and a client-secret env-var name that must not leak.
+            let login = crate::oidc::IssuerConfig::new(
+                "https://idp.corp",
+                crate::oidc::KeySource::Discovery("https://idp.corp/.well-known/openid-configuration".to_string()),
+            )
+            .with_audiences(["https://elastane.corp/api"])
+            .with_authcode(crate::oidc::AuthCodeConfig {
+                client_id: "elastane-cli".to_string(),
+                client_secret_env: Some("TOP_SECRET_ENV".to_string()),
+                redirect_url: None,
+                scopes: vec!["openid".to_string(), "email".to_string()],
+                login_bearer_type: Some("id".to_string()),
+            });
+            registry.store_oidc_issuer(&login.to_record()).unwrap();
+
+            // A validation-only issuer with no client_id must not be advertised.
+            let validate_only = crate::oidc::IssuerConfig::new(
+                "https://other.corp",
+                crate::oidc::KeySource::Jwks("https://other.corp/jwks".to_string()),
+            )
+            .with_audiences(["elastane"]);
+            registry.store_oidc_issuer(&validate_only.to_record()).unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client.get(format!("{}/login/hints", server.base_url)).send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "hints endpoint must be unauthenticated");
+        let body = resp.text().unwrap();
+        assert!(
+            !body.contains("TOP_SECRET_ENV"),
+            "login hints must never expose the client-secret env name, got {body}"
+        );
+
+        let parsed: LoginHintsResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.issuers.len(), 1, "only the login-capable issuer is advertised");
+        let hint = &parsed.issuers[0];
+        assert_eq!(hint.issuer, "https://idp.corp");
+        assert_eq!(hint.client_id, "elastane-cli");
+        assert_eq!(hint.scopes, vec!["openid", "email"]);
+        assert_eq!(hint.bearer_type, "id");
+        assert_eq!(hint.audience.as_deref(), Some("https://elastane.corp/api"));
+    }
+
+    #[test]
+    fn login_hints_defaults_bearer_and_is_empty_without_login_issuer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().expect("registry");
+            // Login-capable but no recommended bearer set → defaults to "access".
+            let login = crate::oidc::IssuerConfig::new(
+                "https://idp.corp",
+                crate::oidc::KeySource::Discovery("https://idp.corp/.well-known/openid-configuration".to_string()),
+            )
+            .with_authcode(crate::oidc::AuthCodeConfig {
+                client_id: "elastane-cli".to_string(),
+                client_secret_env: None,
+                redirect_url: None,
+                scopes: Vec::new(),
+                login_bearer_type: None,
+            });
+            registry.store_oidc_issuer(&login.to_record()).unwrap();
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let parsed: LoginHintsResponse = client
+            .get(format!("{}/login/hints", server.base_url))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(parsed.issuers.len(), 1);
+        assert_eq!(parsed.issuers[0].bearer_type, "access");
+        assert!(parsed.issuers[0].audience.is_none());
+    }
+
+    #[test]
+    fn login_hints_empty_when_no_issuers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let server = spawn_server_with_setup_secure(dir.path().to_path_buf(), |_| {});
+
+        let client = reqwest::blocking::Client::new();
+        let resp = client.get(format!("{}/login/hints", server.base_url)).send().unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let parsed: LoginHintsResponse = resp.json().unwrap();
+        assert!(parsed.issuers.is_empty());
     }
 
     // ── Admin middleware tests ────────────────────────────────────────

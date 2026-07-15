@@ -209,6 +209,11 @@ pub struct OidcIssuerRecord {
     /// OAuth scopes requested in the Authorization Code flow. Empty selects the
     /// engine default (`openid email profile`).
     pub scopes: Vec<String>,
+    /// Recommended bearer token for `elastane login` against this issuer:
+    /// `"access"` (the default when `None`) or `"id"`. Advertised to the CLI by the
+    /// login-hints endpoint so an opaque-access IdP (e.g. Google) is zero-config.
+    /// An older record without this column reads back as `None`.
+    pub login_bearer_type: Option<String>,
 }
 
 /// A revoked-token denylist entry persisted in the registry.
@@ -1936,6 +1941,12 @@ impl LayerRegistry {
             Value::String(record.redirect_url.clone().unwrap_or_default().into()),
         );
         params.insert("p20".to_owned(), Value::String(scopes_json.into()));
+        // Recommended CLI login bearer. Optional; stored as `""` when unset and
+        // mapped back to `None` on read, mirroring the other optional login columns.
+        params.insert(
+            "p21".to_owned(),
+            Value::String(record.login_bearer_type.clone().unwrap_or_default().into()),
+        );
 
         session.execute_with_params(
             "INSERT (:_OidcIssuerEntry {\
@@ -1945,7 +1956,8 @@ impl LayerRegistry {
                 attribute_claims_json: $p9, created_at: $p10, max_token_lifetime_secs: $p11, \
                 validation_mode: $p12, introspection_endpoint: $p13, introspection_client_id: $p14, \
                 introspection_client_secret_env: $p15, introspection_cache_max_secs: $p16, \
-                client_id: $p17, client_secret_env: $p18, redirect_url: $p19, scopes_json: $p20\
+                client_id: $p17, client_secret_env: $p18, redirect_url: $p19, scopes_json: $p20, \
+                login_bearer_type: $p21\
              })",
             params,
         )?;
@@ -2116,7 +2128,7 @@ const OIDC_ISSUER_RETURN_COLUMNS: &str = "n.issuer, n.key_source_kind, n.key_sou
      n.principal_type_rules_json, n.attribute_claims_json, n.max_token_lifetime_secs, \
      n.validation_mode, n.introspection_endpoint, n.introspection_client_id, \
      n.introspection_client_secret_env, n.introspection_cache_max_secs, \
-     n.client_id, n.client_secret_env, n.redirect_url, n.scopes_json";
+     n.client_id, n.client_secret_env, n.redirect_url, n.scopes_json, n.login_bearer_type";
 
 /// Columns returned by OIDC jti-revocation queries, in fixed order.
 const OIDC_JTI_RETURN_COLUMNS: &str = "n.issuer, n.jti, n.expires_at, n.revoked_at, n.reason";
@@ -2264,6 +2276,8 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
     let client_secret_env = non_empty_string(row.get(17));
     let redirect_url = non_empty_string(row.get(18));
     let scopes = parse_oidc_json_vec(value_as_str(row.get(19).unwrap_or(&Value::Null)), &issuer)?;
+    // Absent on records written before login-hints support; reads back as `None`.
+    let login_bearer_type = non_empty_string(row.get(20));
 
     Ok(OidcIssuerRecord {
         issuer,
@@ -2286,6 +2300,7 @@ fn oidc_issuer_from_row(row: &[Value]) -> Result<OidcIssuerRecord> {
         client_secret_env,
         redirect_url,
         scopes,
+        login_bearer_type,
     })
 }
 
@@ -4414,6 +4429,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         }
     }
 
@@ -4442,6 +4458,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         }
     }
 
@@ -4530,6 +4547,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         };
         reg.store_oidc_issuer(&record).unwrap();
 
@@ -4594,6 +4612,19 @@ mod tests {
     }
 
     #[test]
+    fn oidc_issuer_round_trip_preserves_login_bearer_type() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let mut record = make_oidc_record("https://idp.example.com");
+        record.client_id = Some("elastane-cli".to_string());
+        record.login_bearer_type = Some("id".to_string());
+        reg.store_oidc_issuer(&record).unwrap();
+
+        let loaded = reg.load_oidc_issuer("https://idp.example.com").unwrap().unwrap();
+        assert_eq!(loaded, record);
+        assert_eq!(loaded.login_bearer_type.as_deref(), Some("id"));
+    }
+
+    #[test]
     fn oidc_issuer_defaults_browser_login_absent() {
         // A record with no browser-login config round-trips with those fields
         // empty rather than surfacing a phantom client.
@@ -4605,6 +4636,7 @@ mod tests {
         assert!(loaded.client_secret_env.is_none());
         assert!(loaded.redirect_url.is_none());
         assert!(loaded.scopes.is_empty());
+        assert!(loaded.login_bearer_type.is_none());
     }
 
     #[test]

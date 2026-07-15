@@ -143,6 +143,12 @@ pub(crate) enum IdpAction {
         /// the default `openid email profile`.
         #[arg(long = "scope", requires = "client_id")]
         scopes: Vec<String>,
+
+        /// Recommended bearer for `elastane login` against this issuer: `access`
+        /// (default) or `id`. Advertised by the login-hints endpoint so the CLI is
+        /// zero-config even for an IdP whose access tokens are opaque (e.g. Google).
+        #[arg(long = "login-bearer", value_enum, requires = "client_id")]
+        login_bearer: Option<crate::credential::BearerType>,
     },
 
     /// Show one issuer's trust configuration.
@@ -247,6 +253,7 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
             client_secret_env,
             redirect_url,
             scopes,
+            login_bearer,
         } => {
             let dto = build_issuer_dto(BuildIssuerArgs {
                 issuer,
@@ -268,6 +275,7 @@ async fn run_idp_async(action: IdpAction) -> CliResult<()> {
                 client_secret_env,
                 redirect_url,
                 scopes,
+                login_bearer_type: login_bearer.map(|b| b.as_str().to_string()),
             })?;
             if let Some(dir) = db_dir {
                 return cmd_set_local(&dir, dto);
@@ -381,6 +389,7 @@ struct BuildIssuerArgs<'a> {
     client_secret_env: Option<String>,
     redirect_url: Option<String>,
     scopes: Vec<String>,
+    login_bearer_type: Option<String>,
 }
 
 fn build_issuer_dto(args: BuildIssuerArgs<'_>) -> CliResult<IdpIssuerDto> {
@@ -457,6 +466,7 @@ fn build_issuer_dto(args: BuildIssuerArgs<'_>) -> CliResult<IdpIssuerDto> {
         client_secret_env: args.client_secret_env,
         redirect_url: args.redirect_url,
         scopes: args.scopes,
+        login_bearer_type: args.login_bearer_type,
     })
 }
 
@@ -764,6 +774,16 @@ fn print_issuer(dto: &IdpIssuerDto) {
             }
         }
     }
+    if let Some(client_id) = &dto.client_id {
+        println!("Login client:  {client_id}");
+        if !dto.scopes.is_empty() {
+            println!("Login scopes:  {}", dto.scopes.join(", "));
+        }
+        println!(
+            "Login bearer:  {}",
+            dto.login_bearer_type.as_deref().unwrap_or("access")
+        );
+    }
 }
 
 fn print_issuer_list(issuers: impl Iterator<Item = IdpIssuerDto>) {
@@ -895,6 +915,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         })
         .unwrap()
     }
@@ -920,6 +941,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         })
         .unwrap()
     }
@@ -1182,6 +1204,7 @@ mod tests {
             client_secret_env: None,
             redirect_url: None,
             scopes: Vec::new(),
+            login_bearer_type: None,
         }
     }
 
@@ -1192,6 +1215,19 @@ mod tests {
             panic!("expected Validation error");
         };
         assert!(reason.contains("--introspection-url"));
+    }
+
+    #[test]
+    fn build_dto_carries_login_bearer_type() {
+        let dto = build_issuer_dto(BuildIssuerArgs {
+            discovery_url: Some("https://idp.example.com/.well-known/openid-configuration".to_string()),
+            client_id: Some("elastane-cli".to_string()),
+            login_bearer_type: Some("id".to_string()),
+            ..minimal_args("https://idp.example.com")
+        })
+        .unwrap();
+        assert_eq!(dto.client_id.as_deref(), Some("elastane-cli"));
+        assert_eq!(dto.login_bearer_type.as_deref(), Some("id"));
     }
 
     #[test]

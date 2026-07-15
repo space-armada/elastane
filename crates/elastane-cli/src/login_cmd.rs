@@ -12,6 +12,7 @@
 //! testable against a fake IdP and a fake redirect without a live network.
 
 use base64::Engine;
+use elastane_protocol::{LoginHintDto, LoginHintsResponse};
 
 use crate::credential::{BearerType, LoginSession, bearer_expiry, store_login_session};
 use crate::oidc::{
@@ -28,9 +29,10 @@ const DEFAULT_LOGIN_SCOPES: [&str; 4] = ["openid", "email", "profile", "offline_
 
 /// Arguments for `elastane login`.
 ///
-/// `--issuer` and `--client-id` are required here because the server-advertised
-/// login hints are not available yet; they become the override and older-server
-/// fallback once that endpoint lands.
+/// Client config (issuer, client id, scopes, bearer type, audience) defaults from
+/// the server's login-hints endpoint, so a current instance needs only
+/// `--instance`. The flags below override the advertised values and are the
+/// fallback for an older server that lacks the endpoint.
 #[derive(Debug, clap::Args)]
 pub(crate) struct LoginArgs {
     /// The elastane instance to authenticate against (e.g. https://elastane.corp).
@@ -38,24 +40,27 @@ pub(crate) struct LoginArgs {
     pub instance: String,
 
     /// The OIDC issuer URL. Its `.well-known/openid-configuration` is fetched to
-    /// discover the authorize and token endpoints.
+    /// discover the authorize and token endpoints. Defaults from the server's
+    /// advertised login hints; required only against a server that lacks them.
     #[arg(long)]
-    pub issuer: String,
+    pub issuer: Option<String>,
 
     /// The OAuth client id registered at the issuer for this CLI (a public,
-    /// PKCE-only native-app client).
+    /// PKCE-only native-app client). Defaults from the server's advertised login
+    /// hints; required only against a server that lacks them.
     #[arg(long)]
-    pub client_id: String,
+    pub client_id: Option<String>,
 
-    /// A scope to request; repeat for several. Defaults to
-    /// `openid email profile offline_access` when omitted.
+    /// A scope to request; repeat for several. Defaults to the server-advertised
+    /// scopes, then to `openid email profile offline_access`.
     #[arg(long = "scope")]
     pub scope: Vec<String>,
 
-    /// Which token to present to the server as the bearer: `access` (default) or
-    /// `id`. Use `id` for IdPs whose access tokens are opaque (e.g. Google).
-    #[arg(long, value_enum, default_value_t = BearerType::Access)]
-    pub bearer: BearerType,
+    /// Which token to present to the server as the bearer: `access` or `id`. Use
+    /// `id` for IdPs whose access tokens are opaque (e.g. Google). Defaults from
+    /// the advertised hints, then to `access`.
+    #[arg(long, value_enum)]
+    pub bearer: Option<BearerType>,
 
     /// A provider-specific parameter to append to the authorize request, as
     /// `key=value`; repeat for several. Carries extras such as `hd`, `prompt`, or
@@ -89,6 +94,7 @@ fn parse_auth_param(raw: &str) -> Result<(String, String), String> {
 }
 
 /// The resolved, non-secret inputs a single login flow needs.
+#[derive(Debug)]
 struct FlowParams {
     issuer: String,
     client_id: String,
@@ -121,6 +127,13 @@ trait CodeReceiver: Send {
 /// A failure encountered while running the login flow.
 #[derive(Debug, thiserror::Error)]
 enum LoginError {
+    #[error(
+        "{0} is required: the server advertised no login hints for it. Pass --issuer and \
+         --client-id, or configure browser login on the server with `elastane idp set`."
+    )]
+    MissingConfig(&'static str),
+    #[error("the server advertises multiple login issuers ({0}); pass --issuer to choose one")]
+    AmbiguousIssuer(String),
     #[error("could not resolve issuer endpoints: {0}")]
     Discovery(String),
     #[error("could not build the authorization URL: {0}")]
@@ -157,20 +170,19 @@ pub(crate) fn run_login(args: LoginArgs) -> CliResult<()> {
 
 async fn run_login_async(args: LoginArgs) -> CliResult<()> {
     let instance = args.instance.trim_end_matches('/').to_string();
-    let issuer = args.issuer.trim_end_matches('/').to_string();
-    let scopes = if args.scope.is_empty() {
-        DEFAULT_LOGIN_SCOPES.iter().map(|s| s.to_string()).collect()
-    } else {
-        args.scope.clone()
-    };
-    let params = FlowParams {
-        discovery_url: format!("{issuer}/.well-known/openid-configuration"),
-        issuer,
-        client_id: args.client_id.clone(),
-        scopes,
-        bearer_type: args.bearer,
-        auth_params: args.auth_param.clone(),
-    };
+
+    // Best-effort: fetch the server-advertised login hints so a current instance
+    // is zero-config. A missing endpoint or unreachable server yields `None`, and
+    // resolution falls back to the local flags.
+    let hints_fetcher = HttpHintsFetcher::new().map_err(|e| CliError::Login {
+        reason: format!("could not build the hints client: {e}"),
+    })?;
+    let hints = hints_fetcher
+        .fetch_hints(&instance)
+        .await
+        .map_err(|reason| CliError::Login { reason })?;
+
+    let params = resolve_flow_params(&args, hints).map_err(|e| CliError::Login { reason: e.to_string() })?;
 
     let transport = HttpOidcClient::new().map_err(|e| CliError::Login {
         reason: format!("could not build the OAuth client: {e}"),
@@ -208,6 +220,131 @@ async fn run_login_async(args: LoginArgs) -> CliResult<()> {
         Err(other) => Err(CliError::Login {
             reason: other.to_string(),
         }),
+    }
+}
+
+/// Merge the local flags with the server-advertised hints into the resolved
+/// [`FlowParams`]. Local flags always win; the hints fill every value the caller
+/// left unset. Pure so the precedence is unit-testable without a network.
+fn resolve_flow_params(args: &LoginArgs, hints: Option<LoginHintsResponse>) -> Result<FlowParams, LoginError> {
+    let advertised = hints.map(|h| h.issuers).unwrap_or_default();
+
+    // Pick the advertised hint this login uses. `--issuer` selects it by value;
+    // with no `--issuer`, a single advertised issuer is used and several are
+    // ambiguous.
+    let selected: Option<LoginHintDto> = match &args.issuer {
+        Some(iss) => {
+            let iss = iss.trim_end_matches('/');
+            advertised.into_iter().find(|h| h.issuer.trim_end_matches('/') == iss)
+        }
+        None => {
+            if advertised.len() > 1 {
+                let names = advertised
+                    .iter()
+                    .map(|h| h.issuer.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(LoginError::AmbiguousIssuer(names));
+            }
+            advertised.into_iter().next()
+        }
+    };
+
+    let issuer = args
+        .issuer
+        .clone()
+        .or_else(|| selected.as_ref().map(|h| h.issuer.clone()))
+        .ok_or(LoginError::MissingConfig("--issuer"))?;
+    let issuer = issuer.trim_end_matches('/').to_string();
+
+    let client_id = args
+        .client_id
+        .clone()
+        .or_else(|| selected.as_ref().map(|h| h.client_id.clone()))
+        .ok_or(LoginError::MissingConfig("--client-id"))?;
+
+    // scopes: explicit flags, then advertised scopes, then the CLI default (which
+    // includes `offline_access` so the session can refresh).
+    let scopes = if !args.scope.is_empty() {
+        args.scope.clone()
+    } else {
+        match selected.as_ref().map(|h| h.scopes.clone()).unwrap_or_default() {
+            hint_scopes if !hint_scopes.is_empty() => hint_scopes,
+            _ => DEFAULT_LOGIN_SCOPES.iter().map(|s| s.to_string()).collect(),
+        }
+    };
+
+    // bearer: `--bearer`, then the advertised recommendation, then `access`.
+    let bearer_type = args
+        .bearer
+        .or_else(|| selected.as_ref().and_then(|h| BearerType::from_wire(&h.bearer_type)))
+        .unwrap_or_default();
+
+    // Append an advertised audience as an authorize `audience` param only when the
+    // caller passed no explicit `audience`/`resource` of their own.
+    let mut auth_params = args.auth_param.clone();
+    if let Some(audience) = selected.as_ref().and_then(|h| h.audience.clone()) {
+        let has_explicit = auth_params.iter().any(|(k, _)| k == "audience" || k == "resource");
+        if !has_explicit {
+            auth_params.push(("audience".to_string(), audience));
+        }
+    }
+
+    Ok(FlowParams {
+        discovery_url: format!("{issuer}/.well-known/openid-configuration"),
+        issuer,
+        client_id,
+        scopes,
+        bearer_type,
+        auth_params,
+    })
+}
+
+/// A source of the server-advertised login hints. In production this is an HTTP
+/// GET against the instance; tests supply a fake.
+#[async_trait::async_trait]
+trait HintsFetcher {
+    /// Fetch the instance's advertised login hints. `Ok(None)` when the server has
+    /// no such endpoint (older server) or is unreachable, so the caller falls back
+    /// to local flags rather than failing.
+    async fn fetch_hints(&self, instance_url: &str) -> Result<Option<LoginHintsResponse>, String>;
+}
+
+/// Production [`HintsFetcher`]: a redirect-disabled HTTP GET of
+/// `{instance}/login/hints`, mirroring the SSRF-hardened OIDC client.
+struct HttpHintsFetcher {
+    client: reqwest::Client,
+}
+
+impl HttpHintsFetcher {
+    fn new() -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait::async_trait]
+impl HintsFetcher for HttpHintsFetcher {
+    async fn fetch_hints(&self, instance_url: &str) -> Result<Option<LoginHintsResponse>, String> {
+        let url = format!("{}/login/hints", instance_url.trim_end_matches('/'));
+        // An unreachable server (down, or a bare IdP URL) is not fatal: fall back
+        // to flags. Only a 2xx with an unparsable body is surfaced as an error,
+        // since that is a live-but-broken endpoint the operator should see.
+        let resp = match self.client.get(&url).send().await {
+            Ok(resp) => resp,
+            Err(_) => return Ok(None),
+        };
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let hints = resp
+            .json::<LoginHintsResponse>()
+            .await
+            .map_err(|e| format!("the server returned malformed login hints: {e}"))?;
+        Ok(Some(hints))
     }
 }
 
@@ -711,6 +848,135 @@ mod tests {
             bearer_type: BearerType::Access,
             auth_params: Vec::new(),
         }
+    }
+
+    /// A `LoginArgs` with only `--instance` set — the zero-flag case.
+    fn bare_args() -> LoginArgs {
+        LoginArgs {
+            instance: "https://elastane.corp".to_string(),
+            issuer: None,
+            client_id: None,
+            scope: Vec::new(),
+            bearer: None,
+            auth_param: Vec::new(),
+            device: false,
+            redirect_port: None,
+        }
+    }
+
+    fn hint(issuer: &str, client_id: &str) -> LoginHintDto {
+        LoginHintDto {
+            issuer: issuer.to_string(),
+            client_id: client_id.to_string(),
+            scopes: vec!["openid".to_string(), "email".to_string()],
+            bearer_type: "id".to_string(),
+            audience: Some("https://elastane.corp/api".to_string()),
+        }
+    }
+
+    #[test]
+    fn resolve_uses_hints_when_no_flags() {
+        let hints = LoginHintsResponse {
+            issuers: vec![hint("https://idp.corp", "advertised-client")],
+        };
+        let resolved = resolve_flow_params(&bare_args(), Some(hints)).unwrap();
+        assert_eq!(resolved.issuer, "https://idp.corp");
+        assert_eq!(resolved.client_id, "advertised-client");
+        assert_eq!(resolved.scopes, vec!["openid", "email"]);
+        assert_eq!(resolved.bearer_type, BearerType::Id);
+        assert_eq!(
+            resolved.auth_params,
+            vec![("audience".to_string(), "https://elastane.corp/api".to_string())]
+        );
+    }
+
+    #[test]
+    fn resolve_flags_override_hints() {
+        let hints = LoginHintsResponse {
+            issuers: vec![hint("https://idp.corp", "advertised-client")],
+        };
+        let args = LoginArgs {
+            issuer: Some("https://idp.corp".to_string()),
+            client_id: Some("flag-client".to_string()),
+            scope: vec!["custom".to_string()],
+            bearer: Some(BearerType::Access),
+            ..bare_args()
+        };
+        let resolved = resolve_flow_params(&args, Some(hints)).unwrap();
+        assert_eq!(resolved.client_id, "flag-client");
+        assert_eq!(resolved.scopes, vec!["custom"]);
+        assert_eq!(resolved.bearer_type, BearerType::Access);
+    }
+
+    #[test]
+    fn resolve_falls_back_to_default_scopes_when_hint_scopes_empty() {
+        let mut h = hint("https://idp.corp", "c");
+        h.scopes = Vec::new();
+        h.audience = None;
+        let hints = LoginHintsResponse { issuers: vec![h] };
+        let resolved = resolve_flow_params(&bare_args(), Some(hints)).unwrap();
+        assert_eq!(resolved.scopes, vec!["openid", "email", "profile", "offline_access"]);
+    }
+
+    #[test]
+    fn resolve_without_hints_or_flags_errors() {
+        let err = resolve_flow_params(&bare_args(), None).unwrap_err();
+        assert!(matches!(err, LoginError::MissingConfig("--issuer")));
+    }
+
+    #[test]
+    fn resolve_with_flags_but_no_hints_succeeds() {
+        let args = LoginArgs {
+            issuer: Some("https://idp.corp/".to_string()),
+            client_id: Some("flag-client".to_string()),
+            ..bare_args()
+        };
+        let resolved = resolve_flow_params(&args, None).unwrap();
+        // Trailing slash trimmed; default scopes applied; bearer defaults to access.
+        assert_eq!(resolved.issuer, "https://idp.corp");
+        assert_eq!(resolved.client_id, "flag-client");
+        assert_eq!(resolved.bearer_type, BearerType::Access);
+        assert!(resolved.auth_params.is_empty());
+    }
+
+    #[test]
+    fn resolve_multiple_issuers_without_flag_is_ambiguous() {
+        let hints = LoginHintsResponse {
+            issuers: vec![hint("https://a.corp", "a"), hint("https://b.corp", "b")],
+        };
+        let err = resolve_flow_params(&bare_args(), Some(hints)).unwrap_err();
+        assert!(matches!(err, LoginError::AmbiguousIssuer(_)));
+    }
+
+    #[test]
+    fn resolve_selects_advertised_issuer_by_flag() {
+        let hints = LoginHintsResponse {
+            issuers: vec![hint("https://a.corp", "client-a"), hint("https://b.corp", "client-b")],
+        };
+        let args = LoginArgs {
+            issuer: Some("https://b.corp".to_string()),
+            ..bare_args()
+        };
+        let resolved = resolve_flow_params(&args, Some(hints)).unwrap();
+        assert_eq!(resolved.issuer, "https://b.corp");
+        assert_eq!(resolved.client_id, "client-b");
+    }
+
+    #[test]
+    fn resolve_does_not_inject_audience_when_user_set_one() {
+        let hints = LoginHintsResponse {
+            issuers: vec![hint("https://idp.corp", "c")],
+        };
+        let args = LoginArgs {
+            auth_param: vec![("resource".to_string(), "urn:mine".to_string())],
+            ..bare_args()
+        };
+        let resolved = resolve_flow_params(&args, Some(hints)).unwrap();
+        // Only the user's own param survives; the advertised audience is not added.
+        assert_eq!(
+            resolved.auth_params,
+            vec![("resource".to_string(), "urn:mine".to_string())]
+        );
     }
 
     #[tokio::test]
