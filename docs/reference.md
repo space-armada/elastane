@@ -570,6 +570,43 @@ Revoke a token identified by its hash prefix.
 elastane token revoke --db-dir PATH HASH_PREFIX
 ```
 
+### elastane login
+
+Authenticate an interactive CLI user against the IdP the server trusts, via a
+standard OAuth flow, and cache the session in the system keychain. Refreshes the
+bearer automatically. Zero-config against a server that advertises login hints;
+flags override. For the full flow and provider values, see
+[operations/oidc-setup.md](operations/oidc-setup.md).
+
+```
+elastane login --instance URL [--device] [--bearer access|id] [flags...]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--instance` | Server to authenticate against (required) |
+| `--issuer` | OIDC issuer URL; defaults from the server's advertised hints |
+| `--client-id` | Public, PKCE-only native-app client id; defaults from the hints |
+| `--bearer` | Token to present: `access` (default) or `id` (for opaque-access IdPs like Google); defaults from the hints |
+| `--scope` | Scope to request (repeatable; defaults to advertised scopes, then `openid email profile offline_access`) |
+| `--auth-param` | Extra authorize-request parameter `key=value` (repeatable), e.g. `hd`, `prompt`, `resource`/`audience` |
+| `--device` | Use the device-code flow instead of the loopback browser flow, for SSH/headless sessions |
+| `--redirect-port` | Fixed loopback redirect port instead of an ephemeral one, when the issuer requires an exact redirect URI |
+
+### elastane logout
+
+Clear the cached login session for a server. Revokes the refresh token via
+RFC 7009 when the IdP advertises a revocation endpoint; the local session is
+cleared either way.
+
+```
+elastane logout --instance URL
+```
+
+| Flag | Description |
+|------|-------------|
+| `--instance` | Server to sign out of (required) |
+
 ### elastane credential store
 
 Store a credential for a remote server in the system keychain. Reads the
@@ -589,7 +626,9 @@ elastane credential delete --server URL
 
 ### elastane credential show
 
-Check whether a credential exists for a remote server.
+Check whether a credential exists for a remote server. Also reports a cached
+login session for that server — its issuer, identity, bearer type, and expiry —
+when one exists.
 
 ```
 elastane credential show --server URL
@@ -720,6 +759,7 @@ elastane idp set --db-dir PATH ISSUER --discovery-url URL --audience AUD [flags.
 | `--client-secret-env` | Env var holding the browser-login client secret; omit for a public (PKCE) client |
 | `--redirect-url` | Absolute redirect URI (`.../ui/callback`) registered at the IdP |
 | `--scope` | OAuth scope requested during browser login (repeatable; default `openid email profile`) |
+| `--login-bearer` | Recommended bearer for `elastane login`: `access` (default) or `id` for opaque-access IdPs; advertised by the login-hints endpoint. Requires `--client-id` |
 
 #### idp get
 

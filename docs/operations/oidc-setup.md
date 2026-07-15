@@ -23,7 +23,10 @@ elastane consumes IdP tokens two ways:
 - **Bearer token** — a client (the CLI, an agent, a sync job) sends
   `Authorization: Bearer <token>` on every request. elastane verifies the token's
   signature locally against the issuer's published keys. This needs a **JWT
-  access token whose audience is the value you configure in elastane**.
+  access token whose audience is the value you configure in elastane**. An
+  interactive CLI user obtains and refreshes that token with
+  [`elastane login`](#client-login-elastane-login); services bring a static key
+  or an environment token.
 - **Browser login** — the operator UI runs the OAuth Authorization Code flow and
   elastane validates the returned ID token. This is the path Google fits best.
 
@@ -140,7 +143,32 @@ elastane idp set https://idp.example.com \
 Register `https://elastane.corp/ui/callback` as an allowed redirect URI in the
 IdP. Omit `--client-secret-env` for a public (PKCE-only) client.
 
-### 7. Verify
+### 7. (Optional) Advertise login hints for zero-config `elastane login`
+
+The server exposes an unauthenticated `GET /login/hints` endpoint. It advertises
+the login-capable issuers you trust so `elastane login --instance <url>` runs
+with no local flags. It carries only public OAuth metadata — issuer, client id,
+scopes, recommended bearer type, and audience — and never a client secret.
+
+An issuer is advertised once it has a `--client-id`. Set the recommended bearer
+type so the CLI picks the right token without the user knowing the provider:
+
+```bash
+elastane idp set https://idp.example.com \
+    --instance https://elastane.corp \
+    --discovery-url https://idp.example.com/.well-known/openid-configuration \
+    --audience elastane \
+    --client-id <oauth-client-id> \
+    --login-bearer access
+```
+
+Use `--login-bearer id` for an IdP whose access tokens are opaque (e.g. Google),
+so `elastane login` presents the ID token by default. The endpoint reads live
+from the registry, so a `--login-bearer` change takes effect without restarting
+`elastane serve`. Clients running against a server without this endpoint fall
+back to local `elastane login` flags (see [Client login](#client-login-elastane-login)).
+
+### 8. Verify
 
 Obtain a token from the IdP and make an authenticated request:
 
@@ -165,7 +193,11 @@ The generic steps stay the same; only these values change.
 | **`email` / `email_verified`** | In the ID token | Add to access-token claims | ID token only; add to access token via an Action, or identify by `sub` |
 | **Groups / roles** | Not in the token by default | Add a Groups claim (with a filter) | Add a namespaced custom claim via an Action |
 | **Best-fit elastane path** | OAuth-client ID token for human CLI, service-account ID token for CI, browser login for the UI ([see below](#google-specifics-which-token-the-client-presents)) | Bearer JWT and browser login | Bearer JWT and browser login |
-| **Native login flag (planned)** | `--bearer id` | `--bearer access` (default) | `--bearer access` (default) |
+| **`elastane login`** | `--bearer id` (access tokens are opaque) | `--bearer access` (default) | `--bearer access` (default) |
+
+Advertise the right default per issuer with `elastane idp set --login-bearer`
+([step 7](#7-optional-advertise-login-hints-for-zero-config-elastane-login)) so
+users need no `--bearer` flag.
 
 ### Google specifics: which token the client presents
 
@@ -197,17 +229,15 @@ elastane validates. How a client obtains one differs by caller:
 
 - **Interactive humans on the CLI:** register **one** OAuth client for elastane (a
   Desktop/installed-app client) and set the project's OAuth consent screen to
-  **Internal**, so only your Workspace users can complete the flow. Each user
-  signs in once; a helper then uses the stored refresh token to print a fresh
-  Google **ID token** (whose `aud` is your client id), and elastane's
-  `credential_command` serves it on the bearer path, refreshing on expiry. Set
-  `--audience <your-oauth-client-id>` and `--identity-claim email`. No
-  per-user service account and no static key — each user authenticates as their
-  own Google email. elastane has no built-in `elastane login` yet, so you supply
-  the small refresh-token-to-ID-token helper (a native login flow is the natural
-  first-class replacement). Do **not** use `gcloud auth print-identity-token` for
-  users: for user credentials its audience is gcloud's own globally-shared client,
-  which you would then have to trust.
+  **Internal**, so only your Workspace users can complete the flow. Set
+  `--audience <your-oauth-client-id>`, `--identity-claim email`, and
+  `--login-bearer id`. Each user then runs `elastane login`, which signs in once
+  through the browser and presents Google's **ID token** (whose `aud` is your
+  client id) on the bearer path, refreshing it automatically from the cached
+  refresh token. No per-user service account and no static key — each user
+  authenticates as their own Google email. Do **not** use
+  `gcloud auth print-identity-token` for users: for user credentials its audience
+  is gcloud's own globally-shared client, which you would then have to trust.
 
 **Caveat — audience strength depends on the path.** `https://accounts.google.com`
 is a global issuer shared by every Google account, so what keeps outsiders out
@@ -245,27 +275,70 @@ elastane idp set https://<org>.okta.com/oauth2/<serverId> \
     --attribute-claim groups
 ```
 
-## Client login (planned)
+## Client login (`elastane login`)
 
-A native `elastane login` command is planned but **not yet available**. Until it
-ships, interactive users obtain and refresh tokens with a credential command (see
-the Google example above), and services use static keys or an environment token.
+`elastane login` runs a standard OAuth flow against whatever IdP the server
+trusts, caches a refresh token in the OS keychain, and keeps the CLI and
+`elastane sync` authenticated without a user-supplied helper. It stays
+provider-agnostic — the flow comes from the issuer's OIDC discovery document, and
+provider differences are optional flags. Services still use static keys or an
+environment token; `login` is the interactive-human path.
 
-When it lands, `elastane login` will run a standard OAuth flow against whatever
-IdP the server trusts and cache a refresh token in the OS keychain, so the CLI and
-`elastane sync` stay authenticated without a user-supplied helper. It stays
-provider-agnostic — the flow comes from the issuer's OIDC discovery document — and
-provider differences are optional flags:
+Against a server that advertises login hints ([step 7](#7-optional-advertise-login-hints-for-zero-config-elastane-login)),
+`login` needs no other flags:
 
-- `--bearer access|id` — present the access token (default, for IdPs that mint a
-  JWT access token for your audience) or the ID token (for IdPs whose access
-  tokens are opaque, such as Google).
-- `--device` — use the device-code flow instead of a browser redirect, for
-  headless or SSH sessions.
-- `--auth-param key=value` — pass an extra authorize-request parameter, such as a
-  hosted-domain hint.
+```bash
+# Loopback browser flow (Authorization Code + PKCE).
+elastane login --instance https://elastane.corp
 
-The sections above describe how to authenticate today, before this command exists.
+# Headless / SSH: device-code flow prints a URL and a short user code.
+elastane login --instance https://elastane.corp --device
+
+# Thereafter the CLI and sync stay authenticated; tokens refresh silently.
+elastane memory search "deploy runbook" --instance https://elastane.corp
+
+# End the session (and revoke the refresh token if the IdP supports it).
+elastane logout --instance https://elastane.corp
+```
+
+Flags override the advertised hints and are the fallback against an older server
+without the endpoint:
+
+| Flag | Meaning |
+|------|---------|
+| `--instance` | The elastane server to authenticate against (required). |
+| `--issuer` | OIDC issuer URL; its discovery document resolves the endpoints. Defaults from the advertised hints. |
+| `--client-id` | Public, PKCE-only native-app client id. Defaults from the advertised hints. |
+| `--bearer access\|id` | Which token to present. Default `access`; use `id` for IdPs whose access tokens are opaque (Google). Defaults from the advertised hints. |
+| `--scope` | Scope to request (repeatable). Defaults to the advertised scopes, then `openid email profile offline_access`. |
+| `--auth-param key=value` | Extra authorize-request parameter (repeatable), e.g. `hd`, `prompt`, or an explicit `resource`/`audience`. |
+| `--device` | Use the Device Authorization Grant instead of the loopback browser flow — for SSH, containers, and headless hosts. |
+| `--redirect-port` | Bind the loopback redirect to a fixed port instead of an ephemeral one, when the issuer requires an exact registered redirect URI. |
+
+An IdP whose usable JWT is the ID token, or that needs an extra authorize
+parameter, is handled with the generic flags — no provider branch:
+
+```bash
+elastane login --instance https://elastane.corp \
+    --bearer id --auth-param hd=corp.example.com
+```
+
+`elastane logout --instance <url>` clears the cached session. When the IdP
+advertises an RFC 7009 revocation endpoint, it also revokes the refresh token so
+a leaked cache cannot be replayed; clearing the local session always happens even
+if revocation fails.
+
+`elastane credential show --server <url>` reports a login session — its issuer,
+identity, bearer type, and expiry — alongside any static key for that server.
+
+The credential order is `ELASTANE_API_KEY` → login session → stored static key →
+credential command. `ELASTANE_API_KEY` keeps its top-override role; a login
+session is the primary interactive credential and wins over a configured
+credential command (with a warning that the command is shadowed). The session —
+refresh token, current bearer, and non-secret metadata — lives in one OS-keychain
+entry per instance, never plaintext on disk. Where no keychain is
+available, `login` fails with a pointer to `ELASTANE_API_KEY` or a credential
+command rather than falling back to plaintext.
 
 ## After authentication: what a valid token can do
 
