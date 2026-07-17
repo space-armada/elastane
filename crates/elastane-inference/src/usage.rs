@@ -44,6 +44,7 @@ pub const PROVIDER_OPENROUTER: &str = "openrouter";
 pub const PROVIDER_VOYAGE: &str = "voyage";
 pub const PROVIDER_MISTRAL: &str = "mistral";
 pub const PROVIDER_BEDROCK: &str = "bedrock";
+pub const PROVIDER_OLLAMA: &str = "ollama";
 
 /// Tracing target the usage event is published on. Exposed so the downstream
 /// metrics layer's guard test can pin this contract without re-stringifying

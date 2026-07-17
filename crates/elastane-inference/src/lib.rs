@@ -11,6 +11,7 @@ mod extraction;
 #[cfg(feature = "test-fakes")]
 mod fakes;
 pub mod mistral;
+pub mod ollama;
 pub mod openai;
 mod rate_limit;
 #[cfg(test)]
