@@ -33,6 +33,11 @@ The provider keys the server may need at startup:
 - `ELASTANE_BOOTSTRAP_TOKEN`, only during the one-time bootstrap (see
   [Bootstrap-token lifecycle](#bootstrap-token-lifecycle)).
 
+The `ollama` embedding provider needs no key. It does need the Ollama server
+named by `OLLAMA_HOST` (default `http://localhost:11434`) to be reachable and
+serving the recorded model at serve start. Digest verification hard-fails
+otherwise, and the server refuses to start.
+
 ### The file→env bridge
 
 `elastane serve` reads provider keys **from environment variables only**,

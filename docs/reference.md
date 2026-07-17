@@ -411,7 +411,7 @@ elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --
 | Flag | Description |
 |------|-------------|
 | `NAME` | Database slug (default: `default`) |
-| `--provider` | Embedding backend: `openai`, `mistral`, `voyage`, `bedrock`, `openrouter` |
+| `--provider` | Embedding backend: `openai`, `mistral`, `voyage`, `bedrock`, `openrouter`, `ollama` |
 | `--model` | Model identifier (e.g., `text-embedding-3-small`) |
 | `--dimensions` | Embedding vector dimensions |
 | `--api-key-env` | Environment variable holding the API key |
@@ -420,6 +420,11 @@ elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --
 After `--force`-changing the model, run `db migrate-metadata` followed by
 `db reembed` to rewrite stored vectors. Skipping those steps leaves the
 database with vectors that don't match the configured model.
+
+The `ollama` provider is keyless and ignores `--api-key-env`. It validates the
+model against a running local Ollama server at configuration time and records
+the served artifact digest. See the [Ollama
+provider](llm-providers.md#ollama-local) documentation.
 
 ### elastane db migrate-metadata
 

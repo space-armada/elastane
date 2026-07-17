@@ -264,13 +264,103 @@ Two caveats:
   attributed to `openrouter`, distinct from native `openai`, in usage events and
   traces.
 
+## Ollama (local)
+
+Ollama is a local inference server. It loads open-weight embedding models and
+serves them over HTTP on localhost. Elastane runs no inference itself; it
+talks to the running server. Two things set it apart from the remote
+providers. No text leaves the machine. No vector costs API spend.
+
+| Setting | Value |
+|---------|-------|
+| Host | Resolved from `OLLAMA_HOST`, default `http://localhost:11434` |
+| Authentication | None. The local server is keyless; `--api-key-env` is ignored |
+| Default batch size | 128 texts per request |
+| Timeout | 120 seconds |
+
+The timeout is higher than the remote providers'. A local server cold-loads
+model weights on the first request, and CPU inference of a full batch is slow.
+
+### Setup
+
+Install Ollama and pull the embedding model:
+
+```sh
+ollama pull nomic-embed-text
+```
+
+Then configure the database. No API key is involved:
+
+```sh
+elastane db embedding mydb ollama nomic-embed-text --dimensions 768
+```
+
+Unlike every other provider, `db embedding` for `ollama` contacts the server
+at configuration time. The Ollama server must be running. Configuration
+validates the tuple end to end:
+
+- The model is pulled (via `/api/tags`, which also supplies the artifact
+  digest).
+- The model declares the `embedding` capability (via `/api/show`).
+- A one-text probe embed returns vectors at the configured `--dimensions`.
+
+The probe is the authoritative width check. It accepts a reduced Matryoshka
+width that the model's native embedding length would wrongly reject.
+
+To reach an Ollama server on another host, set `OLLAMA_HOST`. Elastane follows
+Ollama's own parsing rules so every client on the machine agrees on the
+target. A bare `host` or `host:port` gets an `http://` scheme and the default
+port 11434. An explicit `http://` or `https://` scheme switches the default
+port to 80 or 443. Any path suffix is dropped.
+
+### Available embedding models
+
+Dimensions are native widths. Confirm the width and context against the model
+card at configuration time. The value you set is locked once vectors exist.
+
+| Ollama model | Dimensions | Context | Notes |
+|--------------|-----------|---------|-------|
+| `nomic-embed-text` | 768 | 8192 native (2048 Ollama default) | Most-pulled; asymmetric prefixes applied automatically |
+| `embeddinggemma` | 768 (Matryoshka 128–768) | 2048 | Google, on-device focus; task prompts applied automatically; Gemma license terms |
+| `qwen3-embedding:0.6b` | up to 1024 (Matryoshka) | 32K | Strongest sub-1GB multilingual retrieval |
+| `bge-m3` | 1024 | 8192 | Open-weight, broad multilingual; also reachable via OpenRouter |
+| `all-minilm` | 384 | 512 | Smallest and fastest; outperformed on retrieval by the others |
+
+### Ollama-specific caveats
+
+**Artifact identity is pinned by digest.** A model name is not a stable
+identity locally. `ollama pull` can replace the weights behind a name, and the
+quantization a name resolves to varies. Elastane records the model's digest at
+configuration time. Serve start re-fetches the digest and **hard-fails on a
+mismatch** rather than serving vectors from different weights. The error names
+the fix: re-run `db embedding` to re-capture the digest, then `db reembed` to
+migrate existing vectors.
+
+**Context defaults and `num_ctx`.** Requests always send `truncate: false`.
+Input that exceeds the model's context window fails loudly instead of
+embedding a silently truncated prefix. Ollama serves some models below their
+native context — `nomic-embed-text` defaults to 2,048 tokens against an 8,192
+native window. The fix for an overflow error is to raise `num_ctx` on the
+Ollama side, not to re-enable truncation. Elastane exposes no `num_ctx` config
+surface.
+
+**Asymmetric task prefixes are applied automatically.** The strongest
+lightweight models need task prefixes on document-side and query-side text.
+`nomic-embed-text` and `embeddinggemma` are asymmetric this way. Elastane
+applies the correct prefix for each side from a built-in per-model table. No
+operator action is needed, and the prefix is fixed by the locked
+(provider, model) tuple. Models not in the table (`bge-m3`,
+`qwen3-embedding`, `all-minilm`) are embedded verbatim.
+
 ## Choosing a provider
 
 For most users, **OpenAI** is the simplest choice: one API key gives you both
 embedding and extraction. If you're already using Anthropic's Claude and want
 to minimize vendor dependencies for embeddings, **Voyage AI** is a good
 alternative. To reach Gemini or Qwen embedding models without a dedicated
-backend for each, use **OpenRouter**.
+backend for each, use **OpenRouter**. To keep all embedding traffic on the
+machine — no data egress, no per-token cost — use **Ollama**, which serves
+open-weight models locally.
 
 Key considerations:
 

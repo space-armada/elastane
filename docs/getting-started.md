@@ -47,10 +47,11 @@ account with billing configured.
 
 If you'd prefer not to use OpenAI, see
 [docs/llm-providers.md](llm-providers.md) for the supported alternatives
-(Voyage AI, Mistral, AWS Bedrock). Fact extraction defaults to OpenAI, so
-even with a non-OpenAI embedding provider you still need `OPENAI_API_KEY`
-set — unless you also point extraction at AWS Bedrock, which authenticates
-through the AWS credential chain rather than an API key.
+(Voyage AI, Mistral, AWS Bedrock, OpenRouter, and Ollama — the last runs
+open-weight models locally with no API key). Fact extraction defaults to
+OpenAI, so even with a non-OpenAI embedding provider you still need
+`OPENAI_API_KEY` set — unless you also point extraction at AWS Bedrock, which
+authenticates through the AWS credential chain rather than an API key.
 
 The simplest setup is to add the export to your shell profile (`~/.zshrc`,
 `~/.bashrc`, etc.). The server launched by `elastane connect` inherits its
