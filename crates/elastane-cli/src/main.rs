@@ -689,7 +689,7 @@ enum DbAction {
         #[arg(default_value = "default")]
         name: String,
 
-        /// Embedding provider backend (openai, mistral, voyage, bedrock, openrouter).
+        /// Embedding provider backend (openai, mistral, voyage, bedrock, openrouter, ollama).
         #[arg(long)]
         provider: String,
 
@@ -2288,13 +2288,13 @@ fn cmd_db_embedding(
 ) -> CliResult<()> {
     // Validate provider name.
     match provider {
-        "openai" | "mistral" | "voyage" | "bedrock" | "openrouter" => {}
+        "openai" | "mistral" | "voyage" | "bedrock" | "openrouter" | "ollama" => {}
         #[cfg(feature = "test-fakes")]
         "fake" => {}
         _ => {
             return Err(CliError::Validation {
                 reason: format!(
-                    "unknown embedding provider `{provider}`; expected one of: openai, mistral, voyage, bedrock, openrouter"
+                    "unknown embedding provider `{provider}`; expected one of: openai, mistral, voyage, bedrock, openrouter, ollama"
                 ),
             });
         }

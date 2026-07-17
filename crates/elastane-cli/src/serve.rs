@@ -756,8 +756,8 @@ pub(crate) async fn build_embedding_provider(
 
     // Only the HTTP-key providers read a single bearer key, resolved env-first
     // then from the OS keychain keyed by the same `api_key_env` name. Bedrock
-    // authenticates through the AWS credential chain, so its arm never touches
-    // `api_key_env`.
+    // authenticates through the AWS credential chain and Ollama talks to a
+    // keyless local server, so neither arm touches `api_key_env`.
     let api_key = || {
         crate::credential::resolve_provider_api_key(&config.api_key_env).ok_or_else(|| {
             format!(
@@ -790,6 +790,10 @@ pub(crate) async fn build_embedding_provider(
             elastane_inference::bedrock::BedrockEmbeddingProvider::from_default_chain(&config.model, config.dimensions)
                 .await
                 .map_err(|e| format!("failed to create Bedrock embedding provider: {e}"))?,
+        ),
+        "ollama" => Arc::new(
+            elastane_inference::ollama::OllamaEmbeddingProvider::new(&config.model, config.dimensions)
+                .map_err(|e| format!("failed to create Ollama embedding provider: {e}"))?,
         ),
         other => return Err(format!("unknown embedding provider: {other}")),
     };
@@ -19106,6 +19110,34 @@ mod tests {
 
         assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
         assert_eq!(provider.dimensions(), 1024);
+    }
+
+    /// A `--provider ollama` config must build a real Ollama embedding
+    /// provider through the serve path, not fail with `unknown embedding
+    /// provider`. The build only resolves `OLLAMA_HOST` and parses the endpoint
+    /// URL (no server contact), so the test runs without an Ollama server;
+    /// wiremock-driven `embed()` behavior is covered in `ollama.rs`.
+    #[tokio::test]
+    async fn build_embedding_provider_wires_ollama_config() {
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        registry
+            .store_embedding_config(&elastane_core::EmbeddingConfig {
+                provider: "ollama".to_string(),
+                model: "nomic-embed-text".to_string(),
+                dimensions: 768,
+                // Ignored by the ollama arm, which talks to a keyless local
+                // server; left empty to confirm the arm never reads it.
+                api_key_env: String::new(),
+            })
+            .unwrap();
+
+        let provider = build_embedding_provider(&registry)
+            .await
+            .expect("ollama provider builds")
+            .expect("config present");
+
+        assert_eq!(provider.model_id(), "nomic-embed-text");
+        assert_eq!(provider.dimensions(), 768);
     }
 
     /// A `--provider bedrock` config must build a Bedrock extraction provider

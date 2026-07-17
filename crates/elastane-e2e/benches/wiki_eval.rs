@@ -65,7 +65,7 @@ struct EvalConfig {
     mode: &'static str,
     /// Provider backend name passed to `db embedding` and used to build the
     /// in-process provider (`fake`, `openai`, `openrouter`, `mistral`, `voyage`,
-    /// `bedrock`).
+    /// `bedrock`, `ollama`).
     provider: String,
     model: String,
     dimensions: usize,
@@ -567,7 +567,8 @@ fn run_cli(project: &Project, args: &[&str]) -> Vec<u8> {
 }
 
 /// Builds the embedding provider for the run. Fake by default; live providers
-/// are opt-in and read their API key from the configured env var.
+/// are opt-in and read their API key from the configured env var. The keyless
+/// `bedrock` and `ollama` arms never read it.
 async fn build_provider(cfg: &EvalConfig) -> Box<dyn EmbeddingProvider> {
     let api_key = || {
         std::env::var(&cfg.api_key_env)
@@ -600,6 +601,10 @@ async fn build_provider(cfg: &EvalConfig) -> Box<dyn EmbeddingProvider> {
             )
             .await
             .expect("build bedrock provider"),
+        ),
+        "ollama" => Box::new(
+            elastane_inference::ollama::OllamaEmbeddingProvider::new(cfg.model.clone(), cfg.dimensions)
+                .expect("build ollama provider"),
         ),
         other => panic!("unknown embedding provider: {other}"),
     }
