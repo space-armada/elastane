@@ -2277,6 +2277,63 @@ fn check_embedding_lock(
     Ok(Some(warning))
 }
 
+/// Validates an `ollama` embedding config against the running local server
+/// and returns the served artifact's digest for the config to record.
+///
+/// Local artifacts are mutable behind their name (`ollama pull` can replace
+/// the weights), so a valid config must be provable against the server: the
+/// model is pulled (`/api/tags`, which also supplies the digest), it declares
+/// the `embedding` capability (`/api/show`), and a one-text probe embed
+/// returns vectors at the configured width. The probe reuses the provider's
+/// response-width check, which accepts reduced Matryoshka widths that the
+/// model's native embedding length would wrongly reject.
+fn validate_ollama_embedding_config(model: &str, dimensions: usize) -> CliResult<String> {
+    use elastane_inference::{EmbedKind, EmbeddingProvider, ollama};
+
+    let host = ollama::resolve_host(std::env::var("OLLAMA_HOST").ok().as_deref());
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    let digest = runtime
+        .block_on(ollama::fetch_model_digest(&host, model))
+        .map_err(|e| CliError::Validation {
+            reason: format!(
+                "cannot validate embedding model `{model}` against the Ollama server at {host}: {e}. \
+                 The server must be running and the model pulled before configuring the `ollama` provider."
+            ),
+        })?;
+
+    let info = runtime
+        .block_on(ollama::show_model(&host, model))
+        .map_err(|e| CliError::Validation {
+            reason: format!("failed to read model metadata for `{model}` from the Ollama server at {host}: {e}"),
+        })?;
+    if !info.capabilities.iter().any(|c| c == "embedding") {
+        return Err(CliError::Validation {
+            reason: format!("model `{model}` does not declare the `embedding` capability; pick an embedding model"),
+        });
+    }
+
+    let provider = ollama::OllamaEmbeddingProvider::builder(model, dimensions)
+        .with_base_url(&host)
+        .build()
+        .map_err(|e| CliError::Validation {
+            reason: format!("failed to build Ollama embedding provider: {e}"),
+        })?;
+    runtime
+        .block_on(provider.embed(&["elastane embedding probe"], EmbedKind::Document, None))
+        .map_err(|e| {
+            let context = info
+                .context_length
+                .map(|n| format!(" (server-side context length: {n})"))
+                .unwrap_or_default();
+            CliError::Validation {
+                reason: format!("probe embed for model `{model}` at {dimensions} dimensions failed{context}: {e}"),
+            }
+        })?;
+
+    Ok(digest)
+}
+
 fn cmd_db_embedding(
     name: &str,
     provider: &str,
@@ -2300,11 +2357,12 @@ fn cmd_db_embedding(
         }
     }
 
-    let config = EmbeddingConfig {
+    let mut config = EmbeddingConfig {
         provider: provider.to_string(),
         model: model.to_string(),
         dimensions,
         api_key_env: api_key_env.to_string(),
+        digest: None,
     };
 
     let db_dir = instance::resolve_local_db_dir(name);
@@ -2319,6 +2377,12 @@ fn cmd_db_embedding(
         warn!("{warning}");
     }
 
+    // Only `ollama` serves a locally mutable artifact; every other provider
+    // keeps configuring offline.
+    if provider == "ollama" {
+        config.digest = Some(validate_ollama_embedding_config(model, dimensions)?);
+    }
+
     let config_id = registry.store_embedding_config(&config)?;
 
     if json {
@@ -2330,6 +2394,8 @@ fn cmd_db_embedding(
             dimensions: usize,
             api_key_env: &'a str,
             config_id: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            digest: Option<&'a str>,
         }
 
         let output = EmbeddingOutput {
@@ -2339,6 +2405,7 @@ fn cmd_db_embedding(
             dimensions,
             api_key_env,
             config_id,
+            digest: config.digest.as_deref(),
         };
         println!(
             "{}",
@@ -2353,6 +2420,9 @@ fn cmd_db_embedding(
         println!("  Dimensions:  {dimensions}");
         println!("  API key env: {api_key_env}");
         println!("  Config ID:   {config_id}");
+        if let Some(digest) = &config.digest {
+            println!("  Digest:      {digest}");
+        }
     }
 
     Ok(())
@@ -6221,6 +6291,7 @@ new_parent_layer_id = "shared"
                 model: "text-embedding-3-small".to_string(),
                 dimensions: 1536,
                 api_key_env: "OPENAI_API_KEY".to_string(),
+                digest: None,
             },
             false,
         );
@@ -6235,6 +6306,7 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&config), &config, false);
         assert!(result.is_ok());
@@ -6248,12 +6320,14 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let new = EmbeddingConfig {
             provider: "openai".to_string(),
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "NEW_OPENAI_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_ok());
@@ -6267,12 +6341,14 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let new = EmbeddingConfig {
             provider: "voyage".to_string(),
             model: "voyage-3".to_string(),
             dimensions: 1024,
             api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_err());
@@ -6288,12 +6364,14 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let new = EmbeddingConfig {
             provider: "voyage".to_string(),
             model: "voyage-3".to_string(),
             dimensions: 1024,
             api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, true);
         assert!(result.is_ok());
@@ -6314,12 +6392,14 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let new = EmbeddingConfig {
             provider: "mistral".to_string(),
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_err());
@@ -6356,6 +6436,7 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let config_id = manager.registry().unwrap().store_embedding_config(&config).unwrap();
 
@@ -6428,6 +6509,7 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         manager.registry().unwrap().store_embedding_config(&config).unwrap();
 
@@ -6489,6 +6571,7 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let config_id = manager.registry().unwrap().store_embedding_config(&config).unwrap();
 
@@ -6561,12 +6644,14 @@ new_parent_layer_id = "shared"
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let new = EmbeddingConfig {
             provider: "openai".to_string(),
             model: "text-embedding-3-small".to_string(),
             dimensions: 768,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_err());

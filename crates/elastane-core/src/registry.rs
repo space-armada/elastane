@@ -258,6 +258,11 @@ pub struct EmbeddingConfig {
     pub dimensions: usize,
     /// Name of the environment variable holding the API key.
     pub api_key_env: String,
+    /// Content digest of the served model artifact, for providers whose
+    /// artifacts are locally mutable (e.g. Ollama). Recorded identity only —
+    /// not part of the lock tuple. Absent for remote providers, and absence
+    /// skips serve-start verification.
+    pub digest: Option<String>,
 }
 
 /// An entry in the embedding config mapping table, associating a monotonic
@@ -839,9 +844,14 @@ impl LayerRegistry {
         params.insert("p1".to_owned(), Value::String(config.model.as_str().into()));
         params.insert("p2".to_owned(), Value::Int64(config.dimensions as i64));
         params.insert("p3".to_owned(), Value::String(config.api_key_env.as_str().into()));
+        // Empty string stands in for "no digest"; `load` maps it back to None.
+        params.insert(
+            "p4".to_owned(),
+            Value::String(config.digest.as_deref().unwrap_or_default().into()),
+        );
 
         session.execute_with_params(
-            "INSERT (:_EmbeddingConfig {provider: $p0, model: $p1, dimensions: $p2, api_key_env: $p3})",
+            "INSERT (:_EmbeddingConfig {provider: $p0, model: $p1, dimensions: $p2, api_key_env: $p3, digest: $p4})",
             params,
         )?;
 
@@ -853,8 +863,8 @@ impl LayerRegistry {
     /// Loads the persisted embedding configuration, or `None` if not configured.
     pub fn load_embedding_config(&self) -> Result<Option<EmbeddingConfig>> {
         let session = self.db.session();
-        let result =
-            session.execute("MATCH (n:_EmbeddingConfig) RETURN n.provider, n.model, n.dimensions, n.api_key_env")?;
+        let result = session
+            .execute("MATCH (n:_EmbeddingConfig) RETURN n.provider, n.model, n.dimensions, n.api_key_env, n.digest")?;
 
         if result.is_empty() {
             return Ok(None);
@@ -868,12 +878,20 @@ impl LayerRegistry {
             _ => 0,
         };
         let api_key_env = value_as_str(&row[3]).unwrap_or_default().to_string();
+        // Nodes written before the digest field existed have no `digest`
+        // property; both absence and the empty-string sentinel mean None.
+        let digest = row
+            .get(4)
+            .and_then(value_as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
         Ok(Some(EmbeddingConfig {
             provider,
             model,
             dimensions,
             api_key_env,
+            digest,
         }))
     }
 
@@ -3222,12 +3240,48 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
 
         reg.store_embedding_config(&config).unwrap();
 
         let loaded = reg.load_embedding_config().unwrap().unwrap();
         assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn store_and_load_embedding_config_roundtrips_digest() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = EmbeddingConfig {
+            provider: "ollama".to_string(),
+            model: "nomic-embed-text".to_string(),
+            dimensions: 768,
+            api_key_env: String::new(),
+            digest: Some("sha256:0a109f422b47e3a30ba2b10eca18548e944e8a23073ee3f3e947efcf3c45e59f".to_string()),
+        };
+
+        reg.store_embedding_config(&config).unwrap();
+
+        let loaded = reg.load_embedding_config().unwrap().unwrap();
+        assert_eq!(loaded, config);
+    }
+
+    #[test]
+    fn load_embedding_config_without_digest_property_returns_none_digest() {
+        // Registry nodes written before the digest field existed carry no
+        // `digest` property at all; they must degrade to None, not error.
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.db()
+            .session()
+            .execute(
+                "INSERT (:_EmbeddingConfig {provider: 'openai', model: 'text-embedding-3-small', \
+                 dimensions: 1536, api_key_env: 'OPENAI_API_KEY'})",
+            )
+            .unwrap();
+
+        let loaded = reg.load_embedding_config().unwrap().unwrap();
+        assert_eq!(loaded.digest, None);
+        assert_eq!(loaded.provider, "openai");
     }
 
     #[test]
@@ -3239,6 +3293,7 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         reg.store_embedding_config(&first).unwrap();
 
@@ -3247,6 +3302,7 @@ mod tests {
             model: "voyage-3".to_string(),
             dimensions: 1024,
             api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
         };
         reg.store_embedding_config(&second).unwrap();
 
@@ -3264,6 +3320,7 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
 
         let id = reg.store_embedding_config(&config).unwrap();
@@ -3285,6 +3342,7 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
 
         let id1 = reg.store_embedding_config(&config).unwrap();
@@ -3304,12 +3362,14 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let second = EmbeddingConfig {
             provider: "voyage".to_string(),
             model: "voyage-3".to_string(),
             dimensions: 1024,
             api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
         };
 
         let id1 = reg.store_embedding_config(&first).unwrap();
@@ -3332,6 +3392,7 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
 
         reg.store_embedding_config(&config).unwrap();
@@ -3346,12 +3407,14 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let second = EmbeddingConfig {
             provider: "voyage".to_string(),
             model: "voyage-3".to_string(),
             dimensions: 1024,
             api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
         };
 
         reg.store_embedding_config(&first).unwrap();
@@ -3373,12 +3436,14 @@ mod tests {
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
         };
         let config_b = EmbeddingConfig {
             provider: "openai".to_string(),
             model: "text-embedding-3-small".to_string(),
             dimensions: 1536,
             api_key_env: "DIFFERENT_KEY_ENV".to_string(),
+            digest: None,
         };
 
         let id1 = reg.store_embedding_config(&config_a).unwrap();

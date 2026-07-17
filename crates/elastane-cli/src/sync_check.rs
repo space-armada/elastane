@@ -265,6 +265,7 @@ mod tests {
             model: model.to_string(),
             dimensions: dims,
             api_key_env: "X".to_string(),
+            digest: None,
         }
     }
 

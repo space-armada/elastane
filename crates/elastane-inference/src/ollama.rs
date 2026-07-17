@@ -70,17 +70,7 @@ impl OllamaEmbeddingProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let message = response
-                .json::<OllamaErrorEnvelope>()
-                .await
-                .ok()
-                .and_then(|payload| payload.error)
-                .unwrap_or_else(|| status.canonical_reason().unwrap_or("unknown API error").to_owned());
-            return Err(Error::EmbeddingApi {
-                provider: PROVIDER,
-                status: status.as_u16(),
-                message,
-            });
+            return Err(api_error(response).await);
         }
 
         let payload: EmbedResponse = response.json().await?;
@@ -207,6 +197,95 @@ impl OllamaEmbeddingProviderBuilder {
     }
 }
 
+// Metadata endpoints (`/api/tags`, `/api/show`) answer from the model
+// registry without loading weights, so they get a short timeout.
+const METADATA_TIMEOUT_SECS: u64 = 10;
+
+/// Model metadata reported by the local server's `POST /api/show`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OllamaModelInfo {
+    /// Declared capabilities (e.g. `"embedding"`, `"completion"`).
+    pub capabilities: Vec<String>,
+    /// The context window the server runs the model at, when reported.
+    pub context_length: Option<u64>,
+}
+
+/// Fetches the served artifact digest for `model` from `GET /api/tags`.
+///
+/// The digest is the content identity of the weights blob behind the model
+/// name — the value the embedding config records at config time and serve
+/// start verifies. A model that is not pulled is a configuration error naming
+/// the `ollama pull` remediation.
+pub async fn fetch_model_digest(base_url: &str, model: &str) -> Result<String> {
+    let response = metadata_client()?
+        .get(metadata_endpoint(base_url, "api/tags")?)
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+
+    let payload: TagsResponse = response.json().await?;
+    payload
+        .models
+        .into_iter()
+        .find(|entry| model_name_matches(&entry.name, model))
+        .map(|entry| entry.digest)
+        .ok_or_else(|| Error::InvalidEmbeddingConfig {
+            provider: PROVIDER,
+            reason: format!("model `{model}` is not pulled on the Ollama server; run `ollama pull {model}`"),
+        })
+}
+
+/// Fetches capabilities and the served context length for `model` from
+/// `POST /api/show`.
+pub async fn show_model(base_url: &str, model: &str) -> Result<OllamaModelInfo> {
+    let response = metadata_client()?
+        .post(metadata_endpoint(base_url, "api/show")?)
+        .json(&ShowRequest { model })
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(api_error(response).await);
+    }
+
+    let payload: ShowResponse = response.json().await?;
+    // `model_info` keys the context length by architecture
+    // (`<arch>.context_length`), so match on the suffix.
+    let context_length = payload
+        .model_info
+        .iter()
+        .find(|(key, _)| key.ends_with(".context_length"))
+        .and_then(|(_, value)| value.as_u64());
+
+    Ok(OllamaModelInfo {
+        capabilities: payload.capabilities,
+        context_length,
+    })
+}
+
+fn metadata_client() -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(METADATA_TIMEOUT_SECS))
+        .build()?)
+}
+
+fn metadata_endpoint(base_url: &str, path: &str) -> Result<Url> {
+    Url::parse(base_url)
+        .and_then(|url| url.join(path))
+        .map_err(|err| Error::InvalidEmbeddingConfig {
+            provider: PROVIDER,
+            reason: format!("invalid base URL: {err}"),
+        })
+}
+
+/// `/api/tags` lists fully tagged names (`all-minilm:latest`); an untagged
+/// configured name matches its `:latest` build, mirroring Ollama's own name
+/// normalization.
+fn model_name_matches(listed: &str, configured: &str) -> bool {
+    listed == configured || (!configured.contains(':') && listed == format!("{configured}:latest"))
+}
+
 /// Resolves an `OLLAMA_HOST` value to a base URL, following the parsing rules
 /// of Ollama's own client tooling so every Ollama client on the machine
 /// agrees on the target server.
@@ -292,6 +371,23 @@ fn invalid_config<T>(reason: impl Into<String>) -> Result<T> {
     })
 }
 
+/// Maps a non-success response to the API error variant, preferring the
+/// server's error envelope message over the bare status reason.
+async fn api_error(response: reqwest::Response) -> Error {
+    let status = response.status();
+    let message = response
+        .json::<OllamaErrorEnvelope>()
+        .await
+        .ok()
+        .and_then(|payload| payload.error)
+        .unwrap_or_else(|| status.canonical_reason().unwrap_or("unknown API error").to_owned());
+    Error::EmbeddingApi {
+        provider: PROVIDER,
+        status: status.as_u16(),
+        message,
+    }
+}
+
 /// Maps the response's `prompt_eval_count` to [`Usage`]. Ollama reports only
 /// the input token count; nothing else is derived from it.
 fn usage_from_prompt_eval_count(count: Option<u32>) -> Usage {
@@ -346,6 +442,31 @@ struct EmbedResponse {
 #[derive(Debug, Deserialize)]
 struct OllamaErrorEnvelope {
     error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagsResponse {
+    #[serde(default)]
+    models: Vec<TagsModel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TagsModel {
+    name: String,
+    digest: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ShowRequest<'a> {
+    model: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShowResponse {
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    model_info: serde_json::Map<String, serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -707,6 +828,161 @@ mod tests {
         assert!(!event.has("total_tokens"));
         assert!(!event.has("cached_prompt_tokens"));
         assert!(!event.has("reasoning_tokens"));
+    }
+
+    #[tokio::test]
+    async fn fetch_model_digest_returns_digest_for_latest_tagged_listing() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    {"name": "all-minilm:latest", "digest": "aaa111"},
+                    {"name": "nomic-embed-text:latest", "digest": "bbb222"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let digest = super::fetch_model_digest(&server.uri(), "nomic-embed-text")
+            .await
+            .unwrap();
+        assert_eq!(digest, "bbb222");
+    }
+
+    #[tokio::test]
+    async fn fetch_model_digest_matches_explicit_tag_exactly() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    {"name": "qwen3-embedding:0.6b", "digest": "ccc333"}
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let digest = super::fetch_model_digest(&server.uri(), "qwen3-embedding:0.6b")
+            .await
+            .unwrap();
+        assert_eq!(digest, "ccc333");
+    }
+
+    #[tokio::test]
+    async fn fetch_model_digest_rejects_unpulled_model() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "models": [] })))
+            .mount(&server)
+            .await;
+
+        let error = super::fetch_model_digest(&server.uri(), "nomic-embed-text")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::InvalidEmbeddingConfig { provider: "Ollama", reason }
+                if reason.contains("not pulled") && reason.contains("ollama pull nomic-embed-text")
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_model_digest_reports_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "error": "registry unavailable"
+            })))
+            .mount(&server)
+            .await;
+
+        let error = super::fetch_model_digest(&server.uri(), "all-minilm")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EmbeddingApi {
+                provider: "Ollama",
+                status: 500,
+                message
+            } if message == "registry unavailable"
+        ));
+    }
+
+    #[tokio::test]
+    async fn show_model_parses_capabilities_and_context_length() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "capabilities": ["completion", "embedding"],
+                "model_info": {
+                    "general.architecture": "nomic-bert",
+                    "nomic-bert.context_length": 2048,
+                    "nomic-bert.embedding_length": 768
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let info = super::show_model(&server.uri(), "nomic-embed-text").await.unwrap();
+        assert_eq!(info.capabilities, vec!["completion", "embedding"]);
+        assert_eq!(info.context_length, Some(2048));
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["model"], serde_json::json!("nomic-embed-text"));
+    }
+
+    #[tokio::test]
+    async fn show_model_tolerates_missing_metadata() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let info = super::show_model(&server.uri(), "all-minilm").await.unwrap();
+        assert!(info.capabilities.is_empty());
+        assert_eq!(info.context_length, None);
+    }
+
+    #[tokio::test]
+    async fn show_model_reports_api_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/show"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": "model 'missing' not found"
+            })))
+            .mount(&server)
+            .await;
+
+        let error = super::show_model(&server.uri(), "missing").await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::EmbeddingApi {
+                provider: "Ollama",
+                status: 404,
+                message
+            } if message == "model 'missing' not found"
+        ));
+    }
+
+    #[test]
+    fn model_name_matching_follows_ollama_normalization() {
+        assert!(super::model_name_matches("all-minilm:latest", "all-minilm"));
+        assert!(super::model_name_matches("all-minilm:latest", "all-minilm:latest"));
+        assert!(super::model_name_matches(
+            "qwen3-embedding:0.6b",
+            "qwen3-embedding:0.6b"
+        ));
+        assert!(!super::model_name_matches("qwen3-embedding:0.6b", "qwen3-embedding"));
+        assert!(!super::model_name_matches("all-minilm:latest", "all-minilm:v2"));
     }
 
     #[test]
