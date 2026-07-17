@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet};
 use grafeo::Value;
 
 use elastane_core::Layer;
-use elastane_inference::{EmbeddingProvider, ProgressCallback};
+use elastane_inference::{EmbedKind, EmbeddingProvider, ProgressCallback};
 
 use crate::entity_fuzzy::ordered_pair;
 use crate::{Error, LayerStack, Result};
@@ -230,7 +230,7 @@ pub async fn generate_resolution_embeddings(
 
     let texts: Vec<&str> = targets.iter().map(|(_, s)| s.as_str()).collect();
     let embeddings = provider
-        .embed(&texts, progress)
+        .embed(&texts, EmbedKind::Document, progress)
         .await
         .map_err(|e| Error::Semantic(format!("embedding provider failed: {e}")))?;
     if embeddings.len() != targets.len() {

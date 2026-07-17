@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::usage::Usage;
 use crate::{Error, Result};
 
@@ -49,13 +49,20 @@ impl OllamaEmbeddingProvider {
         }
     }
 
-    async fn embed_chunk(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    async fn embed_chunk(&self, texts: &[&str], kind: EmbedKind) -> Result<Vec<Vec<f32>>> {
+        let prefixed: Option<Vec<String>> = prefix_for(base_model(&self.model), kind)
+            .map(|prefix| texts.iter().map(|text| format!("{prefix}{text}")).collect());
+        let input: Vec<&str> = match &prefixed {
+            Some(prefixed) => prefixed.iter().map(String::as_str).collect(),
+            None => texts.to_vec(),
+        };
+
         let response = self
             .client
             .post(self.endpoint.clone())
             .json(&EmbedRequest {
                 model: &self.model,
-                input: texts,
+                input: &input,
                 truncate: false,
             })
             .send()
@@ -86,7 +93,12 @@ impl OllamaEmbeddingProvider {
 #[async_trait]
 impl EmbeddingProvider for OllamaEmbeddingProvider {
     #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "ollama", model = %self.model, count = texts.len()))]
-    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        kind: EmbedKind,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
         }
@@ -97,7 +109,7 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
 
         for (chunk_index, chunk) in texts.chunks(self.batch_size).enumerate() {
             tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
-            let embeddings = self.embed_chunk(chunk).await?;
+            let embeddings = self.embed_chunk(chunk, kind).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
 
@@ -122,8 +134,8 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
 
 #[async_trait]
 impl BatchedEmbeddingProvider for OllamaEmbeddingProvider {
-    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        self.embed_chunk(texts).await
+    async fn embed_batch(&self, texts: &[&str], kind: EmbedKind) -> Result<Vec<Vec<f32>>> {
+        self.embed_chunk(texts, kind).await
     }
 
     fn max_batch_size(&self) -> usize {
@@ -252,6 +264,27 @@ fn nonempty_host(host: &str) -> String {
     }
 }
 
+/// Strips the Ollama tag from a model name (`nomic-embed-text:v1.5` →
+/// `nomic-embed-text`). The tag selects a build of the same model family;
+/// the task-prefix contract is defined per family.
+fn base_model(model: &str) -> &str {
+    model.split_once(':').map_or(model, |(base, _tag)| base)
+}
+
+/// Task prefix expected by asymmetric models, keyed on the base model name.
+/// The mapping is built in — a pure function of the locked (provider, model)
+/// tuple — so the embedding model lock still identifies the vector space.
+/// Unknown models get no prefix. Strings come from each model's card.
+fn prefix_for(base: &str, kind: EmbedKind) -> Option<&'static str> {
+    match (base, kind) {
+        ("nomic-embed-text", EmbedKind::Document) => Some("search_document: "),
+        ("nomic-embed-text", EmbedKind::Query) => Some("search_query: "),
+        ("embeddinggemma", EmbedKind::Document) => Some("title: none | text: "),
+        ("embeddinggemma", EmbedKind::Query) => Some("task: search result | query: "),
+        _ => None,
+    }
+}
+
 fn invalid_config<T>(reason: impl Into<String>) -> Result<T> {
     Err(Error::InvalidEmbeddingConfig {
         provider: PROVIDER,
@@ -323,9 +356,9 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-    use super::{OllamaEmbeddingProvider, resolve_host, usage_from_prompt_eval_count};
+    use super::{OllamaEmbeddingProvider, base_model, prefix_for, resolve_host, usage_from_prompt_eval_count};
     use crate::Error;
-    use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::embedding::{EmbedKind, EmbedProgress, EmbeddingProvider};
     use crate::usage::Usage;
 
     #[tokio::test]
@@ -339,15 +372,18 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 3)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 3)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
-        let embeddings = provider.embed(&["alpha", "beta"], None).await.unwrap();
+        let embeddings = provider
+            .embed(&["alpha", "beta"], EmbedKind::Document, None)
+            .await
+            .unwrap();
 
         assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6]]);
-        assert_eq!(provider.model_id(), "nomic-embed-text");
+        assert_eq!(provider.model_id(), "all-minilm");
         assert_eq!(provider.dimensions(), 3);
 
         let requests = server.received_requests().await.unwrap();
@@ -369,18 +405,18 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
-        provider.embed(&["alpha"], None).await.unwrap();
+        provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["truncate"], serde_json::json!(false));
-        assert_eq!(body["model"], serde_json::json!("nomic-embed-text"));
+        assert_eq!(body["model"], serde_json::json!("all-minilm"));
         assert_eq!(body["input"], serde_json::json!(["alpha"]));
     }
 
@@ -419,7 +455,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .with_batch_size(2)
             .build()
@@ -432,7 +468,7 @@ mod tests {
         };
 
         let embeddings = provider
-            .embed(&["text-1", "text-2", "text-3"], Some(&callback))
+            .embed(&["text-1", "text-2", "text-3"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap();
 
@@ -459,7 +495,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .with_batch_size(1)
             .build()
@@ -467,7 +503,7 @@ mod tests {
 
         let callback = |_update: EmbedProgress| ControlFlow::Break(());
         let error = provider
-            .embed(&["text-1", "text-2"], Some(&callback))
+            .embed(&["text-1", "text-2"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap_err();
 
@@ -485,12 +521,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 3)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 3)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingApi {
@@ -512,12 +548,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha", "beta"], None).await.unwrap_err();
+        let error = provider
+            .embed(&["alpha", "beta"], EmbedKind::Document, None)
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::EmbeddingResponse { provider: "Ollama", .. }));
     }
 
@@ -532,13 +571,87 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(error, Error::EmbeddingResponse { provider: "Ollama", .. }));
+    }
+
+    async fn embed_and_capture_input(model: &str, texts: &[&str], kind: EmbedKind) -> serde_json::Value {
+        let server = MockServer::start().await;
+        let embeddings = texts.iter().map(|_| serde_json::json!([0.1, 0.2])).collect::<Vec<_>>();
+        Mock::given(method("POST"))
+            .and(path("/api/embed"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "embeddings": embeddings })))
+            .mount(&server)
+            .await;
+
+        let provider = OllamaEmbeddingProvider::builder(model, 2)
+            .with_base_url(server.uri())
+            .build()
+            .unwrap();
+        provider.embed(texts, kind, None).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        body["input"].clone()
+    }
+
+    #[tokio::test]
+    async fn document_kind_prefixes_asymmetric_model_inputs() {
+        let input = embed_and_capture_input("nomic-embed-text", &["alpha", "beta"], EmbedKind::Document).await;
+        assert_eq!(
+            input,
+            serde_json::json!(["search_document: alpha", "search_document: beta"])
+        );
+    }
+
+    #[tokio::test]
+    async fn query_kind_prefixes_asymmetric_model_inputs() {
+        let input = embed_and_capture_input("nomic-embed-text", &["alpha"], EmbedKind::Query).await;
+        assert_eq!(input, serde_json::json!(["search_query: alpha"]));
+    }
+
+    #[tokio::test]
+    async fn tagged_model_name_still_prefixes() {
+        let input = embed_and_capture_input("nomic-embed-text:v1.5", &["alpha"], EmbedKind::Document).await;
+        assert_eq!(input, serde_json::json!(["search_document: alpha"]));
+    }
+
+    #[tokio::test]
+    async fn unknown_model_sends_inputs_unmodified() {
+        let input = embed_and_capture_input("all-minilm", &["alpha"], EmbedKind::Query).await;
+        assert_eq!(input, serde_json::json!(["alpha"]));
+    }
+
+    #[test]
+    fn base_model_strips_tag() {
+        assert_eq!(base_model("nomic-embed-text"), "nomic-embed-text");
+        assert_eq!(base_model("nomic-embed-text:v1.5"), "nomic-embed-text");
+        assert_eq!(base_model("qwen3-embedding:0.6b"), "qwen3-embedding");
+    }
+
+    #[test]
+    fn prefix_table_covers_known_asymmetric_models() {
+        assert_eq!(
+            prefix_for("nomic-embed-text", EmbedKind::Document),
+            Some("search_document: ")
+        );
+        assert_eq!(prefix_for("nomic-embed-text", EmbedKind::Query), Some("search_query: "));
+        assert_eq!(
+            prefix_for("embeddinggemma", EmbedKind::Document),
+            Some("title: none | text: ")
+        );
+        assert_eq!(
+            prefix_for("embeddinggemma", EmbedKind::Query),
+            Some("task: search result | query: ")
+        );
+        assert_eq!(prefix_for("bge-m3", EmbedKind::Document), None);
+        assert_eq!(prefix_for("bge-m3", EmbedKind::Query), None);
     }
 
     #[test]
@@ -573,13 +686,13 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OllamaEmbeddingProvider::builder("nomic-embed-text", 2)
+        let provider = OllamaEmbeddingProvider::builder("all-minilm", 2)
             .with_base_url(server.uri())
             .build()
             .unwrap();
 
         let (_result, capture) = crate::test_support::with_capture(|_| async {
-            provider.embed(&["alpha"], None).await.unwrap();
+            provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         })
         .await;
 
@@ -587,7 +700,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.str("provider"), Some("ollama"));
-        assert_eq!(event.str("model"), Some("nomic-embed-text"));
+        assert_eq!(event.str("model"), Some("all-minilm"));
         assert_eq!(event.str("operation"), Some("embed"));
         assert_eq!(event.u64("prompt_tokens"), Some(7));
         assert!(!event.has("completion_tokens"));

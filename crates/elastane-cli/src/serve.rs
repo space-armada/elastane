@@ -26,7 +26,9 @@ use elastane_engine::{
     AggregateDirection, AggregateEntry, DatabaseManager, EnsuredLayer, GraphNode, GraphPath, NeighborNode, PathEdge,
     RelatedQuery, TraversalAnchor, UpsertOutcome,
 };
-use elastane_inference::{EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType};
+use elastane_inference::{
+    EmbedKind, EmbeddingProvider, ExtractionContext, ExtractionProvider, FactVerifier, MemoryType,
+};
 use elastane_protocol::{
     AckResponse, AdminAllowlistAddRequest, AdminAllowlistAddResponse, AdminAllowlistImportRequest,
     AdminAllowlistImportResponse, AdminAllowlistListResponse, AdminAllowlistRemoveRequest,
@@ -5319,12 +5321,15 @@ pub(crate) async fn run_search(
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
-        let vectors = provider.embed(&[text.query_text.as_str()], None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("query embedding failed: {e}"),
-            )
-        })?;
+        let vectors = provider
+            .embed(&[text.query_text.as_str()], EmbedKind::Query, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("query embedding failed: {e}"),
+                )
+            })?;
         if let Some(vec) = vectors.into_iter().next() {
             request.vector = Some(VectorQueryDto {
                 property: "embedding".to_string(),
@@ -5922,12 +5927,15 @@ async fn memory_add(
     };
 
     let embeddings = if let Some(provider) = &state.embedding_provider {
-        provider.embed(&texts_to_embed, None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("content embedding failed: {e}"),
-            )
-        })?
+        provider
+            .embed(&texts_to_embed, EmbedKind::Document, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?
     } else {
         Vec::new()
     };
@@ -6194,12 +6202,15 @@ async fn memory_update(
 ) -> ApiResult<MemoryUpdateResponse> {
     // Pre-embed new content before acquiring the lock.
     let content_embedding = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider.embed(&[request.content.as_str()], None).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("content embedding failed: {e}"),
-            )
-        })?;
+        let vectors = provider
+            .embed(&[request.content.as_str()], EmbedKind::Document, None)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("content embedding failed: {e}"),
+                )
+            })?;
         vectors.into_iter().next()
     } else {
         None
@@ -7290,7 +7301,7 @@ async fn memory_summarize(
     let fact_texts: Vec<&str> = result.facts.iter().map(|f| f.text.as_str()).collect();
     let embeddings = if let Some(provider) = &state.embedding_provider {
         provider
-            .embed(&fact_texts, None)
+            .embed(&fact_texts, EmbedKind::Document, None)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("embedding failed: {e}")))?
     } else {

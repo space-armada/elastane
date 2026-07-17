@@ -22,7 +22,7 @@ pub mod voyage;
 
 pub use bedrock_converse::{BedrockExtractionProvider, BedrockFactVerifier};
 pub use embedding::{
-    BatchedEmbeddingProvider, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,
+    BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbedStream, EmbedStreamEvent, EmbeddingProvider,
     EmbeddingProviderStreamExt, ProgressCallback, embed_as_stream,
 };
 pub use error::{Error, Result};

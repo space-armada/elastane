@@ -41,7 +41,7 @@ use std::time::Instant;
 use elastane_core::{ExpansionPolicy, GraphExpansionConfig, RankingPolicy, SearchRequest, TextQuery, VectorQuery};
 use elastane_engine::reembed::{ReembedConfig, reembed_layer};
 use elastane_engine::{AggregateDirection, DatabaseManager, LayerStack};
-use elastane_inference::{EmbeddingProvider, FakeEmbeddingProvider};
+use elastane_inference::{EmbedKind, EmbeddingProvider, FakeEmbeddingProvider};
 
 use elastane_e2e::wiki_eval::{
     GraphQueryCase, Label, QueryCase, Relevance, Section, load_wiki_query_set, reference_node_slug, resolve_section,
@@ -334,8 +334,12 @@ fn main() {
     // ── Run the variant grid ─────────────────────────────────────
     let query_set = load_wiki_query_set();
     let query_texts: Vec<&str> = query_set.queries.iter().map(|q| q.text.as_str()).collect();
-    let query_vectors =
-        runtime.block_on(async { provider.embed(&query_texts, None).await.expect("embed query texts") });
+    let query_vectors = runtime.block_on(async {
+        provider
+            .embed(&query_texts, EmbedKind::Query, None)
+            .await
+            .expect("embed query texts")
+    });
 
     let variants = variants();
     // outcomes[variant_index][query_index]

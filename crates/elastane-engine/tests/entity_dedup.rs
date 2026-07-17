@@ -15,7 +15,7 @@ use elastane_engine::entity_fuzzy::EDGE_PROP_DETECTION_METHOD;
 use elastane_engine::entity_merge::MERGED_FROM_EDGE_TYPE;
 use elastane_engine::entity_semantic::METHOD_SEMANTIC;
 use elastane_engine::{DedupConfig, Error, FuzzyScanConfig, LayerStack, dedup_layer};
-use elastane_inference::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use elastane_inference::{EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use elastane_layer::SeparateDbLayer;
 
 const LAYER: &str = "team";
@@ -149,6 +149,7 @@ impl EmbeddingProvider for DirectedProvider {
     async fn embed(
         &self,
         texts: &[&str],
+        _kind: EmbedKind,
         progress: Option<&ProgressCallback>,
     ) -> elastane_inference::Result<Vec<Vec<f32>>> {
         let out: Vec<Vec<f32>> = texts.iter().map(|t| Self::embed_one(t)).collect();

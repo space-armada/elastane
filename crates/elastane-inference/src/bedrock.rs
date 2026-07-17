@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::usage::Usage;
 use crate::{Error, Result};
 
@@ -173,7 +173,12 @@ impl BedrockEmbeddingProvider {
 #[async_trait]
 impl EmbeddingProvider for BedrockEmbeddingProvider {
     #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "bedrock", model = %self.model, count = texts.len(), region = self.region.as_deref().unwrap_or("unknown")))]
-    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        _kind: EmbedKind,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
         }
@@ -209,7 +214,7 @@ impl EmbeddingProvider for BedrockEmbeddingProvider {
 
 #[async_trait]
 impl BatchedEmbeddingProvider for BedrockEmbeddingProvider {
-    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    async fn embed_batch(&self, texts: &[&str], _kind: EmbedKind) -> Result<Vec<Vec<f32>>> {
         self.embed_chunk(texts).await
     }
 
@@ -322,7 +327,7 @@ mod tests {
     use async_trait::async_trait;
 
     use super::{BedrockEmbeddingProvider, BedrockInvoker, TitanEmbeddingResponse};
-    use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::embedding::{EmbedKind, EmbedProgress, EmbeddingProvider};
     use crate::usage::Usage;
     use crate::{Error, Result};
 
@@ -365,7 +370,7 @@ mod tests {
         let provider =
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
 
-        let embeddings = provider.embed(&["alpha"], None).await.unwrap();
+        let embeddings = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
 
         assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
         assert_eq!(provider.model_id(), "amazon.titan-embed-text-v2:0");
@@ -390,7 +395,7 @@ mod tests {
         };
 
         let embeddings = provider
-            .embed(&["text-1", "text-2", "text-3"], Some(&callback))
+            .embed(&["text-1", "text-2", "text-3"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap();
 
@@ -416,7 +421,7 @@ mod tests {
 
         let callback = |_update: EmbedProgress| ControlFlow::Break(());
         let error = provider
-            .embed(&["text-1", "text-2"], Some(&callback))
+            .embed(&["text-1", "text-2"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap_err();
 
@@ -433,7 +438,7 @@ mod tests {
         let provider =
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 2, 1, invoker).expect("provider");
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingApi {
@@ -452,7 +457,7 @@ mod tests {
         let provider =
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 2, 1, invoker).expect("provider");
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingResponse {
@@ -534,7 +539,7 @@ mod tests {
         let provider =
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
 
-        let embeddings = provider.embed(&["alpha"], None).await.unwrap();
+        let embeddings = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3]]);
     }
 
@@ -548,7 +553,7 @@ mod tests {
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
 
         let (_result, capture) = crate::test_support::with_capture(|_| async {
-            provider.embed(&["alpha"], None).await.unwrap();
+            provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         })
         .await;
 
@@ -581,7 +586,7 @@ mod tests {
         .expect("provider");
 
         let (_result, capture) = crate::test_support::with_capture(|_| async {
-            provider.embed(&["alpha"], None).await.unwrap();
+            provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         })
         .await;
 
@@ -600,7 +605,7 @@ mod tests {
             BedrockEmbeddingProvider::from_invoker("amazon.titan-embed-text-v2:0", 3, 1, invoker).expect("provider");
 
         let (_result, capture) = crate::test_support::with_capture(|_| async {
-            provider.embed(&["alpha"], None).await.unwrap();
+            provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         })
         .await;
 

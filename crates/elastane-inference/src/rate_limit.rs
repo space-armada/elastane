@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::{Error, Result};
 
@@ -206,7 +206,7 @@ impl<P> RateLimited<P> {
         }
     }
 
-    async fn embed_batch_with_retries(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>
+    async fn embed_batch_with_retries(&self, texts: &[&str], kind: EmbedKind) -> Result<Vec<Vec<f32>>>
     where
         P: BatchedEmbeddingProvider,
     {
@@ -216,7 +216,7 @@ impl<P> RateLimited<P> {
         loop {
             self.acquire_budget(texts).await;
 
-            match self.inner.embed_batch(texts).await {
+            match self.inner.embed_batch(texts, kind).await {
                 Ok(embeddings) => return Ok(embeddings),
                 Err(error) if retries < self.config.max_retries && is_retryable(&error) => {
                     metrics::counter!(
@@ -269,7 +269,12 @@ where
     P: BatchedEmbeddingProvider + Send + Sync,
 {
     #[tracing::instrument(level = "info", skip_all, name = "embed", fields(model = %self.inner.model_id(), count = texts.len(), rate_limited = true))]
-    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        kind: EmbedKind,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
         }
@@ -280,7 +285,7 @@ where
 
         for (chunk_index, chunk) in texts.chunks(self.inner.max_batch_size()).enumerate() {
             tracing::debug!(chunk_index, chunk_size = chunk.len(), "embed chunk");
-            let embeddings = self.embed_batch_with_retries(chunk).await?;
+            let embeddings = self.embed_batch_with_retries(chunk, kind).await?;
             completed += chunk.len();
             all_embeddings.extend(embeddings);
 
@@ -390,7 +395,7 @@ mod tests {
 
     use super::{RateLimitConfig, RateLimited};
     use crate::Error;
-    use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::embedding::{BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbeddingProvider};
     use crate::openai::OpenAiEmbeddingProvider;
     use crate::usage::PROVIDER_OPENAI;
 
@@ -469,7 +474,10 @@ mod tests {
         .unwrap();
 
         let started = Instant::now();
-        let embeddings = wrapper.embed(&["a", "b", "c"], None).await.unwrap();
+        let embeddings = wrapper
+            .embed(&["a", "b", "c"], EmbedKind::Document, None)
+            .await
+            .unwrap();
         let elapsed = started.elapsed();
 
         assert_eq!(embeddings.len(), 3);
@@ -510,7 +518,7 @@ mod tests {
         .unwrap();
 
         let started = Instant::now();
-        wrapper.embed(&["ab", "cd"], None).await.unwrap();
+        wrapper.embed(&["ab", "cd"], EmbedKind::Document, None).await.unwrap();
 
         assert!(started.elapsed() >= Duration::from_millis(35));
     }
@@ -560,7 +568,7 @@ mod tests {
         )
         .unwrap();
 
-        let embeddings = wrapper.embed(&["a"], None).await.unwrap();
+        let embeddings = wrapper.embed(&["a"], EmbedKind::Document, None).await.unwrap();
         assert_eq!(embeddings, vec![vec![0.1, 0.2]]);
     }
 
@@ -595,7 +603,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = wrapper.embed(&["a"], None).await.unwrap_err();
+        let error = wrapper.embed(&["a"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingApi {
@@ -645,9 +653,73 @@ mod tests {
             std::ops::ControlFlow::Break(())
         };
 
-        let error = wrapper.embed(&["a", "b"], Some(&callback)).await.unwrap_err();
+        let error = wrapper
+            .embed(&["a", "b"], EmbedKind::Document, Some(&callback))
+            .await
+            .unwrap_err();
         assert!(matches!(error, Error::Cancelled));
         assert_eq!(*seen.lock().unwrap(), vec![EmbedProgress { completed: 1, total: 2 }]);
+    }
+
+    /// Batched provider that records the kind each `embed_batch` call carried,
+    /// so a test can assert the wrapper threads it through unchanged.
+    struct KindRecordingProvider {
+        kinds: Arc<Mutex<Vec<EmbedKind>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for KindRecordingProvider {
+        async fn embed(
+            &self,
+            texts: &[&str],
+            kind: EmbedKind,
+            _progress: Option<&crate::embedding::ProgressCallback>,
+        ) -> crate::Result<Vec<Vec<f32>>> {
+            self.embed_batch(texts, kind).await
+        }
+
+        fn model_id(&self) -> &str {
+            "kind-recorder"
+        }
+
+        fn dimensions(&self) -> usize {
+            1
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BatchedEmbeddingProvider for KindRecordingProvider {
+        async fn embed_batch(&self, texts: &[&str], kind: EmbedKind) -> crate::Result<Vec<Vec<f32>>> {
+            self.kinds.lock().unwrap().push(kind);
+            Ok(texts.iter().map(|_| vec![0.0]).collect())
+        }
+
+        fn max_batch_size(&self) -> usize {
+            1
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapper_threads_kind_to_inner_batches() {
+        let kinds = Arc::new(Mutex::new(Vec::new()));
+        let wrapper = RateLimited::with_test_window(
+            PROVIDER_OPENAI,
+            KindRecordingProvider { kinds: kinds.clone() },
+            RateLimitConfig {
+                requests_per_minute: Some(100),
+                tokens_per_minute: None,
+                max_retries: 0,
+                initial_backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(1),
+                backoff_multiplier: 1.0,
+            },
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        wrapper.embed(&["a", "b"], EmbedKind::Query, None).await.unwrap();
+
+        assert_eq!(*kinds.lock().unwrap(), vec![EmbedKind::Query, EmbedKind::Query]);
     }
 
     // ── extraction wrapper ──────────────────────────────────────────

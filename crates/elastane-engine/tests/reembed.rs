@@ -8,7 +8,7 @@ use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
 use elastane_engine::reembed::{ReembedConfig, reembed_layer};
-use elastane_inference::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use elastane_inference::{EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use elastane_layer::SeparateDbLayer;
 
 fn layer(name: &str, priority: i32) -> SeparateDbLayer {
@@ -74,6 +74,7 @@ impl EmbeddingProvider for MockProvider {
     async fn embed(
         &self,
         texts: &[&str],
+        _kind: EmbedKind,
         progress: Option<&ProgressCallback>,
     ) -> elastane_inference::Result<Vec<Vec<f32>>> {
         let mut results = Vec::with_capacity(texts.len());

@@ -14,7 +14,7 @@ use elastane_engine::{
     LayerStack, ResolutionEmbeddingConfig, SemanticCandidate, SemanticDecision, SemanticScanConfig,
     generate_resolution_embeddings, semantic_scan_layer,
 };
-use elastane_inference::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use elastane_inference::{EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use elastane_layer::SeparateDbLayer;
 
 const LAYER: &str = "team";
@@ -116,6 +116,7 @@ impl EmbeddingProvider for DirectedProvider {
     async fn embed(
         &self,
         texts: &[&str],
+        _kind: EmbedKind,
         progress: Option<&ProgressCallback>,
     ) -> elastane_inference::Result<Vec<Vec<f32>>> {
         let out: Vec<Vec<f32>> = texts.iter().map(|t| Self::embed_one(t)).collect();

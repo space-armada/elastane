@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use elastane_core::{AllowlistRecord, LayerId, OperatorIdentity, OperatorIdentitySource};
 use elastane_engine::{LayerStack, UpsertOutcome};
-use elastane_inference::EmbeddingProvider;
+use elastane_inference::{EmbedKind, EmbeddingProvider};
 use elastane_protocol::{
     IngestionRunException, IngestionRunMeta, IngestionRunReport, MemoryAddRejection, MemoryAddRequest,
     MemoryAddResponse,
@@ -148,7 +148,7 @@ pub(crate) async fn prepare_batch(
         Vec::new()
     } else if let Some(provider) = embedding_provider {
         provider
-            .embed(&embed_inputs, None)
+            .embed(&embed_inputs, EmbedKind::Document, None)
             .await
             .map_err(|e| IngestError::Message(format!("batch embedding failed: {e}")))?
     } else {

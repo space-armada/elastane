@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use elastane_core::{Layer, LayerId};
-use elastane_inference::{EmbeddingProvider, ProgressCallback};
+use elastane_inference::{EmbedKind, EmbeddingProvider, ProgressCallback};
 use grafeo::Value;
 
 use crate::Result;
@@ -98,7 +98,7 @@ pub async fn reembed_layer(
 
     // Call embedding provider.
     let embeddings = provider
-        .embed(&texts, progress)
+        .embed(&texts, EmbedKind::Document, progress)
         .await
         .map_err(|e| crate::Error::Reembed(format!("embedding provider failed: {e}")))?;
 

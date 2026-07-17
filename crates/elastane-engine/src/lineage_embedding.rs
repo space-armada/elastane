@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId};
-use elastane_inference::EmbeddingProvider;
+use elastane_inference::{EmbedKind, EmbeddingProvider};
 
 use crate::lineage::{
     DEFAULT_LINEAGE_EDGE_THRESHOLD_COUNT, EDGE_PROP_CONFIDENCE, EDGE_PROP_DETECTED_AT, EDGE_PROP_DETECTION_METHOD,
@@ -283,8 +283,11 @@ async fn classify_one_orphan(
     body: &str,
     config: &LineageEmbeddingConfig,
 ) -> Result<EmbeddingCandidate> {
+    // `Document`, not `Query`: the probe compares a document's text against
+    // other stored documents. Similarity comparisons are same-kind on both
+    // sides; only a retrieval information-need declares `Query`.
     let embeddings = provider
-        .embed(&[body], None)
+        .embed(&[body], EmbedKind::Document, None)
         .await
         .map_err(|e| crate::Error::Gc(format!("embedding provider failed: {e}")))?;
     let query_vec = embeddings
@@ -426,7 +429,12 @@ mod tests {
 
     #[async_trait]
     impl EmbeddingProvider for FixedProvider {
-        async fn embed(&self, texts: &[&str], _progress: Option<&ProgressCallback>) -> InferenceResult<Vec<Vec<f32>>> {
+        async fn embed(
+            &self,
+            texts: &[&str],
+            _kind: EmbedKind,
+            _progress: Option<&ProgressCallback>,
+        ) -> InferenceResult<Vec<Vec<f32>>> {
             let map = self.responses.lock().unwrap();
             let mut out = Vec::with_capacity(texts.len());
             for &t in texts {

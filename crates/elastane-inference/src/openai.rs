@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 
-use crate::embedding::{BatchedEmbeddingProvider, EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{BatchedEmbeddingProvider, EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::usage::Usage;
 use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
@@ -187,7 +187,12 @@ impl OpenAiFactVerifier {
 #[async_trait]
 impl EmbeddingProvider for OpenAiEmbeddingProvider {
     #[tracing::instrument(level = "info", skip_all, name = "embed", fields(provider = "openai", model = %self.model, count = texts.len()))]
-    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        _kind: EmbedKind,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
         }
@@ -223,7 +228,7 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
 
 #[async_trait]
 impl BatchedEmbeddingProvider for OpenAiEmbeddingProvider {
-    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    async fn embed_batch(&self, texts: &[&str], _kind: EmbedKind) -> Result<Vec<Vec<f32>>> {
         self.embed_chunk(texts).await
     }
 
@@ -728,7 +733,7 @@ mod tests {
         OpenAiEmbeddingUsageDto, OpenAiExtractionProvider, OpenAiFactVerifier,
     };
     use crate::Error;
-    use crate::embedding::{EmbedProgress, EmbeddingProvider};
+    use crate::embedding::{EmbedKind, EmbedProgress, EmbeddingProvider};
     use crate::extraction::{
         Entity, ExtractionContext, ExtractionProvider, ExtractionResult, Fact, MemoryType, Relation,
     };
@@ -755,7 +760,10 @@ mod tests {
             .build()
             .unwrap();
 
-        let embeddings = provider.embed(&["alpha", "beta"], None).await.unwrap();
+        let embeddings = provider
+            .embed(&["alpha", "beta"], EmbedKind::Document, None)
+            .await
+            .unwrap();
 
         assert_eq!(embeddings, vec![vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6]]);
         assert_eq!(provider.model_id(), "text-embedding-3-small");
@@ -808,7 +816,7 @@ mod tests {
         };
 
         let embeddings = provider
-            .embed(&["text-1", "text-2", "text-3"], Some(&callback))
+            .embed(&["text-1", "text-2", "text-3"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap();
 
@@ -846,7 +854,7 @@ mod tests {
 
         let callback = |_update: EmbedProgress| ControlFlow::Break(());
         let error = provider
-            .embed(&["text-1", "text-2", "text-3"], Some(&callback))
+            .embed(&["text-1", "text-2", "text-3"], EmbedKind::Document, Some(&callback))
             .await
             .unwrap_err();
 
@@ -869,7 +877,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingApi {
@@ -907,7 +915,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(error, Error::EmbeddingResponse { provider: "OpenAI", .. }));
     }
 
@@ -937,7 +945,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let error = provider.embed(&["alpha"], None).await.unwrap_err();
+        let error = provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap_err();
         assert!(matches!(
             error,
             Error::EmbeddingResponse { provider: "OpenAI", reason }
@@ -1258,7 +1266,7 @@ mod tests {
             .build()
             .unwrap();
 
-        provider.embed(&["alpha"], None).await.unwrap();
+        provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
     }
 
     #[tokio::test]
@@ -1279,7 +1287,7 @@ mod tests {
             .unwrap();
 
         let (_result, capture) = crate::test_support::with_capture(|_| async {
-            provider.embed(&["alpha"], None).await.unwrap();
+            provider.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
         })
         .await;
 

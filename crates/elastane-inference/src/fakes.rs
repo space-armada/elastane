@@ -4,11 +4,12 @@
 //! excluded from release binaries.
 
 use std::ops::ControlFlow;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
-use crate::embedding::{EmbedProgress, EmbeddingProvider, ProgressCallback};
+use crate::embedding::{EmbedKind, EmbedProgress, EmbeddingProvider, ProgressCallback};
 use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult};
 use crate::verifier::{FactJudgment, FactVerdict, FactVerifier};
 use crate::{Error, Result};
@@ -24,6 +25,7 @@ const FAKE_EMBEDDING_MODEL_ID: &str = "fake-embedding";
 pub struct FakeEmbeddingProvider {
     model_id: String,
     dimensions: usize,
+    seen_kinds: Arc<Mutex<Vec<EmbedKind>>>,
 }
 
 impl FakeEmbeddingProvider {
@@ -32,7 +34,15 @@ impl FakeEmbeddingProvider {
         Self {
             model_id: FAKE_EMBEDDING_MODEL_ID.to_owned(),
             dimensions,
+            seen_kinds: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Returns the kind each `embed` call declared, in call order. Clones
+    /// share the record, so a test can keep a handle and hand a clone to the
+    /// code under test.
+    pub fn seen_kinds(&self) -> Vec<EmbedKind> {
+        self.seen_kinds.lock().unwrap().clone()
     }
 
     fn embed_one(&self, text: &str) -> Vec<f32> {
@@ -51,11 +61,17 @@ impl FakeEmbeddingProvider {
 
 #[async_trait]
 impl EmbeddingProvider for FakeEmbeddingProvider {
-    async fn embed(&self, texts: &[&str], progress: Option<&ProgressCallback>) -> Result<Vec<Vec<f32>>> {
+    async fn embed(
+        &self,
+        texts: &[&str],
+        kind: EmbedKind,
+        progress: Option<&ProgressCallback>,
+    ) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Err(Error::EmptyInput);
         }
 
+        self.seen_kinds.lock().unwrap().push(kind);
         let vectors: Vec<Vec<f32>> = texts.iter().map(|text| self.embed_one(text)).collect();
 
         if let Some(callback) = progress {
@@ -142,21 +158,30 @@ impl FactVerifier for FakeFactVerifier {
 #[cfg(test)]
 mod tests {
     use super::{FakeEmbeddingProvider, FakeExtractionProvider};
-    use crate::embedding::EmbeddingProvider;
+    use crate::embedding::{EmbedKind, EmbeddingProvider};
     use crate::extraction::{ExtractionContext, ExtractionProvider, ExtractionResult, MemoryType};
 
     #[tokio::test]
     async fn embedding_is_deterministic_across_calls() {
         let provider = FakeEmbeddingProvider::new(16);
-        let first = provider.embed(&["hello world"], None).await.unwrap();
-        let second = provider.embed(&["hello world"], None).await.unwrap();
+        let first = provider
+            .embed(&["hello world"], EmbedKind::Document, None)
+            .await
+            .unwrap();
+        let second = provider
+            .embed(&["hello world"], EmbedKind::Document, None)
+            .await
+            .unwrap();
         assert_eq!(first, second);
     }
 
     #[tokio::test]
     async fn embedding_returns_configured_dimension() {
         let provider = FakeEmbeddingProvider::new(48);
-        let vectors = provider.embed(&["alpha", "beta"], None).await.unwrap();
+        let vectors = provider
+            .embed(&["alpha", "beta"], EmbedKind::Document, None)
+            .await
+            .unwrap();
         assert_eq!(vectors.len(), 2);
         assert_eq!(vectors[0].len(), 48);
         assert_eq!(vectors[1].len(), 48);
@@ -165,15 +190,27 @@ mod tests {
     #[tokio::test]
     async fn distinct_inputs_produce_distinct_vectors() {
         let provider = FakeEmbeddingProvider::new(16);
-        let vectors = provider.embed(&["alpha", "beta"], None).await.unwrap();
+        let vectors = provider
+            .embed(&["alpha", "beta"], EmbedKind::Document, None)
+            .await
+            .unwrap();
         assert_ne!(vectors[0], vectors[1]);
     }
 
     #[tokio::test]
     async fn embedding_rejects_empty_input() {
         let provider = FakeEmbeddingProvider::new(16);
-        let result = provider.embed(&[], None).await;
+        let result = provider.embed(&[], EmbedKind::Document, None).await;
         assert!(matches!(result, Err(crate::Error::EmptyInput)));
+    }
+
+    #[tokio::test]
+    async fn embedding_records_declared_kinds_across_clones() {
+        let provider = FakeEmbeddingProvider::new(16);
+        let clone = provider.clone();
+        clone.embed(&["alpha"], EmbedKind::Document, None).await.unwrap();
+        clone.embed(&["beta"], EmbedKind::Query, None).await.unwrap();
+        assert_eq!(provider.seen_kinds(), vec![EmbedKind::Document, EmbedKind::Query]);
     }
 
     #[tokio::test]
