@@ -1,4 +1,10 @@
-.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest help
+.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
+
+# Where cargo writes build output. Honors CARGO_TARGET_DIR when it is exported.
+CARGO_TARGET_DIR ?= target
+
+# Age cutoff for `make clean-stale`, in days.
+DAYS ?= 14
 
 build: build-rust ## Build all components
 
@@ -107,6 +113,37 @@ wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
 
 fix-rust: ## Fix Rust clippy warnings
 	cargo clippy --workspace --fix --allow-dirty -- -D warnings
+
+# Cargo never garbage-collects its target directory. Artifacts pile up across
+# feature-flag combinations, dependency bumps, and toolchain upgrades. Nothing
+# in target/ is source of truth, so every target here is safe. They differ only
+# in how much work the next build has to redo. Reach for them in this order:
+#
+#   clean-incremental  cheapest. Only workspace crates recompile.
+#   clean-stale        drops artifacts untouched for DAYS days. Needs cargo-sweep.
+#   clean              nukes everything. Next build recompiles every dependency.
+#
+# Use `cargo clean` rather than `rm -rf target` so CARGO_TARGET_DIR and any
+# build.target-dir config are honored.
+
+disk-usage: ## Show what the target directory is spending disk on
+	@du -sh $(CARGO_TARGET_DIR) $(CARGO_TARGET_DIR)/debug/deps $(CARGO_TARGET_DIR)/debug/incremental 2>/dev/null || true
+
+clean-dry-run: ## Show what `make clean` would delete, without deleting it
+	cargo clean --dry-run
+
+clean-incremental: ## Drop the incremental-compilation cache only (cheapest reclaim)
+	rm -rf $(CARGO_TARGET_DIR)/debug/incremental $(CARGO_TARGET_DIR)/release/incremental
+
+clean-stale: ## GC artifacts untouched for DAYS days, e.g. make clean-stale DAYS=7
+	@command -v cargo-sweep >/dev/null || { echo "cargo-sweep not found; run: make install-cargo-sweep"; exit 1; }
+	cargo sweep --time $(DAYS)
+
+clean: ## Remove all build artifacts (next build is a full rebuild)
+	cargo clean
+
+install-cargo-sweep: ## Install cargo-sweep (required for clean-stale)
+	cargo install --locked cargo-sweep
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
