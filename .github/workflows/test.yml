@@ -22,12 +22,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
 
-      # A debug build of the whole workspace needs about 20 GB of target/.
-      # The Linux image leaves only about 14 GB free, so the linker dies on a
-      # full disk. Dropping toolchains this repo never uses buys back ~25 GB.
+      # A debug build of the whole workspace needs about 20 GB of target/. The
+      # Linux image has a 72 GB root disk, but its preinstalled toolchains
+      # leave too little of that free and the linker dies on a full disk.
+      # Dropping the ones this repo never uses gets back roughly 25 GB. The
+      # df pair records the real before and after, so a future overflow is
+      # legible instead of surfacing as an lld crash report.
       - name: Free disk space
         if: runner.os == 'Linux'
         run: |
+          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
