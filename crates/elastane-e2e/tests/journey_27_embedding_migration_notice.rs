@@ -754,9 +754,25 @@ fn assert_vector_arm_ran(hit: &Value, when: &str) {
     );
 }
 
+/// Soft-deletes a memory through the CLI. The node stays in the database with `retired_at` set.
+fn delete_memory(project: &Project, canonical_id: &str) {
+    let instance = format!("local://{}", project.slug());
+    project
+        .cmd()
+        .args(["memory", "delete", canonical_id, "--instance", &instance, "-o", "json"])
+        .assert()
+        .success();
+}
+
 /// A forced dimension change followed by the notice's own commands must leave vector search
 /// working. A failure here means the documented migration leaves the vector index at the old
 /// width: reembed never rebuilds it, and the server does not replace it at start.
+///
+/// The trigger is a retired memory. The vector index is not persisted, so every `serve` start
+/// rebuilds it at the configured width over EVERY Memory node, retired ones included. Reembed
+/// skips retired nodes, so a retired memory keeps its old-width vector. The rebuild then fails
+/// with a dimension mismatch. The server only logs that and runs on without a vector index, so
+/// hybrid search silently degrades to text-only. A numeric `vector_score` proves the index exists.
 #[test]
 fn forced_dimension_change_then_noticed_commands_leave_search_working() {
     let tmp = tempdir();
@@ -764,13 +780,16 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
 
     configure_fake(&project, FAKE_MODEL, 16, false);
 
-    // Before the change: a server at 16 dimensions builds the vector index and embeds one memory.
+    // Before the change: a server at 16 dimensions builds the vector index and embeds two
+    // memories. One is then retired, which leaves its 16-dimension vector behind for good.
     let fox = {
         let serve = ServeChild::spawn(&project);
         serve.wait_until_ready().expect("serve becomes ready");
         let fox = add_memory(&project, "the quick brown fox jumps over the lazy dog");
+        let doomed = add_memory(&project, "a short-lived note about purple elephants");
         let hit = search_hit(&project, "quick fox", &fox, "before the dimension change");
         assert_vector_arm_ran(&hit, "before the dimension change (test premise)");
+        delete_memory(&project, &doomed);
         fox
     };
 
@@ -826,4 +845,15 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
     let turtle = add_memory(&project, "a slow green turtle crosses the quiet road");
     let hit = search_hit(&project, "green turtle", &turtle, "a memory added after the change");
     assert_vector_arm_ran(&hit, "a memory added after the change");
+
+    // The server logs a failed index build and keeps running, so the log is the second witness.
+    let stderr = String::from_utf8_lossy(&serve.stderr_buffer()).into_owned();
+    for fragment in ["failed to create indexes", "dimension mismatch"] {
+        assert!(
+            !stderr.to_lowercase().contains(fragment),
+            "serve logged `{fragment}` after the restart: this is the dimension-change rebuild bug \
+             (spec/bugs/20261018-reembed-never-rebuilds-index-on-dimension-change.md); a retired \
+             memory still holds an old-width vector; stderr: {stderr}",
+        );
+    }
 }
