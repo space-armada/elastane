@@ -2519,11 +2519,13 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         let (provider, model) = current_entry
             .map(|e| (e.provider.as_str(), e.model.as_str()))
             .unwrap_or(("unknown", "unknown"));
+        let digest = current_entry.and_then(|e| e.digest.as_deref()).unwrap_or("none");
         warn!(
             prior_config_changes = entries.len() - 1,
             config_id,
             provider,
             model,
+            digest,
             "this database has had prior embedding config change(s); the backfill assumes all \
              existing vectors match the current config. If an earlier config was used to embed \
              some nodes, those nodes will be mislabeled. Use `db reembed` after backfill to \
@@ -2626,6 +2628,13 @@ fn cmd_db_reembed(
     let old_dimensions = Some(current_config.dimensions);
 
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+
+    // The config id names the vector space, so embedding through an artifact that no longer matches
+    // the recorded digest would write a false record. Runs on a dry run too, which builds the same
+    // provider. No-op without a digest.
+    runtime
+        .block_on(serve::verify_embedding_artifact(registry))
+        .map_err(|reason| CliError::Validation { reason })?;
 
     let provider = runtime
         .block_on(serve::build_embedding_provider(registry))

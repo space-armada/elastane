@@ -167,26 +167,28 @@ fn resolve_source_warning(
 }
 
 /// Counts non-retired Memory nodes in `source_layer` whose embedding config
-/// does not match `target_config`'s `(provider, model, dimensions)` tuple as
-/// recorded in `source_registry`.
+/// does not match `target_config`'s `(provider, model, dimensions, digest)`
+/// identity as recorded in `source_registry`.
 ///
-/// If the source registry has no entry for the target tuple, every
-/// non-retired Memory node counts as incompatible.
+/// The lookup uses the registry's read-only resolver, so the source registry
+/// is never written. If the source registry has no entry for the target
+/// identity, every non-retired Memory node counts as incompatible.
 pub(crate) fn count_incompatible_nodes_in_source(
     source_layer: &dyn Layer,
     source_registry: &LayerRegistry,
     target_config: &EmbeddingConfig,
 ) -> CliResult<u64> {
-    let entry = source_registry.find_embedding_config_entry(
+    let entry_id = source_registry.resolve_embedding_config_entry(
         &target_config.provider,
         &target_config.model,
         target_config.dimensions,
+        target_config.digest.as_deref(),
     )?;
 
-    let result = match entry {
-        Some(entry) => {
+    let result = match entry_id {
+        Some(entry_id) => {
             let mut params = HashMap::new();
-            params.insert("compat_id".to_owned(), Value::Int64(entry.id));
+            params.insert("compat_id".to_owned(), Value::Int64(entry_id));
             source_layer.execute_query_with_params(
                 "MATCH (n:Memory) \
                  WHERE n.retired_at IS NULL \
@@ -352,6 +354,117 @@ mod tests {
 
         let count = count_incompatible_nodes_in_source(&layer, &registry, &cfg("openai", "new-model", 3072)).unwrap();
         assert_eq!(count, 3);
+    }
+
+    fn legacy_registry(config: &EmbeddingConfig, id: i64) -> LayerRegistry {
+        // Entry and recorded config as an older build wrote them: the entry
+        // has no `digest` property.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let session = reg.db().session();
+        session
+            .execute(&format!(
+                "INSERT (:_EmbeddingConfigEntry {{id: {id}, provider: '{}', model: '{}', dimensions: {}}})",
+                config.provider, config.model, config.dimensions
+            ))
+            .unwrap();
+        session
+            .execute(&format!(
+                "INSERT (:_EmbeddingConfig {{provider: '{}', model: '{}', dimensions: {}, api_key_env: 'X', \
+                 digest: '{}'}})",
+                config.provider,
+                config.model,
+                config.dimensions,
+                config.digest.as_deref().unwrap_or_default()
+            ))
+            .unwrap();
+        reg
+    }
+
+    #[test]
+    fn count_zero_for_legacy_source_entry_without_digest_property() {
+        let target = cfg("openai", "new-model", 3072);
+        let registry = legacy_registry(&target, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+        insert_memory(&layer, "n-2", 4);
+
+        let count = count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn count_zero_for_legacy_source_entry_when_recorded_digest_matches_target() {
+        let mut target = cfg("ollama", "nomic-embed-text", 768);
+        target.digest = Some("sha256:aaaa".to_string());
+        let registry = legacy_registry(&target, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+
+        let count = count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn count_all_for_legacy_source_entry_when_target_digest_differs() {
+        let mut source = cfg("ollama", "nomic-embed-text", 768);
+        source.digest = Some("sha256:aaaa".to_string());
+        let registry = legacy_registry(&source, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+        insert_memory(&layer, "n-2", 4);
+
+        let mut target = source.clone();
+        target.digest = Some("sha256:bbbb".to_string());
+        let count = count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn count_all_for_digestless_target_against_legacy_source_with_recorded_digest() {
+        let mut source = cfg("ollama", "nomic-embed-text", 768);
+        source.digest = Some("sha256:aaaa".to_string());
+        let registry = legacy_registry(&source, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+        insert_memory(&layer, "n-2", 4);
+
+        let mut target = source.clone();
+        target.digest = None;
+        let count = count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn count_does_not_write_the_source_registry() {
+        let mut target = cfg("ollama", "nomic-embed-text", 768);
+        target.digest = Some("sha256:aaaa".to_string());
+        let registry = legacy_registry(&target, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+
+        count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap();
+
+        let entries = registry.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].digest, None);
+    }
+
+    #[test]
+    fn count_separates_digest_variants_of_one_tuple() {
+        let mut a = cfg("ollama", "nomic-embed-text", 768);
+        a.digest = Some("sha256:aaaa".to_string());
+        let mut b = a.clone();
+        b.digest = Some("sha256:bbbb".to_string());
+        let registry = empty_registry();
+        let id_a = registry.store_embedding_config_entry(&a).unwrap();
+        let id_b = registry.store_embedding_config_entry(&b).unwrap();
+
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", id_a);
+        insert_memory(&layer, "n-2", id_b);
+
+        assert_eq!(count_incompatible_nodes_in_source(&layer, &registry, &a).unwrap(), 1);
+        assert_eq!(count_incompatible_nodes_in_source(&layer, &registry, &b).unwrap(), 1);
     }
 
     #[test]

@@ -266,7 +266,7 @@ pub struct EmbeddingConfig {
 }
 
 /// An entry in the embedding config mapping table, associating a monotonic
-/// integer ID with a (provider, model, dimensions) tuple.
+/// integer ID with a (provider, model, dimensions, digest) identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingConfigEntry {
     /// Monotonically increasing integer, unique per database.
@@ -277,6 +277,10 @@ pub struct EmbeddingConfigEntry {
     pub model: String,
     /// Embedding vector dimensions.
     pub dimensions: usize,
+    /// Content digest of the served model artifact, or `None` when the provider has no locally
+    /// mutable artifact. Rows store `''` for `None`. Rows written before entries carried a digest
+    /// have no property at all, and read back as `None` too.
+    pub digest: Option<String>,
 }
 
 /// Scope of a single secret-scan allowlist entry.
@@ -831,9 +835,22 @@ impl LayerRegistry {
 
     /// Persists embedding provider configuration in the registry.
     ///
-    /// Replaces any existing `_EmbeddingConfig` node. Only one embedding
-    /// configuration is stored per database instance.
+    /// Replaces any existing `_EmbeddingConfig` node. Only one embedding configuration is stored per
+    /// database instance. Returns the id of the config's mapping entry.
+    ///
+    /// The steps run in a fixed order so that no crash point can label a node with an id whose
+    /// weights did not produce its vector. First the previous config's digest is backfilled onto its
+    /// entry. Then the target entry is resolved or minted. Last, the recorded config is swapped. An
+    /// interrupted write leaves at worst a backfilled entry or an orphan entry.
     pub fn store_embedding_config(&self, config: &EmbeddingConfig) -> Result<i64> {
+        self.backfill_previous_entry_digest()?;
+        let config_id = self.store_embedding_config_entry(config)?;
+        self.swap_embedding_config(config)?;
+        Ok(config_id)
+    }
+
+    /// Replaces the recorded `_EmbeddingConfig` node without touching entries.
+    fn swap_embedding_config(&self, config: &EmbeddingConfig) -> Result<()> {
         let session = self.db.session();
 
         // Remove any existing config.
@@ -854,10 +871,42 @@ impl LayerRegistry {
             "INSERT (:_EmbeddingConfig {provider: $p0, model: $p1, dimensions: $p2, api_key_env: $p3, digest: $p4})",
             params,
         )?;
+        Ok(())
+    }
 
-        // Ensure a mapping entry exists for this config's tuple.
-        let config_id = self.store_embedding_config_entry(config)?;
-        Ok(config_id)
+    /// Stamps the recorded config's digest onto its entry when that entry's row has no `digest`
+    /// property. Writes `''` when the recorded config has no digest.
+    ///
+    /// This must run before the recorded config is swapped. A legacy row inherits the recorded
+    /// config's digest, so a swapped config would let it resolve to the new digest.
+    fn backfill_previous_entry_digest(&self) -> Result<()> {
+        let Some(previous) = self.load_embedding_config()? else {
+            return Ok(());
+        };
+        let Some((entry, absent)) = self.resolve_entry(
+            &previous.provider,
+            &previous.model,
+            previous.dimensions,
+            previous.digest.as_deref(),
+        )?
+        else {
+            return Ok(());
+        };
+        if !absent {
+            return Ok(());
+        }
+
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::Int64(entry.id));
+        params.insert(
+            "p1".to_owned(),
+            Value::String(previous.digest.as_deref().unwrap_or_default().into()),
+        );
+        self.db.session().execute_with_params(
+            "MATCH (n:_EmbeddingConfigEntry WHERE n.id = $p0) SET n.digest = $p1",
+            params,
+        )?;
+        Ok(())
     }
 
     /// Loads the persisted embedding configuration, or `None` if not configured.
@@ -912,13 +961,66 @@ impl LayerRegistry {
             .collect())
     }
 
-    /// Looks up a mapping entry by its (provider, model, dimensions) tuple.
-    pub fn find_embedding_config_entry(
+    /// Resolves a (provider, model, dimensions, digest) identity to its mapping entry id. Never
+    /// writes. Every entry lookup goes through this function.
+    ///
+    /// A row that stores a digest, or stores `''`, has exactly that digest. A row with no `digest`
+    /// property predates entry digests. Its effective digest is the recorded config's digest when
+    /// it is the sole entry for the tuple and the recorded config has the same tuple. Otherwise its
+    /// effective digest is `None`. A lookup returns the entry whose effective digest equals the
+    /// looked-up digest, or `None`.
+    pub fn resolve_embedding_config_entry(
         &self,
         provider: &str,
         model: &str,
         dimensions: usize,
-    ) -> Result<Option<EmbeddingConfigEntry>> {
+        digest: Option<&str>,
+    ) -> Result<Option<i64>> {
+        Ok(self
+            .resolve_entry(provider, model, dimensions, digest)?
+            .map(|(entry, _)| entry.id))
+    }
+
+    /// Returns the resolved entry and whether its row lacks a `digest` property.
+    fn resolve_entry(
+        &self,
+        provider: &str,
+        model: &str,
+        dimensions: usize,
+        digest: Option<&str>,
+    ) -> Result<Option<(EmbeddingConfigEntry, bool)>> {
+        // The digest is compared here rather than in the query, because a plain
+        // `n.digest = ''` match would miss rows that have no digest property.
+        let mut candidates = self.embedding_config_entries_for_tuple(provider, model, dimensions)?;
+
+        // Only a sole legacy row can inherit the recorded digest.
+        let inherited = if candidates.len() == 1 && candidates[0].1 {
+            self.load_embedding_config()?
+                .filter(|c| c.provider == provider && c.model == model && c.dimensions == dimensions)
+                .and_then(|c| c.digest)
+        } else {
+            None
+        };
+
+        let pos = candidates.iter().position(|(entry, absent)| {
+            let effective = if *absent {
+                inherited.as_deref()
+            } else {
+                entry.digest.as_deref()
+            };
+            effective == digest
+        });
+        Ok(pos.map(|pos| candidates.swap_remove(pos)))
+    }
+
+    /// Loads every mapping entry sharing a (provider, model, dimensions) tuple.
+    /// Each entry is paired with whether its row has no `digest` property.
+    fn embedding_config_entries_for_tuple(
+        &self,
+        provider: &str,
+        model: &str,
+        dimensions: usize,
+    ) -> Result<Vec<(EmbeddingConfigEntry, bool)>> {
         let session = self.db.session();
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(provider.into()));
@@ -928,15 +1030,19 @@ impl LayerRegistry {
         let result = session.execute_with_params(
             &format!(
                 "MATCH (n:_EmbeddingConfigEntry WHERE n.provider = $p0 AND n.model = $p1 AND n.dimensions = $p2) \
-                 RETURN {EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS}"
+                 RETURN {EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS} ORDER BY n.id"
             ),
             params,
         )?;
 
-        if result.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(embedding_config_entry_from_row(&result.rows()[0])))
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| {
+                let absent = !matches!(row.get(4), Some(Value::String(_)));
+                (embedding_config_entry_from_row(row), absent)
+            })
+            .collect())
     }
 
     /// Returns the next available mapping entry ID (max existing + 1, or 1).
@@ -954,15 +1060,19 @@ impl LayerRegistry {
     }
 
     /// Ensures a mapping entry exists for the given config's (provider, model,
-    /// dimensions) tuple. Returns the entry's integer ID.
+    /// dimensions, digest) identity. Returns the entry's integer ID.
     ///
-    /// If a matching entry already exists, its ID is returned without creating
-    /// a duplicate. Otherwise a new entry is inserted with a monotonically
-    /// increasing ID.
+    /// If the resolver finds a matching entry, its ID is returned without
+    /// creating a duplicate. Otherwise a new entry is inserted with a
+    /// monotonically increasing ID.
     pub fn store_embedding_config_entry(&self, config: &EmbeddingConfig) -> Result<i64> {
-        // Reuse existing entry if the tuple already exists.
-        if let Some(entry) = self.find_embedding_config_entry(&config.provider, &config.model, config.dimensions)? {
-            return Ok(entry.id);
+        if let Some(id) = self.resolve_embedding_config_entry(
+            &config.provider,
+            &config.model,
+            config.dimensions,
+            config.digest.as_deref(),
+        )? {
+            return Ok(id);
         }
 
         let id = self.next_embedding_config_id()?;
@@ -972,9 +1082,14 @@ impl LayerRegistry {
         params.insert("p1".to_owned(), Value::String(config.provider.as_str().into()));
         params.insert("p2".to_owned(), Value::String(config.model.as_str().into()));
         params.insert("p3".to_owned(), Value::Int64(config.dimensions as i64));
+        // Empty string stands in for "no digest", as on `_EmbeddingConfig`.
+        params.insert(
+            "p4".to_owned(),
+            Value::String(config.digest.as_deref().unwrap_or_default().into()),
+        );
 
         session.execute_with_params(
-            "INSERT (:_EmbeddingConfigEntry {id: $p0, provider: $p1, model: $p2, dimensions: $p3})",
+            "INSERT (:_EmbeddingConfigEntry {id: $p0, provider: $p1, model: $p2, dimensions: $p3, digest: $p4})",
             params,
         )?;
 
@@ -988,8 +1103,12 @@ impl LayerRegistry {
             Some(c) => c,
             None => return Ok(None),
         };
-        let entry = self.find_embedding_config_entry(&config.provider, &config.model, config.dimensions)?;
-        Ok(entry.map(|e| e.id))
+        self.resolve_embedding_config_entry(
+            &config.provider,
+            &config.model,
+            config.dimensions,
+            config.digest.as_deref(),
+        )
     }
 
     // ── Extraction configuration operations ────────────────────────
@@ -2135,7 +2254,7 @@ const IDENTITY_MAP_RETURN_COLUMNS: &str = "n.identity, n.selector_key, n.selecto
 const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 
 /// Columns returned by embedding config entry queries, in fixed order.
-const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions";
+const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions, n.digest";
 
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
@@ -2435,11 +2554,18 @@ fn embedding_config_entry_from_row(row: &[Value]) -> EmbeddingConfigEntry {
         Value::Int64(n) => *n as usize,
         _ => 0,
     };
+    // Absence (legacy rows) and the empty-string sentinel both mean None.
+    let digest = row
+        .get(4)
+        .and_then(value_as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     EmbeddingConfigEntry {
         id,
         provider,
         model,
         dimensions,
+        digest,
     }
 }
 
@@ -3452,6 +3578,285 @@ mod tests {
 
         let entries = reg.load_embedding_config_entries().unwrap();
         assert_eq!(entries.len(), 1);
+    }
+
+    // ── Embedding config digest identity tests ─────────────────────
+
+    const DIGEST_A: &str = "sha256:aaaa";
+    const DIGEST_B: &str = "sha256:bbbb";
+
+    fn ollama_config(digest: Option<&str>) -> EmbeddingConfig {
+        EmbeddingConfig {
+            provider: "ollama".to_string(),
+            model: "nomic-embed-text".to_string(),
+            dimensions: 768,
+            api_key_env: String::new(),
+            digest: digest.map(str::to_string),
+        }
+    }
+
+    fn openai_config() -> EmbeddingConfig {
+        EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
+        }
+    }
+
+    fn resolve(reg: &LayerRegistry, config: &EmbeddingConfig) -> Option<i64> {
+        reg.resolve_embedding_config_entry(
+            &config.provider,
+            &config.model,
+            config.dimensions,
+            config.digest.as_deref(),
+        )
+        .unwrap()
+    }
+
+    /// Inserts an entry the way a build without entry digests wrote it: no
+    /// `digest` property at all.
+    fn insert_legacy_entry(reg: &LayerRegistry, id: i64, config: &EmbeddingConfig) {
+        reg.db()
+            .session()
+            .execute(&format!(
+                "INSERT (:_EmbeddingConfigEntry {{id: {id}, provider: '{}', model: '{}', dimensions: {}}})",
+                config.provider, config.model, config.dimensions
+            ))
+            .unwrap();
+    }
+
+    /// Inserts a recorded config row directly, bypassing the entry write.
+    fn insert_recorded_config(reg: &LayerRegistry, config: &EmbeddingConfig) {
+        reg.db()
+            .session()
+            .execute(&format!(
+                "INSERT (:_EmbeddingConfig {{provider: '{}', model: '{}', dimensions: {}, api_key_env: '{}', \
+                 digest: '{}'}})",
+                config.provider,
+                config.model,
+                config.dimensions,
+                config.api_key_env,
+                config.digest.as_deref().unwrap_or_default()
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn entry_roundtrips_digest() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap();
+        reg.store_embedding_config(&openai_config()).unwrap();
+
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries[0].digest.as_deref(), Some(DIGEST_A));
+        assert_eq!(entries[1].digest, None);
+    }
+
+    #[test]
+    fn legacy_entry_without_digest_property_resolves_for_remote_provider() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = openai_config();
+        insert_legacy_entry(&reg, 1, &config);
+        insert_recorded_config(&reg, &config);
+
+        assert_eq!(resolve(&reg, &config), Some(1));
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(1));
+
+        // An identical re-run reuses the id and mints no duplicate.
+        assert_eq!(reg.store_embedding_config(&config).unwrap(), 1);
+        assert_eq!(reg.store_embedding_config(&config).unwrap(), 1);
+        assert_eq!(reg.load_embedding_config_entries().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn entries_sharing_a_tuple_resolve_by_digest() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let id_a = reg.store_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap();
+        let id_b = reg.store_embedding_config(&ollama_config(Some(DIGEST_B))).unwrap();
+        assert_ne!(id_a, id_b);
+
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_A))), Some(id_a));
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_B))), Some(id_b));
+        assert_eq!(resolve(&reg, &ollama_config(Some("sha256:cccc"))), None);
+        assert_eq!(resolve(&reg, &ollama_config(None)), None);
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(id_b));
+
+        // Going back to the first digest reuses its id.
+        assert_eq!(
+            reg.store_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap(),
+            id_a
+        );
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(id_a));
+        assert_eq!(reg.load_embedding_config_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn digest_change_mints_new_id() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let first = reg.store_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap();
+        let second = reg.store_embedding_config(&ollama_config(Some(DIGEST_B))).unwrap();
+        assert_eq!((first, second), (1, 2));
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(2));
+
+        // An identical re-run mints nothing.
+        assert_eq!(reg.store_embedding_config(&ollama_config(Some(DIGEST_B))).unwrap(), 2);
+        assert_eq!(reg.load_embedding_config_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn first_recorded_digest_mints_new_id() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let before = reg.store_embedding_config(&ollama_config(None)).unwrap();
+        let after = reg.store_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(after));
+
+        // The digest-less entry keeps its own identity.
+        assert_eq!(resolve(&reg, &ollama_config(None)), Some(before));
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries[0].digest, None);
+        assert_eq!(entries[1].digest.as_deref(), Some(DIGEST_A));
+    }
+
+    #[test]
+    fn interrupted_write_after_backfill_mislabels_nothing() {
+        // A development database: the config gained a digest, but the entry
+        // never did.
+        let reg = LayerRegistry::in_memory().unwrap();
+        let old = ollama_config(Some(DIGEST_A));
+        insert_legacy_entry(&reg, 1, &old);
+        insert_recorded_config(&reg, &old);
+
+        // Step 1 of a write that moves to a new digest, then a crash.
+        reg.backfill_previous_entry_digest().unwrap();
+
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(1));
+        assert_eq!(resolve(&reg, &old), Some(1));
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_B))), None);
+        assert_eq!(resolve(&reg, &ollama_config(None)), None);
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].digest.as_deref(), Some(DIGEST_A));
+
+        // Re-running the whole write completes it with a fresh id.
+        assert_eq!(reg.store_embedding_config(&ollama_config(Some(DIGEST_B))).unwrap(), 2);
+        assert_eq!(resolve(&reg, &old), Some(1));
+    }
+
+    #[test]
+    fn interrupted_write_after_backfill_of_digestless_config_mislabels_nothing() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let old = ollama_config(None);
+        insert_legacy_entry(&reg, 1, &old);
+        insert_recorded_config(&reg, &old);
+
+        reg.backfill_previous_entry_digest().unwrap();
+
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(1));
+        assert_eq!(resolve(&reg, &old), Some(1));
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_A))), None);
+    }
+
+    #[test]
+    fn interrupted_write_after_mint_leaves_orphan_entry_only() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let old = ollama_config(Some(DIGEST_A));
+        let new = ollama_config(Some(DIGEST_B));
+        let old_id = reg.store_embedding_config(&old).unwrap();
+
+        // Steps 1 and 2 of a write that moves to a new digest, then a crash.
+        reg.backfill_previous_entry_digest().unwrap();
+        let new_id = reg.store_embedding_config_entry(&new).unwrap();
+
+        assert_ne!(old_id, new_id);
+        assert_eq!(reg.load_embedding_config().unwrap().unwrap(), old);
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(old_id));
+        assert_eq!(resolve(&reg, &new), Some(new_id));
+
+        // Re-running the write reuses the orphan and swaps the config.
+        assert_eq!(reg.store_embedding_config(&new).unwrap(), new_id);
+        assert_eq!(reg.current_embedding_config_id().unwrap(), Some(new_id));
+        assert_eq!(reg.load_embedding_config_entries().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn resolver_fallback_fires_for_sole_legacy_entry_with_matching_recorded_config() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = ollama_config(Some(DIGEST_A));
+        insert_legacy_entry(&reg, 7, &config);
+        insert_recorded_config(&reg, &config);
+
+        assert_eq!(resolve(&reg, &config), Some(7));
+    }
+
+    #[test]
+    fn legacy_sole_entry_does_not_also_resolve_as_digestless() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = ollama_config(Some(DIGEST_A));
+        insert_legacy_entry(&reg, 7, &config);
+        insert_recorded_config(&reg, &config);
+
+        assert_eq!(resolve(&reg, &ollama_config(None)), None);
+        assert_eq!(resolve(&reg, &config), Some(7));
+
+        // The backfill still finds the previous entry in this state.
+        reg.backfill_previous_entry_digest().unwrap();
+        let entries = reg.load_embedding_config_entries().unwrap();
+        assert_eq!(entries[0].digest.as_deref(), Some(DIGEST_A));
+        assert_eq!(resolve(&reg, &ollama_config(None)), None);
+        assert_eq!(resolve(&reg, &config), Some(7));
+    }
+
+    #[test]
+    fn explicit_empty_digest_entry_is_digestless_despite_recorded_digest() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let id = reg.store_embedding_config(&ollama_config(None)).unwrap();
+        // A recorded digest that appeared without a matching entry.
+        reg.swap_embedding_config(&ollama_config(Some(DIGEST_A))).unwrap();
+
+        assert_eq!(resolve(&reg, &ollama_config(None)), Some(id));
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_A))), None);
+    }
+
+    #[test]
+    fn resolver_fallback_needs_a_recorded_config() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = ollama_config(Some(DIGEST_A));
+        insert_legacy_entry(&reg, 7, &config);
+
+        assert_eq!(resolve(&reg, &config), None);
+    }
+
+    #[test]
+    fn resolver_fallback_needs_the_recorded_digest_to_match() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        insert_legacy_entry(&reg, 7, &ollama_config(Some(DIGEST_A)));
+        insert_recorded_config(&reg, &ollama_config(Some(DIGEST_A)));
+
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_B))), None);
+    }
+
+    #[test]
+    fn resolver_fallback_needs_the_recorded_tuple_to_match() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        insert_legacy_entry(&reg, 7, &ollama_config(Some(DIGEST_A)));
+        insert_recorded_config(&reg, &openai_config());
+
+        assert_eq!(resolve(&reg, &ollama_config(Some(DIGEST_A))), None);
+    }
+
+    #[test]
+    fn resolver_fallback_needs_the_entry_to_be_sole_for_the_tuple() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let config = ollama_config(Some(DIGEST_A));
+        insert_legacy_entry(&reg, 7, &config);
+        reg.store_embedding_config_entry(&ollama_config(Some(DIGEST_B)))
+            .unwrap();
+        insert_recorded_config(&reg, &config);
+
+        assert_eq!(resolve(&reg, &config), None);
     }
 
     // ── Extraction config tests ──────────────────────────────────
