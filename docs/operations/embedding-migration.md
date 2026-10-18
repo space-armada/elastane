@@ -43,10 +43,14 @@ Use it when **all** of the following apply:
   database. The `db embedding` and `db reembed` commands are both
   local-only — see [the CLI reference](../reference.md) for the full
   access-pattern table.
-- Provider credentials for the new model exported in the environment under
-  the variable name you'll pass as `--api-key-env`. Without working
-  credentials, `db reembed` will fail mid-run. For the `ollama` provider,
-  run the local Ollama server with the model pulled instead.
+- Provider credentials for the new model. Without working credentials,
+  `db reembed` will fail mid-run. The key providers (`openai`, `openrouter`,
+  `mistral`, `voyage`) read the key from the environment under the variable
+  name you'll pass as `--api-key-env`. For the `bedrock` provider, make AWS
+  credentials available through the default credential chain. That means the
+  environment, a profile, or an instance role. Bedrock ignores
+  `--api-key-env`. For the `ollama` provider, run the local Ollama server with
+  the model pulled instead.
 - No server running on the database. Stop it before step 2.
 
 ## Step 1 — Capture the baseline
@@ -95,7 +99,8 @@ It then prints follow-up steps, which map to runbook Steps 3 and 4:
   This is the dry-run in Step 3.
 - `elastane db reembed --all-layers <slug>` migrates the nodes. This is Step 3.
   Export the provider credentials under the configured `--api-key-env` first.
-  For Ollama, run the local server with the model first.
+  For Bedrock, make AWS credentials available through the default credential
+  chain first. For Ollama, run the local server with the model first.
 - Start the server after reembed completes. This is Step 4.
 
 When the slug starts with `-`, the notice puts `--` before it. With `--json`,

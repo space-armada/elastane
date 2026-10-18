@@ -426,7 +426,8 @@ and the counts of pending nodes. It lists the steps to run:
 - `elastane db reembed --all-layers --dry-run NAME` previews the migration.
 - `elastane db reembed --all-layers NAME` rewrites stored vectors. Export the
   provider credentials under the configured `--api-key-env` first. For
-  Ollama, run the local server with the model first.
+  Bedrock, make AWS credentials available through the default credential
+  chain first. For Ollama, run the local server with the model first.
 - Start the server after reembed completes.
 
 A name that starts with `-` follows `--` in the printed commands. Skipping the

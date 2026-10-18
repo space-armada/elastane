@@ -2254,57 +2254,19 @@ fn check_embedding_lock(existing: Option<&EmbeddingConfig>, new: &EmbeddingConfi
     Ok(())
 }
 
-/// Reads a `count(...)` cell. Only a non-negative `Int64` is a count.
-fn count_from_value(value: &grafeo::Value) -> Option<u64> {
-    match value {
-        grafeo::Value::Int64(n) => u64::try_from(*n).ok(),
-        _ => None,
-    }
-}
-
 /// Counts the non-retired Memory nodes in every layer that the target config id does not cover.
 ///
 /// Returns `(unstamped, other_stamp)`: nodes with no embedding config stamp, and nodes stamped
 /// with an id other than the target. A `None` target means no entry matches the new config, so
-/// every stamped node counts as `other_stamp`. The predicate matches the one `db reembed` uses
-/// to select nodes.
+/// every stamped node counts as `other_stamp`. The counts come from
+/// `elastane_engine::reembed::count_pending_nodes`, which builds its query from the same
+/// predicate that `db reembed` uses to select nodes.
 ///
 /// Any failure, including a registered layer that cannot be opened, is returned. The caller
 /// then writes nothing.
 fn scan_pending_embeddings(manager: &DatabaseManager, db_dir: &Path, target_id: Option<i64>) -> CliResult<(u64, u64)> {
-    fn count(layer: &dyn elastane_core::Layer, query: &str, target_id: Option<i64>) -> CliResult<u64> {
-        let result = match target_id {
-            Some(id) => {
-                let mut params = HashMap::new();
-                params.insert("target_id".to_owned(), grafeo::Value::Int64(id));
-                layer.execute_query_with_params(query, params)?
-            }
-            None => layer.execute_query(query)?,
-        };
-        // A malformed count must abort. Reading it as zero would silently suppress the notice.
-        let malformed = || CliError::Server {
-            reason: "pending-embedding scan returned an unexpected count result".to_string(),
-        };
-        let [row] = result.rows() else {
-            return Err(malformed());
-        };
-        let [cell] = row.as_slice() else {
-            return Err(malformed());
-        };
-        count_from_value(cell).ok_or_else(malformed)
-    }
-
     let state = registry_state_from_manager(manager, db_dir)?;
     let stack = manager.build_layer_stack()?;
-
-    let unstamped_query =
-        "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NULL RETURN count(n)";
-    let other_query = match target_id {
-        Some(_) => {
-            "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id <> $target_id RETURN count(n)"
-        }
-        None => "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NOT NULL RETURN count(n)",
-    };
 
     let mut unstamped = 0;
     let mut other_stamp = 0;
@@ -2317,8 +2279,9 @@ fn scan_pending_embeddings(manager: &DatabaseManager, db_dir: &Path, target_id: 
                     layer_reg.layer_id
                 ),
             })?;
-        unstamped += count(layer, unstamped_query, None)?;
-        other_stamp += count(layer, other_query, target_id)?;
+        let counts = elastane_engine::reembed::count_pending_nodes(layer, target_id)?;
+        unstamped += counts.unstamped;
+        other_stamp += counts.other_stamp;
     }
     Ok((unstamped, other_stamp))
 }
@@ -2350,23 +2313,15 @@ fn build_embedding_notice(
     previous: Option<&EmbeddingConfig>,
     new: &EmbeddingConfig,
 ) -> CliResult<Option<migration_notice::MigrationNotice>> {
-    use migration_notice::{ConfigDiff, ConfigSummary, MigrationNotice, Precondition, StaleCache, reembed_steps};
+    use migration_notice::{
+        ConfigDiff, ConfigSummary, MigrationNotice, StaleCache, reembed_precondition, reembed_steps,
+    };
 
     if !classification.requires_notice() {
         return Ok(None);
     }
 
-    // Only `ollama` needs a running local server. Every other provider, including the test
-    // fake, is reached through credentials named by `api_key_env`.
-    let precondition = if new.provider == "ollama" {
-        Precondition::LocalOllama {
-            model: new.model.clone(),
-        }
-    } else {
-        Precondition::ProviderCredentials {
-            api_key_env: new.api_key_env.clone(),
-        }
-    };
+    let precondition = reembed_precondition(new);
 
     let diff = ConfigDiff {
         previous: previous.map(ConfigSummary::from),
@@ -2639,7 +2594,9 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
         let (provider, model) = current_entry
             .map(|e| (e.provider.as_str(), e.model.as_str()))
             .unwrap_or(("unknown", "unknown"));
-        let digest = current_entry.and_then(|e| e.digest.as_deref()).unwrap_or("none");
+        // The recorded config carries the digest. A legacy sole entry has no digest property.
+        let recorded = registry.load_embedding_config()?;
+        let digest = recorded.as_ref().and_then(|c| c.digest.as_deref()).unwrap_or("none");
         warn!(
             prior_config_changes = entries.len() - 1,
             config_id,
@@ -6699,15 +6656,6 @@ new_parent_layer_id = "shared"
                 other => panic!("expected Int64, got {other:?}"),
             }
         }
-    }
-
-    #[test]
-    fn count_from_value_accepts_only_non_negative_int64() {
-        assert_eq!(count_from_value(&grafeo::Value::Int64(0)), Some(0));
-        assert_eq!(count_from_value(&grafeo::Value::Int64(7)), Some(7));
-        assert_eq!(count_from_value(&grafeo::Value::Int64(-1)), None);
-        assert_eq!(count_from_value(&grafeo::Value::String("3".into())), None);
-        assert_eq!(count_from_value(&grafeo::Value::Null), None);
     }
 
     #[test]

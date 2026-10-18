@@ -75,9 +75,17 @@ fn configure_fake(project: &Project, model: &str, dimensions: usize, force: bool
     finish(embedding_cmd(project, "fake", model, dimensions, force))
 }
 
+/// Points a command at a loopback mock and keeps it off any proxy. The CLI's HTTP client honors
+/// `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`, which would send loopback traffic elsewhere.
+fn use_local_mock(cmd: &mut Command, host: &str) {
+    cmd.env("OLLAMA_HOST", host)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
+}
+
 fn configure_ollama(project: &Project, mock: &MockOllama) -> Embedded {
     let mut cmd = embedding_cmd(project, "ollama", OLLAMA_MODEL, OLLAMA_DIMENSIONS, false);
-    cmd.env("OLLAMA_HOST", mock.host());
+    use_local_mock(&mut cmd, &mock.host());
     finish(cmd)
 }
 
@@ -116,7 +124,7 @@ fn reembed(project: &Project, dry_run: bool, ollama_host: Option<&str>) -> Value
         cmd.arg("--dry-run");
     }
     if let Some(host) = ollama_host {
-        cmd.env("OLLAMA_HOST", host);
+        use_local_mock(&mut cmd, host);
     }
     let assert = cmd.assert().success();
     serde_json::from_slice(&assert.get_output().stdout).expect("db reembed --json output is valid JSON")
@@ -407,7 +415,11 @@ fn tuple_change_over_existing_nodes_fires() {
 
     let changed = configure_fake(&project, "fake-embedding-2", 16, true);
 
-    assert!(changed.stderr.contains("Migration required"), "stderr: {}", changed.stderr);
+    assert!(
+        changed.stderr.contains("Migration required"),
+        "stderr: {}",
+        changed.stderr
+    );
     assert!(
         changed.stderr.contains("are stamped with a different embedding config"),
         "stderr: {}",
@@ -445,7 +457,11 @@ fn backlog_without_a_new_change_is_still_pending() {
     let rerun = configure_fake(&project, "fake-embedding-2", 16, false);
 
     assert!(rerun.stderr.contains("Migration pending"), "stderr: {}", rerun.stderr);
-    assert!(rerun.stderr.contains("still need re-embedding"), "stderr: {}", rerun.stderr);
+    assert!(
+        rerun.stderr.contains("still need re-embedding"),
+        "stderr: {}",
+        rerun.stderr
+    );
     assert!(!rerun.stderr.contains("Migration required"), "stderr: {}", rerun.stderr);
 
     let c = classification(&rerun, "backlog re-run");
@@ -475,24 +491,37 @@ fn digest_change_fires_and_reembed_migrates_the_nodes() {
     mock.set_digest(DIGEST_B);
     let changed = configure_ollama(&project, &mock);
 
-    assert!(changed.stderr.contains("Migration required"), "stderr: {}", changed.stderr);
+    assert!(
+        changed.stderr.contains("Migration required"),
+        "stderr: {}",
+        changed.stderr
+    );
     assert!(
         changed.stderr.contains("the model digest changed"),
         "stderr: {}",
         changed.stderr,
     );
     assert!(
-        changed.stderr.contains("run the local Ollama server with the model mock-embed available"),
+        changed
+            .stderr
+            .contains("run the local Ollama server with the model mock-embed available"),
         "the precondition names the local server; stderr: {}",
         changed.stderr,
     );
 
     let c = classification(&changed, "digest change");
     let pending = count(&c["pending_other_stamp"], "pending_other_stamp");
-    assert!(pending > 0, "nodes stamped under the old digest must be pending; got {c}");
+    assert!(
+        pending > 0,
+        "nodes stamped under the old digest must be pending; got {c}"
+    );
     assert_eq!(c["digest"], "changed", "got {c}");
     assert_eq!(c["tuple_changed"], false, "only the digest differs; got {c}");
-    assert_eq!(changed.json["previous_config"]["digest"], DIGEST_A, "got {}", changed.json);
+    assert_eq!(
+        changed.json["previous_config"]["digest"], DIGEST_A,
+        "got {}",
+        changed.json
+    );
     assert_eq!(changed.json["digest"], DIGEST_B, "got {}", changed.json);
     assert_eq!(
         changed.json["migration_notice"]["steps"][1]["precondition"]["kind"],
@@ -539,8 +568,16 @@ fn first_recorded_digest_fires_as_unverified() {
     ingest(&project, tmp.path());
     let recorded = configure_ollama(&project, &mock);
 
-    assert!(recorded.stderr.contains("Migration required"), "stderr: {}", recorded.stderr);
-    assert!(recorded.stderr.contains("nothing proves"), "stderr: {}", recorded.stderr);
+    assert!(
+        recorded.stderr.contains("Migration required"),
+        "stderr: {}",
+        recorded.stderr
+    );
+    assert!(
+        recorded.stderr.contains("nothing proves"),
+        "stderr: {}",
+        recorded.stderr
+    );
     assert!(
         !recorded.stderr.contains("the model digest changed"),
         "a first digest is not a changed digest; stderr: {}",
@@ -582,16 +619,22 @@ fn notice_json_shape_on_a_firing_case() {
     assert_eq!(json["model"], "fake-embedding-2", "got {json}");
     assert_eq!(json["dimensions"], 32, "got {json}");
     assert!(json["config_id"].is_i64(), "got {json}");
-    assert!(json.get("digest").is_none(), "a digest-less config omits digest; got {json}");
+    assert!(
+        json.get("digest").is_none(),
+        "a digest-less config omits digest; got {json}"
+    );
     assert_eq!(
         json["previous_config"],
         serde_json::json!({
             "provider": "fake",
             "model": FAKE_MODEL,
             "dimensions": 16,
-            "digest": null,
         }),
         "got {json}",
+    );
+    assert!(
+        json["previous_config"].get("digest").is_none(),
+        "a digest-less config omits digest; got {json}"
     );
 
     // Notice.
@@ -612,9 +655,12 @@ fn notice_json_shape_on_a_firing_case() {
             "provider": "fake",
             "model": "fake-embedding-2",
             "dimensions": 32,
-            "digest": null,
         }),
         "got {notice}",
+    );
+    assert!(
+        notice["config"]["new"].get("digest").is_none(),
+        "a digest-less config omits digest; got {notice}"
     );
 
     // Steps: preview, reembed, start. The last has neither a command nor a precondition.
@@ -646,7 +692,10 @@ fn notice_json_shape_on_a_firing_case() {
         );
     }
     assert!(
-        changed.stderr.contains(&format!("$ elastane db reembed --all-layers --dry-run {}", project.slug())),
+        changed.stderr.contains(&format!(
+            "$ elastane db reembed --all-layers --dry-run {}",
+            project.slug()
+        )),
         "stderr: {}",
         changed.stderr,
     );
@@ -727,11 +776,22 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
 
     // The forced change: 16 -> 32 dimensions.
     let changed = configure_fake(&project, FAKE_MODEL, 32, true);
-    assert!(changed.stderr.contains("Migration required"), "stderr: {}", changed.stderr);
-    assert_eq!(changed.json["previous_config"]["dimensions"], 16, "got {}", changed.json);
+    assert!(
+        changed.stderr.contains("Migration required"),
+        "stderr: {}",
+        changed.stderr
+    );
+    assert_eq!(
+        changed.json["previous_config"]["dimensions"], 16,
+        "got {}",
+        changed.json
+    );
     let c = classification(&changed, "forced dimension change");
     let pending = count(&c["pending_other_stamp"], "pending_other_stamp");
-    assert!(pending > 0, "the memory added at 16 dimensions must be pending; got {c}");
+    assert!(
+        pending > 0,
+        "the memory added at 16 dimensions must be pending; got {c}"
+    );
     assert_eq!(c["tuple_changed"], true, "got {c}");
 
     // The notice's own commands, as printed: preview, then reembed.
@@ -756,7 +816,8 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
     // The third step: start the server on the new configuration, then search.
     let serve = ServeChild::spawn(&project);
     serve
-        .wait_until_ready().expect("serve becomes ready after the migration");
+        .wait_until_ready()
+        .expect("serve becomes ready after the migration");
 
     let hit = search_hit(&project, "quick fox", &fox, "after the dimension change");
     assert_vector_arm_ran(&hit, "after the dimension change");

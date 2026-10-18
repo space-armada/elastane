@@ -1,9 +1,7 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use elastane_core::{EmbeddingConfig, Layer, LayerId, LayerRegistry};
 use elastane_engine::LayerStack;
-use grafeo::{QueryResult, Value};
 
 use crate::instance;
 use crate::sync_config::SyncRule;
@@ -185,22 +183,8 @@ pub(crate) fn count_incompatible_nodes_in_source(
         target_config.digest.as_deref(),
     )?;
 
-    let result = match entry_id {
-        Some(entry_id) => {
-            let mut params = HashMap::new();
-            params.insert("compat_id".to_owned(), Value::Int64(entry_id));
-            source_layer.execute_query_with_params(
-                "MATCH (n:Memory) \
-                 WHERE n.retired_at IS NULL \
-                   AND (n.embedding_config_id IS NULL OR n.embedding_config_id <> $compat_id) \
-                 RETURN count(n)",
-                params,
-            )?
-        }
-        None => source_layer.execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN count(n)")?,
-    };
-
-    Ok(extract_count(&result))
+    // A `None` entry id counts every stamped node as pending, plus the unstamped ones.
+    Ok(elastane_engine::reembed::count_pending_nodes(source_layer, entry_id)?.total())
 }
 
 /// Folds a non-empty list of warnings into a single `CliError::Validation`
@@ -215,18 +199,6 @@ pub(crate) fn warnings_to_validation_error(warnings: &[SourceWarning]) -> CliErr
     CliError::Validation {
         reason: lines.join("\n"),
     }
-}
-
-fn extract_count(result: &QueryResult) -> u64 {
-    result
-        .rows()
-        .first()
-        .and_then(|row| row.first())
-        .and_then(|v| match v {
-            Value::Int64(n) => Some(*n as u64),
-            _ => None,
-        })
-        .unwrap_or(0)
 }
 
 fn local_slug(instance: &str) -> Option<&str> {
@@ -253,7 +225,10 @@ fn canonicalize_or_self(p: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    use std::collections::HashMap;
     use std::time::Duration;
+
+    use grafeo::Value;
 
     use elastane_core::Priority;
     use elastane_engine::SyncConflictStrategy;
@@ -464,7 +439,10 @@ mod tests {
 
         assert_eq!(saved_id, 4, "the sole legacy entry keeps its identity");
         assert_eq!(registry.load_embedding_config_entries().unwrap().len(), 1);
-        assert_eq!(count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap(), 0);
+        assert_eq!(
+            count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap(),
+            0
+        );
     }
 
     #[test]

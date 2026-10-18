@@ -172,11 +172,19 @@ pub(crate) enum Precondition {
     ProviderCredentials { api_key_env: String },
     /// The local Ollama server is running with the model available.
     LocalOllama { model: String },
+    /// AWS credentials resolve through the default credential chain. Bedrock never reads
+    /// `api_key_env`.
+    AwsCredentials,
 }
 
 impl Precondition {
     fn describe(&self) -> String {
         match self {
+            Self::AwsCredentials => {
+                "make AWS credentials available through the default credential chain (environment, profile, \
+                 or instance role)"
+                    .to_string()
+            }
             Self::ProviderCredentials { api_key_env } => {
                 format!("export the provider credentials under {api_key_env}")
             }
@@ -184,6 +192,24 @@ impl Precondition {
                 format!("run the local Ollama server with the model {model} available")
             }
         }
+    }
+}
+
+/// The precondition for reembedding under `config`, by how its provider gets credentials.
+///
+/// `ollama` needs a running local server. `bedrock` authenticates through the AWS default
+/// credential chain and never reads `api_key_env`. Every other provider reads a key named by
+/// `api_key_env`. That includes the test fake, which reads nothing but is never configured by
+/// an operator.
+pub(crate) fn reembed_precondition(config: &EmbeddingConfig) -> Precondition {
+    match config.provider.as_str() {
+        "ollama" => Precondition::LocalOllama {
+            model: config.model.clone(),
+        },
+        "bedrock" => Precondition::AwsCredentials,
+        _ => Precondition::ProviderCredentials {
+            api_key_env: config.api_key_env.clone(),
+        },
     }
 }
 
@@ -658,6 +684,37 @@ mod tests {
             n.render()
                 .contains("run the local Ollama server with the model nomic available")
         );
+    }
+
+    #[test]
+    fn precondition_follows_how_the_provider_gets_credentials() {
+        assert_eq!(
+            reembed_precondition(&config("bedrock", "m", 8, None)),
+            Precondition::AwsCredentials
+        );
+        assert_eq!(
+            reembed_precondition(&config("ollama", "nomic", 8, None)),
+            Precondition::LocalOllama { model: "nomic".into() }
+        );
+        for provider in ["openai", "openrouter", "mistral", "voyage"] {
+            assert_eq!(
+                reembed_precondition(&config(provider, "m", 8, None)),
+                Precondition::ProviderCredentials {
+                    api_key_env: "KEY".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn aws_precondition_renders_and_serializes() {
+        let steps = reembed_steps("d", Precondition::AwsCredentials);
+        let n = MigrationNotice::new("d", StaleCache::ServerEmbeddingProvider, fresh_change(), None, steps).unwrap();
+        let text = n.render();
+        assert!(text.contains("AWS credentials available through the default credential chain"));
+        assert!(!text.contains("export the provider credentials"));
+        let value = serde_json::to_value(&n).unwrap();
+        assert_eq!(value["steps"][1]["precondition"]["kind"], "aws_credentials");
     }
 
     #[test]
