@@ -30,6 +30,9 @@ mod logout_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
+// No caller exists yet. Remove this allow when the first caller lands.
+#[allow(dead_code)]
+mod migration_notice;
 mod oidc;
 mod otlp;
 mod policy_cmd;
