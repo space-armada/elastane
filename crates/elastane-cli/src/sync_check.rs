@@ -450,6 +450,24 @@ mod tests {
     }
 
     #[test]
+    fn legacy_source_stays_compatible_after_the_same_config_is_saved_again() {
+        // A source that last saved its config before entries carried a digest, and then
+        // runs `db embedding` again with the same config. Its nodes must still verify.
+        let mut target = cfg("ollama", "nomic-embed-text", 768);
+        target.digest = Some("sha256:aaaa".to_string());
+        let registry = legacy_registry(&target, 4);
+        let layer = make_layer("source");
+        insert_memory(&layer, "n-1", 4);
+        insert_memory(&layer, "n-2", 4);
+
+        let saved_id = registry.store_embedding_config(&target).unwrap();
+
+        assert_eq!(saved_id, 4, "the sole legacy entry keeps its identity");
+        assert_eq!(registry.load_embedding_config_entries().unwrap().len(), 1);
+        assert_eq!(count_incompatible_nodes_in_source(&layer, &registry, &target).unwrap(), 0);
+    }
+
+    #[test]
     fn count_separates_digest_variants_of_one_tuple() {
         let mut a = cfg("ollama", "nomic-embed-text", 768);
         a.digest = Some("sha256:aaaa".to_string());
