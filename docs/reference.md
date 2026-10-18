@@ -417,19 +417,41 @@ elastane db embedding [NAME] --provider PROVIDER --model MODEL --dimensions N --
 | `--api-key-env` | Environment variable holding the API key |
 | `--force` | Override the embedding model lock when changing provider, model, or dimensions on a database that already holds vectors |
 
-After `--force`-changing the model, run `db migrate-metadata` followed by
-`db reembed` to rewrite stored vectors. Skipping those steps leaves the
-database with vectors that don't match the configured model.
+`db embedding` prints a migration notice on stderr. It prints one when nodes
+are pending re-embedding. It also prints one when the local model digest
+changed, including a first recorded digest. A backlog from an earlier change
+prints too, worded as still pending. The notice names the stale server cache
+and the counts of pending nodes. It lists the steps to run:
 
-The `ollama` provider is keyless and ignores `--api-key-env`. It validates the
-model against a running local Ollama server at configuration time and records
-the served artifact digest. See the [Ollama
-provider](llm-providers.md#ollama-local) documentation.
+- `elastane db reembed --all-layers --dry-run NAME` previews the migration.
+- `elastane db reembed --all-layers NAME` rewrites stored vectors. Export the
+  provider credentials under the configured `--api-key-env` first. For
+  Ollama, run the local server with the model first.
+- Start the server after reembed completes.
+
+A name that starts with `-` follows `--` in the printed commands. Skipping the
+steps leaves the database with vectors that don't match the configured model.
+With `--json`, the output carries a `migration_notice` object. It also carries
+`previous_config` when the configuration changed. Do not run
+`db migrate-metadata` after a change. See below.
+
+The `ollama` provider is keyless. The CLI still requires `--api-key-env`, and
+the value is ignored. The command validates the model against a running local
+Ollama server at configuration time and records the served artifact digest. A
+changed digest mints a new configuration id. A re-pulled model changes it, and
+so does a first recorded digest. Re-run `db embedding`, then `db reembed`. See
+the [Ollama provider](llm-providers.md#ollama-local) documentation.
 
 ### elastane db migrate-metadata
 
 Backfill `embedding_config_id` on existing Memory nodes that were stored
-before per-node embedding-provenance tracking. Idempotent.
+before per-node embedding-provenance tracking. Idempotent. This is a one-time
+upgrade backfill for databases from before provenance stamps existed.
+
+**Never run it after an embedding configuration change.** It stamps unstamped
+nodes with the current configuration id without checking provenance. Old-model
+vectors would be labeled current, and `db reembed` would skip them for good.
+`db reembed` already picks up unstamped nodes.
 
 ```
 elastane db migrate-metadata [NAME] [--dry-run]
@@ -444,7 +466,10 @@ elastane db migrate-metadata [NAME] [--dry-run]
 
 Rewrite stored embeddings under the currently configured model. Used after
 `db embedding --force` to make existing memories searchable under the new
-model.
+model. It selects nodes with no stamp and nodes stamped with another
+configuration id. For the `ollama` provider, it verifies the model artifact
+digest against the Ollama server before embedding, including on `--dry-run`.
+It fails on a mismatch.
 
 ```
 elastane db reembed [NAME] (--layer ID | --all-layers) [--rebuild-index] [--dry-run] [--force]
@@ -1416,14 +1441,21 @@ If `.elastane.toml` fails to parse, check that:
 
 ### Embedding model locked
 
-Once a database contains vectors, the embedding model cannot be changed. To
-switch models, delete the database directory and re-ingest:
+Once a database contains vectors, `db embedding` rejects a change to the
+provider, model, or dimensions. Do not delete the database to get around the
+lock. That loses nodes written through `memory add`, which have no source to
+re-ingest from. Override the lock and migrate in place:
 
 ```sh
-rm -rf ~/.local/share/elastane/dbs/<slug>
-elastane ingest-docs --bulk --directory .
-elastane ingest-commits --bulk --repo .
+elastane db embedding <slug> --provider <provider> --model <model> \
+    --dimensions <n> --api-key-env <VAR> --force
 ```
+
+Then follow the notice that the command prints. Preview with
+`elastane db reembed --all-layers --dry-run <slug>`. Run
+`elastane db reembed --all-layers <slug>`. Start the server after reembed
+completes. See [Migrating to a new embedding
+model](operations/embedding-migration.md) for the full runbook.
 
 ### Duplicate ingest nodes after upgrade
 

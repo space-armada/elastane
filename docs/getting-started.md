@@ -468,15 +468,14 @@ Once a database contains vectors produced by a specific embedding model, the
 model is locked: changing it without re-embedding stored vectors silently
 corrupts similarity search (vectors from different models are incompatible).
 The supported migration path is `db embedding --force` to update the
-configuration, then `db migrate-metadata` followed by `db reembed` to rewrite
-existing vectors. As a last resort, deleting the database directory and
-re-ingesting also works:
+configuration, then `db reembed` to rewrite existing vectors. Start the server
+after reembed completes. `db embedding` prints these steps as a notice on
+stderr. Do not run `db migrate-metadata` after a change. It would label
+old-model vectors as current.
 
-```sh
-rm -rf ~/.local/share/elastane/dbs/<slug>
-```
-
-The next `elastane connect` will auto-create a fresh database.
+Do not delete the database directory to get around the lock. That loses nodes
+written through `memory add`, which cannot be re-ingested. See
+[Migrating to a new embedding model](operations/embedding-migration.md).
 
 ### Instance URI is baked into .elastane.toml
 

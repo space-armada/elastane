@@ -289,10 +289,12 @@ Install Ollama and pull the embedding model:
 ollama pull nomic-embed-text
 ```
 
-Then configure the database. No API key is involved:
+Then configure the database. No API key is involved. The CLI still requires
+`--api-key-env`, and the Ollama provider ignores its value:
 
 ```sh
-elastane db embedding mydb ollama nomic-embed-text --dimensions 768
+elastane db embedding mydb --provider ollama --model nomic-embed-text \
+    --dimensions 768 --api-key-env OLLAMA_API_KEY
 ```
 
 Unlike every other provider, `db embedding` for `ollama` contacts the server
@@ -336,6 +338,14 @@ mismatch** rather than serving vectors from different weights. The error names
 the fix: re-run `db embedding` to re-capture the digest, then `db reembed` to
 migrate existing vectors.
 
+A changed digest mints a new configuration id. A re-pulled model changes it,
+and so does the first digest recorded over a configuration that had none. That
+is why re-running `db embedding` and then `db reembed` migrates the affected
+nodes. `db reembed` also verifies the artifact digest against the Ollama
+server before it embeds, including on `--dry-run`. It fails on a mismatch.
+After `db embedding` records a change, follow the migration notice it prints
+on stderr.
+
 **Context defaults and `num_ctx`.** Requests always send `truncate: false`.
 Input that exceeds the model's context window fails loudly instead of
 embedding a silently truncated prefix. Ollama serves some models below their
@@ -370,9 +380,10 @@ Key considerations:
 - **The embedding model is locked** for a database once it holds vectors:
   changing model/dimensions silently corrupts similarity search until stored
   vectors are rewritten. The supported migration is `db embedding --force` →
-  `db migrate-metadata` → `db reembed`. See the CLI reference for these
-  commands. Deleting the database and re-ingesting also works as a last
-  resort.
+  `db reembed` → start the server. See the CLI reference for these commands.
+  Do not run `db migrate-metadata` after a change. It would label old-model
+  vectors as current. Do not delete the database and re-ingest. That loses
+  nodes written through `memory add`.
 - **Extraction is configured separately** from embedding. It is backed by
   OpenAI (chat completions for structured JSON output), OpenRouter (the same
   chat path over its OpenAI-compatible endpoint — see
