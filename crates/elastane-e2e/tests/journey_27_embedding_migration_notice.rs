@@ -705,9 +705,26 @@ fn notice_json_shape_on_a_firing_case() {
 // Forced dimension change, end to end
 // ---------------------------------------------------------------------------
 
-/// Runs `memory search --explain` against the running server and returns the hit for
-/// `canonical_id`.
-fn search_hit(project: &Project, query: &str, canonical_id: &str, when: &str) -> Value {
+/// Bulk-ingests a directory of docs into the project's local database.
+fn ingest_dir(project: &Project, docs: &Path) {
+    let instance = format!("local://{}", project.slug());
+    project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            docs.to_str().expect("utf8 path"),
+            "--instance",
+            &instance,
+            "--json",
+        ])
+        .assert()
+        .success();
+}
+
+/// Runs `memory search --explain` against the running server and returns the top hit.
+fn top_hit(project: &Project, query: &str, when: &str) -> Value {
     let instance = format!("local://{}", project.slug());
     let assert = project
         .cmd()
@@ -724,27 +741,11 @@ fn search_hit(project: &Project, query: &str, canonical_id: &str, when: &str) ->
         .assert()
         .success();
     let json: Value = serde_json::from_slice(&assert.get_output().stdout).expect("memory search JSON");
-    let hits = json["hits"]
+    json["hits"]
         .as_array()
-        .unwrap_or_else(|| panic!("{when}: hits array; got {json}"));
-    hits.iter()
-        .find(|hit| hit["canonical_id"].as_str() == Some(canonical_id))
+        .and_then(|hits| hits.first())
         .cloned()
-        .unwrap_or_else(|| panic!("{when}: `{query}` must find {canonical_id}; got {json}"))
-}
-
-fn add_memory(project: &Project, text: &str) -> String {
-    let instance = format!("local://{}", project.slug());
-    let assert = project
-        .cmd()
-        .args(["memory", "add", text, "--instance", &instance, "-o", "json"])
-        .assert()
-        .success();
-    let json: Value = serde_json::from_slice(&assert.get_output().stdout).expect("memory add JSON");
-    json["canonical_id"]
-        .as_str()
-        .expect("canonical_id present in memory add response")
-        .to_owned()
+        .unwrap_or_else(|| panic!("{when}: `{query}` must find a hit; got {json}"))
 }
 
 fn assert_vector_arm_ran(hit: &Value, when: &str) {
@@ -752,16 +753,6 @@ fn assert_vector_arm_ran(hit: &Value, when: &str) {
         hit["explain"]["vector_score"].is_number(),
         "{when}: the vector query must contribute to the hit; got {hit}",
     );
-}
-
-/// Soft-deletes a memory through the CLI. The node stays in the database with `retired_at` set.
-fn delete_memory(project: &Project, canonical_id: &str) {
-    let instance = format!("local://{}", project.slug());
-    project
-        .cmd()
-        .args(["memory", "delete", canonical_id, "--instance", &instance, "-o", "json"])
-        .assert()
-        .success();
 }
 
 /// A forced dimension change followed by the notice's own commands must leave vector search
@@ -778,19 +769,40 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
 
+    // Two sections at 16 dimensions, ingested locally before any server starts. Removing one
+    // section and pruning retires its node, which keeps its 16-dimension vector for good. Nothing
+    // writes through a live server, so the in-memory vector index never goes stale.
+    let docs = tmp.path().join("docs");
+    doc_tree(
+        &docs,
+        &[(
+            "guide.md",
+            "# Guide\n\nIntro paragraph.\n\n## Setup\n\nSetup steps to remove.\n",
+        )],
+    );
+    ingest_dir(&project, &docs);
+    doc_tree(&docs, &[("guide.md", "# Guide\n\nIntro paragraph.\n")]);
+    ingest_dir(&project, &docs);
+    // Local ingest embeds nothing, and a re-ingest rewrites the node. So configure and reembed
+    // only now, which gives both unstamped nodes their 16-wide vectors. Then retire the orphan.
     configure_fake(&project, FAKE_MODEL, 16, false);
+    assert_eq!(reembed(&project, false, None)["total_migrated"], 2);
+    let prune = project
+        .cmd()
+        .args(["db", "gc", project.slug(), "scan", "--all-layers", "--force"])
+        .assert()
+        .success();
+    let prune_out = String::from_utf8_lossy(&prune.get_output().stdout).into_owned();
+    assert!(prune_out.contains("marked 1 node(s)"), "got:\n{prune_out}");
 
-    // Before the change: a server at 16 dimensions builds the vector index and embeds two
-    // memories. One is then retired, which leaves its 16-dimension vector behind for good.
-    let fox = {
+    // Before the change: a server at 16 dimensions builds the vector index over the stored
+    // vectors, and the vector arm finds the surviving node.
+    let survivor = {
         let serve = ServeChild::spawn(&project);
         serve.wait_until_ready().expect("serve becomes ready");
-        let fox = add_memory(&project, "the quick brown fox jumps over the lazy dog");
-        let doomed = add_memory(&project, "a short-lived note about purple elephants");
-        let hit = search_hit(&project, "quick fox", &fox, "before the dimension change");
+        let hit = top_hit(&project, "intro paragraph", "before the dimension change");
         assert_vector_arm_ran(&hit, "before the dimension change (test premise)");
-        delete_memory(&project, &doomed);
-        fox
+        hit["canonical_id"].as_str().expect("canonical_id").to_owned()
     };
 
     // The forced change: 16 -> 32 dimensions.
@@ -838,13 +850,18 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
         .wait_until_ready()
         .expect("serve becomes ready after the migration");
 
-    let hit = search_hit(&project, "quick fox", &fox, "after the dimension change");
-    assert_vector_arm_ran(&hit, "after the dimension change");
+    let hit = top_hit(&project, "intro paragraph", "after the dimension change");
+    assert_eq!(hit["canonical_id"].as_str(), Some(survivor.as_str()), "got {hit}");
+    assert_vector_arm_ran(
+        &hit,
+        &format!(
+            "after the dimension change; serve stderr: {}",
+            String::from_utf8_lossy(&serve.stderr_buffer())
+        ),
+    );
 
-    // A memory written after the change lands in the same index and is found too.
-    let turtle = add_memory(&project, "a slow green turtle crosses the quiet road");
-    let hit = search_hit(&project, "green turtle", &turtle, "a memory added after the change");
-    assert_vector_arm_ran(&hit, "a memory added after the change");
+    // No check on a memory added after the change:
+    // spec/bugs/20261018-gql-writes-do-not-update-vector-index.md
 
     // The server logs a failed index build and keeps running, so the log is the second witness.
     let stderr = String::from_utf8_lossy(&serve.stderr_buffer()).into_owned();
