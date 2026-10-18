@@ -2646,10 +2646,10 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
             provider,
             model,
             digest,
-            "this database has had prior embedding config change(s); the backfill assumes all \
-             existing vectors match the current config. If an earlier config was used to embed \
-             some nodes, those nodes will be mislabeled. Use `db reembed` after backfill to \
-             correct them.",
+            "this database has had prior embedding config change(s). Some unstamped nodes may \
+             hold vectors from an older config. Backfill would label them with the current \
+             config, and `db reembed` would then skip them for good. If unsure, run `db reembed` \
+             instead of backfill. It already picks up unstamped nodes.",
         );
     }
 
