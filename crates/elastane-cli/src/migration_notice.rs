@@ -12,6 +12,7 @@
 
 use std::fmt::Write as _;
 
+use elastane_core::EmbeddingConfig;
 use serde::Serialize;
 
 /// Where the operator can read the full migration procedure.
@@ -75,6 +76,53 @@ impl Classification {
     pub(crate) fn changed_this_run(&self) -> bool {
         self.tuple_changed || self.digest != DigestState::Unchanged
     }
+
+    /// True when persisted data does not match the new config: nodes are pending, or the model
+    /// digest changed. A zero-pending run with no digest change has nothing to migrate.
+    pub(crate) fn requires_notice(&self) -> bool {
+        self.pending_total() > 0 || self.digest != DigestState::Unchanged
+    }
+}
+
+/// True when the provider, model, or dimensions differ. `api_key_env` and the digest do not
+/// count.
+fn tuple_differs(previous: &EmbeddingConfig, new: &EmbeddingConfig) -> bool {
+    previous.provider != new.provider || previous.model != new.model || previous.dimensions != new.dimensions
+}
+
+/// True when the tuple or the digest differs. This is when a previous config is acknowledged.
+pub(crate) fn config_differs(previous: &EmbeddingConfig, new: &EmbeddingConfig) -> bool {
+    tuple_differs(previous, new) || previous.digest != new.digest
+}
+
+/// Classifies the new config against the previous one and the pending counts.
+///
+/// With no previous config, the tuple counts as changed. A first config over unstamped nodes is
+/// a change made this run, not a backlog from an earlier one. The digest has nothing to compare
+/// against, so it is `Unchanged`.
+pub(crate) fn classify(
+    previous: Option<&EmbeddingConfig>,
+    new: &EmbeddingConfig,
+    pending_unstamped: u64,
+    pending_other_stamp: u64,
+) -> Classification {
+    let (tuple_changed, digest) = match previous {
+        None => (true, DigestState::Unchanged),
+        Some(prev) => {
+            let digest = match (prev.digest.as_deref(), new.digest.as_deref()) {
+                (Some(a), Some(b)) if a != b => DigestState::Changed,
+                (None, Some(_)) => DigestState::Unverified,
+                _ => DigestState::Unchanged,
+            };
+            (tuple_differs(prev, new), digest)
+        }
+    };
+    Classification {
+        tuple_changed,
+        digest,
+        pending_unstamped,
+        pending_other_stamp,
+    }
 }
 
 /// One side of a config diff.
@@ -83,7 +131,19 @@ pub(crate) struct ConfigSummary {
     pub provider: String,
     pub model: String,
     pub dimensions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
+}
+
+impl From<&EmbeddingConfig> for ConfigSummary {
+    fn from(config: &EmbeddingConfig) -> Self {
+        Self {
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            dimensions: config.dimensions,
+            digest: config.digest.clone(),
+        }
+    }
 }
 
 impl ConfigSummary {
@@ -406,6 +466,107 @@ mod tests {
             steps,
         )
         .unwrap()
+    }
+
+    fn config(provider: &str, model: &str, dimensions: usize, digest: Option<&str>) -> EmbeddingConfig {
+        EmbeddingConfig {
+            provider: provider.into(),
+            model: model.into(),
+            dimensions,
+            api_key_env: "KEY".into(),
+            digest: digest.map(String::from),
+        }
+    }
+
+    #[test]
+    fn empty_database_is_silent() {
+        let prev = config("openai", "m", 8, None);
+        for previous in [None, Some(&prev)] {
+            let c = classify(previous, &prev, 0, 0);
+            assert!(!c.requires_notice());
+        }
+    }
+
+    #[test]
+    fn first_config_over_unstamped_nodes_is_a_change() {
+        let new = config("openai", "m", 8, None);
+        let c = classify(None, &new, 3, 0);
+        assert!(c.requires_notice());
+        assert!(c.tuple_changed);
+        assert!(c.changed_this_run());
+    }
+
+    #[test]
+    fn first_ollama_config_on_empty_database_is_silent() {
+        let new = config("ollama", "m", 8, Some("sha256:a"));
+        assert_eq!(classify(None, &new, 0, 0).digest, DigestState::Unchanged);
+        assert!(!classify(None, &new, 0, 0).requires_notice());
+    }
+
+    #[test]
+    fn identical_rerun_is_silent() {
+        let prev = config("ollama", "m", 8, Some("sha256:a"));
+        let c = classify(Some(&prev), &prev, 0, 0);
+        assert!(!c.requires_notice());
+        assert!(!c.changed_this_run());
+    }
+
+    #[test]
+    fn api_key_env_only_change_is_silent_without_backlog() {
+        let prev = config("openai", "m", 8, None);
+        let mut new = prev.clone();
+        new.api_key_env = "OTHER".into();
+        assert!(!classify(Some(&prev), &new, 0, 0).requires_notice());
+        assert!(!config_differs(&prev, &new));
+    }
+
+    #[test]
+    fn backlog_without_change_is_still_pending() {
+        let prev = config("openai", "m", 8, None);
+        let c = classify(Some(&prev), &prev, 0, 4);
+        assert!(c.requires_notice());
+        assert!(!c.changed_this_run());
+        let text = notice("db", c, None).render();
+        assert!(text.contains("Migration pending: 4 node(s)"));
+    }
+
+    #[test]
+    fn digest_changed_and_unverified_fire_without_pending_nodes() {
+        let some_a = config("ollama", "m", 8, Some("sha256:a"));
+        let some_b = config("ollama", "m", 8, Some("sha256:b"));
+        let none = config("ollama", "m", 8, None);
+        let changed = classify(Some(&some_a), &some_b, 0, 0);
+        assert_eq!(changed.digest, DigestState::Changed);
+        assert!(changed.requires_notice());
+        let unverified = classify(Some(&none), &some_a, 0, 0);
+        assert_eq!(unverified.digest, DigestState::Unverified);
+        assert!(unverified.requires_notice());
+        assert_eq!(classify(Some(&some_a), &none, 0, 0).digest, DigestState::Unchanged);
+    }
+
+    #[test]
+    fn tuple_change_fires_over_pending_nodes() {
+        let prev = config("openai", "m", 8, None);
+        for new in [
+            config("voyage", "m", 8, None),
+            config("openai", "other", 8, None),
+            config("openai", "m", 16, None),
+        ] {
+            let c = classify(Some(&prev), &new, 0, 2);
+            assert!(c.tuple_changed);
+            assert!(c.requires_notice());
+            assert!(c.changed_this_run());
+            assert!(config_differs(&prev, &new));
+        }
+    }
+
+    #[test]
+    fn revert_to_fully_stamped_config_is_silent() {
+        let prev = config("voyage", "m", 8, None);
+        let new = config("openai", "m", 8, None);
+        let c = classify(Some(&prev), &new, 0, 0);
+        assert!(c.tuple_changed);
+        assert!(!c.requires_notice());
     }
 
     #[test]

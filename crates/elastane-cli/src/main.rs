@@ -30,8 +30,6 @@ mod logout_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
-// No caller exists yet. Remove this allow when the first caller lands.
-#[allow(dead_code)]
 mod migration_notice;
 mod oidc;
 mod otlp;
@@ -2229,27 +2227,20 @@ fn render_db_layers(
 
 /// Check whether an existing embedding config conflicts with a new one.
 ///
-/// Returns `Ok(None)` if there is no conflict (no existing config, or only
-/// `api_key_env` changed). Returns `Ok(Some(warning))` if `force` is true and
-/// model-affecting fields differ. Returns `Err` if model-affecting fields differ
-/// and `force` is false.
-fn check_embedding_lock(
-    existing: Option<&EmbeddingConfig>,
-    new: &EmbeddingConfig,
-    force: bool,
-) -> CliResult<Option<String>> {
+/// Returns `Ok(())` if there is no conflict (no existing config, only `api_key_env` changed, or
+/// `force` is true). Returns `Err` if model-affecting fields differ and `force` is false.
+///
+/// This only allows or denies. The consequences of an allowed change are reported by the
+/// migration notice, after the write succeeds.
+fn check_embedding_lock(existing: Option<&EmbeddingConfig>, new: &EmbeddingConfig, force: bool) -> CliResult<()> {
     let Some(existing) = existing else {
-        return Ok(None);
+        return Ok(());
     };
 
     let model_fields_changed =
         existing.provider != new.provider || existing.model != new.model || existing.dimensions != new.dimensions;
 
-    if !model_fields_changed {
-        return Ok(None);
-    }
-
-    if !force {
+    if model_fields_changed && !force {
         return Err(CliError::EmbeddingLocked {
             reason: format!(
                 "existing config (provider={}, model={}, dimensions={}) differs from \
@@ -2260,24 +2251,136 @@ fn check_embedding_lock(
         });
     }
 
-    let warning = format!(
-        "WARNING: overriding embedding model lock.\n\
-         \n\
-         Previous config:\n\
-         \x20 Provider:   {}\n\
-         \x20 Model:      {}\n\
-         \x20 Dimensions: {}\n\
-         \n\
-         New config:\n\
-         \x20 Provider:   {}\n\
-         \x20 Model:      {}\n\
-         \x20 Dimensions: {}\n\
-         \n\
-         Existing vectors are incompatible with the new model.\n\
-         Search quality will degrade until affected data is re-ingested.",
-        existing.provider, existing.model, existing.dimensions, new.provider, new.model, new.dimensions,
-    );
-    Ok(Some(warning))
+    Ok(())
+}
+
+/// Reads a `count(...)` cell. Only a non-negative `Int64` is a count.
+fn count_from_value(value: &grafeo::Value) -> Option<u64> {
+    match value {
+        grafeo::Value::Int64(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Counts the non-retired Memory nodes in every layer that the target config id does not cover.
+///
+/// Returns `(unstamped, other_stamp)`: nodes with no embedding config stamp, and nodes stamped
+/// with an id other than the target. A `None` target means no entry matches the new config, so
+/// every stamped node counts as `other_stamp`. The predicate matches the one `db reembed` uses
+/// to select nodes.
+///
+/// Any failure, including a registered layer that cannot be opened, is returned. The caller
+/// then writes nothing.
+fn scan_pending_embeddings(manager: &DatabaseManager, db_dir: &Path, target_id: Option<i64>) -> CliResult<(u64, u64)> {
+    fn count(layer: &dyn elastane_core::Layer, query: &str, target_id: Option<i64>) -> CliResult<u64> {
+        let result = match target_id {
+            Some(id) => {
+                let mut params = HashMap::new();
+                params.insert("target_id".to_owned(), grafeo::Value::Int64(id));
+                layer.execute_query_with_params(query, params)?
+            }
+            None => layer.execute_query(query)?,
+        };
+        // A malformed count must abort. Reading it as zero would silently suppress the notice.
+        let malformed = || CliError::Server {
+            reason: "pending-embedding scan returned an unexpected count result".to_string(),
+        };
+        let [row] = result.rows() else {
+            return Err(malformed());
+        };
+        let [cell] = row.as_slice() else {
+            return Err(malformed());
+        };
+        count_from_value(cell).ok_or_else(malformed)
+    }
+
+    let state = registry_state_from_manager(manager, db_dir)?;
+    let stack = manager.build_layer_stack()?;
+
+    let unstamped_query =
+        "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NULL RETURN count(n)";
+    let other_query = match target_id {
+        Some(_) => {
+            "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id <> $target_id RETURN count(n)"
+        }
+        None => "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n.embedding_config_id IS NOT NULL RETURN count(n)",
+    };
+
+    let mut unstamped = 0;
+    let mut other_stamp = 0;
+    for layer_reg in &state.layers {
+        let layer = stack
+            .get_layer(layer_reg.layer_id.as_str())
+            .ok_or_else(|| CliError::Server {
+                reason: format!(
+                    "layer {} is registered but missing from the layer stack",
+                    layer_reg.layer_id
+                ),
+            })?;
+        unstamped += count(layer, unstamped_query, None)?;
+        other_stamp += count(layer, other_query, target_id)?;
+    }
+    Ok((unstamped, other_stamp))
+}
+
+/// What `db embedding` reports as JSON on stdout.
+#[derive(Serialize)]
+struct EmbeddingOutput<'a> {
+    database: &'a str,
+    provider: &'a str,
+    model: &'a str,
+    dimensions: usize,
+    api_key_env: &'a str,
+    config_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<&'a str>,
+    /// Present when a previous config existed and its tuple or digest differs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_config: Option<&'a migration_notice::ConfigSummary>,
+    /// Present when persisted data does not match the new config. Serialized from the same value
+    /// that is printed to stderr.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    migration_notice: Option<&'a migration_notice::MigrationNotice>,
+}
+
+/// Builds the notice for a saved embedding config, or `None` when nothing needs migrating.
+fn build_embedding_notice(
+    name: &str,
+    classification: migration_notice::Classification,
+    previous: Option<&EmbeddingConfig>,
+    new: &EmbeddingConfig,
+) -> CliResult<Option<migration_notice::MigrationNotice>> {
+    use migration_notice::{ConfigDiff, ConfigSummary, MigrationNotice, Precondition, StaleCache, reembed_steps};
+
+    if !classification.requires_notice() {
+        return Ok(None);
+    }
+
+    // Only `ollama` needs a running local server. Every other provider, including the test
+    // fake, is reached through credentials named by `api_key_env`.
+    let precondition = if new.provider == "ollama" {
+        Precondition::LocalOllama {
+            model: new.model.clone(),
+        }
+    } else {
+        Precondition::ProviderCredentials {
+            api_key_env: new.api_key_env.clone(),
+        }
+    };
+
+    let diff = ConfigDiff {
+        previous: previous.map(ConfigSummary::from),
+        new: ConfigSummary::from(new),
+    };
+    let notice = MigrationNotice::new(
+        name,
+        StaleCache::ServerEmbeddingProvider,
+        classification,
+        Some(diff),
+        reembed_steps(name, precondition),
+    )
+    .map_err(|e| CliError::Server { reason: e.to_string() })?;
+    Ok(Some(notice))
 }
 
 /// Validates an `ollama` embedding config against the running local server
@@ -2374,33 +2477,41 @@ fn cmd_db_embedding(
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
 
-    // Check embedding model lock before overwriting.
+    // 1. Check the embedding model lock before any network call or write.
     let existing = registry.load_embedding_config()?;
-    if let Some(warning) = check_embedding_lock(existing.as_ref(), &config, force)? {
-        warn!("{warning}");
-    }
+    check_embedding_lock(existing.as_ref(), &config, force)?;
 
-    // Only `ollama` serves a locally mutable artifact; every other provider
-    // keeps configuring offline.
+    // 2. Only `ollama` serves a locally mutable artifact. Other providers configure offline.
     if provider == "ollama" {
         config.digest = Some(validate_ollama_embedding_config(model, dimensions)?);
     }
 
+    // 3. Classify what the new config leaves inconsistent. The scan runs under the exclusive
+    // lock and before the write, so a scan error aborts with nothing written.
+    let target_id = registry.resolve_embedding_config_entry(
+        &config.provider,
+        &config.model,
+        config.dimensions,
+        config.digest.as_deref(),
+    )?;
+    let (pending_unstamped, pending_other_stamp) = scan_pending_embeddings(&manager, &db_dir, target_id)?;
+    let classification = migration_notice::classify(existing.as_ref(), &config, pending_unstamped, pending_other_stamp);
+    let notice = build_embedding_notice(name, classification, existing.as_ref(), &config)?;
+
+    // 4. Write.
     let config_id = registry.store_embedding_config(&config)?;
 
-    if json {
-        #[derive(Serialize)]
-        struct EmbeddingOutput<'a> {
-            database: &'a str,
-            provider: &'a str,
-            model: &'a str,
-            dimensions: usize,
-            api_key_env: &'a str,
-            config_id: i64,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            digest: Option<&'a str>,
-        }
+    // 5. Emit, now that the write has succeeded.
+    if let Some(notice) = &notice {
+        notice.emit();
+    }
 
+    let previous_config = existing
+        .as_ref()
+        .filter(|prev| migration_notice::config_differs(prev, &config))
+        .map(migration_notice::ConfigSummary::from);
+
+    if json {
         let output = EmbeddingOutput {
             database: name,
             provider,
@@ -2409,6 +2520,8 @@ fn cmd_db_embedding(
             api_key_env,
             config_id,
             digest: config.digest.as_deref(),
+            previous_config: previous_config.as_ref(),
+            migration_notice: notice.as_ref(),
         };
         println!(
             "{}",
@@ -2425,6 +2538,13 @@ fn cmd_db_embedding(
         println!("  Config ID:   {config_id}");
         if let Some(digest) = &config.digest {
             println!("  Digest:      {digest}");
+        }
+        if let Some(previous) = &previous_config {
+            println!("Previous configuration:");
+            println!("  Provider:    {}", previous.provider);
+            println!("  Model:       {}", previous.model);
+            println!("  Dimensions:  {}", previous.dimensions);
+            println!("  Digest:      {}", previous.digest.as_deref().unwrap_or("none"));
         }
     }
 
@@ -6308,7 +6428,6 @@ new_parent_layer_id = "shared"
             false,
         );
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
     }
 
     #[test]
@@ -6322,7 +6441,6 @@ new_parent_layer_id = "shared"
         };
         let result = check_embedding_lock(Some(&config), &config, false);
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
     }
 
     #[test]
@@ -6343,7 +6461,6 @@ new_parent_layer_id = "shared"
         };
         let result = check_embedding_lock(Some(&existing), &new, false);
         assert!(result.is_ok());
-        assert!(result.unwrap().is_none());
     }
 
     #[test]
@@ -6370,7 +6487,7 @@ new_parent_layer_id = "shared"
     }
 
     #[test]
-    fn embedding_lock_force_returns_warning() {
+    fn embedding_lock_force_allows_model_change() {
         let existing = EmbeddingConfig {
             provider: "openai".to_string(),
             model: "text-embedding-3-small".to_string(),
@@ -6386,15 +6503,106 @@ new_parent_layer_id = "shared"
             digest: None,
         };
         let result = check_embedding_lock(Some(&existing), &new, true);
-        assert!(result.is_ok());
-        let warning = result.unwrap().expect("expected warning string");
-        assert!(warning.contains("WARNING"), "expected WARNING header, got: {warning}");
-        assert!(
-            warning.contains("re-ingested"),
-            "expected re-ingestion note, got: {warning}"
+        assert!(result.is_ok(), "a forced change is allowed: {result:?}");
+    }
+
+    fn embedding_output<'a>(
+        previous_config: Option<&'a migration_notice::ConfigSummary>,
+        migration_notice: Option<&'a migration_notice::MigrationNotice>,
+    ) -> serde_json::Value {
+        serde_json::to_value(EmbeddingOutput {
+            database: "d",
+            provider: "voyage",
+            model: "voyage-3",
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY",
+            config_id: 2,
+            digest: None,
+            previous_config,
+            migration_notice,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn embedding_output_omits_previous_config_and_notice_when_absent() {
+        let value = embedding_output(None, None);
+        assert!(value.get("previous_config").is_none());
+        assert!(value.get("migration_notice").is_none());
+        assert!(value.get("digest").is_none());
+    }
+
+    #[test]
+    fn embedding_output_carries_previous_config_and_notice() {
+        let previous = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "text-embedding-3-small".to_string(),
+            dimensions: 1536,
+            api_key_env: "OPENAI_API_KEY".to_string(),
+            digest: None,
+        };
+        let new = EmbeddingConfig {
+            provider: "voyage".to_string(),
+            model: "voyage-3".to_string(),
+            dimensions: 1024,
+            api_key_env: "VOYAGE_API_KEY".to_string(),
+            digest: None,
+        };
+        let classification = migration_notice::classify(Some(&previous), &new, 1, 2);
+        let notice = build_embedding_notice("d", classification, Some(&previous), &new)
+            .unwrap()
+            .expect("pending nodes fire the notice");
+        let summary = migration_notice::ConfigSummary::from(&previous);
+
+        let value = embedding_output(Some(&summary), Some(&notice));
+        assert_eq!(value["previous_config"]["provider"], "openai");
+        assert_eq!(value["previous_config"]["dimensions"], 1536);
+        assert!(value["previous_config"].get("digest").is_none());
+        assert!(value["migration_notice"]["config"]["previous"].get("digest").is_none());
+        assert_eq!(value["migration_notice"]["classification"]["pending_unstamped"], 1);
+        assert_eq!(value["migration_notice"]["classification"]["pending_other_stamp"], 2);
+        assert_eq!(
+            value["migration_notice"]["steps"][1]["precondition"]["api_key_env"],
+            "VOYAGE_API_KEY"
         );
-        assert!(warning.contains("openai"), "expected old provider in warning");
-        assert!(warning.contains("voyage"), "expected new provider in warning");
+        assert_eq!(value["migration_notice"], serde_json::to_value(&notice).unwrap());
+    }
+
+    #[test]
+    fn build_embedding_notice_is_silent_without_pending_or_digest_change() {
+        let config = EmbeddingConfig {
+            provider: "openai".to_string(),
+            model: "m".to_string(),
+            dimensions: 8,
+            api_key_env: "K".to_string(),
+            digest: None,
+        };
+        let classification = migration_notice::classify(Some(&config), &config, 0, 0);
+        assert!(
+            build_embedding_notice("d", classification, Some(&config), &config)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn build_embedding_notice_uses_local_precondition_for_ollama() {
+        let config = EmbeddingConfig {
+            provider: "ollama".to_string(),
+            model: "nomic".to_string(),
+            dimensions: 8,
+            api_key_env: "K".to_string(),
+            digest: Some("sha256:a".to_string()),
+        };
+        let classification = migration_notice::classify(None, &config, 1, 0);
+        let notice = build_embedding_notice("d", classification, None, &config)
+            .unwrap()
+            .unwrap();
+        assert!(
+            notice
+                .render()
+                .contains("run the local Ollama server with the model nomic available")
+        );
     }
 
     #[test]
@@ -6491,6 +6699,67 @@ new_parent_layer_id = "shared"
                 other => panic!("expected Int64, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn count_from_value_accepts_only_non_negative_int64() {
+        assert_eq!(count_from_value(&grafeo::Value::Int64(0)), Some(0));
+        assert_eq!(count_from_value(&grafeo::Value::Int64(7)), Some(7));
+        assert_eq!(count_from_value(&grafeo::Value::Int64(-1)), None);
+        assert_eq!(count_from_value(&grafeo::Value::String("3".into())), None);
+        assert_eq!(count_from_value(&grafeo::Value::Null), None);
+    }
+
+    #[test]
+    fn scan_pending_embeddings_splits_unstamped_from_other_stamps() {
+        use elastane_core::{Layer, Priority};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+        let h = hierarchy(&["base"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, h.clone()).unwrap();
+        manager
+            .registry()
+            .unwrap()
+            .store_hierarchy(&h, &TierConfigMap::new())
+            .unwrap();
+        let layer_id = LayerId::new("layer1").unwrap();
+        manager
+            .create_layer(
+                &layer_id,
+                "Layer1",
+                &TierName::new("base").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+
+        let layer_db = manager.get_or_open_layer(&layer_id).unwrap();
+        let layer = elastane_layer::SeparateDbLayer::from_db(layer_db, layer_id.clone(), Priority::new(10));
+        // One unstamped node, one stamped with each of two ids, and one retired unstamped node.
+        let nodes: [(&str, Option<i64>, bool); 4] = [
+            ("unstamped", None, false),
+            ("stamped-1", Some(1), false),
+            ("stamped-2", Some(2), false),
+            ("retired", None, true),
+        ];
+        for (cid, stamp, retired) in nodes {
+            let mut props = HashMap::new();
+            props.insert("canonical_id".to_owned(), grafeo::Value::String(cid.into()));
+            props.insert("body".to_owned(), grafeo::Value::String("text".into()));
+            if let Some(id) = stamp {
+                props.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(id));
+            }
+            if retired {
+                props.insert("retired_at".to_owned(), grafeo::Value::Int64(1));
+            }
+            layer.insert_node("Memory", props).unwrap();
+        }
+        drop(layer);
+
+        assert_eq!(scan_pending_embeddings(&manager, db_dir, Some(1)).unwrap(), (1, 1));
+        assert_eq!(scan_pending_embeddings(&manager, db_dir, Some(9)).unwrap(), (1, 2));
+        assert_eq!(scan_pending_embeddings(&manager, db_dir, None).unwrap(), (1, 2));
     }
 
     #[test]
