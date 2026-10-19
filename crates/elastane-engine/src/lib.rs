@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod certification_rule;
 mod database_manager;
 pub mod entity_dedup;
 pub mod entity_fuzzy;

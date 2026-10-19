@@ -729,14 +729,36 @@ fn optional_certification_string(properties: &HashMap<String, Value>, key: &str)
     }
 }
 
-/// Returns `true` when a property key or value is excluded from the content
-/// fingerprint. Excluded are every reserved (`_`-prefixed) property, the
-/// non-prefixed engine metadata (`canonical_id` and the lifecycle timestamps),
-/// and embedding vectors (engine-derived, and floats hash poorly).
-fn is_fingerprint_excluded(key: &str, value: &Value) -> bool {
+/// The fingerprint rule the engine writes today. A layer's metadata sentinel
+/// records it once the layer's stored fingerprints follow it.
+pub const FINGERPRINT_RULE_VERSION: i64 = 2;
+
+/// The sentinel property that records [`FINGERPRINT_RULE_VERSION`]. A layer
+/// without it still holds fingerprints from the earlier rule.
+pub const FINGERPRINT_RULE_MARKER: &str = "fingerprint_rule";
+
+/// The actor on the timeline entry that records a recovered certification.
+pub const CERTIFICATION_RECOVERY_ACTOR: &str = "system:certification:recover";
+
+/// Returns `true` when a property key or value is excluded from the earlier
+/// content fingerprint. Excluded are every reserved (`_`-prefixed) property,
+/// the non-prefixed engine metadata (`canonical_id` and the lifecycle
+/// timestamps), and embedding vectors (engine-derived, and floats hash poorly).
+///
+/// Kept so conversion, recovery and the reverse command can still compute the
+/// earlier fingerprint.
+fn is_legacy_fingerprint_excluded(key: &str, value: &Value) -> bool {
     key.starts_with('_')
         || matches!(key, "canonical_id" | "created_at" | "updated_at" | "retired_at")
         || matches!(value, Value::Vector(_))
+}
+
+/// Returns `true` when a property key or value is excluded from the content
+/// fingerprint. Everything the earlier rule excluded stays excluded. The keys
+/// the server recomputes on a write are excluded too, since a write that
+/// changes no content must not turn a certification stale.
+fn is_fingerprint_excluded(key: &str, value: &Value) -> bool {
+    is_legacy_fingerprint_excluded(key, value) || crate::server_keys::is_recomputed_key(key)
 }
 
 /// Computes a deterministic SHA-256 hex fingerprint of a fact's reviewed
@@ -745,16 +767,101 @@ fn is_fingerprint_excluded(key: &str, value: &Value) -> bool {
 /// The fingerprint excludes engine metadata and the certification properties
 /// themselves (see [`is_fingerprint_excluded`]), so stamping, re-stamping, or
 /// revoking a certification never changes it, and neither do provenance, decree,
-/// or embedding edits. Included properties are hashed in sorted key order (via a
-/// `BTreeMap`) so insertion order does not matter. A change to any content
-/// property changes the fingerprint, which is what makes a stored certification
-/// go stale.
+/// or embedding edits. It also excludes the recomputed keys, so a re-ingest of
+/// identical content keeps a certification current. Included properties are
+/// hashed in sorted key order (via a `BTreeMap`) so insertion order does not
+/// matter. A change to any content property changes the fingerprint, which is
+/// what makes a stored certification go stale.
 pub fn content_fingerprint(label: &str, properties: &HashMap<String, Value>) -> String {
+    fingerprint_with(label, properties, is_fingerprint_excluded)
+}
+
+/// Computes the fingerprint under the earlier rule, which also counted the
+/// recomputed keys.
+///
+/// Only conversion, recovery and the reverse command call this. Nothing stamps
+/// a certification with it.
+pub fn legacy_content_fingerprint(label: &str, properties: &HashMap<String, Value>) -> String {
+    fingerprint_with(label, properties, is_legacy_fingerprint_excluded)
+}
+
+/// Reads the stored certification fingerprint, or `None` when the node has no
+/// string fingerprint.
+fn stored_fingerprint(properties: &HashMap<String, Value>) -> Option<&str> {
+    match properties.get(CERTIFICATION_FINGERPRINT) {
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Returns the fingerprint a certification should hold under the current rule,
+/// when it holds one computed under the earlier rule.
+///
+/// This is the one pure conversion step. It returns `Some` only when the stored
+/// fingerprint equals the earlier rule over these exact properties and differs
+/// from the current rule. Any other stored value means the content changed or
+/// the fingerprint is already current, so the certification is left alone. That
+/// keeps every guard failing toward stale, never toward a false current.
+pub fn converted_fingerprint(label: &str, properties: &HashMap<String, Value>) -> Option<String> {
+    let stored = stored_fingerprint(properties)?;
+    let current = content_fingerprint(label, properties);
+    (stored != current && stored == legacy_content_fingerprint(label, properties)).then_some(current)
+}
+
+/// Returns the fingerprint a certification should hold under the earlier rule,
+/// when it holds one computed under the current rule.
+///
+/// The mirror of [`converted_fingerprint`], for the reverse command.
+pub fn reverted_fingerprint(label: &str, properties: &HashMap<String, Value>) -> Option<String> {
+    let stored = stored_fingerprint(properties)?;
+    let legacy = legacy_content_fingerprint(label, properties);
+    (stored != legacy && stored == content_fingerprint(label, properties)).then_some(legacy)
+}
+
+/// Returns the fingerprint to re-stamp on a certification that is stale under
+/// both rules, when its last certified snapshot proves the content is
+/// unchanged.
+///
+/// The stored fingerprint must equal the earlier rule over the snapshot. The
+/// current rule over the snapshot must equal the current rule over the node's
+/// properties as they stand. Both must hold, or the certification stays stale.
+pub fn recovered_fingerprint(
+    label: &str,
+    properties: &HashMap<String, Value>,
+    snapshot: &HashMap<String, Value>,
+) -> Option<String> {
+    let stored = stored_fingerprint(properties)?;
+    let current = content_fingerprint(label, properties);
+    if stored == current || stored == legacy_content_fingerprint(label, properties) {
+        return None;
+    }
+    if stored != legacy_content_fingerprint(label, snapshot) {
+        return None;
+    }
+    (content_fingerprint(label, snapshot) == current).then_some(current)
+}
+
+/// Converts a received subgraph's certification fingerprint to the current
+/// rule, in place. Returns `true` when it changed the fingerprint.
+///
+/// An import path calls this against the subgraph as received, before anything
+/// adds or rewrites properties.
+pub fn convert_subgraph_fingerprint(subgraph: &mut Subgraph) -> bool {
+    let Some(fingerprint) = converted_fingerprint(&subgraph.label, &subgraph.properties) else {
+        return false;
+    };
+    subgraph
+        .properties
+        .insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String(fingerprint.into()));
+    true
+}
+
+fn fingerprint_with(label: &str, properties: &HashMap<String, Value>, excluded: fn(&str, &Value) -> bool) -> String {
     use sha2::{Digest, Sha256};
 
     let included: BTreeMap<&str, &Value> = properties
         .iter()
-        .filter(|(k, v)| !is_fingerprint_excluded(k, v))
+        .filter(|(k, v)| !excluded(k, v))
         .map(|(k, v)| (k.as_str(), v))
         .collect();
 
@@ -2437,6 +2544,13 @@ mod tests {
         decorated.insert("embedding".to_owned(), Value::Vector(vec![0.1, 0.2, 0.3].into()));
         assert_eq!(content_fingerprint("Memory", &decorated), baseline);
 
+        // The keys a write recomputes must not move it either.
+        decorated.insert("last_ingested_at".to_owned(), Value::Int64(30));
+        decorated.insert("embedding_config_id".to_owned(), Value::Int64(4));
+        decorated.insert("secret_scan_action".to_owned(), Value::String("flag".into()));
+        decorated.insert("secret_scan_hits_json".to_owned(), Value::String("[]".into()));
+        assert_eq!(content_fingerprint("Memory", &decorated), baseline);
+
         // A real content change does move it.
         let mut changed = base.clone();
         changed.insert("content".to_owned(), Value::String("db recovery".into()));
@@ -2453,6 +2567,162 @@ mod tests {
         let fp = content_fingerprint("Memory", &props);
         assert_eq!(fp.len(), 64);
         assert!(fp.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    /// A change to the excluded set changes the fingerprint of every node
+    /// already certified. This test fails on such a change so it is planned,
+    /// with a conversion, and not discovered as a wave of stale certifications.
+    #[test]
+    fn fingerprint_rule_is_pinned() {
+        assert_eq!(FINGERPRINT_RULE_VERSION, 2);
+        assert_eq!(
+            crate::server_keys::RECOMPUTED_KEYS,
+            ["last_ingested_at", "embedding_config_id"]
+        );
+        assert_eq!(crate::server_keys::RECOMPUTED_KEY_PREFIXES, ["secret_scan_"]);
+
+        let fixture = pinned_fixture();
+        assert_eq!(
+            content_fingerprint("Memory", &fixture),
+            "b6bfcc148cd0caad6437b320af48aec75234984bdb9eb9f3abac2f00847476d9"
+        );
+        // The earlier rule counted the recomputed keys, so it disagrees.
+        assert_ne!(
+            legacy_content_fingerprint("Memory", &fixture),
+            content_fingerprint("Memory", &fixture)
+        );
+    }
+
+    /// The pinned fixture: two content keys, plus every kind of excluded key.
+    fn pinned_fixture() -> HashMap<String, Value> {
+        let mut props = HashMap::new();
+        props.insert("content".to_owned(), Value::String("db failover".into()));
+        props.insert("memory_type".to_owned(), Value::String("semantic".into()));
+        props.insert("canonical_id".to_owned(), Value::String("fact-1".into()));
+        props.insert("created_at".to_owned(), Value::Int64(10));
+        props.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
+        props.insert("embedding".to_owned(), Value::Vector(vec![0.1, 0.2, 0.3].into()));
+        props.insert("embedding_config_id".to_owned(), Value::Int64(4));
+        props.insert("last_ingested_at".to_owned(), Value::Int64(30));
+        props.insert("secret_scan_action".to_owned(), Value::String("flag".into()));
+        props
+    }
+
+    /// Stamps a certification fingerprint onto `props`.
+    fn stamped(props: &HashMap<String, Value>, fingerprint: String) -> HashMap<String, Value> {
+        let mut stamped = props.clone();
+        stamped.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String(fingerprint.into()));
+        stamped
+    }
+
+    #[test]
+    fn conversion_rewrites_an_earlier_rule_fingerprint() {
+        let content = pinned_fixture();
+        let node = stamped(&content, legacy_content_fingerprint("Memory", &content));
+
+        let converted = converted_fingerprint("Memory", &node).expect("the earlier fingerprint converts");
+        assert_eq!(converted, content_fingerprint("Memory", &content));
+
+        // Converted, the node reads current and converting again does nothing.
+        let node = stamped(&content, converted);
+        assert_eq!(converted_fingerprint("Memory", &node), None);
+    }
+
+    #[test]
+    fn conversion_leaves_stale_and_foreign_fingerprints_alone() {
+        let content = pinned_fixture();
+
+        // The content changed after certification: the stored value matches neither rule.
+        let mut edited = content.clone();
+        edited.insert("content".to_owned(), Value::String("db recovery".into()));
+        let node = stamped(&edited, legacy_content_fingerprint("Memory", &content));
+        assert_eq!(converted_fingerprint("Memory", &node), None);
+
+        // A fingerprint that is not a hash of anything we know stays as it is.
+        let node = stamped(&content, "abc".to_owned());
+        assert_eq!(converted_fingerprint("Memory", &node), None);
+
+        // No fingerprint, or one of the wrong type, is not a certification.
+        assert_eq!(converted_fingerprint("Memory", &content), None);
+        let mut wrong = content.clone();
+        wrong.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::Int64(1));
+        assert_eq!(converted_fingerprint("Memory", &wrong), None);
+
+        // A different label is different content.
+        let node = stamped(&content, legacy_content_fingerprint("Memory", &content));
+        assert_eq!(
+            converted_fingerprint("Fact", &node),
+            None,
+            "the stored fingerprint was taken over another label"
+        );
+    }
+
+    #[test]
+    fn reversal_restores_the_earlier_rule_only_for_current_fingerprints() {
+        let content = pinned_fixture();
+        let node = stamped(&content, content_fingerprint("Memory", &content));
+        let reverted = reverted_fingerprint("Memory", &node).expect("a current fingerprint reverts");
+        assert_eq!(reverted, legacy_content_fingerprint("Memory", &content));
+
+        let node = stamped(&content, reverted);
+        assert_eq!(reverted_fingerprint("Memory", &node), None);
+
+        // A stale certification stays stale in both directions.
+        let node = stamped(&content, "abc".to_owned());
+        assert_eq!(reverted_fingerprint("Memory", &node), None);
+    }
+
+    #[test]
+    fn recovery_needs_both_rules_to_agree_with_the_snapshot() {
+        // The node carried a recomputed key when it was certified.
+        let mut snapshot = HashMap::new();
+        snapshot.insert("content".to_owned(), Value::String("db failover".into()));
+        snapshot.insert("last_ingested_at".to_owned(), Value::Int64(20));
+        let certified = legacy_content_fingerprint("Memory", &snapshot);
+
+        // A later re-ingest moved last_ingested_at, so the stored value matches
+        // neither rule over the current properties.
+        let mut current = snapshot.clone();
+        current.insert("last_ingested_at".to_owned(), Value::Int64(30));
+        let node = stamped(&current, certified.clone());
+        assert_eq!(converted_fingerprint("Memory", &node), None);
+        assert_eq!(
+            recovered_fingerprint("Memory", &node, &snapshot),
+            Some(content_fingerprint("Memory", &current))
+        );
+
+        // A content edit since certification: the snapshot no longer proves it.
+        let mut edited = current.clone();
+        edited.insert("content".to_owned(), Value::String("db recovery".into()));
+        let node = stamped(&edited, certified.clone());
+        assert_eq!(recovered_fingerprint("Memory", &node, &snapshot), None);
+
+        // A snapshot that does not hash to the stored value proves nothing.
+        let mut other = snapshot.clone();
+        other.insert("content".to_owned(), Value::String("other".into()));
+        let node = stamped(&current, certified.clone());
+        assert_eq!(recovered_fingerprint("Memory", &node, &other), None);
+
+        // A certification that already reads current needs no recovery.
+        let node = stamped(&current, content_fingerprint("Memory", &current));
+        assert_eq!(recovered_fingerprint("Memory", &node, &snapshot), None);
+    }
+
+    #[test]
+    fn subgraph_conversion_uses_the_subgraph_as_received() {
+        let content = pinned_fixture();
+        let mut subgraph = Subgraph {
+            canonical_id: "fact-1".to_owned(),
+            label: "Memory".to_owned(),
+            properties: stamped(&content, legacy_content_fingerprint("Memory", &content)),
+            edges: Vec::new(),
+        };
+        assert!(convert_subgraph_fingerprint(&mut subgraph));
+        assert_eq!(
+            subgraph.properties.get(CERTIFICATION_FINGERPRINT),
+            Some(&Value::String(content_fingerprint("Memory", &content).into()))
+        );
+        assert!(!convert_subgraph_fingerprint(&mut subgraph));
     }
 
     #[test]

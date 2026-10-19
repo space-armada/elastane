@@ -5074,6 +5074,11 @@ async fn import_subgraph(
         }
     };
 
+    // Convert against the subgraph as received. The scan below adds
+    // `secret_scan_*` keys and may redact, and the sender's fingerprint
+    // knows nothing of either.
+    elastane_core::convert_subgraph_fingerprint(&mut request.subgraph);
+
     if state.sync_scan_enabled {
         let allowlist = crate::secret_scan::build_scan_allowlist(
             &allowlist_records,
@@ -7538,8 +7543,11 @@ async fn memory_import(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<MemoryImportRequest>,
+    Json(mut request): Json<MemoryImportRequest>,
 ) -> ApiResult<MemoryImportResponse> {
+    // An export from an older instance carries an earlier-rule fingerprint.
+    elastane_core::convert_subgraph_fingerprint(&mut request.subgraph);
+
     let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
@@ -12659,6 +12667,118 @@ mod tests {
             .unwrap();
         assert!(hits_json.contains("rule_id"));
         assert!(hits_json.contains("\"source\":\"subgraph\""));
+    }
+
+    /// A subgraph certified under the earlier fingerprint rule, which counted
+    /// `last_ingested_at`.
+    fn certified_subgraph_json(canonical_id: &str, body: &str) -> serde_json::Value {
+        let mut content = HashMap::new();
+        content.insert("body".to_owned(), grafeo::Value::String(body.into()));
+        content.insert("last_ingested_at".to_owned(), grafeo::Value::Int64(30));
+        let earlier = elastane_core::legacy_content_fingerprint("Memory", &content);
+        assert_ne!(earlier, elastane_core::content_fingerprint("Memory", &content));
+        serde_json::json!({
+            "canonical_id": canonical_id,
+            "label": "Memory",
+            "properties": {
+                "canonical_id": { "String": canonical_id },
+                "body": { "String": body },
+                "last_ingested_at": { "Int64": 30 },
+                "_certification_fingerprint": { "String": earlier },
+                "_certification_certified_by": { "String": "reviewer" },
+                "_certification_certified_at": { "Int64": 1 }
+            },
+            "edges": []
+        })
+    }
+
+    /// Reports whether an exported node's certification reads current.
+    fn stored_certification_is_current(stored: &serde_json::Value) -> bool {
+        let props: HashMap<String, grafeo::Value> = serde_json::from_value(stored["properties"].clone()).unwrap();
+        let cert = elastane_core::certification_from(&props).unwrap().unwrap();
+        cert.fingerprint == elastane_core::content_fingerprint("Memory", &props)
+    }
+
+    #[test]
+    fn import_subgraph_converts_an_earlier_rule_certification() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let payload = serde_json::json!({
+            "layer_id": "alice",
+            "subgraph": certified_subgraph_json("imported-certified", "db failover"),
+            "metadata": {}
+        });
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-certified").unwrap();
+        assert!(stored_certification_is_current(&stored));
+    }
+
+    /// Remote sync posts to this handler. Under a flag policy the scan adds
+    /// `secret_scan_*` keys, so converting after the scan would not recognise
+    /// the sender's fingerprint.
+    #[test]
+    fn import_subgraph_converts_before_the_flag_scan_adds_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Flag).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        let body = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+        let payload = serde_json::json!({
+            "layer_id": "alice",
+            "subgraph": certified_subgraph_json("imported-certified-flagged", &body),
+            "metadata": {}
+        });
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-certified-flagged").unwrap();
+        assert_eq!(
+            stored["properties"]["secret_scan_action"]["String"].as_str(),
+            Some("flagged")
+        );
+        assert!(stored_certification_is_current(&stored));
+    }
+
+    #[test]
+    fn memory_import_converts_an_earlier_rule_certification() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let payload = serde_json::json!({
+            "layer_id": "alice",
+            "actor": "alice",
+            "subgraph": certified_subgraph_json("exported-certified", "db failover"),
+        });
+        let resp = client
+            .post(format!("{}/memory/import", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        let stored = export_subgraph_node(&server, &client, "alice", "exported-certified").unwrap();
+        assert!(stored_certification_is_current(&stored));
     }
 
     #[test]

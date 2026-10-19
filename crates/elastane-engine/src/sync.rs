@@ -177,7 +177,11 @@ impl SyncPeer for LocalSyncPeer {
     }
 
     fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
-        self.layer(layer)?.import_subgraph(subgraph, metadata)?;
+        // The source may hold an earlier-rule fingerprint. Convert the subgraph
+        // as received, before the layer rewrites anything.
+        let mut subgraph = subgraph.clone();
+        elastane_core::convert_subgraph_fingerprint(&mut subgraph);
+        self.layer(layer)?.import_subgraph(&subgraph, metadata)?;
         Ok(())
     }
 

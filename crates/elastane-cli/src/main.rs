@@ -12,6 +12,7 @@ mod credential;
 mod crossref_cmd;
 mod enrich_docs_cmd;
 mod extraction_cmd;
+mod fingerprint_cmd;
 mod gc_cmd;
 mod graph_cmd;
 mod graph_expansion_cmd;
@@ -754,6 +755,18 @@ enum DbAction {
         /// Preview what would change without modifying nodes.
         #[arg(long, default_value_t = false)]
         dry_run: bool,
+    },
+
+    /// Restore the earlier certification fingerprints ahead of a downgrade.
+    /// Runs cold (no server attached).
+    ///
+    /// Every other command from this binary converts the fingerprints again
+    /// when it opens the database. Run this as the last act before the
+    /// downgrade.
+    RevertFingerprints {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
     },
 
     /// Convert a database from the legacy WAL-directory format to single-file
@@ -1635,6 +1648,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 db_dir,
             }),
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::RevertFingerprints { name } => fingerprint_cmd::run_revert_fingerprints(&name),
             DbAction::MigrateStorage {
                 name,
                 skip_backup,

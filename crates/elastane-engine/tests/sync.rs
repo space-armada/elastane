@@ -118,6 +118,63 @@ fn sync_imports_all_source_only_nodes() {
 }
 
 #[test]
+fn sync_converts_an_earlier_rule_certification_fingerprint() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+
+    // A node certified by a release that counted `last_ingested_at`.
+    let mut content = HashMap::new();
+    content.insert("name".to_owned(), Value::String("golang".into()));
+    content.insert("last_ingested_at".to_owned(), Value::Int64(30));
+    let earlier = elastane_core::legacy_content_fingerprint("Concept", &content);
+    assert_ne!(earlier, elastane_core::content_fingerprint("Concept", &content));
+
+    with_layer(source.path(), "alice", |layer| {
+        let mut props = content.clone();
+        props.insert("canonical_id".to_owned(), Value::String("cert-1".into()));
+        props.insert(
+            elastane_core::CERTIFICATION_FINGERPRINT.to_owned(),
+            Value::String(earlier.clone().into()),
+        );
+        props.insert(
+            elastane_core::CERTIFICATION_CERTIFIED_BY.to_owned(),
+            Value::String("reviewer".into()),
+        );
+        props.insert(elastane_core::CERTIFICATION_CERTIFIED_AT.to_owned(), Value::Int64(1));
+        layer.insert_node("Concept", props).unwrap();
+    });
+
+    sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: None,
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    })
+    .unwrap();
+
+    with_layer(target.path(), "shared", |layer| {
+        let sg = layer.export_subgraph("cert-1").unwrap();
+        let cert = elastane_core::certification_from(&sg.properties).unwrap().unwrap();
+        assert_eq!(
+            cert.fingerprint,
+            elastane_core::content_fingerprint(&sg.label, &sg.properties)
+        );
+        assert_ne!(cert.fingerprint, earlier);
+    });
+    // The source is untouched.
+    with_layer(source.path(), "alice", |layer| {
+        let sg = layer.export_subgraph("cert-1").unwrap();
+        let cert = elastane_core::certification_from(&sg.properties).unwrap().unwrap();
+        assert_eq!(cert.fingerprint, earlier);
+    });
+}
+
+#[test]
 fn sync_preserves_existing_derivation_provenance_and_adds_sync_metadata() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();

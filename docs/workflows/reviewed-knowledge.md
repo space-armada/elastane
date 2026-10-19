@@ -78,6 +78,22 @@ history survives, but the badge stops vouching for the changed content, and
 `--certified-only` no longer returns it. Re-certify after a fresh review to make
 it current again.
 
+Writes that change no content keep a certification current. The fingerprint does
+not count the keys the server recomputes: `last_ingested_at`,
+`embedding_config_id` and the `secret_scan_*` keys. So an identical re-ingest, a
+reembed, or a scan-policy change leaves the badge alone.
+
+The first time a database opens after an upgrade from an older release, each
+layer's existing fingerprints are converted to this rule. Imports, sync and
+`memory import` convert the subgraphs they receive. A certification that an
+earlier re-ingest had already made falsely stale is recovered when the timeline
+proves its content did not change. Each recovery is recorded as a certify entry
+under the actor `system:certification:recover`. A certification with no such
+proof stays stale. Re-certify it after a fresh review.
+
+To go back to an older release, run `elastane db revert-fingerprints` first. See
+the [command reference](../reference.md#elastane-db-revert-fingerprints).
+
 When a fact no longer holds, revoke the certification. The fact survives; only the
 badge is removed:
 

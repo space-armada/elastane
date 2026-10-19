@@ -121,6 +121,7 @@ the data it operates on:
 | `db layers` | Local-or-remote |
 | `db embedding` | Local-only |
 | `db migrate-metadata` | Local-only |
+| `db revert-fingerprints` | Local-only |
 | `db reembed` | Local-only |
 | `db materialize` | Local-only |
 | `token create` | Local-or-remote |
@@ -462,6 +463,28 @@ elastane db migrate-metadata [NAME] [--dry-run]
 |------|-------------|
 | `NAME` | Database slug (default: `default`) |
 | `--dry-run` | Report what would change without modifying nodes |
+
+### elastane db revert-fingerprints
+
+Restore the certification fingerprints that releases before the current rule
+write. Use it once, ahead of a downgrade. Those releases read a converted
+fingerprint as stale, so without this a downgrade shows every certification
+as stale.
+
+The current release converts fingerprints when it opens a database. So any
+later command from the current binary, including `serve`, converts them
+again. Make this the last command you run before the downgrade. It runs cold,
+with no server attached. It restores a fingerprint only when the certification
+is current. A stale certification stays stale. It also clears each layer's
+conversion marker.
+
+```
+elastane db revert-fingerprints [NAME]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
 
 ### elastane db reembed
 
