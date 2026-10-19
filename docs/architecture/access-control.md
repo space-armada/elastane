@@ -399,7 +399,7 @@ original write was authorized for.
 
 | Operation | Description | Source |
 |-----------|-------------|--------|
-| Re-embedding on `memory_update` | Engine re-generates the embedding vector for updated text, writing to the same layer | `serve.rs`: `memory_update` handler |
+| Re-embedding on `memory_update` | Engine re-generates the embedding vector when the update supplies new content (or a rescan redacts the stored body), writing to the same layer. An update without content keeps the vector | `serve.rs`: `memory_update` handler |
 | Provenance metadata | `_provenance_*` properties written by the engine as part of materialization, sync, or internalization | `layer_stack.rs`: `do_materialize()`, `promote_by_consensus()` |
 
 ## Adding a New Operation
@@ -602,8 +602,10 @@ routes an `explicit` (or `service-only`) target straight through on a matching
 grant, without the personal writable-layer comparison that `own` still requires.
 A write that omits a target continues to select the personal writable layer, so
 an authority-layer edit cannot happen by accident — the request must name the
-layer. `memory update`, `clear-decree`, and similar operations locate the owning
-layer from the canonical ID and then apply the same grant check.
+layer. `memory update`, `clear-decree`, and similar operations pick their target
+copy by one rule: a given `layer` wins, else your writable layer's copy, else, for
+update only, the only visible holder. They then apply the same grant check. Delete
+and clear-decree never fall back to another holder.
 
 ### Audit
 

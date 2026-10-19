@@ -11,7 +11,7 @@ use elastane_protocol::{
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
     MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, RankedHitDto,
-    SessionDestroyRequest, TextQueryDto,
+    SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
@@ -158,16 +158,23 @@ fn memory_related_tool_definition() -> serde_json::Value {
     })
 }
 
+/// The `metadata` property description shared by `memory_add` and the batch item schema.
+const METADATA_DESCRIPTION: &str = "Optional typed metadata. Keys match [a-z0-9][a-z0-9_-]* (no dots, at most 128 bytes) and are stored as `meta.<key>`. Do not add the `meta.` prefix yourself. Values may be strings, numbers, booleans, lists or objects. CLI keys stay bare, so a note written from the CLI and one written here keep their keys in different namespaces.";
+
 fn memory_add_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_add",
-        "description": "Store a new memory. With infer: true, uses LLM extraction to break content into structured facts before storing. Without infer, content is stored as-is.",
+        "description": "Store a new memory. With infer: true, uses LLM extraction to break content into structured facts before storing. Without infer, content is stored as-is under a generated ID, or under `canonical_id` when you give one. A `canonical_id` that is already taken is refused: use memory_update to change that memory, or memory_add_batch to replace it. Prefer namespaced IDs such as `notes:project-x:decision-1`. IDs starting with `ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:` are reserved. A client-chosen ID can match the same ID in another layer, and then consensus can fire across layers where a tier opts in to automatic materialization.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "content": {
                     "type": "string",
                     "description": "Text content to store as a memory"
+                },
+                "canonical_id": {
+                    "type": "string",
+                    "description": "Optional stable name for the memory, at most 256 bytes, with no leading or trailing whitespace or control characters. Not combinable with infer."
                 },
                 "memory_type": {
                     "type": "string",
@@ -176,7 +183,11 @@ fn memory_add_tool_definition() -> serde_json::Value {
                 },
                 "infer": {
                     "type": "boolean",
-                    "description": "When true, uses LLM to extract structured facts from content before storing. Each fact becomes a separate memory."
+                    "description": "When true, uses LLM to extract structured facts from content before storing. Each fact becomes a separate memory. Not combinable with canonical_id or metadata."
+                },
+                "metadata": {
+                    "type": "object",
+                    "description": METADATA_DESCRIPTION
                 }
             },
             "required": ["content"]
@@ -187,7 +198,7 @@ fn memory_add_tool_definition() -> serde_json::Value {
 fn memory_extract_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_extract",
-        "description": "Retrieve a single memory by its ID. Returns the full content and metadata.",
+        "description": "Retrieve a single memory by its ID. Returns the full content, the layer it was read from, and its `meta.*` metadata keys. When the ID lives in several layers, it reads the most authoritative copy and lists the layers that hold it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,7 +215,7 @@ fn memory_extract_tool_definition() -> serde_json::Value {
 fn memory_update_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_update",
-        "description": "Update an existing memory's content. The memory is replaced in the layer that owns it.",
+        "description": "Update an existing memory. Update merges: it changes only what you pass. Content is optional. Without it, the stored content and its embedding stay as they are. Metadata keys you pass are set, other keys are kept, and `remove_metadata` drops keys. A request that changes nothing is refused. It writes your writable layer's copy when that layer holds the ID, else the only visible copy. When several other layers hold the ID, name one with `layer`. Metadata cannot be changed on IDs starting with `ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:`. To replace a memory and drop the keys you do not restate, use memory_add_batch with the same `canonical_id`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -214,15 +225,28 @@ fn memory_update_tool_definition() -> serde_json::Value {
                 },
                 "content": {
                     "type": "string",
-                    "description": "New text content for the memory"
+                    "description": "New text content for the memory. Omit it to keep the stored content."
                 },
                 "memory_type": {
                     "type": "string",
                     "enum": ["semantic", "procedural", "episodic"],
                     "description": "Classification of the memory content"
+                },
+                "metadata": {
+                    "type": "object",
+                    "description": "Keys to set or overwrite, with the same key rules as memory_add. A map value is replaced whole. Other stored keys are kept."
+                },
+                "remove_metadata": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Keys to remove, written as you pass them in metadata (without the `meta.` prefix). A key may not also appear in metadata."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "The layer whose copy to update. Needed only when the ID lives in several layers and none is your writable layer."
                 }
             },
-            "required": ["memory_id", "content"]
+            "required": ["memory_id"]
         }
     })
 }
@@ -230,13 +254,17 @@ fn memory_update_tool_definition() -> serde_json::Value {
 fn memory_delete_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_delete",
-        "description": "Delete a single memory by its ID.",
+        "description": "Delete a single memory by its ID. It deletes your writable layer's copy. If your writable layer does not hold the ID, the delete is refused and names the layers that do. Pass `layer` to delete a copy elsewhere.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "memory_id": {
                     "type": "string",
                     "description": "The canonical ID of the memory to delete"
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "The layer whose copy to delete. Needed when your writable layer does not hold the ID."
                 }
             },
             "required": ["memory_id"]
@@ -279,7 +307,7 @@ fn memory_list_tool_definition() -> serde_json::Value {
 fn memory_add_batch_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_add_batch",
-        "description": "Store multiple memories at once. Each item is stored in the user's writable layer.",
+        "description": "Store multiple memories at once in the user's writable layer. Batch replaces: an item whose `canonical_id` already exists overwrites that memory and drops every metadata key it does not restate. Use memory_update to change only some keys. Items without a `canonical_id` get a generated ID. Prefer namespaced IDs such as `notes:project-x:decision-1`. IDs starting with `ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:` are reserved. A client-chosen ID can match the same ID in another layer, and then consensus can fire across layers where a tier opts in to automatic materialization. A bad item refuses the whole batch.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -292,10 +320,18 @@ fn memory_add_batch_tool_definition() -> serde_json::Value {
                                 "type": "string",
                                 "description": "Text content to store as a memory"
                             },
+                            "canonical_id": {
+                                "type": "string",
+                                "description": "Optional stable name for the memory, at most 256 bytes."
+                            },
                             "memory_type": {
                                 "type": "string",
                                 "enum": ["semantic", "procedural", "episodic"],
                                 "description": "Classification of the memory content"
+                            },
+                            "metadata": {
+                                "type": "object",
+                                "description": METADATA_DESCRIPTION
                             }
                         },
                         "required": ["content"]
@@ -562,6 +598,126 @@ async fn handle_memory_related(
     Ok(serde_json::json!({ "content": content }))
 }
 
+// --------------------------------------------------------------------------- Argument helpers
+// shared by the write tools
+// ---------------------------------------------------------------------------
+
+/// The longest agent metadata key, in bytes.
+const MAX_AGENT_KEY_BYTES: usize = 128;
+
+/// The storage prefix for agent metadata keys.
+const AGENT_KEY_PREFIX: &str = "meta.";
+
+fn invalid_params(message: String) -> JsonRpcError {
+    JsonRpcError { code: -32602, message }
+}
+
+fn internal_error(message: String) -> JsonRpcError {
+    JsonRpcError { code: -32603, message }
+}
+
+/// Maps an agent metadata key to the key the server stores it under.
+///
+/// A key matches `[a-z0-9][a-z0-9_-]*` and is at most 128 bytes. Any other key is refused, never
+/// folded. A key that already starts with `meta.` gets an error that says to drop the prefix:
+/// without it, an agent that reads `meta.priority` back and passes it to an update would write
+/// `meta.meta.priority`.
+fn agent_storage_key(key: &str) -> Result<String, JsonRpcError> {
+    if key.starts_with(AGENT_KEY_PREFIX) {
+        return Err(invalid_params(format!(
+            "metadata key `{key}` starts with `meta.`: drop the prefix, the server adds it"
+        )));
+    }
+    let mut chars = key.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if !first_ok || !rest_ok {
+        return Err(invalid_params(format!(
+            "metadata key `{key}` is not allowed: use lowercase letters, digits, `_` and `-`, starting with a letter or digit, with no dots"
+        )));
+    }
+    if key.len() > MAX_AGENT_KEY_BYTES {
+        return Err(invalid_params(format!(
+            "metadata key `{key}` is {} bytes, over the {MAX_AGENT_KEY_BYTES} byte cap",
+            key.len()
+        )));
+    }
+    Ok(format!("{AGENT_KEY_PREFIX}{key}"))
+}
+
+/// Reads an optional `metadata` object argument and maps its keys.
+fn agent_metadata(
+    value: Option<&serde_json::Value>,
+) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, JsonRpcError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(invalid_params("`metadata` must be an object".to_string()));
+    };
+    let mut mapped = std::collections::HashMap::with_capacity(object.len());
+    for (key, v) in object {
+        mapped.insert(agent_storage_key(key)?, v.clone());
+    }
+    Ok(Some(mapped))
+}
+
+/// Reads an optional `remove_metadata` array argument and maps its keys.
+fn agent_remove_keys(value: Option<&serde_json::Value>) -> Result<Option<Vec<String>>, JsonRpcError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(items) = value.as_array() else {
+        return Err(invalid_params("`remove_metadata` must be an array of keys".to_string()));
+    };
+    items
+        .iter()
+        .map(|item| {
+            let key = item
+                .as_str()
+                .ok_or_else(|| invalid_params("`remove_metadata` must be an array of strings".to_string()))?;
+            agent_storage_key(key)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// Reads an optional string argument. A value of another type is refused.
+fn optional_string(arguments: &serde_json::Value, name: &str) -> Result<Option<String>, JsonRpcError> {
+    match arguments.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid_params(format!("`{name}` must be a string"))),
+    }
+}
+
+/// Reads an optional `layer` argument as a layer ID. A bad ID is a loud error.
+fn optional_layer(arguments: &serde_json::Value) -> Result<Option<elastane_core::LayerId>, JsonRpcError> {
+    optional_string(arguments, "layer")?
+        .map(|s| elastane_core::LayerId::new(&s).map_err(|e| invalid_params(format!("invalid `layer` `{s}`: {e}"))))
+        .transpose()
+}
+
+/// Adds the tools that replace or update a memory to a server collision error.
+///
+/// The bridge matches the server's collision message text, not the 409 status, because a binding
+/// decree also returns 409.
+fn with_collision_hint(message: String) -> String {
+    if message.contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE) {
+        format!(
+            "{message}. A memory with this `canonical_id` already exists. Use memory_update to change it, memory_add_batch with the same `canonical_id` to replace it, or choose another `canonical_id`"
+        )
+    } else {
+        message
+    }
+}
+
+fn layer_names(layers: &[elastane_core::LayerId]) -> String {
+    layers.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
+}
+
 async fn handle_memory_add(
     transport: &Transport,
     session_id: Option<&str>,
@@ -578,23 +734,24 @@ async fn handle_memory_add(
     let memory_type = arguments.get("memory_type").and_then(|v| v.as_str()).map(String::from);
 
     let infer = arguments.get("infer").and_then(|v| v.as_bool());
+    let canonical_id = optional_string(arguments, "canonical_id")?;
+    let metadata = agent_metadata(arguments.get("metadata"))?;
 
     let add_request = MemoryAddRequest {
         content: content.to_string(),
+        canonical_id,
         layer_id: None,
         actor: "agent".to_string(),
         memory_type,
-        metadata: None,
+        metadata,
         infer,
         decree_strength: None,
+        write_revision: Some(WRITE_REVISION),
     };
 
     let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
         .await
-        .map_err(|msg| JsonRpcError {
-            code: -32603,
-            message: msg,
-        })?;
+        .map_err(|msg| internal_error(with_collision_hint(msg)))?;
 
     let add_response: MemoryAddResponse = serde_json::from_slice(&response_bytes).map_err(|e| JsonRpcError {
         code: -32603,
@@ -640,6 +797,7 @@ async fn handle_memory_extract(
 
     let extract_request = MemoryExtractRequest {
         canonical_id: memory_id.to_string(),
+        layer_id: None,
     };
 
     let response_bytes = post_json(transport, "/memory/extract", &extract_request, session_id)
@@ -658,21 +816,71 @@ async fn handle_memory_extract(
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!(
-                "[{}] (layer: {}) {}",
-                extract_response.canonical_id,
-                extract_response.source_layer.as_str(),
-                extract_response.content,
-            )
+            "text": format_extract(&extract_response)
         }]
     }))
 }
 
-async fn handle_memory_update(
-    transport: &Transport,
-    session_id: Option<&str>,
-    arguments: &serde_json::Value,
-) -> Result<serde_json::Value, JsonRpcError> {
+/// Unwraps the type tag on a stored property value.
+///
+/// The server serializes a stored value as `{"String": "x"}`, `{"Int64": 3}`, `{"List": [...]}` and
+/// so on. An agent wrote plain JSON, so it reads plain JSON back. A value in a shape this does not
+/// know is returned as it is.
+fn plain_property(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) if s == "Null" => serde_json::Value::Null,
+        serde_json::Value::Object(object) if object.len() == 1 => {
+            let (tag, inner) = object.iter().next().expect("one entry");
+            match (tag.as_str(), inner) {
+                ("String" | "Int64" | "Float64" | "Bool", inner) => inner.clone(),
+                ("List", serde_json::Value::Array(items)) => {
+                    serde_json::Value::Array(items.iter().map(plain_property).collect())
+                }
+                ("Map", serde_json::Value::Object(entries)) => {
+                    serde_json::Value::Object(entries.iter().map(|(k, v)| (k.clone(), plain_property(v))).collect())
+                }
+                _ => value.clone(),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Renders an extract response: the content, the agent's `meta.*` keys, and where else the ID
+/// lives.
+fn format_extract(response: &MemoryExtractResponse) -> String {
+    let mut text = format!(
+        "[{}] (layer: {}) {}",
+        response.canonical_id,
+        response.source_layer.as_str(),
+        response.content,
+    );
+    let mut meta: Vec<(&String, &serde_json::Value)> = response
+        .properties
+        .iter()
+        .filter(|(k, _)| k.starts_with(AGENT_KEY_PREFIX))
+        .collect();
+    meta.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, value) in meta {
+        text.push_str(&format!("\n{key}: {}", plain_property(value)));
+    }
+    if response.holder_layers.len() > 1 {
+        text.push_str(&format!(
+            "\nThis ID is held by layers: {}",
+            layer_names(&response.holder_layers)
+        ));
+    }
+    if let Some(writable) = &response.writable_layer {
+        text.push_str(&format!(
+            "\nYour writable copy is in layer {}. An update without `layer` writes there, not to the copy shown",
+            writable.as_str()
+        ));
+    }
+    text
+}
+
+/// Builds the update request for `memory_update` arguments.
+fn build_update_request(arguments: &serde_json::Value) -> Result<MemoryUpdateRequest, JsonRpcError> {
     let memory_id = arguments
         .get("memory_id")
         .and_then(|v| v.as_str())
@@ -681,24 +889,28 @@ async fn handle_memory_update(
             message: "missing required parameter `memory_id`".to_string(),
         })?;
 
-    let content = arguments
-        .get("content")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| JsonRpcError {
-            code: -32602,
-            message: "missing required parameter `content`".to_string(),
-        })?;
-
+    let content = optional_string(arguments, "content")?;
     let memory_type = arguments.get("memory_type").and_then(|v| v.as_str()).map(String::from);
+    let metadata = agent_metadata(arguments.get("metadata"))?;
+    let remove_metadata = agent_remove_keys(arguments.get("remove_metadata"))?;
+    let layer_id = optional_layer(arguments)?;
 
-    let update_request = MemoryUpdateRequest {
-        canonical_id: memory_id.to_string(),
-        content: content.to_string(),
-        actor: "agent".to_string(),
+    Ok(MemoryUpdateRequest {
+        content,
         memory_type,
-        metadata: None,
-        decree_strength: None,
-    };
+        metadata,
+        remove_metadata,
+        layer_id,
+        ..MemoryUpdateRequest::new(memory_id, "agent")
+    })
+}
+
+async fn handle_memory_update(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let update_request = build_update_request(arguments)?;
 
     let response_bytes = post_json(transport, "/memory/update", &update_request, session_id)
         .await
@@ -712,10 +924,21 @@ async fn handle_memory_update(
         message: format!("failed to parse update response: {e}"),
     })?;
 
+    let mut text = format!(
+        "Updated memory {} in layer {}",
+        response.canonical_id,
+        response.layer_id.as_str()
+    );
+    if !response.shadowed_by.is_empty() {
+        text.push_str(&format!(
+            ". A read prefers the copy in layer {}, not the one just written",
+            layer_names(&response.shadowed_by)
+        ));
+    }
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!("Updated memory {} in layer {}", response.canonical_id, response.layer_id.as_str())
+            "text": text
         }]
     }))
 }
@@ -732,10 +955,12 @@ async fn handle_memory_delete(
             code: -32602,
             message: "missing required parameter `memory_id`".to_string(),
         })?;
+    let layer_id = optional_layer(arguments)?;
 
     let delete_request = MemoryDeleteRequest {
         canonical_id: memory_id.to_string(),
         actor: "agent".to_string(),
+        layer_id,
     };
 
     let response_bytes = post_json(transport, "/memory/delete", &delete_request, session_id)
@@ -751,7 +976,14 @@ async fn handle_memory_delete(
     })?;
 
     let text = if response.deleted {
-        format!("Deleted memory {memory_id}")
+        if response.holder_layers.len() > 1 {
+            format!(
+                "Deleted memory {memory_id}. The ID was held by layers: {}",
+                layer_names(&response.holder_layers)
+            )
+        } else {
+            format!("Deleted memory {memory_id}")
+        }
     } else {
         format!("Memory {memory_id} not found")
     };
@@ -764,11 +996,11 @@ async fn handle_memory_delete_all(
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let layer = arguments.get("layer").and_then(|v| v.as_str());
+    let layer_id = optional_layer(arguments)?;
 
     let delete_all_request = MemoryDeleteAllRequest {
         actor: "agent".to_string(),
-        layer_id: layer.map(|s| elastane_core::LayerId::new(s).unwrap()),
+        layer_id,
     };
 
     let response_bytes = post_json(transport, "/memory/delete-all", &delete_all_request, session_id)
@@ -796,10 +1028,10 @@ async fn handle_memory_list(
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let layer = arguments.get("layer").and_then(|v| v.as_str());
+    let layer_id = optional_layer(arguments)?;
 
     let list_request = MemoryListRequest {
-        layer_id: layer.map(|s| elastane_core::LayerId::new(s).unwrap()),
+        layer_id,
         limit: None,
         after: None,
         after_layer: None,
@@ -844,11 +1076,12 @@ async fn handle_memory_list(
     Ok(serde_json::json!({ "content": content }))
 }
 
-async fn handle_memory_add_batch(
-    transport: &Transport,
-    session_id: Option<&str>,
-    arguments: &serde_json::Value,
-) -> Result<serde_json::Value, JsonRpcError> {
+/// Builds the batch request for `memory_add_batch` arguments.
+///
+/// Every item needs a string `content`. A missing or non-string `content` is an error that names
+/// the item. The batch carries the write-contract revision when any item has agent metadata or a
+/// `canonical_id` field, so an old server refuses it instead of storing the keys wrongly.
+fn build_batch_request(arguments: &serde_json::Value) -> Result<MemoryAddBatchRequest, JsonRpcError> {
     let items_val = arguments.get("items").ok_or_else(|| JsonRpcError {
         code: -32602,
         message: "missing required parameter `items`".to_string(),
@@ -859,28 +1092,47 @@ async fn handle_memory_add_batch(
         message: "`items` must be an array".to_string(),
     })?;
 
-    let items: Vec<MemoryAddRequest> = items_arr
-        .iter()
-        .map(|item| {
-            let content = item.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let memory_type = item.get("memory_type").and_then(|v| v.as_str()).map(String::from);
-            MemoryAddRequest {
-                content,
-                layer_id: None,
-                actor: "agent".to_string(),
-                memory_type,
-                metadata: None,
-                infer: None,
-                decree_strength: None,
-            }
-        })
-        .collect();
+    let mut needs_revision = false;
+    let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(items_arr.len());
+    for (i, item) in items_arr.iter().enumerate() {
+        let content = item
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid_params(format!("items[{i}]: missing required string `content`")))?
+            .to_string();
+        let memory_type = item.get("memory_type").and_then(|v| v.as_str()).map(String::from);
+        let canonical_id =
+            optional_string(item, "canonical_id").map_err(|e| invalid_params(format!("items[{i}]: {}", e.message)))?;
+        let metadata =
+            agent_metadata(item.get("metadata")).map_err(|e| invalid_params(format!("items[{i}]: {}", e.message)))?;
+        needs_revision |= canonical_id.is_some() || metadata.is_some();
+        items.push(MemoryAddRequest {
+            content,
+            canonical_id,
+            layer_id: None,
+            actor: "agent".to_string(),
+            memory_type,
+            metadata,
+            infer: None,
+            decree_strength: None,
+            write_revision: None,
+        });
+    }
 
-    let batch_request = MemoryAddBatchRequest {
+    Ok(MemoryAddBatchRequest {
         items,
         ingestion_run: None,
         dry_run: false,
-    };
+        write_revision: needs_revision.then_some(WRITE_REVISION),
+    })
+}
+
+async fn handle_memory_add_batch(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let batch_request = build_batch_request(arguments)?;
 
     let response_bytes = post_json(transport, "/memory/add-batch", &batch_request, session_id)
         .await
@@ -1688,5 +1940,465 @@ mod tests {
         assert!(formatted.contains("0.950"));
         assert!(formatted.contains("alice"));
         assert!(formatted.contains("the quick brown fox"));
+    }
+
+    // ── agent metadata keys ─────────────────────────────────────────
+
+    #[test]
+    fn agent_keys_are_stored_under_meta() {
+        assert_eq!(agent_storage_key("priority").unwrap(), "meta.priority");
+        assert_eq!(agent_storage_key("a-b_c9").unwrap(), "meta.a-b_c9");
+        assert_eq!(agent_storage_key("9lives").unwrap(), "meta.9lives");
+        let at_cap = "a".repeat(MAX_AGENT_KEY_BYTES);
+        assert_eq!(agent_storage_key(&at_cap).unwrap(), format!("meta.{at_cap}"));
+    }
+
+    #[test]
+    fn agent_keys_that_do_not_fit_are_refused_not_folded() {
+        for bad in [
+            "",
+            "Priority",
+            "with.dot",
+            "with space",
+            "-leading",
+            "_leading",
+            "ünï",
+            "slash/key",
+        ] {
+            let err = agent_storage_key(bad).unwrap_err();
+            assert_eq!(err.code, -32602, "{bad}");
+            assert!(err.message.contains("not allowed"), "{bad}: {}", err.message);
+        }
+        let err = agent_storage_key(&"a".repeat(MAX_AGENT_KEY_BYTES + 1)).unwrap_err();
+        assert!(err.message.contains("128 byte cap"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_meta_prefixed_key_is_told_to_drop_the_prefix() {
+        let err = agent_storage_key("meta.priority").unwrap_err();
+        assert!(err.message.contains("drop the prefix"), "{}", err.message);
+        assert!(err.message.contains("meta.priority"), "{}", err.message);
+        // The stored form never doubles up.
+        assert!(agent_storage_key("meta.meta.priority").is_err());
+    }
+
+    #[test]
+    fn metadata_arguments_map_every_key_and_keep_values_typed() {
+        let mapped = agent_metadata(Some(&serde_json::json!({
+            "count": 5, "tags": ["a", "b"], "nested": { "k": true }
+        })))
+        .unwrap()
+        .unwrap();
+        assert_eq!(mapped["meta.count"], serde_json::json!(5));
+        assert_eq!(mapped["meta.tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(mapped["meta.nested"], serde_json::json!({ "k": true }));
+        assert!(agent_metadata(None).unwrap().is_none());
+        // An empty object is present, so the server can refuse it with `infer`.
+        assert_eq!(
+            agent_metadata(Some(&serde_json::json!({}))).unwrap(),
+            Some(Default::default())
+        );
+        assert!(agent_metadata(Some(&serde_json::json!("text"))).is_err());
+        assert!(agent_metadata(Some(&serde_json::json!({ "bad key": 1 }))).is_err());
+    }
+
+    #[test]
+    fn remove_metadata_arguments_use_the_same_mapping() {
+        assert_eq!(
+            agent_remove_keys(Some(&serde_json::json!(["a", "b-c"]))).unwrap(),
+            Some(vec!["meta.a".to_owned(), "meta.b-c".to_owned()])
+        );
+        assert!(agent_remove_keys(None).unwrap().is_none());
+        assert!(agent_remove_keys(Some(&serde_json::json!("a"))).is_err());
+        assert!(agent_remove_keys(Some(&serde_json::json!([1]))).is_err());
+        let err = agent_remove_keys(Some(&serde_json::json!(["meta.a"]))).unwrap_err();
+        assert!(err.message.contains("drop the prefix"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_bad_layer_argument_is_a_loud_error_not_a_panic() {
+        assert!(optional_layer(&serde_json::json!({})).unwrap().is_none());
+        assert_eq!(
+            optional_layer(&serde_json::json!({ "layer": "alice" }))
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "alice"
+        );
+        // An empty layer ID is the one a layer ID refuses. It used to panic.
+        let err = optional_layer(&serde_json::json!({ "layer": "" })).unwrap_err();
+        assert_eq!(err.code, -32602);
+        assert!(err.message.contains("must not be empty"), "{}", err.message);
+        assert!(optional_layer(&serde_json::json!({ "layer": 5 })).is_err());
+    }
+
+    // ── batch request ───────────────────────────────────────────────
+
+    #[test]
+    fn batch_refuses_an_item_without_content_instead_of_storing_an_empty_one() {
+        for items in [
+            serde_json::json!([{ "memory_type": "semantic" }]),
+            serde_json::json!([{ "content": "ok" }, {}]),
+            serde_json::json!([{ "content": 5 }]),
+        ] {
+            let err = build_batch_request(&serde_json::json!({ "items": items })).unwrap_err();
+            assert_eq!(err.code, -32602);
+            assert!(err.message.contains("content"), "{}", err.message);
+            assert!(err.message.contains("items["), "{}", err.message);
+        }
+        let err = build_batch_request(&serde_json::json!({ "items": [{ "content": "ok" }, {}] })).unwrap_err();
+        assert!(err.message.contains("items[1]"), "{}", err.message);
+    }
+
+    #[test]
+    fn batch_sets_the_revision_only_when_an_item_has_metadata_or_an_id() {
+        let plain =
+            build_batch_request(&serde_json::json!({ "items": [{ "content": "a" }, { "content": "b" }] })).unwrap();
+        assert_eq!(plain.write_revision, None);
+        assert!(plain.items.iter().all(|i| i.write_revision.is_none()));
+
+        for item in [
+            serde_json::json!({ "content": "a", "canonical_id": "notes:a" }),
+            serde_json::json!({ "content": "a", "metadata": { "k": 1 } }),
+            serde_json::json!({ "content": "a", "metadata": {} }),
+        ] {
+            let request = build_batch_request(&serde_json::json!({ "items": [{ "content": "plain" }, item] })).unwrap();
+            assert_eq!(request.write_revision, Some(WRITE_REVISION));
+            // The revision belongs to the batch, never to an item.
+            assert!(request.items.iter().all(|i| i.write_revision.is_none()));
+        }
+    }
+
+    #[test]
+    fn batch_items_carry_the_id_field_and_mapped_metadata() {
+        let request = build_batch_request(&serde_json::json!({ "items": [{
+            "content": "a", "canonical_id": "notes:a", "memory_type": "episodic",
+            "metadata": { "priority": "high" }
+        }]}))
+        .unwrap();
+        let item = &request.items[0];
+        assert_eq!(item.canonical_id.as_deref(), Some("notes:a"));
+        assert_eq!(item.memory_type.as_deref(), Some("episodic"));
+        assert_eq!(
+            item.metadata.as_ref().unwrap()["meta.priority"],
+            serde_json::json!("high")
+        );
+        assert_eq!(item.layer_id, None);
+
+        let err = build_batch_request(&serde_json::json!({ "items": [{
+            "content": "a", "metadata": { "meta.x": 1 }
+        }]}))
+        .unwrap_err();
+        assert!(
+            err.message.contains("items[0]") && err.message.contains("drop the prefix"),
+            "{}",
+            err.message
+        );
+    }
+
+    // ── collision message, pinned on both sides ─────────────────────
+
+    #[test]
+    fn the_collision_hint_matches_the_servers_message_text() {
+        // What the server sends for a taken ID, as the bridge sees it after `post_json` adds the
+        // status line.
+        let server_error = elastane_core::Error::NodeAlreadyExists {
+            canonical_id: "notes:taken".to_owned(),
+        };
+        let seen = format!("server returned 409 Conflict: {server_error}");
+        let hinted = with_collision_hint(seen.clone());
+        assert!(hinted.starts_with(&seen));
+        assert!(hinted.contains("memory_update"), "{hinted}");
+        assert!(hinted.contains("memory_add_batch"), "{hinted}");
+    }
+
+    #[test]
+    fn a_409_that_is_not_a_collision_gets_no_hint() {
+        // A binding decree also returns 409. The bridge keys on the text.
+        let decree = "server returned 409 Conflict: write blocked by a binding decree in layer shared".to_owned();
+        assert_eq!(with_collision_hint(decree.clone()), decree);
+    }
+
+    // ── requests the tools build ────────────────────────────────────
+
+    #[test]
+    fn an_update_request_always_serializes_the_write_revision() {
+        let request = build_update_request(&serde_json::json!({ "memory_id": "notes:a" })).unwrap();
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["write_revision"], serde_json::json!(WRITE_REVISION));
+        // An absent content is omitted, which an old server rejects loudly.
+        assert!(json.get("content").is_none());
+    }
+
+    #[test]
+    fn tool_schemas_expose_the_new_fields() {
+        let prop = |tool: serde_json::Value, name: &str| tool["inputSchema"]["properties"][name].clone();
+        let add = memory_add_tool_definition();
+        assert!(prop(add.clone(), "canonical_id").is_object());
+        assert!(prop(add.clone(), "metadata").is_object());
+
+        let batch = memory_add_batch_tool_definition();
+        let item = &batch["inputSchema"]["properties"]["items"]["items"]["properties"];
+        assert!(item["canonical_id"].is_object());
+        assert!(item["metadata"].is_object());
+
+        let update = memory_update_tool_definition();
+        for name in ["metadata", "remove_metadata", "layer", "content"] {
+            assert!(prop(update.clone(), name).is_object(), "{name}");
+        }
+        assert_eq!(update["inputSchema"]["required"], serde_json::json!(["memory_id"]));
+
+        let delete = memory_delete_tool_definition();
+        assert!(prop(delete, "layer").is_object());
+    }
+
+    #[test]
+    fn tool_descriptions_state_replace_versus_merge_and_the_key_namespaces() {
+        let description = |tool: serde_json::Value| tool["description"].as_str().unwrap().to_owned();
+        let batch = description(memory_add_batch_tool_definition());
+        assert!(batch.contains("Batch replaces"), "{batch}");
+        assert!(batch.contains("namespaced IDs"), "{batch}");
+        assert!(batch.contains("consensus can fire across layers"), "{batch}");
+        let update = description(memory_update_tool_definition());
+        assert!(update.contains("Update merges"), "{update}");
+        assert!(!update.contains("replaced in the layer that owns it"), "{update}");
+        let add = description(memory_add_tool_definition());
+        assert!(add.contains("consensus can fire across layers"), "{add}");
+        let key_help = memory_add_tool_definition()["inputSchema"]["properties"]["metadata"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            key_help.contains("meta.<key>") && key_help.contains("CLI keys stay bare"),
+            "{key_help}"
+        );
+        // The extract description no longer promises what it did not show.
+        let extract = description(memory_extract_tool_definition());
+        assert!(extract.contains("meta.*"), "{extract}");
+    }
+
+    // ── extract rendering ───────────────────────────────────────────
+
+    fn extract_response(properties: serde_json::Value) -> MemoryExtractResponse {
+        MemoryExtractResponse {
+            canonical_id: "notes:a".to_owned(),
+            content: "body text".to_owned(),
+            source_layer: elastane_core::LayerId::new("shared").unwrap(),
+            properties: serde_json::from_value(properties).unwrap(),
+            holder_layers: vec![
+                elastane_core::LayerId::new("shared").unwrap(),
+                elastane_core::LayerId::new("alice").unwrap(),
+            ],
+            writable_layer: Some(elastane_core::LayerId::new("alice").unwrap()),
+        }
+    }
+
+    #[test]
+    fn extract_shows_meta_keys_as_plain_json_and_hides_server_keys() {
+        let response = extract_response(serde_json::json!({
+            "body": { "String": "body text" },
+            "meta.priority": { "String": "high" },
+            "meta.count": { "Int64": 3 },
+            "meta.tags": { "List": [{ "String": "a" }, { "String": "b" }] },
+            "meta.nested": { "Map": { "k": { "Bool": true } } },
+            "meta.nothing": "Null",
+            "source_file": { "String": "bare.md" },
+            "_decree_strength": { "String": "binding" },
+        }));
+        let text = format_extract(&response);
+        assert!(text.starts_with("[notes:a] (layer: shared) body text"), "{text}");
+        assert!(text.contains("\nmeta.count: 3"), "{text}");
+        assert!(text.contains("\nmeta.priority: \"high\""), "{text}");
+        assert!(text.contains("\nmeta.tags: [\"a\",\"b\"]"), "{text}");
+        assert!(text.contains("\nmeta.nested: {\"k\":true}"), "{text}");
+        assert!(text.contains("\nmeta.nothing: null"), "{text}");
+        assert!(
+            !text.contains("source_file") && !text.contains("_decree_strength"),
+            "{text}"
+        );
+        // Keys sort, so a repeat call prints the same text.
+        assert!(text.find("meta.count").unwrap() < text.find("meta.priority").unwrap());
+    }
+
+    #[test]
+    fn extract_names_the_other_holders_and_the_writable_copy() {
+        let text = format_extract(&extract_response(serde_json::json!({})));
+        assert!(text.contains("held by layers: shared, alice"), "{text}");
+        assert!(text.contains("writable copy is in layer alice"), "{text}");
+
+        let mut single = extract_response(serde_json::json!({}));
+        single.holder_layers.truncate(1);
+        single.writable_layer = None;
+        let text = format_extract(&single);
+        assert!(
+            !text.contains("held by layers") && !text.contains("writable copy"),
+            "{text}"
+        );
+    }
+
+    // ── handlers against a running server ───────────────────────────
+
+    use crate::serve::test_support::spawn_server_with_setup;
+
+    fn tool_text(result: &serde_json::Value) -> String {
+        result["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    async fn read_memory(transport: &Transport, id: &str) -> String {
+        tool_text(
+            &handle_memory_extract(transport, None, &serde_json::json!({ "memory_id": id }))
+                .await
+                .unwrap(),
+        )
+    }
+
+    /// Stores a token in the registry and returns it. Delete always needs one, and a registry with
+    /// a token asks every data-plane call for it.
+    fn seed_token(dir: &Path, identity: &str) -> String {
+        let hierarchy = crate::serve::load_locked_hierarchy(dir).unwrap();
+        let manager = elastane_engine::DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
+        let raw = elastane_core::generate_token();
+        let hash = elastane_core::hash_token(&raw);
+        manager
+            .registry()
+            .unwrap()
+            .store_token(&hash, &format!("token-{identity}"), identity, Default::default())
+            .unwrap();
+        raw
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_write_name_merge_read_and_delete_a_memory_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        let token = seed_token(dir.path(), "agent@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), Some(token));
+
+        let added = handle_memory_add(
+            &transport,
+            None,
+            &serde_json::json!({
+                "content": "ship it", "canonical_id": "notes:mcp:one",
+                "metadata": { "priority": "high", "count": 3, "tags": ["a", "b"] }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&added).contains("notes:mcp:one"), "{added}");
+
+        // A second add of the same ID is a collision, with the bridge's hint.
+        let err = handle_memory_add(
+            &transport,
+            None,
+            &serde_json::json!({ "content": "again", "canonical_id": "notes:mcp:one" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.message.contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("memory_update"), "{}", err.message);
+        assert!(err.message.contains("memory_add_batch"), "{}", err.message);
+
+        let text = read_memory(&transport, "notes:mcp:one").await;
+        assert!(text.contains("ship it"), "{text}");
+        assert!(text.contains("meta.priority: \"high\""), "{text}");
+        assert!(text.contains("meta.count: 3"), "{text}");
+        assert!(text.contains("meta.tags: [\"a\",\"b\"]"), "{text}");
+
+        // Update merges: one key changes, the rest stay, and the content stays.
+        handle_memory_update(
+            &transport,
+            None,
+            &serde_json::json!({ "memory_id": "notes:mcp:one", "metadata": { "priority": "low" } }),
+        )
+        .await
+        .unwrap();
+        let text = read_memory(&transport, "notes:mcp:one").await;
+        assert!(text.contains("ship it"), "{text}");
+        assert!(text.contains("meta.priority: \"low\""), "{text}");
+        assert!(text.contains("meta.count: 3"), "{text}");
+
+        handle_memory_update(
+            &transport,
+            None,
+            &serde_json::json!({ "memory_id": "notes:mcp:one", "remove_metadata": ["count", "tags"] }),
+        )
+        .await
+        .unwrap();
+        let text = read_memory(&transport, "notes:mcp:one").await;
+        assert!(!text.contains("meta.count") && !text.contains("meta.tags"), "{text}");
+        assert!(text.contains("meta.priority"), "{text}");
+
+        // A read-back key passed with its prefix is refused before any request.
+        let err = handle_memory_update(
+            &transport,
+            None,
+            &serde_json::json!({ "memory_id": "notes:mcp:one", "metadata": { "meta.priority": "x" } }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("drop the prefix"), "{}", err.message);
+
+        // An update that changes nothing is the server's loud refusal.
+        let err = handle_memory_update(&transport, None, &serde_json::json!({ "memory_id": "notes:mcp:one" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("changes nothing"), "{}", err.message);
+
+        let deleted = handle_memory_delete(&transport, None, &serde_json::json!({ "memory_id": "notes:mcp:one" }))
+            .await
+            .unwrap();
+        assert!(
+            tool_text(&deleted).starts_with("Deleted memory notes:mcp:one"),
+            "{deleted}"
+        );
+        let err = handle_memory_extract(&transport, None, &serde_json::json!({ "memory_id": "notes:mcp:one" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("memory not found"), "{}", err.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn batch_tool_replaces_by_id_and_is_the_way_to_drop_unrestated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), None);
+
+        let first = handle_memory_add_batch(
+            &transport,
+            None,
+            &serde_json::json!({ "items": [
+                { "content": "v1", "canonical_id": "notes:batch:one", "metadata": { "keep": "me", "drop": "me" } },
+                { "content": "anon" },
+            ]}),
+        )
+        .await
+        .unwrap();
+        assert!(tool_text(&first).contains("Stored 2 memories"), "{first}");
+        assert!(tool_text(&first).contains("notes:batch:one"), "{first}");
+
+        // The same ID again replaces the memory and drops the key it omits.
+        handle_memory_add_batch(
+            &transport,
+            None,
+            &serde_json::json!({ "items": [
+                { "content": "v2", "canonical_id": "notes:batch:one", "metadata": { "keep": "me" } },
+            ]}),
+        )
+        .await
+        .unwrap();
+        let text = tool_text(
+            &handle_memory_extract(&transport, None, &serde_json::json!({ "memory_id": "notes:batch:one" }))
+                .await
+                .unwrap(),
+        );
+        assert!(text.contains("v2"), "{text}");
+        assert!(text.contains("meta.keep"), "{text}");
+        assert!(!text.contains("meta.drop"), "{text}");
     }
 }

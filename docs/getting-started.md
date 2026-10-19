@@ -254,7 +254,7 @@ Your agent now has the following MCP tools available:
 - `memory_add` — store a new memory in the writable layer
 - `memory_add_batch` — bulk add multiple memories in one call
 - `memory_extract` — retrieve a single memory by ID
-- `memory_update` — update content and metadata of an existing memory
+- `memory_update` — change the content, metadata keys or type of an existing memory
 - `memory_delete` — delete a single memory by ID
 - `memory_delete_all` — delete all memories in scope (requires explicit confirm)
 - `memory_list` — paginated list of memories

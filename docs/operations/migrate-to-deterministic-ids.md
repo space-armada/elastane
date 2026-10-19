@@ -174,11 +174,13 @@ wc -l /tmp/legacy-ids.txt
 Apply:
 
 ```sh
-xargs -n1 -a /tmp/legacy-ids.txt elastane memory delete
+xargs -n1 -a /tmp/legacy-ids.txt elastane memory delete --layer "$LAYER"
 ```
 
 `elastane memory delete` takes the canonical ID as a positional
-argument; `xargs -n1` invokes it once per line.
+argument; `xargs -n1` invokes it once per line. Pass `--layer`. Without it,
+delete targets your own writable layer and refuses when that layer does not hold
+the ID.
 
 ### Wholesale
 
@@ -258,9 +260,9 @@ runs — investigate before declaring the migration complete.
 ## Recovery and interrupted runs
 
 - **Step 5 partial completion.** `/tmp/legacy-ids.txt` is the
-  authoritative work list. `elastane memory delete` is idempotent on a
-  missing ID (it reports "not found" and exits non-zero, which `xargs`
-  surfaces); resuming is safe — re-run the same `xargs` invocation, or
+  authoritative work list. `elastane memory delete --layer "$LAYER"` on a
+  missing ID reports "not found" and exits non-zero, which `xargs`
+  surfaces; resuming is safe — re-run the same `xargs` invocation, or
   remove already-deleted IDs from the file first.
 - **Step 6 partial completion.** Re-running `--bulk` is safe by
   construction: the deterministic ID + collision check makes already-

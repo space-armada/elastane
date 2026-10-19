@@ -8,6 +8,7 @@ mod backup_cmd;
 mod connect;
 mod connector_config;
 mod connectors;
+mod copy_policy;
 mod credential;
 mod crossref_cmd;
 mod enrich_docs_cmd;

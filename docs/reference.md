@@ -1073,8 +1073,17 @@ elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID
 Read a single memory by canonical ID.
 
 ```
-elastane memory get ID
+elastane memory get ID [--layer ID]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | Read this layer's copy. Without it, the copy in the most authoritative visible layer is read. Sibling layers in one tier break the tie by layer ID |
+
+An ID can live in several layers. The table output lists every visible layer
+that holds it. It also names your writable layer when that layer holds a copy
+other than the one shown, since `memory update` with no `--layer` writes there.
+An unknown `--layer` is a 404 that names it.
 
 #### memory search
 
@@ -1132,20 +1141,31 @@ elastane memory config
 Create a new memory.
 
 ```
-elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
+elastane memory add CONTENT [--id ID] [--layer ID] [--type TYPE] [--actor NAME] \
     [--metadata K=V]... [--metadata-json JSON] [--infer] \
     [--decree advisory|binding]
 ```
 
 | Flag | Description |
 |------|-------------|
+| `--id` | Name the new memory. Without it, the server mints a UUID. Not combinable with `--infer` |
 | `--layer` | Target layer (defaults to the session's writable layer) |
 | `--type` | Memory type (e.g. `note`, `fact`) |
 | `--actor` | Actor recorded on the timeline entry (defaults to system username) |
-| `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string |
-| `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins) |
-| `--infer` | Run LLM fact extraction on the content and store the derived facts |
+| `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string. Not combinable with `--infer` |
+| `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins). Not combinable with `--infer` |
+| `--infer` | Run LLM fact extraction on the content and store the derived facts. Not combinable with `--id`, `--metadata` or `--metadata-json`, since extraction names its facts by content |
 | `--decree` | Author the fact as a decree of the given strength (`advisory` or `binding`). See [Decrees](architecture/access-control.md#decrees). Not combinable with `--infer` — a decree is a single directly-authored fact |
+
+An ID that is already taken is refused with a 409. The message says
+`node already exists` and names the ID. Add is a strict insert, so to change that
+memory run `memory update`. The server refuses an `--id` that is empty, has
+leading or trailing whitespace or control characters, or is over 256 bytes. It
+also refuses the reserved prefixes `ingest:`, `fact:`, `entity:`, `ref:`,
+`wiki:page:` and `page:`, which belong to the pipelines that write those nodes.
+Prefer a namespaced ID such as `notes:project-x:decision-1`. The same ID in two
+layers can make consensus fire across them, where a tier opts in to automatic
+materialization.
 
 Metadata values keep their JSON types. The server refuses keys it writes
 itself, with a 400 that names the key: any key starting with `_` or
@@ -1153,25 +1173,61 @@ itself, with a 400 that names the key: any key starting with `_` or
 `embedding_config_id`, `created_at`, `updated_at`, `last_ingested_at`,
 `retired_at`, `extraction_group` and `summarized`. The server scans metadata
 strings for secrets, including strings nested in lists and maps, under the same
-policy as the content.
+policy as the content. CLI keys stay bare. An MCP agent's keys live under
+`meta.`, so a note written from the CLI and one written over MCP keep their
+keys in different namespaces.
 
 #### memory update
 
-Replace content and metadata of an existing memory.
+Change an existing memory. Update merges: it changes only what the request
+names.
 
 ```
-elastane memory update ID CONTENT [--type TYPE] [--actor NAME] \
-    [--metadata K=V]... [--metadata-json JSON] [--decree advisory|binding]
+elastane memory update ID [CONTENT] [--layer ID] [--type TYPE] [--actor NAME] \
+    [--metadata K=V]... [--metadata-json JSON] [--remove-metadata KEY]... \
+    [--decree advisory|binding]
 ```
 
 | Flag | Description |
 |------|-------------|
+| `CONTENT` | New content. Optional. Without it the body, its embedding and the embedding's config ID are kept together, and nothing is re-embedded |
+| `--layer` | The layer whose copy to update. Without it, the update goes to your writable layer when that layer holds the ID, else to the only visible holder. If several other layers hold it, the update is refused with a 409 that names them |
+| `--metadata`, `--metadata-json` | Keys to set or overwrite. Every other stored key is kept. A map value is replaced whole |
+| `--remove-metadata KEY` | Repeatable. Remove a key. A key may not also be set in the same request |
 | `--decree` | Change the decree strength of the revised node, including `advisory`↔`binding`. When omitted, an existing decree is preserved, so a plain revise never silently demotes one |
 
-An update scans its content and metadata for secrets, as an add does, and
-refuses the same server-written keys. The server carries the keys it writes
-(`created_at`, `memory_type` when omitted, decree, certification and origin
-provenance) onto the revised node. Caller metadata is still replaced whole.
+A request that changes nothing is a 400, and writes no version and no timeline
+entry. An empty `--metadata-json '{}'` counts as absent. Metadata keys, and
+`--remove-metadata` keys, go through the same server-written key check as an
+add. They are refused on an ID that starts with a reserved prefix (`ingest:`,
+`fact:`, `entity:`, `ref:`, `wiki:page:`, `page:`), because the pipeline that
+owns those nodes writes their metadata.
+
+An update scans its content and the final metadata for secrets, as an add does.
+When content is omitted, the stored body keeps its recorded hits only while the
+stored scan action matches the current policy. Otherwise the stored body is
+rescanned. A redaction there changes the body and re-embeds it. A rejection
+refuses the update and asks for corrected content. Every metadata value, carried
+ones included, is rescanned. A stored value that now matches is refused under
+the reject policy until `--remove-metadata` drops it, and redacted under the
+redact policy.
+
+The server carries the keys it writes (`created_at`, `memory_type` when omitted,
+decree, certification and origin provenance) onto the revised node. The response
+lists every visible layer that holds the ID, and names any copy that a read
+prefers over the one written.
+
+Every update sends a `write_revision` field. A server that does not know it
+rejects the request with a 400 that names the field, instead of replacing the
+metadata the way older servers did. Before this contract, `--metadata` on update
+replaced all metadata. If you rely on that, pass `--remove-metadata` for the keys
+you want gone.
+
+Responses from this release list the layers that hold an ID (`holder_layers`, and
+`shadowed_by` on update). Clients from this release on ignore response fields they
+do not know, so a later server can add more. A client from before this release
+rejects a response that carries them, so upgrade the CLI and the MCP bridge along
+with the server.
 
 #### memory clear-decree
 
@@ -1181,8 +1237,12 @@ longer wins the decree pre-pass or blocks contradicting writes. Records a
 `ClearDecree` timeline action. See [Decrees](architecture/access-control.md#decrees).
 
 ```
-elastane memory clear-decree ID [--actor NAME]
+elastane memory clear-decree ID [--layer ID] [--actor NAME]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | The layer whose copy to clear. Without it, the target is your writable layer's copy. If your writable layer does not hold the ID, the command is refused with a 409 that names the holders |
 
 #### memory certify
 
@@ -1219,8 +1279,12 @@ elastane memory revoke-certification ID --layer ID
 Delete a single memory.
 
 ```
-elastane memory delete ID [--actor NAME]
+elastane memory delete ID [--layer ID] [--actor NAME]
 ```
+
+| Flag | Description |
+|------|-------------|
+| `--layer` | The layer whose copy to delete. Without it, the target is your writable layer's copy. If your writable layer does not hold the ID, the delete is refused with a 409 that names every visible holder. A delete never falls back to another holder, so a retry after your own copy is gone cannot retire a shared copy |
 
 #### memory delete-all
 
@@ -1264,8 +1328,10 @@ Export a memory's subgraph (the memory plus linked nodes and edges) as JSON.
 Output defaults to JSON.
 
 ```
-elastane memory export ID
+elastane memory export ID [--layer ID]
 ```
+
+Without `--layer`, the copy in the most authoritative visible layer is exported.
 
 #### memory import
 

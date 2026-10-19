@@ -220,13 +220,55 @@ pub(crate) fn persisted_scan_properties(
     if hits.is_empty() {
         return None;
     }
-    let action = match policy {
-        SecretScanPolicy::Reject => return None,
-        SecretScanPolicy::Redact => "redacted",
-        SecretScanPolicy::Flag => "flagged",
-    };
+    let action = policy_action_name(policy)?;
     let json = serde_json::to_string(hits).expect("PersistedScanHit serializes infallibly");
     Some((action, json))
+}
+
+/// The `secret_scan_action` value a policy stores, or `None` for reject, which never persists a
+/// node.
+pub(crate) fn policy_action_name(policy: SecretScanPolicy) -> Option<&'static str> {
+    match policy {
+        SecretScanPolicy::Reject => None,
+        SecretScanPolicy::Redact => Some("redacted"),
+        SecretScanPolicy::Flag => Some("flagged"),
+    }
+}
+
+/// Reads back a stored `secret_scan_hits_json` value.
+///
+/// Returns `None` when the text is not a list of hits in the shape this build writes, so a caller
+/// can rescan instead of trusting it.
+pub(crate) fn parse_persisted_hits(json: &str) -> Option<Vec<PersistedScanHit>> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        source: String,
+        #[serde(default)]
+        field: Option<String>,
+        rule_id: String,
+        offset: usize,
+        #[serde(default)]
+        redacted_offset: Option<usize>,
+    }
+    let stored: Vec<Stored> = serde_json::from_str(json).ok()?;
+    stored
+        .into_iter()
+        .map(|s| {
+            let source = match s.source.as_str() {
+                "document" => "document",
+                "memory" => "memory",
+                "metadata" => "metadata",
+                _ => return None,
+            };
+            Some(PersistedScanHit {
+                source,
+                field: s.field,
+                rule_id: s.rule_id,
+                offset: s.offset,
+                redacted_offset: s.redacted_offset,
+            })
+        })
+        .collect()
 }
 
 /// Scan `text` against the vendored ruleset with an in-scope allowlist,

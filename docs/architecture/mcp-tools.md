@@ -72,7 +72,11 @@ neighborhoods.
 
 #### `memory_extract`
 
-Retrieve a single memory by canonical ID. Returns full content and metadata.
+Retrieve a single memory by canonical ID. Returns the full content, the layer it
+was read from, and the memory's `meta.*` keys with plain JSON values. An ID can
+live in several layers. The tool reads the most authoritative copy, ties broken
+by layer ID. It lists the layers that hold the ID, and names your writable layer
+when that layer holds a different copy.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -118,41 +122,81 @@ No parameters.
 
 #### `memory_add`
 
-Store a new memory in the writable layer.
+Store a new memory in the writable layer. Add is a strict insert. A
+`canonical_id` that is already taken is refused, and the error names the tools
+that change it: `memory_update` to change that memory, `memory_add_batch` to
+replace it.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `content` | yes | Text content |
+| `canonical_id` | no | A stable name for the memory, at most 256 bytes, with no leading or trailing whitespace and no control characters. The server mints a UUID without it. Not combinable with `infer` |
 | `memory_type` | no | `semantic`, `procedural`, or `episodic` |
+| `metadata` | no | An object of typed metadata. Not combinable with `infer`, even when empty |
 | `infer` | no | When `true`, runs LLM extraction on `content` and stores each derived fact as a separate memory |
+
+Prefer namespaced IDs such as `notes:project-x:decision-1`. IDs that start with
+`ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:` are reserved and
+refused. A client-chosen ID can match the same ID in another layer. Then
+consensus can fire across layers, for tiers that opt in to automatic
+materialization.
+
+**Metadata keys.** A key matches `[a-z0-9][a-z0-9_-]*`, with no dots, and is at
+most 128 bytes. The server stores it as `meta.<key>`. Any other key is refused,
+not rewritten. A key that already starts with `meta.` is refused with a message
+to drop the prefix. Values keep their JSON types: strings, numbers, booleans,
+lists and objects. The CLI's `--metadata` keys stay bare, so a note written from
+the CLI and one written over MCP keep their keys in different namespaces.
+Metadata values are scanned for secrets under the same policy as the content.
 
 #### `memory_add_batch`
 
 Store multiple memories in one call. Each item lands in the writable layer.
 
+Batch replaces. An item whose `canonical_id` already exists overwrites that
+memory and drops every metadata key the item does not restate. To change only
+some keys, use `memory_update`. An item with no `canonical_id` gets a generated
+ID. One bad item refuses the whole batch and writes nothing.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `items` | yes | Array of `{ content, memory_type? }` objects |
+| `items` | yes | Array of `{ content, canonical_id?, memory_type?, metadata? }` objects. `content` is required on every item. `canonical_id` and `metadata` follow the rules under `memory_add` |
 
 #### `memory_update`
 
-Replace an existing memory's content. The memory is replaced in the layer
-that owns it; if that layer isn't the session's writable layer, the write is
-rejected.
+Update an existing memory. Update merges: it changes only what the request
+names. A request that changes nothing is refused.
+
+The update goes to your writable layer's copy when that layer holds the ID, else
+to the only visible holder. If several other layers hold it, the update is
+refused and names them, and `layer` picks one. The response lists every visible
+holder and names any copy that a read prefers over the one written.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `memory_id` | yes | Canonical ID |
-| `content` | yes | New text content |
+| `content` | no | New text content. Without it, the stored content and its embedding stay as they are, and nothing is re-embedded |
 | `memory_type` | no | `semantic`, `procedural`, or `episodic` |
+| `metadata` | no | Keys to set or overwrite, with the key rules under `memory_add`. Other stored keys are kept. A map value is replaced whole |
+| `remove_metadata` | no | Keys to remove, written as in `metadata` (without the `meta.` prefix). A key may not also appear in `metadata` |
+| `layer` | no | The layer whose copy to update |
+
+Metadata cannot be changed on an ID that starts with `ingest:`, `fact:`,
+`entity:`, `ref:`, `wiki:page:` or `page:`.
 
 #### `memory_delete`
 
 Delete a single memory. Same write-authorization rules as `memory_update`.
 
+Delete targets your writable layer's copy. If that layer does not hold the ID,
+the delete is refused and names the layers that do. It never falls back to
+another holder, so a retry after your own copy is gone cannot retire a shared
+copy. Pass `layer` to delete a copy elsewhere.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `memory_id` | yes | Canonical ID |
+| `layer` | no | The layer whose copy to delete |
 
 #### `memory_delete_all`
 

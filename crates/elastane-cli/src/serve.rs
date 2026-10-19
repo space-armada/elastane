@@ -73,6 +73,7 @@ use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
 use tracing::{debug, error, info, warn};
 
+use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy};
 use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
     TokenIntrospector,
@@ -4271,6 +4272,23 @@ fn ensure_created_layer_indexes(
     Ok(())
 }
 
+/// The least-authoritative registered layer, the write target for a caller with no session. `None`
+/// on a database with no layers.
+fn registered_fallback_layer(manager: &DatabaseManager) -> HandlerResult<Option<LayerId>> {
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let layers = registry.list_layers().map_err(map_core_error)?;
+    Ok(layers
+        .into_iter()
+        .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
+        .max_by_key(|(_, p)| p.value())
+        .map(|(id, _)| id))
+}
+
 /// Resolves the writable target layer from an explicit layer ID, session, or
 /// global fallback (least-authoritative writable layer).
 ///
@@ -4311,19 +4329,7 @@ fn resolve_writable_layer(
             .clone()
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "no writable layer in session".to_string()))
     } else {
-        let hierarchy = manager
-            .hierarchy()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
-        let registry = manager
-            .registry()
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
-        let layers = registry.list_layers().map_err(map_core_error)?;
-        let existing = layers
-            .into_iter()
-            .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id, p)))
-            .max_by_key(|(_, p)| p.value())
-            .map(|(id, _)| id);
-        match existing {
+        match registered_fallback_layer(manager)? {
             // A database with no layers provisions the principal's own writable
             // layer on the first write (and reports the would-be target for a
             // dry-run).
@@ -5864,6 +5870,9 @@ fn parse_memory_type(s: Option<&str>) -> MemoryType {
 /// CLI paths) and falls back to a generic placeholder when neither is
 /// present.
 pub(crate) fn memory_add_document_label(request: &MemoryAddRequest) -> String {
+    if let Some(ref id) = request.canonical_id {
+        return id.clone();
+    }
     if let Some(ref meta) = request.metadata {
         for key in ["source_file", "canonical_id", "path"] {
             if let Some(v) = meta.get(key).and_then(|v| v.as_str()) {
@@ -5899,6 +5908,10 @@ async fn memory_add(
         }
         None => None,
     };
+
+    // Refuse a bad ID, a bad revision, and `infer` with an ID or metadata. This runs before the
+    // secret scan and the extraction call, so a refused request never sends content to the LLM.
+    let requested_id = crate::memory_write::validate_single_add(&request).map_err(map_ingest_error)?;
 
     let policy = state.secret_scan_policy;
     let context_chars = state.secret_scan_context_chars;
@@ -6127,8 +6140,9 @@ async fn memory_add(
         }))
     } else {
         // Store content as-is. The ID is decided here once, and the stored node,
-        // the materialization trigger and the response all use it.
-        let canonical_id = uuid::Uuid::new_v4().to_string();
+        // the materialization trigger and the response all use it. A caller's ID
+        // that is already taken fails the insert with a 409.
+        let canonical_id = requested_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         // The decree strength is stamped only on this path; the infer path is
         // rejected up front.
@@ -6169,70 +6183,62 @@ async fn memory_add(
 async fn memory_extract(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryExtractRequest>,
 ) -> ApiResult<MemoryExtractResponse> {
     let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
-    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
-    };
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let copy = resolve_copy(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &stack,
+        &visible,
+        &request.canonical_id,
+        request.layer_id.as_ref(),
+        CopyTarget::Read,
+    )?;
 
-    // Search layers by priority (most authoritative first) for the entity.
-    for layer_id in &search_layer_ids {
-        let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("layer not found: {layer_id}"),
-            )
-        })?;
-        if let Some(_qr) = layer
-            .node_by_canonical_id(&request.canonical_id)
-            .map_err(map_core_error)?
-        {
-            let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
-            let content = subgraph
-                .properties
-                .get("body")
-                .and_then(|v| match v {
-                    grafeo::Value::String(s) => Some(s.to_string()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let properties: HashMap<String, serde_json::Value> = subgraph
-                .properties
-                .into_iter()
-                .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
-                .collect();
-            return Ok(Json(MemoryExtractResponse {
-                canonical_id: request.canonical_id,
-                content,
-                source_layer: layer.id().clone(),
-                properties,
-            }));
-        }
-    }
-
-    Err((
-        StatusCode::NOT_FOUND,
-        format!("memory not found: {}", request.canonical_id),
-    ))
+    let layer = stack.get_layer(&copy.layer_id).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("layer not found: {}", copy.layer_id),
+        )
+    })?;
+    let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
+    let content = subgraph
+        .properties
+        .get("body")
+        .and_then(|v| match v {
+            grafeo::Value::String(s) => Some(s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let properties: HashMap<String, serde_json::Value> = subgraph
+        .properties
+        .into_iter()
+        .filter_map(|(k, v)| serde_json::to_value(&v).ok().map(|jv| (k, jv)))
+        .collect();
+    // The default read and the default write can pick different copies. Name the writable copy when
+    // it is not the one read.
+    let writable_layer = copy
+        .writable
+        .as_ref()
+        .filter(|w| **w != copy.layer_id && copy.holders.contains(w))
+        .map(LayerId::new)
+        .transpose()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
+    Ok(Json(MemoryExtractResponse {
+        canonical_id: request.canonical_id,
+        content,
+        source_layer: layer.id().clone(),
+        properties,
+        holder_layers: copy.holder_ids()?,
+        writable_layer,
+    }))
 }
 
 #[tracing::instrument(level = "info", skip_all, name = "memory_update", fields(canonical_id = %request.canonical_id, feature = "ingestion"))]
@@ -6242,44 +6248,36 @@ async fn memory_update(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(mut request): Json<MemoryUpdateRequest>,
 ) -> ApiResult<MemoryUpdateResponse> {
-    // Refuse a server-written metadata key (a metadata `canonical_id` included)
-    // before any lookup, scan or write.
-    let caller_metadata =
-        crate::memory_write::caller_metadata_to_properties(request.metadata.take()).map_err(map_ingest_error)?;
+    // Refuse a bad request shape before any lookup, scan or write: an unknown revision, an empty
+    // change, a server-written key, or a reserved ID.
+    let plan = crate::memory_write::plan_update(&request).map_err(map_ingest_error)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
-    // Find the owning layer and load the active allowlist under one brief lock,
-    // so the scan and the embedding call below run without it. A missing node is
-    // a 404 here, before any content leaves the server.
-    let (scan_layer_id, allowlist_records) = {
+    // Pick the copy, read what the scan will rely on, and load the active allowlist under one brief
+    // lock, so the scan and the embedding call below run without it. A missing node is a 404 here,
+    // before any content leaves the server.
+    let (scan_layer_id, allowlist_records, basis) = {
         let manager = lock_manager(&state)?;
-        let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-            let sessions = state
-                .sessions
-                .read()
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-            let session = lookup_session(&sessions, &sid)?;
-            let ids: Vec<String> = session
-                .active_layer_ids
-                .iter()
-                .map(|id| id.as_str().to_owned())
-                .collect();
-            let s = manager
-                .build_active_layer_stack(&session.activation, &session.project)
-                .map_err(map_error)?;
-            (s, ids)
-        } else {
-            let s = manager.build_layer_stack().map_err(map_error)?;
-            let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-            (s, ids)
-        };
-        let owning = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+        let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+        let copy = resolve_copy(
+            &state,
+            &headers,
+            &manager,
+            auth,
+            &stack,
+            &visible,
+            &request.canonical_id,
+            request.layer_id.as_ref(),
+            CopyTarget::Update,
+        )?;
+        let basis = UpdateBasis::read(&stack, &copy.layer_id, &request.canonical_id, &plan)?;
         let records = match manager.registry() {
             Some(registry) => registry
                 .load_active_allowlist(now_epoch_ms())
                 .unwrap_or_else(|_| Vec::new()),
             None => Vec::new(),
         };
-        (owning, records)
+        (copy.layer_id, records, basis)
     };
     let scan_layer = LayerId::new(&scan_layer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
@@ -6287,12 +6285,21 @@ async fn memory_update(
         crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&scan_layer), Some(&request.canonical_id))
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // Scan the new body and the metadata values together. Update ran no scan
-    // before, so a secret in either went straight to storage.
+    // Scan the body and the final merged metadata together. New content is scanned in full. A kept
+    // body keeps its stored hits only while they match the current policy, and is rescanned
+    // otherwise. Carried metadata is rescanned as well.
     let policy = state.secret_scan_policy;
-    let scanned = crate::memory_write::scan_write(
-        std::mem::take(&mut request.content),
-        caller_metadata,
+    let body = match request.content.take() {
+        Some(content) => crate::memory_write::UpdateBody::New(content),
+        None => crate::memory_write::UpdateBody::Kept {
+            body: &basis.body,
+            stored_action: basis.scan_action.as_deref(),
+            stored_hits_json: basis.scan_hits.as_deref(),
+        },
+    };
+    let scanned = crate::memory_write::scan_update(
+        body,
+        basis.merged.clone(),
         &allowlist,
         policy,
         state.secret_scan_context_chars,
@@ -6302,63 +6309,51 @@ async fn memory_update(
     .map_err(map_ingest_error)?;
     let scan_property_pair = crate::secret_scan::persisted_scan_properties(&scanned.hits, policy);
 
-    // Pre-embed the new content, redacted when the policy says so, before
-    // acquiring the lock.
-    let content_embedding = if let Some(provider) = &state.embedding_provider {
-        let vectors = provider
-            .embed(&[scanned.content.as_str()], EmbedKind::Document, None)
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("content embedding failed: {e}"),
-                )
-            })?;
-        vectors.into_iter().next()
-    } else {
-        None
+    // Embed only a body that changed, redacted when the policy says so, before acquiring the lock.
+    // A kept body keeps its vector and the config that made it.
+    let content_embedding = match (&state.embedding_provider, scanned.body_changed) {
+        (Some(provider), true) => {
+            let vectors = provider
+                .embed(&[scanned.content.as_str()], EmbedKind::Document, None)
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("content embedding failed: {e}"),
+                    )
+                })?;
+            vectors.into_iter().next()
+        }
+        _ => None,
     };
 
     let mut manager = lock_manager(&state)?;
 
-    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
-    };
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let copy = resolve_copy(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &stack,
+        &visible,
+        &request.canonical_id,
+        request.layer_id.as_ref(),
+        CopyTarget::Update,
+    )?;
+    let owning_layer_id = copy.layer_id.clone();
 
-    // Find which layer owns this node.
-    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
-
-    // The scan above used the allowlist of the layer found before the lock was
-    // dropped. Another writer can move the owning copy in between, and then the
-    // scan ran against the wrong layer's entries. Refuse rather than write.
-    if owning_layer_id != scan_layer_id {
+    // The scan used the copy and the stored values read before the lock was dropped. Another writer
+    // can change either in between, and then the scan ran against the wrong allowlist or over stale
+    // metadata. Refuse rather than write.
+    let existing = stored_properties(&stack, &owning_layer_id, &request.canonical_id)?;
+    if owning_layer_id != scan_layer_id || !basis.matches(&existing, &plan) {
         return Err((
             StatusCode::CONFLICT,
-            format!(
-                "memory {} changed layers during the update; retry",
-                request.canonical_id
-            ),
+            format!("memory {} changed during the update; retry", request.canonical_id),
         ));
     }
 
-    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
     // The audit actor is always server-derived from the verified identity; the
     // caller-supplied `request.actor` is never trusted for attribution.
@@ -6366,28 +6361,8 @@ async fn memory_update(
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
-    };
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
-
-    // Read the existing node once. A plain revise must not silently drop the
-    // reserved properties it does not restate, so the existing node is reused to
-    // preserve the decree strength and the certification below.
-    let existing = stack
-        .get_layer(&owning_layer_id)
-        .and_then(|l| l.export_subgraph(&request.canonical_id).ok());
 
     // Decide the decree strength to carry onto the revised node. A supplied
     // strength (advisory↔binding, or promoting an ordinary fact) wins; absent
@@ -6395,12 +6370,7 @@ async fn memory_update(
     // demotes it. Clearing a decree is the separate clear-decree operation.
     let effective_decree_strength = match request.decree_strength.as_deref() {
         Some(s) => Some(elastane_core::DecreeStrength::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?),
-        None => existing
-            .as_ref()
-            .map(|sg| elastane_core::decree_strength_from(&sg.properties))
-            .transpose()
-            .map_err(map_core_error)?
-            .flatten(),
+        None => elastane_core::decree_strength_from(&existing).map_err(map_core_error)?,
     };
 
     // `upsert_node` fully replaces properties, so the server-written keys the
@@ -6408,22 +6378,32 @@ async fn memory_update(
     // certification, whose fingerprint then speaks: an edit that changes content
     // no longer matches the stored fingerprint, so the certification goes stale
     // with its metadata retained rather than vanishing.
-    let properties = crate::memory_write::compose_properties(
+    let body_changed = scanned.body_changed;
+    let mut properties = crate::memory_write::compose_properties(
         crate::memory_write::MemoryDraft {
             canonical_id: request.canonical_id.clone(),
             body: scanned.content,
             memory_type: request.memory_type,
             caller_keys: scanned.metadata,
             embedding: content_embedding,
-            embedding_config_id: state.embedding_config_id,
+            embedding_config_id: if body_changed { state.embedding_config_id } else { None },
             scan: scan_property_pair,
             decree_strength: effective_decree_strength,
             extraction_group: None,
             created_at: None,
             last_ingested_at: None,
         },
-        existing.as_ref().map(|sg| &sg.properties),
+        Some(&existing),
     );
+    if !body_changed {
+        // Absent content keeps the vector and the config that made it. Stamping the current config
+        // onto it would hide a vector from another model.
+        for key in ["embedding", "embedding_config_id"] {
+            if let Some(value) = existing.get(key) {
+                properties.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
 
     let (_returned_cid, outcome) = stack
         .upsert_node(&owning_layer_id, "Memory", properties, &["embedding"], &actor)
@@ -6443,12 +6423,59 @@ async fn memory_update(
         ));
     }
 
+    // A read prefers the more authoritative copies, so name the ones that shadow the copy just
+    // written.
+    let shadowed_by: Vec<String> = copy
+        .holders
+        .iter()
+        .take_while(|h| **h != owning_layer_id)
+        .cloned()
+        .collect();
     let layer_id = LayerId::new(&owning_layer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
     Ok(Json(MemoryUpdateResponse {
         canonical_id: request.canonical_id,
         layer_id,
+        holder_layers: copy.holder_ids()?,
+        shadowed_by: layer_ids_from(&shadowed_by)?,
     }))
+}
+
+/// What an update read from the stored node before it scanned.
+///
+/// The scan and the embedding run without the manager lock. The write rechecks this basis under the
+/// lock and refuses when it moved.
+struct UpdateBasis {
+    body: String,
+    scan_action: Option<String>,
+    scan_hits: Option<String>,
+    /// The caller metadata the update leaves, before the scan rewrites it.
+    merged: HashMap<String, grafeo::Value>,
+}
+
+impl UpdateBasis {
+    fn read(
+        stack: &elastane_engine::LayerStack,
+        layer_id: &str,
+        canonical_id: &str,
+        plan: &crate::memory_write::UpdatePlan,
+    ) -> HandlerResult<Self> {
+        let existing = stored_properties(stack, layer_id, canonical_id)?;
+        Ok(Self {
+            body: prop_string(&existing, "body").unwrap_or_default(),
+            scan_action: prop_string(&existing, crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY),
+            scan_hits: prop_string(&existing, crate::secret_scan::SECRET_SCAN_HITS_PROPERTY),
+            merged: crate::memory_write::merge_caller_metadata(&existing, plan),
+        })
+    }
+
+    /// Whether the node still holds what the scan was built from.
+    fn matches(&self, existing: &HashMap<String, grafeo::Value>, plan: &crate::memory_write::UpdatePlan) -> bool {
+        prop_string(existing, "body").unwrap_or_default() == self.body
+            && prop_string(existing, crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY) == self.scan_action
+            && prop_string(existing, crate::secret_scan::SECRET_SCAN_HITS_PROPERTY) == self.scan_hits
+            && crate::memory_write::merge_caller_metadata(existing, plan) == self.merged
+    }
 }
 
 async fn memory_clear_decree(
@@ -6458,49 +6485,27 @@ async fn memory_clear_decree(
     Json(request): Json<ClearDecreeRequest>,
 ) -> ApiResult<ClearDecreeResponse> {
     let mut manager = lock_manager(&state)?;
-
-    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
-    };
-
-    // Find which layer owns this node.
-    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
-
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    // Clearing a decree changes a node, so it needs the caller's own copy or an explicit layer.
+    let copy = resolve_copy(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &stack,
+        &visible,
+        &request.canonical_id,
+        request.layer_id.as_ref(),
+        CopyTarget::Destructive,
+    )?;
+    let owning_layer_id = copy.layer_id.clone();
+
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
-    };
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
@@ -6517,6 +6522,7 @@ async fn memory_clear_decree(
         canonical_id: request.canonical_id,
         layer_id,
         previous_strength: previous_strength.as_str().to_owned(),
+        holder_layers: copy.holder_ids()?,
     }))
 }
 
@@ -6598,49 +6604,28 @@ async fn memory_delete(
     Json(request): Json<MemoryDeleteRequest>,
 ) -> ApiResult<MemoryDeleteResponse> {
     let mut manager = lock_manager(&state)?;
-
-    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
-    };
-
-    // Find which layer owns this node.
-    let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
-
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    // A delete does not fall back to another holder. Retrying after the caller's own copy is gone
+    // must not retire a shared copy.
+    let copy = resolve_copy(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &stack,
+        &visible,
+        &request.canonical_id,
+        request.layer_id.as_ref(),
+        CopyTarget::Destructive,
+    )?;
+    let owning_layer_id = copy.layer_id.clone();
+
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-
-    let mut stack = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
-    };
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
@@ -6651,7 +6636,10 @@ async fn memory_delete(
         .remove_node(&owning_layer_id, &request.canonical_id, &actor)
         .map_err(map_error)?;
 
-    Ok(Json(MemoryDeleteResponse { deleted }))
+    Ok(Json(MemoryDeleteResponse {
+        deleted,
+        holder_layers: copy.holder_ids()?,
+    }))
 }
 
 async fn memory_delete_all(
@@ -6731,28 +6719,19 @@ async fn memory_list(
 ) -> ApiResult<MemoryListResponse> {
     let manager = lock_manager(&state)?;
 
-    let (stack, layer_ids) = if let Some(ref explicit) = request.layer_id {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        (s, vec![explicit.as_str().to_owned()])
-    } else if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    // An explicit layer narrows the listing, and must be visible to the request.
+    let layer_ids = match request.layer_id {
+        Some(ref explicit) => {
+            if !visible.iter().any(|id| id == explicit.as_str()) {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("layer `{}` is not a visible layer", explicit.as_str()),
+                ));
+            }
+            vec![explicit.as_str().to_owned()]
+        }
+        None => visible,
     };
 
     let mut memories = Vec::new();
@@ -7078,6 +7057,8 @@ async fn memory_add_batch(
     let dry_run = request.dry_run;
     let policy = state.secret_scan_policy;
     let context_chars = state.secret_scan_context_chars;
+
+    crate::memory_write::check_write_revision(request.write_revision).map_err(map_ingest_error)?;
 
     // Validate the ingestion_run block, if present, before any side-effecting
     // work — embedding, layer locking, or item processing.
@@ -7503,36 +7484,28 @@ async fn memory_summarize(
 async fn memory_export(
     State(state): State<AppState>,
     headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryExportRequest>,
 ) -> ApiResult<MemoryExportResponse> {
     let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
-    let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        let ids: Vec<String> = session
-            .active_layer_ids
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        let s = manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?;
-        (s, ids)
-    } else {
-        let s = manager.build_layer_stack().map_err(map_error)?;
-        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
-        (s, ids)
-    };
-
-    let layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
-    let layer = stack.get_layer(&layer_id).ok_or_else(|| {
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let copy = resolve_copy(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &stack,
+        &visible,
+        &request.canonical_id,
+        request.layer_id.as_ref(),
+        CopyTarget::Read,
+    )?;
+    let layer = stack.get_layer(&copy.layer_id).ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("layer not found: {layer_id}"),
+            format!("layer not found: {}", copy.layer_id),
         )
     })?;
     let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
@@ -7742,28 +7715,171 @@ pub(crate) fn persist_entities_relations_and_mentions(
     Ok(())
 }
 
-/// Find which layer owns a node by scanning active layers.
-fn find_node_layer(
+/// Builds the layer stack a request sees, and the IDs of its visible layers.
+///
+/// With a session, the visible layers are the session's active layers. Without one, every managed
+/// layer is visible.
+fn visible_stack(
+    headers: &HeaderMap,
+    state: &AppState,
+    manager: &DatabaseManager,
+) -> HandlerResult<(elastane_engine::LayerStack, Vec<String>)> {
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        let ids: Vec<String> = session
+            .active_layer_ids
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        let stack = manager
+            .build_active_layer_stack(&session.activation, &session.project)
+            .map_err(map_error)?;
+        Ok((stack, ids))
+    } else {
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+        Ok((stack, ids))
+    }
+}
+
+/// The copy an ID-addressed operation acts on.
+#[derive(Debug, Clone)]
+struct ResolvedCopy {
+    layer_id: String,
+    /// Every visible layer that holds the ID, most authoritative first. Ties between sibling layers
+    /// break by layer ID.
+    holders: Vec<String>,
+    /// The caller's writable layer, when it is visible.
+    writable: Option<String>,
+}
+
+impl ResolvedCopy {
+    fn holder_ids(&self) -> HandlerResult<Vec<LayerId>> {
+        layer_ids_from(&self.holders)
+    }
+}
+
+fn layer_ids_from(ids: &[String]) -> HandlerResult<Vec<LayerId>> {
+    ids.iter()
+        .map(|id| LayerId::new(id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}"))))
+        .collect()
+}
+
+/// The layer the write-authorization check accepts for this caller, when the caller has one.
+///
+/// With a session it is the session's writable layer. Without one it is the caller's identity
+/// layer. With no user it is the registered fallback layer, the layer a plain write lands on.
+/// Resolution never provisions a layer. A caller with no writable layer holds no copy, which is not
+/// an error.
+fn principal_writable_layer(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    auth: Option<&AuthenticatedUser>,
+) -> HandlerResult<Option<String>> {
+    if let Some(sid) = extract_session_id(headers) {
+        let sessions = state
+            .sessions
+            .read()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+        let session = lookup_session(&sessions, &sid)?;
+        return Ok(session.writable_layer_id.as_ref().map(|id| id.as_str().to_owned()));
+    }
+    match auth {
+        Some(user) => match resolve_identity_writable_layer(user, manager) {
+            Ok(id) => Ok(Some(id.as_str().to_owned())),
+            Err((StatusCode::FORBIDDEN, _)) => Ok(None),
+            Err(other) => Err(other),
+        },
+        None => Ok(registered_fallback_layer(manager)?.map(|id| id.as_str().to_owned())),
+    }
+}
+
+/// Gathers the facts for an ID-addressed operation and applies the copy policy.
+///
+/// The handler side collects the session, the user, the visible layers in priority order, the
+/// holders and the writable layer. [`choose_copy`] decides the target and the refusal.
+#[allow(clippy::too_many_arguments)]
+fn resolve_copy(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    auth: Option<&AuthenticatedUser>,
     stack: &elastane_engine::LayerStack,
-    search_layer_ids: &[String],
+    visible: &[String],
     canonical_id: &str,
-) -> HandlerResult<String> {
-    for layer_id in search_layer_ids {
-        let layer = stack.get_layer(layer_id).ok_or_else(|| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("layer not found: {layer_id}"),
-            )
-        })?;
+    explicit: Option<&LayerId>,
+    target: CopyTarget,
+) -> HandlerResult<ResolvedCopy> {
+    // Order the visible layers by authority, then by layer ID.
+    let mut ordered: Vec<(i32, String)> = Vec::with_capacity(visible.len());
+    for id in visible {
+        let layer = stack
+            .get_layer(id)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {id}")))?;
+        ordered.push((layer.priority().value(), id.clone()));
+    }
+    ordered.sort();
+    let ordered: Vec<String> = ordered.into_iter().map(|(_, id)| id).collect();
+
+    let mut holders: Vec<String> = Vec::new();
+    for id in &ordered {
+        let layer = stack
+            .get_layer(id)
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {id}")))?;
         if layer
             .node_by_canonical_id(canonical_id)
             .map_err(map_core_error)?
             .is_some()
         {
-            return Ok(layer_id.clone());
+            holders.push(id.clone());
         }
     }
-    Err((StatusCode::NOT_FOUND, format!("memory not found: {canonical_id}")))
+
+    let writable = principal_writable_layer(state, headers, manager, auth)?.filter(|w| ordered.contains(w));
+
+    let chosen = choose_copy(
+        CopyFacts {
+            canonical_id,
+            visible: &ordered,
+            holders: &holders,
+            writable: writable.as_deref(),
+            explicit: explicit.map(LayerId::as_str),
+        },
+        target,
+    )
+    .map_err(|refusal| {
+        let status = match refusal {
+            CopyRefusal::UnknownLayer { .. } | CopyRefusal::NotFound { .. } => StatusCode::NOT_FOUND,
+            CopyRefusal::NeedsLayer { .. } => StatusCode::CONFLICT,
+        };
+        (status, refusal.message())
+    })?;
+
+    Ok(ResolvedCopy {
+        layer_id: chosen,
+        holders,
+        writable,
+    })
+}
+
+/// Reads a node's stored properties from one layer of the stack.
+fn stored_properties(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    canonical_id: &str,
+) -> HandlerResult<HashMap<String, grafeo::Value>> {
+    let layer = stack.get_layer(layer_id).ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("layer not found: {layer_id}"),
+        )
+    })?;
+    Ok(layer.export_subgraph(canonical_id).map_err(map_core_error)?.properties)
 }
 
 #[cfg(test)]
@@ -14593,6 +14709,914 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("note:taken"), "{message}");
+    }
+
+    // ── caller IDs, infer conflicts and write_revision ──────────────
+
+    fn post_value(
+        client: &reqwest::blocking::Client,
+        url: String,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let (status, text) = post_status_and_text(client, url, body);
+        let value = serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text));
+        (status, value)
+    }
+
+    fn url_of(server: &TestServer, path: &str) -> String {
+        format!("{}{path}", server.base_url)
+    }
+
+    #[test]
+    fn add_stores_the_caller_id_and_refuses_a_collision_with_409() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({ "content": "first", "actor": "a", "canonical_id": "notes:project-x:decision-1" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["canonical_id"], "notes:project-x:decision-1");
+        let props = extract_properties(&server, &client, "notes:project-x:decision-1");
+        assert_eq!(property_string(&props, "body"), Some("first"));
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({ "content": "second", "actor": "a", "canonical_id": "notes:project-x:decision-1" }),
+        );
+        assert_eq!(status, 409, "{text}");
+        // The bridge matches this text to tell a collision from a decree 409.
+        assert!(text.contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE), "{text}");
+        assert!(text.contains("notes:project-x:decision-1"), "{text}");
+        let props = extract_properties(&server, &client, "notes:project-x:decision-1");
+        assert_eq!(property_string(&props, "body"), Some("first"));
+    }
+
+    #[test]
+    fn add_refuses_bad_caller_ids_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let url = url_of(&server, "/memory/add");
+
+        let bad: Vec<(String, &str)> = vec![
+            ("ingest:doc:a".to_owned(), "reserved"),
+            ("fact:alice:abc".to_owned(), "reserved"),
+            ("entity:alice:abc".to_owned(), "reserved"),
+            ("ref:alice:abc".to_owned(), "reserved"),
+            ("wiki:page:home".to_owned(), "reserved"),
+            ("page:home".to_owned(), "reserved"),
+            (String::new(), "must not be empty"),
+            (" padded".to_owned(), "whitespace"),
+            ("padded ".to_owned(), "whitespace"),
+            ("tab\there".to_owned(), "control characters"),
+            ("x".repeat(257), "256 byte cap"),
+        ];
+        for (id, why) in bad {
+            let (status, text) = post_status_and_text(
+                &client,
+                url.clone(),
+                serde_json::json!({ "content": "x", "actor": "a", "canonical_id": id }),
+            );
+            assert_eq!(status, 400, "{why}: {text}");
+            assert!(text.contains(why), "{why}: {text}");
+        }
+        // The cap is inclusive.
+        let (status, text) = post_status_and_text(
+            &client,
+            url.clone(),
+            serde_json::json!({ "content": "x", "actor": "a", "canonical_id": "x".repeat(256) }),
+        );
+        assert_eq!(status, 200, "{text}");
+
+        // Both the field and a metadata `canonical_id` is refused.
+        let (status, text) = post_status_and_text(
+            &client,
+            url,
+            serde_json::json!({
+                "content": "x", "actor": "a", "canonical_id": "notes:a",
+                "metadata": { "canonical_id": "ingest:doc:a" }
+            }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("both"), "{text}");
+        assert_eq!(list_memories(&server, &client)["memories"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn infer_refuses_canonical_id_and_metadata_before_the_scan_and_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let url = url_of(&server, "/memory/add");
+
+        // The content holds a secret and no extraction provider is configured. A refusal that named
+        // either would mean the check ran too late.
+        let (status, text) = post_status_and_text(
+            &client,
+            url.clone(),
+            serde_json::json!({
+                "content": format!("key {SYNTHETIC_AKIA_KEY}"), "actor": "a",
+                "infer": true, "canonical_id": "notes:a"
+            }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("canonical_id") && text.contains("infer"), "{text}");
+        assert!(text.contains("Drop one"), "{text}");
+        assert!(!text.contains("secret detected"), "{text}");
+
+        for metadata in [serde_json::json!({}), serde_json::json!({ "k": "v" })] {
+            let (status, text) = post_status_and_text(
+                &client,
+                url.clone(),
+                serde_json::json!({
+                    "content": format!("key {SYNTHETIC_AKIA_KEY}"), "actor": "a",
+                    "infer": true, "metadata": metadata
+                }),
+            );
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("metadata") && text.contains("infer"), "{text}");
+            assert!(!text.contains("secret detected"), "{text}");
+        }
+    }
+
+    #[test]
+    fn write_revision_is_accepted_absent_and_refused_when_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let revision = i64::from(elastane_protocol::WRITE_REVISION);
+
+        // Absent and current revisions are accepted on add.
+        for body in [
+            serde_json::json!({ "content": "a", "actor": "a" }),
+            serde_json::json!({ "content": "b", "actor": "a", "write_revision": revision }),
+        ] {
+            let (status, text) = post_status_and_text(&client, url_of(&server, "/memory/add"), body);
+            assert_eq!(status, 200, "{text}");
+        }
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({ "content": "c", "actor": "a", "write_revision": revision + 1 }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("write_revision"), "{text}");
+
+        // A newer revision is refused on the batch request and on update.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add-batch"),
+            serde_json::json!({ "items": [{ "content": "d", "actor": "a" }], "write_revision": revision + 1 }),
+        );
+        assert_eq!(status, 400, "{text}");
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "nope", "content": "e", "actor": "a", "write_revision": revision + 1 }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("write_revision"), "{text}");
+
+        // The batch request accepts the current revision, and an item may not carry one.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add-batch"),
+            serde_json::json!({ "items": [{ "content": "f", "actor": "a" }], "write_revision": revision }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add-batch"),
+            serde_json::json!({ "items": [{ "content": "g", "actor": "a", "write_revision": revision }] }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("write_revision"), "{text}");
+    }
+
+    #[test]
+    fn batch_item_takes_the_canonical_id_field() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let url = url_of(&server, "/memory/add-batch");
+
+        let (status, body) = post_value(
+            &client,
+            url.clone(),
+            serde_json::json!({ "items": [
+                { "content": "v1", "actor": "a", "canonical_id": "notes:batch:one" },
+                { "content": "anon", "actor": "a" },
+            ]}),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["results"][0]["canonical_id"], "notes:batch:one");
+        assert!(uuid::Uuid::parse_str(body["results"][1]["canonical_id"].as_str().unwrap()).is_ok());
+
+        // Batch is upsert: the same ID again replaces the memory.
+        let (status, text) = post_status_and_text(
+            &client,
+            url.clone(),
+            serde_json::json!({ "items": [{ "content": "v2", "actor": "a", "canonical_id": "notes:batch:one" }]}),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:batch:one");
+        assert_eq!(property_string(&props, "body"), Some("v2"));
+
+        // A reserved prefix, or the field plus a metadata ID, refuses the batch.
+        for item in [
+            serde_json::json!({ "content": "x", "actor": "a", "canonical_id": "fact:a:b" }),
+            serde_json::json!({
+                "content": "x", "actor": "a", "canonical_id": "notes:z",
+                "metadata": { "canonical_id": "ingest:doc:z" }
+            }),
+        ] {
+            let (status, text) = post_status_and_text(&client, url.clone(), serde_json::json!({ "items": [item] }));
+            assert_eq!(status, 400, "{text}");
+        }
+    }
+
+    // ── update merge, removal and optional content ──────────────────
+
+    fn history_len(client: &reqwest::blocking::Client, server: &TestServer, cid: &str) -> usize {
+        let history: serde_json::Value = client
+            .post(url_of(server, "/memory/history"))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        history["entries"].as_array().unwrap().len()
+    }
+
+    #[test]
+    fn update_merges_metadata_per_key_and_removes_named_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({
+                "content": "note", "actor": "a", "canonical_id": "notes:merge",
+                "memory_type": "episodic",
+                "metadata": { "a": 1, "b": 2, "nested": { "x": 1, "y": 2 } }
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+
+        // Metadata-only update: set b, add c, replace the map whole. Content stays.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({
+                "canonical_id": "notes:merge", "actor": "a",
+                "metadata": { "b": 3, "c": 4, "nested": { "z": 9 } }
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:merge");
+        assert_eq!(property_string(&props, "body"), Some("note"));
+        assert_eq!(property_string(&props, "memory_type"), Some("episodic"));
+        assert_eq!(props["a"]["Int64"].as_i64(), Some(1));
+        assert_eq!(props["b"]["Int64"].as_i64(), Some(3));
+        assert_eq!(props["c"]["Int64"].as_i64(), Some(4));
+        let nested = props["nested"]["Map"].as_object().unwrap();
+        assert_eq!(nested.len(), 1, "{props}");
+        assert!(nested.contains_key("z"));
+
+        // A content-only update keeps every key.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:merge", "actor": "a", "content": "revised" }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:merge");
+        assert_eq!(property_string(&props, "body"), Some("revised"));
+        assert_eq!(props["a"]["Int64"].as_i64(), Some(1));
+        assert_eq!(props["c"]["Int64"].as_i64(), Some(4));
+
+        // Removal drops only the named keys, and an unknown key is a no-op.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({
+                "canonical_id": "notes:merge", "actor": "a", "remove_metadata": ["a", "never-set"]
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:merge");
+        assert!(props.get("a").is_none(), "{props}");
+        assert_eq!(props["b"]["Int64"].as_i64(), Some(3));
+    }
+
+    #[test]
+    fn update_refuses_bad_shapes_and_writes_no_version() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let (status, _) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({ "content": "note", "actor": "a", "canonical_id": "notes:shape", "metadata": { "a": 1 } }),
+        );
+        assert_eq!(status, 200);
+        let before = history_len(&client, &server, "notes:shape");
+
+        let nothing = [
+            serde_json::json!({ "canonical_id": "notes:shape", "actor": "a" }),
+            serde_json::json!({ "canonical_id": "notes:shape", "actor": "a", "metadata": {} }),
+            serde_json::json!({ "canonical_id": "notes:shape", "actor": "a", "remove_metadata": [] }),
+            serde_json::json!({ "canonical_id": "notes:shape", "actor": "a", "metadata": {}, "remove_metadata": [] }),
+        ];
+        for body in nothing {
+            let (status, text) = post_status_and_text(&client, url_of(&server, "/memory/update"), body);
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("changes nothing"), "{text}");
+        }
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({
+                "canonical_id": "notes:shape", "actor": "a", "metadata": { "a": 2 }, "remove_metadata": ["a"]
+            }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("`a`") && text.contains("both"), "{text}");
+
+        // `remove_metadata` goes through the key gate.
+        for key in ["_decree_strength", "secret_scan_action", "retired_at", "canonical_id"] {
+            let (status, text) = post_status_and_text(
+                &client,
+                url_of(&server, "/memory/update"),
+                serde_json::json!({ "canonical_id": "notes:shape", "actor": "a", "remove_metadata": [key] }),
+            );
+            assert_eq!(status, 400, "{key}: {text}");
+            assert!(text.contains(key), "{key}: {text}");
+        }
+
+        assert_eq!(history_len(&client, &server, "notes:shape"), before);
+        let props = extract_properties(&server, &client, "notes:shape");
+        assert_eq!(props["a"]["Int64"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn update_refuses_metadata_changes_on_a_reserved_prefix_id() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let (status, _) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add-batch"),
+            serde_json::json!({ "items": [{
+                "content": "chunk", "actor": "a", "metadata": { "canonical_id": "ingest:doc:r", "title": "T" } }] }),
+        );
+        assert_eq!(status, 200);
+
+        for extra in [
+            serde_json::json!({ "metadata": { "k": 1 } }),
+            serde_json::json!({ "remove_metadata": ["title"] }),
+        ] {
+            let mut body = serde_json::json!({ "canonical_id": "ingest:doc:r", "actor": "a", "content": "edit" });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let (status, text) = post_status_and_text(&client, url_of(&server, "/memory/update"), body);
+            assert_eq!(status, 400, "{text}");
+            assert!(text.contains("reserved prefix"), "{text}");
+        }
+        // A content-only update is still allowed, and keeps the ingestion keys.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "ingest:doc:r", "actor": "a", "content": "edit" }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "ingest:doc:r");
+        assert_eq!(property_string(&props, "title"), Some("T"));
+    }
+
+    #[test]
+    fn update_without_content_keeps_the_body_vector_and_config_together() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            let mut props = HashMap::new();
+            props.insert("canonical_id".to_owned(), Value::String("notes:vec".into()));
+            props.insert("body".to_owned(), Value::String("kept body".into()));
+            props.insert("embedding".to_owned(), Value::from(&[0.5f32, 0.25, 0.125][..]));
+            // A config ID from another model than the one the server runs.
+            props.insert("embedding_config_id".to_owned(), Value::Int64(99));
+            layer.insert_node("Memory", props).unwrap();
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            manager
+                .registry()
+                .unwrap()
+                .store_embedding_config(&elastane_core::EmbeddingConfig {
+                    provider: "openai".to_owned(),
+                    model: "current-model".to_owned(),
+                    dimensions: 3,
+                    api_key_env: "UNUSED".to_owned(),
+                    digest: None,
+                })
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+        let before = extract_properties(&server, &client, "notes:vec");
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:vec", "actor": "a", "metadata": { "k": "v" } }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let after = extract_properties(&server, &client, "notes:vec");
+        assert_eq!(property_string(&after, "body"), Some("kept body"));
+        assert_eq!(after["embedding"], before["embedding"]);
+        assert_eq!(after["embedding_config_id"]["Int64"].as_i64(), Some(99), "{after}");
+        assert_eq!(property_string(&after, "k"), Some("v"));
+    }
+
+    // ── kept-body secret scan ───────────────────────────────────────
+
+    fn server_with_policy(dir: &Path, policy: SecretScanPolicy) -> TestServer {
+        spawn_server_with_extraction_and_setup(dir.to_path_buf(), None, move |manager: &DatabaseManager| {
+            manager.registry().unwrap().store_secret_scan_policy(policy).unwrap();
+        })
+    }
+
+    /// Writes a memory with a secret in its body and in a metadata value under a flag policy, so
+    /// both are stored and flagged.
+    fn seed_flagged_memory(dir: &Path) {
+        let server = server_with_policy(dir, SecretScanPolicy::Flag);
+        let client = reqwest::blocking::Client::new();
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/add"),
+            serde_json::json!({
+                "content": format!("body {SYNTHETIC_AKIA_KEY}"), "actor": "a", "canonical_id": "notes:flagged",
+                "metadata": { "note": format!("meta {SYNTHETIC_AKIA_KEY}"), "plain": "ok" }
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+    }
+
+    #[test]
+    fn kept_body_keeps_its_hits_while_the_policy_action_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        seed_flagged_memory(dir.path());
+
+        let server = server_with_policy(dir.path(), SecretScanPolicy::Flag);
+        let client = reqwest::blocking::Client::new();
+        // Dropping the flagged metadata value leaves only the body's hit.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:flagged", "actor": "a", "remove_metadata": ["note"] }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:flagged");
+        assert_eq!(property_string(&props, "secret_scan_action"), Some("flagged"));
+        let hits = property_string(&props, "secret_scan_hits_json").unwrap();
+        assert!(hits.contains("\"source\":\"document\""), "{hits}");
+        assert!(!hits.contains("\"source\":\"metadata\""), "{hits}");
+        assert!(property_string(&props, "body").unwrap().contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(property_string(&props, "plain"), Some("ok"));
+    }
+
+    #[test]
+    fn kept_body_is_rescanned_under_a_different_policy_and_reject_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        seed_flagged_memory(dir.path());
+
+        let server = server_with_policy(dir.path(), SecretScanPolicy::Reject);
+        let client = reqwest::blocking::Client::new();
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:flagged", "actor": "a", "metadata": { "plain": "changed" } }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("resend corrected `content`"), "{text}");
+        assert!(!text.contains(SYNTHETIC_AKIA_KEY), "{text}");
+        // Corrected content then fails on the carried metadata value, until the key is removed.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:flagged", "actor": "a", "content": "clean body" }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("metadata:note"), "{text}");
+        assert!(text.contains("remove_metadata"), "{text}");
+        assert!(!text.contains(SYNTHETIC_AKIA_KEY), "{text}");
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({
+                "canonical_id": "notes:flagged", "actor": "a",
+                "content": "clean body", "remove_metadata": ["note"]
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:flagged");
+        assert_eq!(property_string(&props, "body"), Some("clean body"));
+        assert!(props.get("note").is_none());
+        assert!(props.get("secret_scan_action").is_none(), "{props}");
+    }
+
+    #[test]
+    fn kept_body_is_redacted_under_a_redact_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        seed_flagged_memory(dir.path());
+
+        let server = server_with_policy(dir.path(), SecretScanPolicy::Redact);
+        let client = reqwest::blocking::Client::new();
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:flagged", "actor": "a", "metadata": { "plain": "changed" } }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, "notes:flagged");
+        // The stored body and the carried metadata value were both redacted.
+        assert!(!property_string(&props, "body").unwrap().contains(SYNTHETIC_AKIA_KEY));
+        assert!(!property_string(&props, "note").unwrap().contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(property_string(&props, "secret_scan_action"), Some("redacted"));
+        assert_eq!(property_string(&props, "plain"), Some("changed"));
+    }
+
+    // ── one layer resolver ──────────────────────────────────────────
+
+    /// A database with `shared` and a sibling `shared2` in the shared tier, and `alice` in the user
+    /// tier. `alice` is the fallback write layer.
+    fn init_sibling_db(dir: &Path) {
+        init_search_db(dir);
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("shared2").unwrap(),
+                "shared2",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::from([("team".to_owned(), "two".to_owned())]),
+            )
+            .unwrap();
+    }
+
+    fn add_to(client: &reqwest::blocking::Client, server: &TestServer, id: &str, layer: &str, content: &str) {
+        let (status, text) = post_status_and_text(
+            client,
+            url_of(server, "/memory/add"),
+            serde_json::json!({ "content": content, "actor": "a", "canonical_id": id, "layer_id": layer }),
+        );
+        assert_eq!(status, 200, "{text}");
+    }
+
+    fn body_in(client: &reqwest::blocking::Client, server: &TestServer, id: &str, layer: &str) -> Option<String> {
+        let (status, body) = post_value(
+            client,
+            url_of(server, "/memory/extract"),
+            serde_json::json!({ "canonical_id": id, "layer_id": layer }),
+        );
+        (status == 200).then(|| body["content"].as_str().unwrap().to_owned())
+    }
+
+    #[test]
+    fn update_targets_the_writable_layer_and_names_the_shadowing_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_sibling_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        add_to(&client, &server, "notes:both", "shared", "shared copy");
+        add_to(&client, &server, "notes:both", "alice", "alice copy");
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:both", "actor": "a", "content": "alice v2" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["layer_id"], "alice");
+        assert_eq!(body["holder_layers"], serde_json::json!(["shared", "alice"]));
+        assert_eq!(body["shadowed_by"], serde_json::json!(["shared"]));
+        assert_eq!(
+            body_in(&client, &server, "notes:both", "alice").as_deref(),
+            Some("alice v2")
+        );
+        assert_eq!(
+            body_in(&client, &server, "notes:both", "shared").as_deref(),
+            Some("shared copy")
+        );
+    }
+
+    #[test]
+    fn update_falls_back_to_the_only_holder_and_refuses_an_ambiguous_one() {
+        let dir = tempfile::tempdir().unwrap();
+        init_sibling_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        add_to(&client, &server, "notes:solo", "shared", "only shared");
+        add_to(&client, &server, "notes:pair", "shared", "pair one");
+        add_to(&client, &server, "notes:pair", "shared2", "pair two");
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:solo", "actor": "a", "content": "solo v2" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["layer_id"], "shared");
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({ "canonical_id": "notes:pair", "actor": "a", "content": "pair v2" }),
+        );
+        assert_eq!(status, 409, "{text}");
+        assert!(text.contains("`shared`") && text.contains("`shared2`"), "{text}");
+        assert_eq!(
+            body_in(&client, &server, "notes:pair", "shared").as_deref(),
+            Some("pair one")
+        );
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/update"),
+            serde_json::json!({
+                "canonical_id": "notes:pair", "actor": "a", "content": "pair v2", "layer_id": "shared2"
+            }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["layer_id"], "shared2");
+        // Sibling layers share a priority, and the tie breaks by layer ID.
+        assert_eq!(body["shadowed_by"], serde_json::json!(["shared"]));
+    }
+
+    /// Makes `alice@test.com` able to write the `shared` layer through an explicit grant, so an
+    /// explicit `layer` can reach a copy off her own layer.
+    fn grant_shared_write_to_alice(dir: &Path) {
+        {
+            let registry_path = dir.join("_registry.grafeo");
+            let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+            registry
+                .store_tier_policy(&elastane_core::TierPolicy {
+                    tier_name: TierName::new("shared").unwrap(),
+                    activate_scope: elastane_core::ActivateScope::Mapped,
+                    read_scope: elastane_core::ReadScope::Ancestors,
+                    write_scope: elastane_core::WriteScope::Explicit,
+                })
+                .unwrap();
+        }
+        store_identity_grant(dir, "shared", "alice@test.com");
+    }
+
+    #[test]
+    fn delete_and_clear_decree_need_an_explicit_layer_off_the_writable_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        timeline_insert_memory(dir.path(), "shared", "notes:shared-only", "shared only");
+        timeline_insert_memory(dir.path(), "shared", "notes:dup", "shared dup");
+        timeline_insert_memory(dir.path(), "alice", "notes:dup", "alice dup");
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        grant_shared_write_to_alice(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // No session: the caller's identity layer is the default target.
+        let post = |path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            (
+                status,
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+            )
+        };
+        let read = |id: &str, layer: &str| {
+            let (status, body) = post(
+                "/memory/extract",
+                serde_json::json!({ "canonical_id": id, "layer_id": layer }),
+            );
+            (status == 200).then(|| body["content"].as_str().unwrap().to_owned())
+        };
+        let shared_copy = |id: &str| read(id, "shared");
+
+        // The writable layer does not hold the ID: refused, naming the holders.
+        for path in ["/memory/delete", "/memory/clear-decree"] {
+            let (status, text) = post(
+                path,
+                serde_json::json!({ "canonical_id": "notes:shared-only", "actor": "a" }),
+            );
+            assert_eq!(status, 409, "{path}: {text}");
+            let text = text.as_str().unwrap();
+            assert!(text.contains("`shared`") && text.contains("`layer`"), "{path}: {text}");
+        }
+        assert!(shared_copy("notes:shared-only").is_some());
+
+        // An unknown layer is refused by name, never a 500.
+        let (status, text) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:shared-only", "actor": "a", "layer_id": "nowhere" }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.as_str().unwrap().contains("nowhere"), "{text}");
+
+        // An explicit layer deletes there.
+        let (status, body) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:shared-only", "actor": "a", "layer_id": "shared" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["deleted"], true);
+        assert!(shared_copy("notes:shared-only").is_none());
+
+        // With a copy in the writable layer, the default deletes that copy and leaves the shared
+        // one. A retry then refuses instead of retiring it.
+        let (status, body) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:dup", "actor": "a" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["holder_layers"], serde_json::json!(["shared", "alice"]));
+        assert!(read("notes:dup", "alice").is_none());
+        assert_eq!(shared_copy("notes:dup").as_deref(), Some("shared dup"));
+        let (status, text) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:dup", "actor": "a" }),
+        );
+        assert_eq!(status, 409, "{text}");
+        assert_eq!(shared_copy("notes:dup").as_deref(), Some("shared dup"));
+    }
+
+    #[test]
+    fn extract_reads_by_priority_and_names_the_writable_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_sibling_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        add_to(&client, &server, "notes:both", "alice", "alice copy");
+        add_to(&client, &server, "notes:both", "shared2", "shared2 copy");
+        add_to(&client, &server, "notes:both", "shared", "shared copy");
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/extract"),
+            serde_json::json!({ "canonical_id": "notes:both" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        // The most authoritative tier wins, and siblings break by layer ID.
+        assert_eq!(body["source_layer"], "shared");
+        assert_eq!(body["content"], "shared copy");
+        assert_eq!(body["holder_layers"], serde_json::json!(["shared", "shared2", "alice"]));
+        assert_eq!(body["writable_layer"], "alice");
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/extract"),
+            serde_json::json!({ "canonical_id": "notes:both", "layer_id": "alice" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["content"], "alice copy");
+        assert!(body.get("writable_layer").is_none(), "{body}");
+
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/export"),
+            serde_json::json!({ "canonical_id": "notes:both" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["subgraph"]["properties"]["body"]["String"], "shared copy");
+        let (status, body) = post_value(
+            &client,
+            url_of(&server, "/memory/export"),
+            serde_json::json!({ "canonical_id": "notes:both", "layer_id": "alice" }),
+        );
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["subgraph"]["properties"]["body"]["String"], "alice copy");
+    }
+
+    #[test]
+    fn an_unknown_layer_is_refused_by_name_on_every_resolver_path() {
+        let dir = tempfile::tempdir().unwrap();
+        init_sibling_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        add_to(&client, &server, "notes:one", "alice", "one");
+
+        for (path, body) in [
+            (
+                "/memory/update",
+                serde_json::json!({ "canonical_id": "notes:one", "actor": "a", "content": "x", "layer_id": "nowhere" }),
+            ),
+            (
+                "/memory/clear-decree",
+                serde_json::json!({ "canonical_id": "notes:one", "actor": "a", "layer_id": "nowhere" }),
+            ),
+            (
+                "/memory/extract",
+                serde_json::json!({ "canonical_id": "notes:one", "layer_id": "nowhere" }),
+            ),
+            (
+                "/memory/export",
+                serde_json::json!({ "canonical_id": "notes:one", "layer_id": "nowhere" }),
+            ),
+            ("/memory/list", serde_json::json!({ "layer_id": "nowhere" })),
+        ] {
+            let (status, text) = post_status_and_text(&client, url_of(&server, path), body);
+            assert_eq!(status, 404, "{path}: {text}");
+            assert!(text.contains("nowhere"), "{path}: {text}");
+        }
+        // A known layer that does not hold the ID names the holders.
+        let (status, text) = post_status_and_text(
+            &client,
+            url_of(&server, "/memory/extract"),
+            serde_json::json!({ "canonical_id": "notes:one", "layer_id": "shared" }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.contains("`alice`"), "{text}");
+    }
+
+    #[test]
+    fn a_session_resolves_against_its_own_writable_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        timeline_insert_memory(dir.path(), "shared", "notes:both", "shared copy");
+        timeline_insert_memory(dir.path(), "alice", "notes:both", "alice copy");
+        timeline_insert_memory(dir.path(), "shared", "notes:shared-only", "shared only");
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+
+        let post = |path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", &session)
+                .json(&body)
+                .send()
+                .unwrap();
+            (resp.status().as_u16(), resp.text().unwrap_or_default())
+        };
+
+        // Delete reaches alice's copy, though the shared layer was created first.
+        let (status, text) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:both", "actor": "alice" }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = post("/memory/extract", serde_json::json!({ "canonical_id": "notes:both" }));
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("shared copy"), "{text}");
+
+        // The retry does not retire the shared copy. A shared-only ID needs an explicit layer,
+        // which the write check then refuses for this user.
+        for id in ["notes:both", "notes:shared-only"] {
+            let (status, text) = post(
+                "/memory/delete",
+                serde_json::json!({ "canonical_id": id, "actor": "alice" }),
+            );
+            assert_eq!(status, 409, "{id}: {text}");
+            assert!(text.contains("`shared`"), "{id}: {text}");
+        }
+        let (status, text) = post(
+            "/memory/delete",
+            serde_json::json!({ "canonical_id": "notes:shared-only", "actor": "alice", "layer_id": "shared" }),
+        );
+        assert_eq!(status, 403, "{text}");
+        let (status, text) = post(
+            "/memory/update",
+            serde_json::json!({ "canonical_id": "notes:shared-only", "actor": "alice", "content": "x" }),
+        );
+        assert_eq!(status, 403, "{text}");
+        // A layer outside the session is not visible.
+        let (status, text) = post(
+            "/memory/extract",
+            serde_json::json!({ "canonical_id": "notes:both", "layer_id": "bob" }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.contains("bob"), "{text}");
     }
 
     // ── list cursor over (canonical_id, layer_id) ───────────────────

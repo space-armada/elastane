@@ -588,12 +588,14 @@ mod tests {
         );
         MemoryAddRequest {
             content: body.to_string(),
+            canonical_id: None,
             layer_id: None,
             actor: "ingest-docs".to_string(),
             memory_type: Some("semantic".to_string()),
             metadata: Some(metadata),
             infer: Some(false),
             decree_strength: None,
+            write_revision: None,
         }
     }
 

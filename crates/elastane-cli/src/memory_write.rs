@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use elastane_core::{DecreeStrength, ServerKeyClass, server_key_class};
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
-use elastane_protocol::MemoryAddRequest;
+use elastane_protocol::{MemoryAddRequest, MemoryUpdateRequest};
 use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
 use grafeo::Value;
 use grafeo_common::types::PropertyKey;
@@ -28,7 +28,43 @@ pub(crate) const MAX_METADATA_CANONICAL_ID_BYTES: usize = 2048;
 /// `ingest:doc:` and `ingest:commit:` IDs this way.
 pub(crate) const METADATA_CANONICAL_ID_PREFIXES: &[&str] = &["ingest:"];
 
+/// The longest caller-chosen `canonical_id` field, in bytes.
+pub(crate) const MAX_CALLER_CANONICAL_ID_BYTES: usize = 256;
+
+/// The ID prefixes a caller may not choose through the `canonical_id` field.
+///
+/// Each prefix belongs to a pipeline that writes those nodes itself. A later page feature extends
+/// this list in one place.
+pub(crate) const RESERVED_CANONICAL_ID_PREFIXES: &[&str] =
+    &["ingest:", "fact:", "entity:", "ref:", "wiki:page:", "page:"];
+
 const CANONICAL_ID_KEY: &str = "canonical_id";
+
+/// Whether `id` starts with a reserved prefix.
+pub(crate) fn has_reserved_id_prefix(id: &str) -> bool {
+    RESERVED_CANONICAL_ID_PREFIXES.iter().any(|p| id.starts_with(p))
+}
+
+fn reserved_prefix_list() -> String {
+    RESERVED_CANONICAL_ID_PREFIXES
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Refuses a `write_revision` newer than this build speaks.
+///
+/// An absent revision is accepted, since older clients omit it.
+pub(crate) fn check_write_revision(revision: Option<u32>) -> Result<(), IngestError> {
+    match revision {
+        Some(r) if r > elastane_protocol::WRITE_REVISION => Err(IngestError::Invalid(format!(
+            "`write_revision` {r} is newer than this server supports ({}): upgrade the server",
+            elastane_protocol::WRITE_REVISION
+        ))),
+        _ => Ok(()),
+    }
+}
 
 /// Convert a `serde_json::Value` (the wire shape carried by
 /// [`MemoryAddRequest::metadata`]) into its natural `grafeo::Value`.
@@ -103,6 +139,89 @@ pub(crate) fn caller_metadata_to_properties(
     Ok(metadata.into_iter().map(|(k, v)| (k, json_to_grafeo(v))).collect())
 }
 
+/// Checks the shape rules every caller-supplied ID shares.
+///
+/// The ID must not be empty, padded with whitespace, or hold control characters, and it must fit
+/// within `cap` bytes. The error names `what` and never repeats the ID.
+fn check_id_text(id: &str, what: &str, cap: usize) -> Result<(), IngestError> {
+    if id.is_empty() {
+        return Err(IngestError::Invalid(format!("{what} must not be empty")));
+    }
+    if id.trim() != id {
+        return Err(IngestError::Invalid(format!(
+            "{what} must not have leading or trailing whitespace"
+        )));
+    }
+    if id.chars().any(char::is_control) {
+        return Err(IngestError::Invalid(format!(
+            "{what} must not contain control characters"
+        )));
+    }
+    if id.len() > cap {
+        return Err(IngestError::Invalid(format!(
+            "{what} is {} bytes, over the {cap} byte cap",
+            id.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the `canonical_id` request field and returns it.
+///
+/// The field is capped at [`MAX_CALLER_CANONICAL_ID_BYTES`] bytes and refuses every reserved
+/// prefix. The error never repeats the ID.
+pub(crate) fn validate_caller_canonical_id(id: &str) -> Result<String, IngestError> {
+    check_id_text(id, "`canonical_id`", MAX_CALLER_CANONICAL_ID_BYTES)?;
+    if has_reserved_id_prefix(id) {
+        return Err(IngestError::Invalid(format!(
+            "`canonical_id` must not start with a reserved prefix: {}",
+            reserved_prefix_list()
+        )));
+    }
+    Ok(id.to_owned())
+}
+
+/// Refuses a request that sets `canonical_id` both as a field and in metadata.
+fn check_one_id_source(item: &MemoryAddRequest) -> Result<(), IngestError> {
+    let in_metadata = item.metadata.as_ref().is_some_and(|m| m.contains_key(CANONICAL_ID_KEY));
+    if item.canonical_id.is_some() && in_metadata {
+        return Err(IngestError::Invalid(
+            "`canonical_id` is set both as a field and in `metadata`: use the field and drop the metadata key"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks a single add and returns the ID the caller chose, if any.
+///
+/// `infer` names its facts by content, so it refuses a caller `canonical_id` and any `metadata`,
+/// even an empty map. Both checks run before the secret scan and the extraction call, so a refused
+/// request never reaches the LLM.
+pub(crate) fn validate_single_add(request: &MemoryAddRequest) -> Result<Option<String>, IngestError> {
+    check_write_revision(request.write_revision)?;
+    if request.infer.unwrap_or(false) {
+        if request.canonical_id.is_some() {
+            return Err(IngestError::Invalid(
+                "`canonical_id` cannot be combined with `infer`: infer names its facts by content. Drop one of the two"
+                    .to_owned(),
+            ));
+        }
+        if request.metadata.is_some() {
+            return Err(IngestError::Invalid(
+                "`metadata` cannot be combined with `infer`: infer stores new facts and skips existing ones, so the keys would apply only sometimes. Drop one of the two"
+                    .to_owned(),
+            ));
+        }
+    }
+    check_one_id_source(request)?;
+    request
+        .canonical_id
+        .as_deref()
+        .map(validate_caller_canonical_id)
+        .transpose()
+}
+
 /// Checks a batch item's metadata `canonical_id` and returns it.
 ///
 /// It must be a string with an accepted prefix, at most
@@ -114,27 +233,7 @@ fn validate_metadata_canonical_id(value: &serde_json::Value) -> Result<String, I
             "metadata `canonical_id` must be a string".to_owned(),
         ));
     };
-    if id.is_empty() {
-        return Err(IngestError::Invalid(
-            "metadata `canonical_id` must not be empty".to_owned(),
-        ));
-    }
-    if id.trim() != id {
-        return Err(IngestError::Invalid(
-            "metadata `canonical_id` must not have leading or trailing whitespace".to_owned(),
-        ));
-    }
-    if id.chars().any(char::is_control) {
-        return Err(IngestError::Invalid(
-            "metadata `canonical_id` must not contain control characters".to_owned(),
-        ));
-    }
-    if id.len() > MAX_METADATA_CANONICAL_ID_BYTES {
-        return Err(IngestError::Invalid(format!(
-            "metadata `canonical_id` is {} bytes, over the {MAX_METADATA_CANONICAL_ID_BYTES} byte cap",
-            id.len()
-        )));
-    }
+    check_id_text(id, "metadata `canonical_id`", MAX_METADATA_CANONICAL_ID_BYTES)?;
     if !METADATA_CANONICAL_ID_PREFIXES.iter().any(|p| id.starts_with(p)) {
         return Err(IngestError::Invalid(format!(
             "metadata `canonical_id` must start with one of: {}",
@@ -159,10 +258,18 @@ pub(crate) struct BatchItemPlan {
 
 /// Validates one add-batch item and decides its ID.
 ///
-/// The item's ID is its validated metadata `canonical_id`, else a fresh UUID.
-/// Batch refuses `infer: true` and `decree_strength`. It ignored both before,
-/// silently. Nothing is written, so a caller can validate every item first.
+/// The item's ID is its validated `canonical_id` field, else its validated
+/// metadata `canonical_id`, else a fresh UUID. Batch refuses `infer: true`,
+/// `decree_strength` and a per-item `write_revision`. It ignored the first two
+/// before, silently. Nothing is written, so a caller can validate every item
+/// first.
 pub(crate) fn plan_batch_item(item: &MemoryAddRequest) -> Result<BatchItemPlan, IngestError> {
+    if item.write_revision.is_some() {
+        return Err(IngestError::Invalid(
+            "`write_revision` belongs on the batch request, not on an item".to_owned(),
+        ));
+    }
+    check_one_id_source(item)?;
     if item.infer.unwrap_or(false) {
         return Err(IngestError::Invalid("`infer` is not supported on add-batch".to_owned()));
     }
@@ -172,7 +279,11 @@ pub(crate) fn plan_batch_item(item: &MemoryAddRequest) -> Result<BatchItemPlan, 
         ));
     }
 
-    let mut canonical_id = None;
+    let mut canonical_id = item
+        .canonical_id
+        .as_deref()
+        .map(validate_caller_canonical_id)
+        .transpose()?;
     let mut caller_keys = HashMap::new();
     if let Some(metadata) = &item.metadata {
         gate_metadata_keys(metadata.keys().filter(|k| k.as_str() != CANONICAL_ID_KEY))?;
@@ -244,18 +355,7 @@ pub(crate) async fn scan_write(
     context_chars: usize,
     document: &str,
 ) -> Result<ScannedWrite, IngestError> {
-    let doc_hits = secret_scan::scan_document_text(&content, allowlist.clone())
-        .await
-        .map_err(IngestError::Message)?;
-    let doc_outcome = secret_scan::enforce_document_scan(&content, doc_hits, policy, document, context_chars);
-    let mut hits = secret_scan::document_outcome_hits(&doc_outcome);
-    let content = match doc_outcome {
-        secret_scan::DocumentScanOutcome::Reject { details } => {
-            return Err(IngestError::Invalid(details.render_message()));
-        }
-        secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => redacted_text,
-        _ => content,
-    };
+    let (content, mut hits) = scan_body(content, allowlist, policy, context_chars, document).await?;
 
     match scan_caller_metadata(&mut metadata, allowlist, policy, context_chars).await? {
         MetadataScan::Rejected(details) => return Err(IngestError::Invalid(details.render_message())),
@@ -263,6 +363,197 @@ pub(crate) async fn scan_write(
     }
     Ok(ScannedWrite {
         content,
+        metadata,
+        hits,
+    })
+}
+
+/// Scans a body and applies the policy. Returns the body, redacted when the policy says so, and its
+/// hits.
+async fn scan_body(
+    content: String,
+    allowlist: &Allowlist,
+    policy: SecretScanPolicy,
+    context_chars: usize,
+    document: &str,
+) -> Result<(String, Vec<PersistedScanHit>), IngestError> {
+    let doc_hits = secret_scan::scan_document_text(&content, allowlist.clone())
+        .await
+        .map_err(IngestError::Message)?;
+    let doc_outcome = secret_scan::enforce_document_scan(&content, doc_hits, policy, document, context_chars);
+    let hits = secret_scan::document_outcome_hits(&doc_outcome);
+    let content = match doc_outcome {
+        secret_scan::DocumentScanOutcome::Reject { details } => {
+            return Err(IngestError::Invalid(details.render_message()));
+        }
+        secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => redacted_text,
+        _ => content,
+    };
+    Ok((content, hits))
+}
+
+/// What an update changes in a node's caller metadata.
+#[derive(Debug)]
+pub(crate) struct UpdatePlan {
+    /// Keys to set or overwrite, gated and typed.
+    pub set_keys: HashMap<String, Value>,
+    /// Keys to drop, gated.
+    pub remove_keys: Vec<String>,
+}
+
+/// Validates the shape of an update request, before any lookup or scan.
+///
+/// It refuses a revision this server does not know, a request that changes nothing, a
+/// server-written key in `metadata` or `remove_metadata`, a key named in both, and metadata changes
+/// on an ID with a reserved prefix. An empty `metadata` map or `remove_metadata` list counts as
+/// absent.
+pub(crate) fn plan_update(request: &MemoryUpdateRequest) -> Result<UpdatePlan, IngestError> {
+    check_write_revision(Some(request.write_revision))?;
+
+    let set_keys: HashMap<String, serde_json::Value> = request.metadata.clone().unwrap_or_default();
+    let remove_keys: Vec<String> = request.remove_metadata.clone().unwrap_or_default();
+
+    if request.content.is_none()
+        && request.memory_type.is_none()
+        && request.decree_strength.is_none()
+        && set_keys.is_empty()
+        && remove_keys.is_empty()
+    {
+        return Err(IngestError::Invalid(
+            "the update changes nothing: pass `content`, `memory_type`, `decree_strength`, or keys in `metadata` or `remove_metadata`"
+                .to_owned(),
+        ));
+    }
+
+    gate_metadata_keys(set_keys.keys())?;
+    gate_metadata_keys(remove_keys.iter())?;
+
+    let mut both: Vec<&String> = remove_keys.iter().filter(|k| set_keys.contains_key(*k)).collect();
+    both.sort();
+    if let Some(key) = both.first() {
+        return Err(IngestError::Invalid(format!(
+            "metadata key `{key}` is in both `metadata` and `remove_metadata`: name it in one"
+        )));
+    }
+
+    if (!set_keys.is_empty() || !remove_keys.is_empty()) && has_reserved_id_prefix(&request.canonical_id) {
+        return Err(IngestError::Invalid(format!(
+            "`metadata` and `remove_metadata` are not accepted on an ID with a reserved prefix ({}): the pipeline that owns those nodes writes their metadata",
+            reserved_prefix_list()
+        )));
+    }
+
+    Ok(UpdatePlan {
+        set_keys: set_keys.into_iter().map(|(k, v)| (k, json_to_grafeo(v))).collect(),
+        remove_keys,
+    })
+}
+
+/// The caller metadata an update leaves on the node.
+///
+/// The merge base is every stored key outside the server-written set. Removals drop keys from it.
+/// Then the request's keys overwrite, each value replaced whole.
+pub(crate) fn merge_caller_metadata(existing: &HashMap<String, Value>, plan: &UpdatePlan) -> HashMap<String, Value> {
+    let mut merged: HashMap<String, Value> = existing
+        .iter()
+        .filter(|(k, _)| server_key_class(k).is_none())
+        .filter(|(k, _)| !plan.remove_keys.iter().any(|r| r == *k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (k, v) in &plan.set_keys {
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+/// What an update does with the body.
+pub(crate) enum UpdateBody<'a> {
+    /// The request supplies new content.
+    New(String),
+    /// The request keeps the stored body, with what the node stored about its last scan.
+    Kept {
+        body: &'a str,
+        stored_action: Option<&'a str>,
+        stored_hits_json: Option<&'a str>,
+    },
+}
+
+/// The body and metadata of an update after the secret scan.
+pub(crate) struct ScannedUpdate {
+    /// The body to store, redacted when the policy says so.
+    pub content: String,
+    /// Whether the stored body changed. A changed body must be re-embedded.
+    pub body_changed: bool,
+    pub metadata: HashMap<String, Value>,
+    pub hits: Vec<PersistedScanHit>,
+}
+
+const REMOVE_HINT: &str = "if a stored metadata key is the cause, name it in `remove_metadata` to drop it";
+
+/// Scans an update's body and the final merged metadata.
+///
+/// New content is scanned in full. A kept body keeps its stored hits only when the stored action
+/// matches the current policy's action. Otherwise the stored body is rescanned under the current
+/// policy. A redaction there changes the body. A rejection refuses the write and asks for corrected
+/// content. Every value in `metadata`, carried ones included, is rescanned.
+pub(crate) async fn scan_update(
+    body: UpdateBody<'_>,
+    mut metadata: HashMap<String, Value>,
+    allowlist: &Allowlist,
+    policy: SecretScanPolicy,
+    context_chars: usize,
+    document: &str,
+) -> Result<ScannedUpdate, IngestError> {
+    let (content, body_changed, mut hits) = match body {
+        UpdateBody::New(content) => {
+            let (content, hits) = scan_body(content, allowlist, policy, context_chars, document).await?;
+            (content, true, hits)
+        }
+        UpdateBody::Kept {
+            body,
+            stored_action,
+            stored_hits_json,
+        } => {
+            let kept_hits = (stored_action == secret_scan::policy_action_name(policy))
+                .then(|| match stored_hits_json {
+                    Some(json) => secret_scan::parse_persisted_hits(json),
+                    None => Some(Vec::new()),
+                })
+                .flatten();
+            match kept_hits {
+                Some(stored) => {
+                    let body_hits: Vec<PersistedScanHit> =
+                        stored.into_iter().filter(|h| h.source != "metadata").collect();
+                    (body.to_owned(), false, body_hits)
+                }
+                None => {
+                    let (rescanned, hits) = scan_body(body.to_owned(), allowlist, policy, context_chars, document)
+                        .await
+                        .map_err(|e| match e {
+                            IngestError::Invalid(m) => IngestError::Invalid(format!(
+                                "{m}. The stored content now matches the secret-scan policy: resend corrected `content`"
+                            )),
+                            other => other,
+                        })?;
+                    let changed = rescanned != body;
+                    (rescanned, changed, hits)
+                }
+            }
+        }
+    };
+
+    match scan_caller_metadata(&mut metadata, allowlist, policy, context_chars).await? {
+        MetadataScan::Rejected(details) => {
+            return Err(IngestError::Invalid(format!(
+                "{}. Re-check the value, or {REMOVE_HINT}",
+                details.render_message()
+            )));
+        }
+        MetadataScan::Hits(metadata_hits) => hits.extend(metadata_hits),
+    }
+    Ok(ScannedUpdate {
+        content,
+        body_changed,
         metadata,
         hits,
     })
@@ -500,12 +791,14 @@ mod tests {
         };
         MemoryAddRequest {
             content: "body".to_owned(),
+            canonical_id: None,
             layer_id: None,
             actor: "tester".to_owned(),
             memory_type: None,
             metadata,
             infer: None,
             decree_strength: None,
+            write_revision: None,
         }
     }
 
@@ -880,5 +1173,408 @@ mod tests {
         };
         assert!(matches!(err, IngestError::Invalid(_)));
         assert!(err.to_string().contains("doc=note-1"));
+    }
+
+    // ── caller ids and write revision ───────────────────────────────
+
+    #[test]
+    fn caller_id_refuses_every_reserved_prefix() {
+        for prefix in RESERVED_CANONICAL_ID_PREFIXES {
+            let err = validate_caller_canonical_id(&format!("{prefix}x"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("reserved prefix"), "{prefix}: {err}");
+        }
+        for prefix in ["ingest:", "fact:", "entity:", "ref:", "wiki:page:", "page:"] {
+            assert!(has_reserved_id_prefix(&format!("{prefix}x")), "{prefix}");
+        }
+        assert!(!has_reserved_id_prefix("notes:page:x"));
+        assert!(!has_reserved_id_prefix("wiki:other"));
+    }
+
+    #[test]
+    fn caller_id_applies_the_shape_rules_and_a_256_byte_cap() {
+        assert_eq!(validate_caller_canonical_id("notes:a").unwrap(), "notes:a");
+        let at_cap = "a".repeat(MAX_CALLER_CANONICAL_ID_BYTES);
+        assert_eq!(validate_caller_canonical_id(&at_cap).unwrap(), at_cap);
+        for (bad, why) in [
+            (String::new(), "must not be empty"),
+            (" a".to_owned(), "whitespace"),
+            ("a ".to_owned(), "whitespace"),
+            ("a\nb".to_owned(), "control characters"),
+            ("a".repeat(MAX_CALLER_CANONICAL_ID_BYTES + 1), "256 byte cap"),
+        ] {
+            let err = validate_caller_canonical_id(&bad).unwrap_err().to_string();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        // A multi-byte ID is capped in bytes, not characters.
+        let wide = "é".repeat(MAX_CALLER_CANONICAL_ID_BYTES / 2 + 1);
+        assert!(validate_caller_canonical_id(&wide).is_err());
+    }
+
+    #[test]
+    fn write_revision_accepts_absent_and_known_and_refuses_newer() {
+        check_write_revision(None).unwrap();
+        check_write_revision(Some(0)).unwrap();
+        check_write_revision(Some(elastane_protocol::WRITE_REVISION)).unwrap();
+        let err = check_write_revision(Some(elastane_protocol::WRITE_REVISION + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("write_revision"), "{err}");
+    }
+
+    fn single_add(canonical_id: Option<&str>, metadata: Option<serde_json::Value>, infer: bool) -> MemoryAddRequest {
+        let mut request = batch_item(serde_json::Value::Null);
+        request.canonical_id = canonical_id.map(str::to_owned);
+        request.metadata = metadata.map(|m| match m {
+            serde_json::Value::Object(map) => map.into_iter().collect(),
+            _ => panic!("metadata must be an object"),
+        });
+        request.infer = infer.then_some(true);
+        request
+    }
+
+    #[test]
+    fn single_add_returns_the_validated_caller_id() {
+        assert_eq!(validate_single_add(&single_add(None, None, false)).unwrap(), None);
+        assert_eq!(
+            validate_single_add(&single_add(Some("notes:a"), None, false)).unwrap(),
+            Some("notes:a".to_owned())
+        );
+        assert!(validate_single_add(&single_add(Some("fact:a:b"), None, false)).is_err());
+    }
+
+    #[test]
+    fn single_add_refuses_the_field_and_a_metadata_id_together() {
+        let request = single_add(
+            Some("notes:a"),
+            Some(serde_json::json!({ "canonical_id": "ingest:doc:a" })),
+            false,
+        );
+        let err = validate_single_add(&request).unwrap_err().to_string();
+        assert!(err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn infer_refuses_an_id_and_any_metadata_naming_both_fields() {
+        let err = validate_single_add(&single_add(Some("notes:a"), None, true))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`canonical_id`") && err.contains("`infer`"), "{err}");
+        assert!(err.contains("Drop one"), "{err}");
+
+        // An empty metadata map is a present field and is refused too.
+        for metadata in [serde_json::json!({}), serde_json::json!({ "k": "v" })] {
+            let err = validate_single_add(&single_add(None, Some(metadata), true))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("`metadata`") && err.contains("`infer`"), "{err}");
+        }
+        // Infer alone is fine, and so is a non-infer add with both.
+        validate_single_add(&single_add(None, None, true)).unwrap();
+        validate_single_add(&single_add(
+            Some("notes:a"),
+            Some(serde_json::json!({ "k": "v" })),
+            false,
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn batch_item_id_prefers_the_field_over_a_uuid() {
+        let mut item = batch_item(serde_json::json!({ "title": "T" }));
+        item.canonical_id = Some("notes:batch".to_owned());
+        let plan = plan_batch_item(&item).unwrap();
+        assert_eq!(plan.canonical_id, "notes:batch");
+        assert_eq!(plan.caller_keys["title"], s("T"));
+
+        item.canonical_id = Some("page:home".to_owned());
+        assert!(
+            plan_batch_item(&item)
+                .unwrap_err()
+                .to_string()
+                .contains("reserved prefix")
+        );
+    }
+
+    #[test]
+    fn batch_item_refuses_the_field_with_a_metadata_id_and_a_per_item_revision() {
+        let mut item = batch_item(serde_json::json!({ "canonical_id": "ingest:doc:a" }));
+        item.canonical_id = Some("notes:batch".to_owned());
+        assert!(plan_batch_item(&item).unwrap_err().to_string().contains("both"));
+
+        let mut item = batch_item(serde_json::Value::Null);
+        item.write_revision = Some(1);
+        assert!(
+            plan_batch_item(&item)
+                .unwrap_err()
+                .to_string()
+                .contains("write_revision")
+        );
+    }
+
+    // ── update planning and merge ───────────────────────────────────
+
+    fn update_request(id: &str) -> MemoryUpdateRequest {
+        MemoryUpdateRequest::new(id, "tester")
+    }
+
+    fn update_err(request: &MemoryUpdateRequest) -> String {
+        match plan_update(request) {
+            Ok(_) => panic!("expected the update to be refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn update_that_changes_nothing_is_refused_and_empty_collections_count_as_absent() {
+        let mut request = update_request("notes:a");
+        assert!(update_err(&request).contains("changes nothing"));
+        request.metadata = Some(HashMap::new());
+        request.remove_metadata = Some(Vec::new());
+        assert!(update_err(&request).contains("changes nothing"));
+
+        for change in [
+            |r: &mut MemoryUpdateRequest| r.content = Some(String::new()),
+            |r: &mut MemoryUpdateRequest| r.memory_type = Some("episodic".to_owned()),
+            |r: &mut MemoryUpdateRequest| r.decree_strength = Some("advisory".to_owned()),
+            |r: &mut MemoryUpdateRequest| r.metadata = Some([("k".to_owned(), serde_json::json!(1))].into()),
+            |r: &mut MemoryUpdateRequest| r.remove_metadata = Some(vec!["k".to_owned()]),
+        ] {
+            let mut request = update_request("notes:a");
+            change(&mut request);
+            plan_update(&request).unwrap();
+        }
+    }
+
+    #[test]
+    fn update_gates_remove_keys_and_refuses_a_key_in_both_lists() {
+        let mut request = update_request("notes:a");
+        request.remove_metadata = Some(vec!["_decree_strength".to_owned()]);
+        assert!(update_err(&request).contains("_decree_strength"));
+
+        let mut request = update_request("notes:a");
+        request.metadata = Some([("k".to_owned(), serde_json::json!(1))].into());
+        request.remove_metadata = Some(vec!["k".to_owned()]);
+        let err = update_err(&request);
+        assert!(err.contains("`k`") && err.contains("both"), "{err}");
+    }
+
+    #[test]
+    fn update_refuses_metadata_changes_on_reserved_ids_but_not_content() {
+        for prefix in RESERVED_CANONICAL_ID_PREFIXES {
+            let id = format!("{prefix}x");
+            let mut request = update_request(&id);
+            request.metadata = Some([("k".to_owned(), serde_json::json!(1))].into());
+            assert!(update_err(&request).contains("reserved prefix"), "{id}");
+
+            let mut request = update_request(&id);
+            request.remove_metadata = Some(vec!["k".to_owned()]);
+            assert!(update_err(&request).contains("reserved prefix"), "{id}");
+
+            let mut request = update_request(&id);
+            request.content = Some("edit".to_owned());
+            plan_update(&request).unwrap();
+        }
+    }
+
+    #[test]
+    fn update_refuses_a_newer_revision() {
+        let mut request = update_request("notes:a");
+        request.content = Some("x".to_owned());
+        request.write_revision = elastane_protocol::WRITE_REVISION + 1;
+        assert!(update_err(&request).contains("write_revision"));
+        // An old client sends none, which reads as 0.
+        request.write_revision = 0;
+        plan_update(&request).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_unrestated_caller_keys_and_never_the_server_keys() {
+        let existing = existing_node();
+        let mut request = update_request("n");
+        request.metadata = Some(
+            [
+                ("added".to_owned(), serde_json::json!(1)),
+                ("source_file".to_owned(), serde_json::json!("new.md")),
+            ]
+            .into(),
+        );
+        let plan = plan_update(&request).unwrap();
+        let merged = merge_caller_metadata(&existing, &plan);
+        assert_eq!(merged["source_file"], s("new.md"));
+        assert_eq!(merged["added"], Value::Int64(1));
+        // Server-written keys are not part of the caller metadata.
+        for key in [
+            "body",
+            "created_at",
+            "_decree_strength",
+            "retired_at",
+            "secret_scan_action",
+        ] {
+            assert!(!merged.contains_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn merge_replaces_a_map_value_whole_and_removes_named_keys() {
+        let mut existing = existing_node();
+        existing.insert("nested".into(), json_to_grafeo(serde_json::json!({ "x": 1, "y": 2 })));
+        existing.insert("gone".into(), s("bye"));
+        let mut request = update_request("n");
+        request.metadata = Some([("nested".to_owned(), serde_json::json!({ "z": 3 }))].into());
+        request.remove_metadata = Some(vec!["gone".to_owned(), "never-set".to_owned()]);
+        let plan = plan_update(&request).unwrap();
+        let merged = merge_caller_metadata(&existing, &plan);
+        assert_eq!(merged["nested"], json_to_grafeo(serde_json::json!({ "z": 3 })));
+        assert!(!merged.contains_key("gone"));
+        assert_eq!(merged["source_file"], s("old.md"));
+    }
+
+    // ── update scanning ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn kept_body_with_a_matching_action_keeps_its_hits_without_rescanning() {
+        // The stored body holds a secret and is flagged. Under flag it stays.
+        let stored = format!("body {SYNTHETIC_AKIA_KEY}");
+        let hits = r#"[{"source":"document","rule_id":"aws","offset":5},{"source":"metadata","field":"old","rule_id":"aws","offset":0}]"#;
+        let scanned = scan_update(
+            UpdateBody::Kept {
+                body: &stored,
+                stored_action: Some("flagged"),
+                stored_hits_json: Some(hits),
+            },
+            typed(&[("plain", s("ok"))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Flag,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(!scanned.body_changed);
+        assert_eq!(scanned.content, stored);
+        // The stored body hit stands. The stored metadata hit is dropped, since the final metadata
+        // is rescanned and holds no secret.
+        assert_eq!(scanned.hits.len(), 1);
+        assert_eq!(scanned.hits[0].source, "document");
+    }
+
+    #[tokio::test]
+    async fn kept_body_with_another_action_is_rescanned_under_the_policy() {
+        let stored = format!("body {SYNTHETIC_AKIA_KEY}");
+        let kept = |action| UpdateBody::Kept {
+            body: &stored,
+            stored_action: action,
+            stored_hits_json: Some("[]"),
+        };
+
+        // Flagged earlier, reject now: the write is refused with a hint.
+        let err = match scan_update(
+            kept(Some("flagged")),
+            HashMap::new(),
+            &Allowlist::empty(),
+            SecretScanPolicy::Reject,
+            32,
+            "doc",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected the rescan to reject"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("resend corrected `content`"), "{err}");
+        assert!(!err.contains(SYNTHETIC_AKIA_KEY), "{err}");
+
+        // Flagged earlier, redact now: the body changes, so it must re-embed.
+        let scanned = scan_update(
+            kept(Some("flagged")),
+            HashMap::new(),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(scanned.body_changed);
+        assert!(!scanned.content.contains(SYNTHETIC_AKIA_KEY));
+
+        // No stored action while a flag policy runs counts as a mismatch, so a body stored before
+        // scans existed is checked.
+        let scanned = scan_update(
+            kept(None),
+            HashMap::new(),
+            &Allowlist::empty(),
+            SecretScanPolicy::Flag,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(!scanned.body_changed);
+        assert_eq!(scanned.hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn kept_clean_body_under_reject_is_not_rescanned() {
+        let scanned = scan_update(
+            UpdateBody::Kept {
+                body: "clean",
+                stored_action: None,
+                stored_hits_json: None,
+            },
+            HashMap::new(),
+            &Allowlist::empty(),
+            SecretScanPolicy::Reject,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(!scanned.body_changed);
+        assert!(scanned.hits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn carried_metadata_is_rescanned_and_a_rejection_points_at_remove_metadata() {
+        let nested = Value::List(vec![s(&format!("x {SYNTHETIC_AKIA_KEY}"))].into());
+        let err = match scan_update(
+            UpdateBody::Kept {
+                body: "clean",
+                stored_action: None,
+                stored_hits_json: None,
+            },
+            typed(&[("tags", nested)]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Reject,
+            32,
+            "doc",
+        )
+        .await
+        {
+            Ok(_) => panic!("expected the metadata to be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("metadata:tags[0]"), "{err}");
+        assert!(err.contains("remove_metadata"), "{err}");
+        assert!(!err.contains(SYNTHETIC_AKIA_KEY), "{err}");
+    }
+
+    #[tokio::test]
+    async fn new_content_is_scanned_in_full_and_marks_the_body_changed() {
+        let scanned = scan_update(
+            UpdateBody::New(format!("new {SYNTHETIC_AKIA_KEY}")),
+            HashMap::new(),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(scanned.body_changed);
+        assert!(!scanned.content.contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(scanned.hits.len(), 1);
     }
 }
