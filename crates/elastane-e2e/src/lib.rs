@@ -34,22 +34,32 @@ pub const CLI_BIN_PKG: &str = "elastane-cli";
 /// Name of the binary the CLI package produces.
 pub const CLI_BIN_NAME: &str = "elastane";
 
-/// Builds (once per test process) the `elastane-cli` binary with the
-/// `test-fakes` feature enabled and returns its on-disk path.
+/// Environment variable naming a prebuilt `test-fakes` binary for the suite.
+pub const CLI_BIN_ENV: &str = "ELASTANE_E2E_BIN";
+
+/// Returns the path of the `test-fakes` build of the `elastane` binary.
 ///
-/// `assert_cmd::Command::cargo_bin` only finds whichever build of the
-/// binary happens to be in `target/debug/`, with whatever feature set it
-/// was last compiled with. Other workspace builds happily overwrite that
-/// file without `test-fakes`. `escargot` sidesteps that by invoking
-/// `cargo build -p elastane-cli --features test-fakes` itself, into a
-/// dedicated artifact path the e2e suite owns.
+/// When `ELASTANE_E2E_BIN` names an existing file, that file is used. The
+/// Makefile points it at a private copy. No test process then rebuilds or
+/// re-links the binary while other tests spawn it.
+///
+/// Otherwise this builds `elastane-cli` with the `test-fakes` feature through
+/// `escargot`, once per test process. That build lands in the shared
+/// `target/debug/`, where cargo re-links the binary. Concurrent test
+/// processes can then see it missing. `assert_cmd::Command::cargo_bin` is not
+/// an option. It finds whichever build was written last, with whatever
+/// features that build had.
 ///
 /// Exposed for the wiki-eval bench, which drives the same `test-fakes`
-/// binary for the ingestion half of the harness; the journey tests use
+/// binary for the ingestion half of the harness. The journey tests use
 /// [`Project::cmd`], which wraps this path.
 pub fn cli_binary_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
+        let prebuilt = std::env::var_os(CLI_BIN_ENV).map(PathBuf::from).filter(|p| p.is_file());
+        if let Some(p) = prebuilt {
+            return p;
+        }
         escargot::CargoBuild::new()
             .package(CLI_BIN_PKG)
             .bin(CLI_BIN_NAME)

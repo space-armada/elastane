@@ -58,9 +58,16 @@ update-wiki-schema: ## Regenerate the committed wiki-ingest JSON Schema from its
 install-nextest: ## Install cargo-nextest (required for the e2e suite)
 	cargo install --locked cargo-nextest
 
+# The e2e suite runs a private copy of the test-fakes binary. Cargo re-links
+# $(CARGO_TARGET_DIR)/debug/elastane whenever any build touches it, and a test
+# that spawns it mid-link fails with "No such file".
+E2E_BIN_DIR = $(CARGO_TARGET_DIR)/e2e
+
 test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nextest)
 	cargo build -p elastane-cli --features test-fakes
-	cargo nextest run -p elastane-e2e
+	mkdir -p $(E2E_BIN_DIR)
+	cp $(CARGO_TARGET_DIR)/debug/elastane $(E2E_BIN_DIR)/elastane
+	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run -p elastane-e2e
 
 # Run an arbitrary, caller-chosen subset of tests in one reviewed invocation.
 # TESTS is a space-separated list of substrings passed as nextest positional
@@ -74,7 +81,9 @@ test-e2e: ## Run end-to-end CLI tests (requires cargo-nextest; see install-nexte
 # With no TESTS, runs the whole workspace.
 test-select: ## Run a chosen subset of tests by test-fn substring, e.g. make test-select TESTS='run_report ingestion_run_list'
 	cargo build -p elastane-cli --features test-fakes
-	cargo nextest run --workspace --no-tests=warn $(TESTS)
+	mkdir -p $(E2E_BIN_DIR)
+	cp $(CARGO_TARGET_DIR)/debug/elastane $(E2E_BIN_DIR)/elastane
+	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run --workspace --no-tests=warn $(TESTS)
 
 lint-rust: ## Lint Rust code using clippy
 	cargo clippy --workspace -- -D warnings

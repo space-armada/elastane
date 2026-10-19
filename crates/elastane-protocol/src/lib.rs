@@ -762,6 +762,9 @@ pub struct MemoryExportRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryExportResponse {
     pub subgraph: Subgraph,
+    /// Every visible layer that holds the ID, most authoritative first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holder_layers: Vec<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

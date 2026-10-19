@@ -769,9 +769,9 @@ fn build_source_document(
 }
 
 /// Convert the source-coordinate metadata map into stringified key/value pairs
-/// for persistence. The server's add-batch handler keeps only string-valued
-/// metadata, so numeric coordinates (e.g. `ordinal`) are stringified here to
-/// land identically on both the local and remote paths.
+/// for persistence. Numeric coordinates (e.g. `ordinal`) are stringified so
+/// both the local and remote paths store the same string values. Stored
+/// documents and filters already rely on that, so the strings stay.
 fn chunk_metadata_string_props(
     doc: &SourceDocument,
     section: &SourceSection,

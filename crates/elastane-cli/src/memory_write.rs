@@ -1,15 +1,15 @@
 //! Shared write service for single add, update and batch persistence.
 //!
-//! The HTTP handlers for `/memory/add` and `/memory/update` are thin adapters
-//! over this module, and `memory_ingest` builds its batch items with the same
-//! functions. Each rule lives once here: which metadata keys a caller may set,
-//! how an ID is decided, how metadata becomes typed values, which
-//! server-written keys a write carries forward, and how the secret scan covers
-//! the body and the metadata together.
+//! The HTTP handlers for `/memory/add` and `/memory/update` are thin adapters over this module,
+//! and `memory_ingest` builds its batch items with the same functions. Each rule lives once here:
+//! which metadata keys a caller may set, how an ID is decided, how metadata becomes typed values,
+//! which server-written keys a write carries forward, and how the secret scan covers the body and
+//! the metadata together.
 
 use std::collections::HashMap;
 
 use elastane_core::{DecreeStrength, ServerKeyClass, json_to_grafeo, server_key_class};
+use elastane_engine::UpsertOutcome;
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
 use elastane_protocol::{MemoryAddRequest, MemoryUpdateRequest};
 use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
@@ -18,8 +18,7 @@ use grafeo::Value;
 use crate::memory_ingest::IngestError;
 use crate::secret_scan::{self, PersistedScanHit, RejectionDetails};
 
-/// The longest metadata `canonical_id`, in bytes. Matches the cap on ingestion's
-/// deterministic IDs.
+/// The longest metadata `canonical_id`, in bytes. Matches the cap on ingestion's deterministic IDs.
 pub(crate) const MAX_METADATA_CANONICAL_ID_BYTES: usize = 2048;
 
 /// The prefixes a metadata `canonical_id` may carry. Ingestion sends its
@@ -31,8 +30,8 @@ pub(crate) const MAX_CALLER_CANONICAL_ID_BYTES: usize = 256;
 
 /// The ID prefixes a caller may not choose through the `canonical_id` field.
 ///
-/// Each prefix belongs to a pipeline that writes those nodes itself. A later page feature extends
-/// this list in one place.
+/// Each prefix belongs to a pipeline that writes those nodes itself. This list is the one place
+/// that decides which prefixes are reserved.
 pub(crate) const RESERVED_CANONICAL_ID_PREFIXES: &[&str] =
     &["ingest:", "fact:", "entity:", "ref:", "wiki:page:", "page:"];
 
@@ -66,13 +65,12 @@ pub(crate) fn check_write_revision(revision: Option<u32>) -> Result<(), IngestEr
 
 /// Refuses a metadata key the server writes itself.
 ///
-/// The check runs before any write. It refuses every key starting with `_`,
-/// every key starting with `secret_scan_`, and the bare server-written keys.
-/// `canonical_id` is among them. Add-batch checks its own `canonical_id`
-/// separately and passes the rest of its keys through here.
+/// The check runs before any write. It refuses every key starting with `_`, every key starting
+/// with `secret_scan_`, and the bare server-written keys. `canonical_id` is among them. Add-batch
+/// checks its own `canonical_id` separately and passes the rest of its keys through here.
 ///
-/// The error names the key and never a value. Several bad keys report the
-/// first in sorted order, so a repeat request gets the same answer.
+/// The error names the key and never a value. Several bad keys report the first in sorted order,
+/// so a repeat request gets the same answer.
 pub(crate) fn gate_metadata_keys<'a>(keys: impl IntoIterator<Item = &'a String>) -> Result<(), IngestError> {
     let mut refused: Vec<&String> = keys.into_iter().filter(|k| server_key_class(k).is_some()).collect();
     refused.sort();
@@ -184,9 +182,9 @@ pub(crate) fn validate_single_add(request: &MemoryAddRequest) -> Result<Option<S
 
 /// Checks a batch item's metadata `canonical_id` and returns it.
 ///
-/// It must be a string with an accepted prefix, at most
-/// [`MAX_METADATA_CANONICAL_ID_BYTES`] bytes, and neither empty, padded with
-/// whitespace, nor holding control characters. The error never repeats the ID.
+/// It must be a string with an accepted prefix, at most [`MAX_METADATA_CANONICAL_ID_BYTES`] bytes,
+/// and neither empty, padded with whitespace, nor holding control characters. The error never
+/// repeats the ID.
 fn validate_metadata_canonical_id(value: &serde_json::Value) -> Result<String, IngestError> {
     let Some(id) = value.as_str() else {
         return Err(IngestError::Invalid(
@@ -218,11 +216,10 @@ pub(crate) struct BatchItemPlan {
 
 /// Validates one add-batch item and decides its ID.
 ///
-/// The item's ID is its validated `canonical_id` field, else its validated
-/// metadata `canonical_id`, else a fresh UUID. Batch refuses `infer: true`,
-/// `decree_strength` and a per-item `write_revision`. It ignored the first two
-/// before, silently. Nothing is written, so a caller can validate every item
-/// first.
+/// The item's ID is its validated `canonical_id` field, else its validated metadata `canonical_id`,
+/// else a fresh UUID. Batch refuses `infer: true`, `decree_strength` and a per-item
+/// `write_revision`. It ignored the first two before, silently. Nothing is written, so a caller
+/// can validate every item first.
 pub(crate) fn plan_batch_item(item: &MemoryAddRequest) -> Result<BatchItemPlan, IngestError> {
     if item.write_revision.is_some() {
         return Err(IngestError::Invalid(
@@ -280,8 +277,8 @@ pub(crate) enum MetadataScan {
     Rejected(RejectionDetails),
 }
 
-/// Scans every string in the metadata values, including strings nested in
-/// lists and maps. Redaction rewrites `metadata` in place.
+/// Scans every string in the metadata values, including strings nested in lists and maps.
+/// Redaction rewrites `metadata` in place.
 pub(crate) async fn scan_caller_metadata(
     metadata: &mut HashMap<String, Value>,
     allowlist: &Allowlist,
@@ -303,10 +300,9 @@ pub(crate) async fn scan_caller_metadata(
 
 /// Scans a single write's body and metadata, and applies the policy to both.
 ///
-/// A rejection in either is a 400-class [`IngestError::Invalid`] that names the
-/// hit's location and never the matched bytes. Redaction rewrites the returned
-/// body and metadata. The body's hits and the metadata's hits come back as one
-/// list, so the stored action reflects both.
+/// A rejection in either is a 400-class [`IngestError::Invalid`] that names the hit's location and
+/// never the matched bytes. Redaction rewrites the returned body and metadata. The body's hits and
+/// the metadata's hits come back as one list, so the stored action reflects both.
 pub(crate) async fn scan_write(
     content: String,
     mut metadata: HashMap<String, Value>,
@@ -519,12 +515,128 @@ pub(crate) async fn scan_update(
     })
 }
 
+/// What an update read from the stored node before it scanned.
+///
+/// The scan and the embedding run without the manager lock. The write rechecks this basis under the
+/// lock and refuses when it moved.
+pub(crate) struct UpdateBasis {
+    pub body: String,
+    pub scan_action: Option<String>,
+    pub scan_hits: Option<String>,
+    /// The caller metadata the update leaves, before the scan rewrites it.
+    pub merged: HashMap<String, Value>,
+}
+
+fn stored_string(props: &HashMap<String, Value>, key: &str) -> Option<String> {
+    match props.get(key) {
+        Some(Value::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+impl UpdateBasis {
+    /// Reads the basis from the node's stored properties.
+    pub(crate) fn from_stored(existing: &HashMap<String, Value>, plan: &UpdatePlan) -> Self {
+        Self {
+            body: stored_string(existing, "body").unwrap_or_default(),
+            scan_action: stored_string(existing, secret_scan::SECRET_SCAN_ACTION_PROPERTY),
+            scan_hits: stored_string(existing, secret_scan::SECRET_SCAN_HITS_PROPERTY),
+            merged: merge_caller_metadata(existing, plan),
+        }
+    }
+
+    /// Whether the node still holds what the scan was built from.
+    pub(crate) fn matches(&self, existing: &HashMap<String, Value>, plan: &UpdatePlan) -> bool {
+        stored_string(existing, "body").unwrap_or_default() == self.body
+            && stored_string(existing, secret_scan::SECRET_SCAN_ACTION_PROPERTY) == self.scan_action
+            && stored_string(existing, secret_scan::SECRET_SCAN_HITS_PROPERTY) == self.scan_hits
+            && merge_caller_metadata(existing, plan) == self.merged
+    }
+}
+
+/// The decree strength an update writes.
+///
+/// A supplied strength (advisory to binding, or promoting an ordinary fact) wins. Without one, an
+/// existing decree is kept, so a plain revise never demotes it. Clearing a decree is the separate
+/// clear-decree operation.
+pub(crate) fn resolve_update_decree(
+    requested: Option<&str>,
+    existing: &HashMap<String, Value>,
+) -> Result<Option<DecreeStrength>, IngestError> {
+    match requested {
+        Some(s) => DecreeStrength::parse(s)
+            .map(Some)
+            .map_err(|e| IngestError::Invalid(e.to_string())),
+        None => Ok(elastane_core::decree_strength_from(existing)?),
+    }
+}
+
+/// What an update supplies for the node it rewrites, after the scan and the embedding.
+pub(crate) struct UpdateDraft {
+    pub canonical_id: String,
+    pub memory_type: Option<String>,
+    pub scanned: ScannedUpdate,
+    /// The new body's vector. `None` when the body is kept or no embedder runs.
+    pub embedding: Option<Vec<f32>>,
+    pub embedding_config_id: Option<i64>,
+    pub scan: Option<(&'static str, String)>,
+    pub decree_strength: Option<DecreeStrength>,
+}
+
+/// Builds the property map an update stores.
+///
+/// A changed body takes the new vector and the current embedding config. A kept body keeps the
+/// stored vector and the config that made it. Stamping the current config onto it would hide a
+/// vector from another model.
+pub(crate) fn compose_update_properties(
+    draft: UpdateDraft,
+    existing: &HashMap<String, Value>,
+) -> HashMap<String, Value> {
+    let body_changed = draft.scanned.body_changed;
+    let mut properties = compose_properties(
+        MemoryDraft {
+            canonical_id: draft.canonical_id,
+            body: draft.scanned.content,
+            memory_type: draft.memory_type,
+            caller_keys: draft.scanned.metadata,
+            embedding: draft.embedding,
+            embedding_config_id: if body_changed { draft.embedding_config_id } else { None },
+            scan: draft.scan,
+            decree_strength: draft.decree_strength,
+            extraction_group: None,
+            created_at: None,
+            last_ingested_at: None,
+        },
+        Some(existing),
+    );
+    if !body_changed {
+        for key in ["embedding", "embedding_config_id"] {
+            if let Some(value) = existing.get(key) {
+                properties.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    properties
+}
+
+/// Refuses an update whose upsert created a node.
+///
+/// The handler checks that the node exists, and the manager lock stops a concurrent delete. A
+/// `Created` outcome would mean one of those broke.
+pub(crate) fn check_update_outcome(outcome: UpsertOutcome, canonical_id: &str) -> Result<(), IngestError> {
+    if matches!(outcome, UpsertOutcome::Created) {
+        return Err(IngestError::Message(format!(
+            "strict-update violated: upsert created a new node for canonical_id {canonical_id}"
+        )));
+    }
+    Ok(())
+}
+
 /// Everything a write supplies for one Memory node.
 ///
-/// [`compose_properties`] turns it into the stored property map. The fields
-/// split by key class: identity, body and what derives from it, the
-/// ingestion stamp, and caller keys. A `None` means the request names no value,
-/// so the existing node's value, if any, is carried.
+/// [`compose_properties`] turns it into the stored property map. The fields split by key class:
+/// identity, body and what derives from it, the ingestion stamp, and caller keys. A `None` means
+/// the request names no value, so the existing node's value, if any, is carried.
 pub(crate) struct MemoryDraft {
     pub canonical_id: String,
     pub body: String,
@@ -533,8 +645,7 @@ pub(crate) struct MemoryDraft {
     pub caller_keys: HashMap<String, Value>,
     pub embedding: Option<Vec<f32>>,
     pub embedding_config_id: Option<i64>,
-    /// The scanner's `(action, hits_json)` pair, already combined over body and
-    /// metadata.
+    /// The scanner's `(action, hits_json)` pair, already combined over body and metadata.
     pub scan: Option<(&'static str, String)>,
     pub decree_strength: Option<DecreeStrength>,
     pub extraction_group: Option<String>,
@@ -546,18 +657,16 @@ pub(crate) struct MemoryDraft {
 
 /// Builds the property map to store for a write.
 ///
-/// `existing` is the live node the write replaces, if any. The result holds the
-/// draft's values and then the server-written keys the write carries forward:
+/// `existing` is the live node the write replaces, if any. The result holds the draft's values and
+/// then the server-written keys the write carries forward:
 ///
-/// - Identity, body-derived keys and the scanner's keys follow the draft and are
-///   never carried.
+/// - Identity, body-derived keys and the scanner's keys follow the draft and are never carried.
 /// - `retired_at` is never carried.
-/// - `last_ingested_at`, `memory_type`, `created_at`, `extraction_group`,
-///   `summarized`, `_decree_*`, `_certification_*`, unknown `_` keys and origin
-///   `_provenance_*` keys are carried. A value the draft names wins.
-/// - Agreement keys are carried too, unless the write changes a property
-///   consensus compares. Then they would claim agreement on content no layer
-///   agreed on, so they are dropped.
+/// - `last_ingested_at`, `memory_type`, `created_at`, `extraction_group`, `summarized`,
+///   `_decree_*`, `_certification_*`, unknown `_` keys and origin `_provenance_*` keys are carried.
+///   A value the draft names wins.
+/// - Agreement keys are carried too, unless the write changes a property consensus compares. Then
+///   they would claim agreement on content no layer agreed on, so they are dropped.
 /// - Caller keys are replaced whole. A key the draft does not restate is dropped.
 pub(crate) fn compose_properties(
     draft: MemoryDraft,

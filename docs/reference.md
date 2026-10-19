@@ -1094,6 +1094,8 @@ applies over HTTP (`filter` on `/memory/list` and `/search`), over MCP (the
   MCP agent wrote as `priority` is `meta.priority`. Document frontmatter is
   `frontmatter.<key>`. A key written from the CLI is bare, so `--metadata
   source=docs` is filtered with `--filter source=docs`.
+- Document ingestion stores its source coordinates as strings, `ordinal`
+  included. Filter on `"3"`, not `3`.
 - Only live memories match. A node an upsert replaced keeps its old values but
   never matches.
 

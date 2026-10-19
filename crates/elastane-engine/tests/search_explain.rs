@@ -508,6 +508,44 @@ fn a_decree_that_fails_the_filter_still_shadows_lower_copies() {
 }
 
 #[test]
+fn stack_vector_search_keeps_a_decree_that_fails_the_filter_shadowing() {
+    let stack = build_two_layer_stack();
+    // The decreed copy fails the filter. The lower copy passes.
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String("policy".into()));
+    props.insert("body".to_owned(), Value::String("learning policy".into()));
+    props.insert("embedding".to_owned(), Value::from([1.0f32, 0.0, 0.0].as_slice()));
+    props.insert("meta.tag".to_owned(), Value::String("other".into()));
+    props.insert("_decree_strength".to_owned(), Value::String("binding".into()));
+    layer_named(&stack, LAYER_A).insert_node("Memory", props).unwrap();
+    tagged_fact(&stack, LAYER_B, "policy", "learning policy", &[1.0, 0.0, 0.0], "wanted");
+    tagged_fact(&stack, LAYER_B, "plain", "learning plain", &[0.9, 0.1, 0.0], "wanted");
+    for layer in [LAYER_A, LAYER_B] {
+        layer_named(&stack, layer)
+            .create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
+            .unwrap();
+    }
+
+    let query = [1.0f32, 0.0, 0.0];
+    let filter = tag_filter("wanted");
+    let hits = stack
+        .vector_search("Memory", "embedding", &query, 10, None, Some(&filter))
+        .unwrap();
+    let got: Vec<_> = hits.iter().filter_map(|h| h.canonical_id.clone()).collect();
+    assert_eq!(got, vec!["plain".to_owned()]);
+
+    // Without a filter the decreed copy wins and the lower copy is shadowed.
+    let hits = stack
+        .vector_search("Memory", "embedding", &query, 10, None, None)
+        .unwrap();
+    let policy: Vec<_> = hits
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("policy"))
+        .collect();
+    assert_eq!(policy.len(), 1);
+}
+
+#[test]
 fn ordinary_shadowing_stays_per_copy_under_a_filter() {
     let stack = build_two_layer_stack();
     decreed_fact(&stack, LAYER_A, "note", "other", false);

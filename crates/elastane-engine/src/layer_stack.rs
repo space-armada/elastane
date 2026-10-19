@@ -1629,7 +1629,10 @@ impl LayerStack {
         ef: Option<usize>,
         filter: Option<&MetadataFilter>,
     ) -> Result<Vec<SearchHit>> {
-        self.search_dedup(|layer| layer.vector_search(label, property, query, k, ef, filter))
+        self.search_dedup_filtered(
+            |layer| layer.vector_search(label, property, query, k, ef, filter),
+            filter.is_some(),
+        )
     }
 
     /// Searches a text index using BM25 scoring across all layers.
@@ -1823,7 +1826,8 @@ impl LayerStack {
     /// scoring each neighbor at `decay` × the anchor's fused score. Neighbors
     /// already present as direct hits are dropped — the direct hit represents
     /// them at full score — and a neighbor reached from several anchors keeps
-    /// its highest decayed score.
+    /// its highest decayed score. A neighbor that fails `filter`, when one is
+    /// given, is dropped.
     fn expand_neighbors(
         &self,
         fused: &[RankedHit],
@@ -2152,11 +2156,26 @@ impl LayerStack {
     where
         F: Fn(&dyn Layer) -> elastane_core::Result<Vec<SearchHit>> + Sync,
     {
+        self.search_dedup_filtered(search_fn, false)
+    }
+
+    /// As [`LayerStack::search_dedup`]. When `filtered`, the per-layer results hold only copies
+    /// that match a filter, so a decree that the filter hid is looked up across the stack.
+    fn search_dedup_filtered<F>(&self, search_fn: F, filtered: bool) -> Result<Vec<SearchHit>>
+    where
+        F: Fn(&dyn Layer) -> elastane_core::Result<Vec<SearchHit>> + Sync,
+    {
         let fan_out = self.search_fan_out(&search_fn)?;
         let fan_out = if matches!(self.conflict_policy, ConflictPolicy::ReturnAll) {
             fan_out
         } else {
-            apply_decree_prepass(fan_out)?
+            let unmatched = self.decrees_the_filter_hid(
+                filtered,
+                fan_out
+                    .iter()
+                    .flat_map(|(_, hits)| hits.iter().filter_map(|h| h.canonical_id.as_deref())),
+            )?;
+            apply_decree_prepass(fan_out, &unmatched)?
         };
 
         let mut hits = match &self.conflict_policy {
@@ -3434,10 +3453,13 @@ fn survives_decree_prepass(canonical_id: Option<&str>, priority: i32, winners: &
 /// ids are untouched. Running this before fusion/dedup makes the surviving
 /// decree copy the resolved representative regardless of ranking or conflict
 /// policy. Returns the fan-out unchanged when no copy is a decree.
-fn apply_decree_prepass(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Result<Vec<(i32, Vec<SearchHit>)>> {
+fn apply_decree_prepass(
+    fan_out: Vec<(i32, Vec<SearchHit>)>,
+    unmatched: &HashMap<String, i32>,
+) -> Result<Vec<(i32, Vec<SearchHit>)>> {
     let winners = decree_winner_priorities(
         fan_out.iter().flat_map(|(p, hits)| hits.iter().map(move |h| (*p, h))),
-        &HashMap::new(),
+        unmatched,
     )?;
     if winners.is_empty() {
         return Ok(fan_out);

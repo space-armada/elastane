@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use elastane_core::{AllowlistRecord, LayerId, OperatorIdentity, OperatorIdentitySource};
+use elastane_core::{AllowlistRecord, INGESTION_STAMP_KEYS, LayerId, OperatorIdentity, OperatorIdentitySource};
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
 use elastane_protocol::{
@@ -330,7 +330,17 @@ pub(crate) fn persist_batch(
         // The live node this upsert replaces, if any. Its server-written keys
         // carry forward, so a re-ingest keeps a decree, a certification and the
         // node's origin provenance.
-        let existing = layer_ref.export_subgraph(&canonical_id).ok().map(|sg| sg.properties);
+        // A read fault must fail the batch. Treating it as "no node" would drop
+        // the carried keys.
+        let existing = if layer_ref.node_by_canonical_id(&canonical_id)?.is_some() {
+            Some(layer_ref.export_subgraph(&canonical_id)?.properties)
+        } else {
+            None
+        };
+        // The upsert diff skips the ingestion stamp and the vector. A change to
+        // `embedding_config_id` or the scan keys still counts as an update, on
+        // purpose.
+        let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
         let properties = compose_properties(
             MemoryDraft {
                 canonical_id: canonical_id.clone(),
@@ -350,7 +360,7 @@ pub(crate) fn persist_batch(
 
         if dry_run {
             let (returned_cid, outcome) =
-                stack.predict_upsert_outcome(layer_id.as_str(), &properties, &["embedding", "last_ingested_at"])?;
+                stack.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable)?;
 
             results.push(MemoryAddResponse {
                 canonical_id: returned_cid,
@@ -362,13 +372,8 @@ pub(crate) fn persist_batch(
             continue;
         }
 
-        let (returned_cid, outcome) = stack.upsert_node(
-            layer_id.as_str(),
-            "Memory",
-            properties,
-            &["embedding", "last_ingested_at"],
-            actor,
-        )?;
+        let (returned_cid, outcome) =
+            stack.upsert_node(layer_id.as_str(), "Memory", properties, &non_diffable, actor)?;
 
         // The primitive returns Unchanged without writing, so the bumped
         // last_ingested_at value never reaches storage. Touch the property

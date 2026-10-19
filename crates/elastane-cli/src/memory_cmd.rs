@@ -1813,6 +1813,9 @@ async fn cmd_export(
         OutputFormat::Table => {
             let sg = &response.subgraph;
             println!("ID:         {}", sg.canonical_id);
+            if response.holder_layers.len() > 1 {
+                println!("Held by:    {}", layer_list(&response.holder_layers));
+            }
             println!("Label:      {}", sg.label);
             println!("Properties: {}", sg.properties.len());
             println!("Edges:      {}", sg.edges.len());

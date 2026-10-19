@@ -6269,7 +6269,8 @@ async fn memory_update(
             request.layer_id.as_ref(),
             CopyTarget::Update,
         )?;
-        let basis = UpdateBasis::read(&stack, &copy.layer_id, &request.canonical_id, &plan)?;
+        let stored = stored_properties(&stack, &copy.layer_id, &request.canonical_id)?;
+        let basis = crate::memory_write::UpdateBasis::from_stored(&stored, &plan);
         let records = match manager.registry() {
             Some(registry) => registry
                 .load_active_allowlist(now_epoch_ms())
@@ -6363,64 +6364,30 @@ async fn memory_update(
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
-    // Decide the decree strength to carry onto the revised node. A supplied
-    // strength (advisory↔binding, or promoting an ordinary fact) wins; absent
-    // one, an existing decree is preserved so a plain revise never silently
-    // demotes it. Clearing a decree is the separate clear-decree operation.
-    let effective_decree_strength = match request.decree_strength.as_deref() {
-        Some(s) => Some(elastane_core::DecreeStrength::parse(s).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?),
-        None => elastane_core::decree_strength_from(&existing).map_err(map_core_error)?,
-    };
-
-    // `upsert_node` fully replaces properties, so the server-written keys the
-    // node already holds are carried by the shared write service. That keeps the
-    // certification, whose fingerprint then speaks: an edit that changes content
-    // no longer matches the stored fingerprint, so the certification goes stale
+    // The shared write service decides the decree strength and composes the stored properties.
+    // `upsert_node` fully replaces properties, so it carries the server-written keys the node
+    // already holds. That keeps the certification, whose fingerprint then speaks: an edit that
+    // changes content no longer matches the stored fingerprint, so the certification goes stale
     // with its metadata retained rather than vanishing.
-    let body_changed = scanned.body_changed;
-    let mut properties = crate::memory_write::compose_properties(
-        crate::memory_write::MemoryDraft {
+    let decree_strength = crate::memory_write::resolve_update_decree(request.decree_strength.as_deref(), &existing)
+        .map_err(map_ingest_error)?;
+    let properties = crate::memory_write::compose_update_properties(
+        crate::memory_write::UpdateDraft {
             canonical_id: request.canonical_id.clone(),
-            body: scanned.content,
             memory_type: request.memory_type,
-            caller_keys: scanned.metadata,
+            scanned,
             embedding: content_embedding,
-            embedding_config_id: if body_changed { state.embedding_config_id } else { None },
+            embedding_config_id: state.embedding_config_id,
             scan: scan_property_pair,
-            decree_strength: effective_decree_strength,
-            extraction_group: None,
-            created_at: None,
-            last_ingested_at: None,
+            decree_strength,
         },
-        Some(&existing),
+        &existing,
     );
-    if !body_changed {
-        // Absent content keeps the vector and the config that made it. Stamping the current config
-        // onto it would hide a vector from another model.
-        for key in ["embedding", "embedding_config_id"] {
-            if let Some(value) = existing.get(key) {
-                properties.insert(key.to_owned(), value.clone());
-            }
-        }
-    }
 
     let (_returned_cid, outcome) = stack
         .upsert_node(&owning_layer_id, "Memory", properties, &["embedding"], &actor)
         .map_err(map_error)?;
-
-    // Strict-update: the pre-check above already rejects missing nodes with
-    // 404, and the manager mutex prevents a concurrent delete
-    // racing with this handler. A `Created` outcome here would mean one of
-    // those invariants broke.
-    if matches!(outcome, UpsertOutcome::Created) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "strict-update violated: upsert created a new node for canonical_id {}",
-                request.canonical_id
-            ),
-        ));
-    }
+    crate::memory_write::check_update_outcome(outcome, &request.canonical_id).map_err(map_ingest_error)?;
 
     // A read prefers the more authoritative copies, so name the ones that shadow the copy just
     // written.
@@ -6438,43 +6405,6 @@ async fn memory_update(
         holder_layers: copy.holder_ids()?,
         shadowed_by: layer_ids_from(&shadowed_by)?,
     }))
-}
-
-/// What an update read from the stored node before it scanned.
-///
-/// The scan and the embedding run without the manager lock. The write rechecks this basis under the
-/// lock and refuses when it moved.
-struct UpdateBasis {
-    body: String,
-    scan_action: Option<String>,
-    scan_hits: Option<String>,
-    /// The caller metadata the update leaves, before the scan rewrites it.
-    merged: HashMap<String, grafeo::Value>,
-}
-
-impl UpdateBasis {
-    fn read(
-        stack: &elastane_engine::LayerStack,
-        layer_id: &str,
-        canonical_id: &str,
-        plan: &crate::memory_write::UpdatePlan,
-    ) -> HandlerResult<Self> {
-        let existing = stored_properties(stack, layer_id, canonical_id)?;
-        Ok(Self {
-            body: prop_string(&existing, "body").unwrap_or_default(),
-            scan_action: prop_string(&existing, crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY),
-            scan_hits: prop_string(&existing, crate::secret_scan::SECRET_SCAN_HITS_PROPERTY),
-            merged: crate::memory_write::merge_caller_metadata(&existing, plan),
-        })
-    }
-
-    /// Whether the node still holds what the scan was built from.
-    fn matches(&self, existing: &HashMap<String, grafeo::Value>, plan: &crate::memory_write::UpdatePlan) -> bool {
-        prop_string(existing, "body").unwrap_or_default() == self.body
-            && prop_string(existing, crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY) == self.scan_action
-            && prop_string(existing, crate::secret_scan::SECRET_SCAN_HITS_PROPERTY) == self.scan_hits
-            && crate::memory_write::merge_caller_metadata(existing, plan) == self.merged
-    }
 }
 
 async fn memory_clear_decree(
@@ -7456,7 +7386,10 @@ async fn memory_export(
         )
     })?;
     let subgraph = layer.export_subgraph(&request.canonical_id).map_err(map_core_error)?;
-    Ok(Json(MemoryExportResponse { subgraph }))
+    Ok(Json(MemoryExportResponse {
+        subgraph,
+        holder_layers: copy.holder_ids()?,
+    }))
 }
 
 async fn memory_import(
