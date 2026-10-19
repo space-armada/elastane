@@ -1690,6 +1690,128 @@ pub struct AdminPolicyDeleteResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Admin API — ingestion routing rule DTOs
+// ---------------------------------------------------------------------------
+
+/// A routing rule on the wire. `kind` is `branch`, `default-branch`, or
+/// `catch-all`. `branch` is set for `branch` only. `position` is 1-based.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRuleDto {
+    pub position: usize,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub target_tier: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRouteAddRequest {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub target_tier: String,
+    /// 1-based insert position. Omitted means append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRouteAddResponse {
+    pub rule: RoutingRuleDto,
+    pub rules: Vec<RoutingRuleDto>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRouteListResponse {
+    pub rules: Vec<RoutingRuleDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRouteDeleteRequest {
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRouteDeleteResponse {
+    pub deleted: RoutingRuleDto,
+    pub rules: Vec<RoutingRuleDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Admin API — shared-tier layer DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSharedLayerCreateRequest {
+    pub tier: String,
+    #[serde(default)]
+    pub selectors: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Validate and report without creating anything.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Confirms a creation that fires the one-way tier lock.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSharedLayerCreateResponse {
+    pub layer_id: String,
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub selectors: std::collections::BTreeMap<String, String>,
+    /// True when no layer was created because the request was a dry run.
+    pub dry_run: bool,
+    /// True when this layer is the first in the database and fires the tier lock.
+    pub fires_tier_lock: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminSharedLayerDeleteRequest {
+    pub layer: String,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSharedLayerDeleteResponse {
+    pub layer_id: String,
+    pub tier: String,
+    pub dry_run: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// One layer outside the identity tier, as the shared-layer list shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedLayerDto {
+    pub layer_id: String,
+    pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    pub selectors: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminSharedLayerListResponse {
+    pub layers: Vec<SharedLayerDto>,
+    /// Existing identities in the reserved ID namespace, which block creation.
+    #[serde(default)]
+    pub reserved_collisions: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Admin API — authority-layer write grant DTOs
 // ---------------------------------------------------------------------------
 

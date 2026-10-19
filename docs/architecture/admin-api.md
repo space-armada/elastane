@@ -24,6 +24,12 @@ The admin router registers these endpoints:
 | `POST` | `/admin/policy/get` | `elastane policy get` |
 | `POST` | `/admin/policy/list` | `elastane policy list` |
 | `POST` | `/admin/policy/delete` | `elastane policy delete` |
+| `POST` | `/admin/route/add` | `elastane route add` |
+| `POST` | `/admin/route/list` | `elastane route list` |
+| `POST` | `/admin/route/delete` | `elastane route delete` |
+| `POST` | `/admin/shared-layer/create` | `elastane shared-layer create` |
+| `POST` | `/admin/shared-layer/list` | `elastane shared-layer list` |
+| `POST` | `/admin/shared-layer/delete` | `elastane shared-layer delete` |
 | `POST` | `/admin/grant/add` | `elastane policy grant` |
 | `POST` | `/admin/grant/list` | `elastane policy grants` |
 | `POST` | `/admin/grant/revoke` | `elastane policy revoke` |

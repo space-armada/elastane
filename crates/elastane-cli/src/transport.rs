@@ -400,20 +400,25 @@ pub(crate) async fn post_json(
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
-pub(crate) fn resolve_user_identity() -> Option<String> {
-    if let Ok(val) = std::env::var("ELASTANE_USER")
-        && !val.is_empty()
-    {
-        return Some(val);
+/// Resolves the caller's identity: `ELASTANE_USER`, then the OS user.
+///
+/// An `ELASTANE_USER` in the reserved shared-layer namespace fails, naming the
+/// variable.
+pub(crate) fn resolve_user_identity() -> CliResult<Option<String>> {
+    if let Ok(val) = std::env::var("ELASTANE_USER") {
+        elastane_core::reject_reserved_user_value(&val)?;
+        if !val.is_empty() {
+            return Ok(Some(val));
+        }
     }
     // Fall back to OS username.
     #[cfg(unix)]
     {
-        std::env::var("USER").ok().filter(|s| !s.is_empty())
+        Ok(std::env::var("USER").ok().filter(|s| !s.is_empty()))
     }
     #[cfg(not(unix))]
     {
-        None
+        Ok(None)
     }
 }
 
@@ -424,9 +429,9 @@ pub(crate) async fn create_session(
     let (selectors, project_config, identity) = match project_config_path {
         Some(path) if path.exists() => {
             let (sel, cfg) = project_config::load_full_project_config(path)?;
-            (sel, cfg, resolve_user_identity())
+            (sel, cfg, resolve_user_identity()?)
         }
-        _ => (Default::default(), Default::default(), resolve_user_identity()),
+        _ => (Default::default(), Default::default(), resolve_user_identity()?),
     };
 
     // Merge user identity into selectors if present and not already set.

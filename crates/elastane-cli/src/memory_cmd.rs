@@ -1222,11 +1222,13 @@ async fn cmd_config(transport: &Transport, session_id: Option<&str>, output: Out
 // ---------------------------------------------------------------------------
 
 fn resolve_actor(actor: Option<String>) -> CliResult<String> {
-    actor
-        .or_else(resolve_user_identity)
-        .ok_or_else(|| CliError::Validation {
-            reason: "could not determine actor: pass --actor or set ELASTANE_USER / USER".to_string(),
-        })
+    let resolved = match actor {
+        Some(actor) => Some(actor),
+        None => resolve_user_identity()?,
+    };
+    resolved.ok_or_else(|| CliError::Validation {
+        reason: "could not determine actor: pass --actor or set ELASTANE_USER / USER".to_string(),
+    })
 }
 
 /// Parses an optional layer argument. A bad layer ID is a loud error, not a panic.

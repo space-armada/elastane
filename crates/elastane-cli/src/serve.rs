@@ -45,28 +45,31 @@ use elastane_protocol::{
     AdminIdpRevokeRequest, AdminIdpRevokeResponse, AdminIdpSetRequest, AdminIdpSetResponse,
     AdminMaterializeConfigGetResponse, AdminMaterializeConfigSetRequest, AdminMaterializeConfigSetResponse,
     AdminPolicyDeleteRequest, AdminPolicyDeleteResponse, AdminPolicyGetRequest, AdminPolicyGetResponse,
-    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse,
-    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse, AdminTokenCreateRequest,
-    AdminTokenCreateResponse, AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse,
-    AggregateDirectionDto, AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto,
-    CanonicalIdsResponse, CertifyRequest, CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse,
-    DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer, GraphAggregateRequest, GraphAggregateResponse,
-    GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse,
-    GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto, IdpIssuerDto, IdpRevocationDto,
-    IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport, IngestionRunSummary, InsertEdgeRequest,
-    InternalizeRequest, InternalizeResponse, LatestEntryResponse, LayerExistsResponse, LayerGrantDto,
-    LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto, LayerTimelineAfterRequest,
-    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
-    ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto, MemoryAddBatchRequest,
-    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
-    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
-    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
-    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
-    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
-    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    AdminPolicyListEntry, AdminPolicyListResponse, AdminPolicySetRequest, AdminPolicySetResponse, AdminRouteAddRequest,
+    AdminRouteAddResponse, AdminRouteDeleteRequest, AdminRouteDeleteResponse, AdminRouteListResponse,
+    AdminSecretPolicyGetResponse, AdminSecretPolicySetRequest, AdminSecretPolicySetResponse,
+    AdminSharedLayerCreateRequest, AdminSharedLayerCreateResponse, AdminSharedLayerDeleteRequest,
+    AdminSharedLayerDeleteResponse, AdminSharedLayerListResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
+    AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, CertifyRequest,
+    CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto,
+    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
+    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
+    IdentityMappingDto, IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse,
+    IngestionRunReport, IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
+    LatestEntryResponse, LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
+    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
+    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, LoginHintDto, LoginHintsResponse,
+    MaterializeTierConfigDto, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
+    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
+    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
+    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
+    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
+    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
+    PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse,
+    RoutingRuleDto, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
     TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
@@ -2449,6 +2452,12 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/policy/get", post(admin_policy_get))
         .route("/admin/policy/list", post(admin_policy_list))
         .route("/admin/policy/delete", post(admin_policy_delete))
+        .route("/admin/route/add", post(admin_route_add))
+        .route("/admin/route/list", post(admin_route_list))
+        .route("/admin/route/delete", post(admin_route_delete))
+        .route("/admin/shared-layer/create", post(admin_shared_layer_create))
+        .route("/admin/shared-layer/delete", post(admin_shared_layer_delete))
+        .route("/admin/shared-layer/list", post(admin_shared_layer_list))
         .route("/admin/grant/add", post(admin_grant_add))
         .route("/admin/grant/list", post(admin_grant_list))
         .route("/admin/grant/revoke", post(admin_grant_revoke))
@@ -2711,6 +2720,15 @@ async fn admin_identity_map(
     }
     if selector_value.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "selector_value must not be empty".to_string()));
+    }
+    if elastane_core::is_shared_layer_id(selector_value) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "selector_value `{selector_value}` is in the reserved `{}` namespace, which is for shared-tier layers",
+                elastane_core::SHARED_LAYER_ID_PREFIX
+            ),
+        ));
     }
 
     {
@@ -2989,6 +3007,161 @@ async fn admin_policy_delete(
     };
 
     Ok(Json(AdminPolicyDeleteResponse { deleted }))
+}
+
+// ---------------------------------------------------------------------------
+// Admin — ingestion routing rules and shared-tier layers
+// ---------------------------------------------------------------------------
+
+fn routing_rule_to_dto(rule: &elastane_core::RoutingRule) -> RoutingRuleDto {
+    RoutingRuleDto {
+        position: rule.position,
+        kind: rule.pattern.kind().to_string(),
+        branch: rule.pattern.branch_name().map(str::to_string),
+        target_tier: rule.target_tier.to_string(),
+    }
+}
+
+async fn admin_route_add(
+    State(state): State<AppState>,
+    Json(req): Json<AdminRouteAddRequest>,
+) -> ApiResult<AdminRouteAddResponse> {
+    let tier = parse_tier_400(&req.target_tier)?;
+    let pattern = elastane_core::RoutePattern::from_parts(&req.kind, req.branch.as_deref())
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let added = registry
+        .add_routing_rule(req.position, pattern, &tier)
+        .map_err(map_core_error)?;
+
+    Ok(Json(AdminRouteAddResponse {
+        rule: routing_rule_to_dto(&added.rule),
+        rules: added.rules.iter().map(routing_rule_to_dto).collect(),
+        warnings: added.warnings,
+    }))
+}
+
+async fn admin_route_list(State(state): State<AppState>) -> ApiResult<AdminRouteListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let rules = registry.list_routing_rules().map_err(map_core_error)?;
+    Ok(Json(AdminRouteListResponse {
+        rules: rules.iter().map(routing_rule_to_dto).collect(),
+    }))
+}
+
+async fn admin_route_delete(
+    State(state): State<AppState>,
+    Json(req): Json<AdminRouteDeleteRequest>,
+) -> ApiResult<AdminRouteDeleteResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let deleted = registry.delete_routing_rule(req.position).map_err(map_core_error)?;
+    let rules = registry.list_routing_rules().map_err(map_core_error)?;
+    Ok(Json(AdminRouteDeleteResponse {
+        deleted: routing_rule_to_dto(&deleted),
+        rules: rules.iter().map(routing_rule_to_dto).collect(),
+    }))
+}
+
+async fn admin_shared_layer_create(
+    State(state): State<AppState>,
+    Json(req): Json<AdminSharedLayerCreateRequest>,
+) -> ApiResult<AdminSharedLayerCreateResponse> {
+    let tier = parse_tier_400(&req.tier)?;
+    let parent = req.parent.as_deref().map(parse_layer_400).transpose()?;
+    let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
+
+    let mut manager = lock_manager(&state)?;
+    let plan = if req.dry_run {
+        manager
+            .plan_shared_layer(&tier, &req.selectors, parent.as_ref())
+            .map_err(map_error)?
+    } else {
+        let (plan, db) = manager
+            .create_shared_layer(&tier, &req.selectors, parent.as_ref(), req.confirm)
+            .map_err(map_error)?;
+        // A layer created after startup needs its indexes declared here. If that fails, take the empty layer
+        // back out, so a retry does not stop at "already exists" over a layer with no indexes.
+        if let Err((status, message)) = ensure_created_layer_indexes(&db, &plan.layer_id, embedding_dims) {
+            drop(db);
+            let rollback = match manager.remove_shared_layer(&plan.layer_id) {
+                Ok(_) => "the new layer was removed again".to_string(),
+                Err(e) => format!("removing the new layer also failed: {e}"),
+            };
+            return Err((status, format!("{message}. {rollback}")));
+        }
+        tracing::info!(
+            layer_id = plan.layer_id.as_str(),
+            tier = plan.tier.as_str(),
+            "created shared-tier layer"
+        );
+        plan
+    };
+
+    Ok(Json(AdminSharedLayerCreateResponse {
+        layer_id: plan.layer_id.to_string(),
+        tier: plan.tier.to_string(),
+        parent: plan.parent_layer_id.map(|p| p.to_string()),
+        selectors: plan.selectors,
+        dry_run: req.dry_run,
+        fires_tier_lock: plan.fires_tier_lock,
+        warnings: plan.warnings,
+    }))
+}
+
+async fn admin_shared_layer_delete(
+    State(state): State<AppState>,
+    Json(req): Json<AdminSharedLayerDeleteRequest>,
+) -> ApiResult<AdminSharedLayerDeleteResponse> {
+    let layer_id = parse_layer_400(&req.layer)?;
+    let mut manager = lock_manager(&state)?;
+    let removal = if req.dry_run {
+        manager.plan_shared_layer_removal(&layer_id).map_err(map_error)?
+    } else {
+        manager.remove_shared_layer(&layer_id).map_err(map_error)?
+    };
+    Ok(Json(AdminSharedLayerDeleteResponse {
+        layer_id: removal.registration.layer_id.to_string(),
+        tier: removal.registration.tier.to_string(),
+        dry_run: req.dry_run,
+        warnings: removal.warnings,
+    }))
+}
+
+async fn admin_shared_layer_list(State(state): State<AppState>) -> ApiResult<AdminSharedLayerListResponse> {
+    let manager = lock_manager(&state)?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let layers = registry
+        .list_layers()
+        .map_err(map_core_error)?
+        .into_iter()
+        .filter(|layer| layer.tier != *hierarchy.identity_tier())
+        .map(|layer| SharedLayerDto {
+            layer_id: layer.layer_id.to_string(),
+            tier: layer.tier.to_string(),
+            parent: layer.parent_layer_id.map(|p| p.to_string()),
+            selectors: layer.selectors,
+        })
+        .collect();
+    let reserved_collisions = registry.reserved_namespace_collisions().map_err(map_core_error)?;
+    Ok(Json(AdminSharedLayerListResponse {
+        layers,
+        reserved_collisions,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -4195,7 +4368,7 @@ fn request_writable_layer_target(
             };
             override_value.unwrap_or_else(|| user.identity.clone())
         }
-        None => resolve_local_layer_actor(),
+        None => resolve_local_layer_actor().map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?,
     };
 
     let layer_id =
@@ -7793,6 +7966,22 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         }
         elastane_engine::Error::NotADecree { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::NotCertified { .. } => StatusCode::CONFLICT,
+        elastane_engine::Error::SharedLayerInvalid { .. } => StatusCode::BAD_REQUEST,
+        elastane_engine::Error::SharedLayerConflict { .. }
+        | elastane_engine::Error::ConfirmationRequired { .. }
+        | elastane_engine::Error::NotAnIdentityLayer { .. } => StatusCode::CONFLICT,
+        elastane_engine::Error::Core(
+            elastane_core::Error::InvalidRoutingRule { .. }
+            | elastane_core::Error::InvalidLayerId { .. }
+            | elastane_core::Error::TierNotInHierarchy { .. }
+            | elastane_core::Error::ParentLayerNotFound { .. },
+        ) => StatusCode::BAD_REQUEST,
+        elastane_engine::Error::Core(elastane_core::Error::RoutingRuleNotFound { .. }) => StatusCode::NOT_FOUND,
+        elastane_engine::Error::Core(
+            elastane_core::Error::LayerInvariantViolation { .. }
+            | elastane_core::Error::DuplicateLayerBranchIdentity { .. }
+            | elastane_core::Error::TierHierarchyConflict { .. },
+        ) => StatusCode::CONFLICT,
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. }) => StatusCode::CONFLICT,
@@ -9262,7 +9451,8 @@ mod tests {
     }
 
     fn timeline_insert_memory(dir: &Path, layer_id: &str, canonical_id: &str, body: &str) {
-        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        // The locked hierarchy, since some fixtures lock a different one than `hierarchy()`.
+        let mut manager = DatabaseManager::open_existing(dir).unwrap();
         let timeline = std::sync::Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
         let mut stack = manager.build_layer_stack().unwrap();
         stack.set_timeline(timeline);
@@ -9341,6 +9531,12 @@ mod tests {
             .route("/admin/policy/get", post(admin_policy_get))
             .route("/admin/policy/list", post(admin_policy_list))
             .route("/admin/policy/delete", post(admin_policy_delete))
+            .route("/admin/route/add", post(admin_route_add))
+            .route("/admin/route/list", post(admin_route_list))
+            .route("/admin/route/delete", post(admin_route_delete))
+            .route("/admin/shared-layer/create", post(admin_shared_layer_create))
+            .route("/admin/shared-layer/delete", post(admin_shared_layer_delete))
+            .route("/admin/shared-layer/list", post(admin_shared_layer_list))
             .route("/admin/grant/add", post(admin_grant_add))
             .route("/admin/grant/list", post(admin_grant_list))
             .route("/admin/grant/revoke", post(admin_grant_revoke))
@@ -15355,9 +15551,28 @@ mod tests {
 
     /// A database with `shared` and a sibling `shared2` in the shared tier, and `alice` in the user
     /// tier. `alice` is the fallback write layer.
+    ///
+    /// Siblings in one tier cannot overlap, so `shared` and `shared2` carry different `team` values.
     fn init_sibling_db(dir: &Path) {
-        init_search_db(dir);
         let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("shared").unwrap(),
+                "shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::from([("team".to_owned(), "one".to_owned())]),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &LayerId::new("alice").unwrap(),
+                "alice",
+                &TierName::new("user").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
         manager
             .create_layer(
                 &LayerId::new("shared2").unwrap(),
@@ -19456,13 +19671,23 @@ mod tests {
     /// The `shared` tier is `write=explicit`, so `infra-policy` is an authority
     /// layer editable only through a grant. The `user` tier is `read=all` so an
     /// interactive user sees the authority layer in their active session.
+    ///
+    /// Two layers with no selectors cannot share a tier, so the `shared` root layer sits in a `base`
+    /// tier above the `shared` tier that holds the authority layer. `base` carries the same policy.
     fn init_authority_db(dir: &Path) {
-        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let hierarchy = TierHierarchy::new(
+            ["base", "shared", "user"]
+                .into_iter()
+                .map(|name| TierName::new(name).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
         manager
             .create_layer(
                 &LayerId::new("shared").unwrap(),
                 "shared",
-                &TierName::new("shared").unwrap(),
+                &TierName::new("base").unwrap(),
                 None,
                 &BTreeMap::new(),
             )
@@ -19510,14 +19735,16 @@ mod tests {
                 write_scope: elastane_core::WriteScope::Own,
             })
             .unwrap();
-        registry
-            .store_tier_policy(&elastane_core::TierPolicy {
-                tier_name: TierName::new("shared").unwrap(),
-                activate_scope: elastane_core::ActivateScope::Mapped,
-                read_scope: elastane_core::ReadScope::Ancestors,
-                write_scope: elastane_core::WriteScope::Explicit,
-            })
-            .unwrap();
+        for tier in ["base", "shared"] {
+            registry
+                .store_tier_policy(&elastane_core::TierPolicy {
+                    tier_name: TierName::new(tier).unwrap(),
+                    activate_scope: elastane_core::ActivateScope::Mapped,
+                    read_scope: elastane_core::ReadScope::Ancestors,
+                    write_scope: elastane_core::WriteScope::Explicit,
+                })
+                .unwrap();
+        }
     }
 
     /// Creates a two-user database with a shared root layer and one identity

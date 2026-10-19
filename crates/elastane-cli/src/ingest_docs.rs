@@ -1014,7 +1014,9 @@ fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -
         })?
         .clone();
 
-    let actor = resolve_local_layer_actor();
+    let actor = resolve_local_layer_actor().map_err(|e| CliError::IngestDocs {
+        reason: format!("invalid actor identity for layer: {e}"),
+    })?;
     let layer_id = LayerId::new(&actor).map_err(|e| CliError::IngestDocs {
         reason: format!("invalid actor identity for layer: {e}"),
     })?;

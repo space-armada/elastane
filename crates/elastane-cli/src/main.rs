@@ -40,11 +40,13 @@ mod otlp;
 mod policy_cmd;
 mod project_config;
 mod restore_cmd;
+mod route_cmd;
 mod secret_allowlist_cmd;
 mod secret_policy_cmd;
 mod secret_rules_cmd;
 mod secret_scan;
 mod serve;
+mod shared_layer_cmd;
 mod slug;
 mod source_document;
 mod sync_check;
@@ -460,6 +462,18 @@ enum Command {
     Policy {
         #[command(subcommand)]
         action: policy_cmd::PolicyAction,
+    },
+
+    /// Manage the branch-to-tier routing rules for ingestion.
+    Route {
+        #[command(subcommand)]
+        action: route_cmd::RouteAction,
+    },
+
+    /// Create, list, and delete layers in shared (non-identity) tiers.
+    SharedLayer {
+        #[command(subcommand)]
+        action: shared_layer_cmd::SharedLayerAction,
     },
 
     /// Manage OIDC issuer trust configuration.
@@ -1816,6 +1830,8 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Logout(args) => logout_cmd::run_logout(args),
         Command::Identity { action } => identity_cmd::run_identity(action),
         Command::Policy { action } => policy_cmd::run_policy(action),
+        Command::Route { action } => route_cmd::run_route(action),
+        Command::SharedLayer { action } => shared_layer_cmd::run_shared_layer(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
@@ -3553,6 +3569,19 @@ fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool)
     let plan = load_migrate_plan(plan_path)?;
     let validated = validate_migrate_plan(&plan, &state, &legacy_tier)?;
 
+    // Dropping the emptied legacy tier is part of the apply. Check it now so a
+    // dry run shows the refusal and no layer moves first.
+    let legacy_emptied = !state
+        .layers
+        .iter()
+        .any(|layer| layer.tier == legacy_tier && !validated.iter().any(|a| a.layer_id == layer.layer_id));
+    if legacy_emptied && state.hierarchy.contains(&legacy_tier) {
+        let kept: Vec<TierName> = state.hierarchy.iter().filter(|t| **t != legacy_tier).cloned().collect();
+        if !kept.is_empty() {
+            ensure_routing_rules_survive(&manager, &TierHierarchy::new(kept)?)?;
+        }
+    }
+
     print_migrate_report(&validated, &state.hierarchy, apply);
     if !apply {
         println!("Dry run only. Re-run with --apply to execute this migration.");
@@ -3767,11 +3796,33 @@ fn print_migrate_report(actions: &[ValidatedMigrateAction], hierarchy: &TierHier
     }
 }
 
+/// Refuses a target hierarchy that drops a tier some routing rule targets,
+/// naming the rule. The registry enforces the same rule when the hierarchy is
+/// replaced, but by then layers have already moved.
+fn ensure_routing_rules_survive(manager: &DatabaseManager, target: &TierHierarchy) -> CliResult<()> {
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "database has no registry".to_string(),
+    })?;
+    let rules = registry.list_routing_rules()?;
+    if let Some(rule) = elastane_core::first_rule_targeting_missing_tier(&rules, target.tiers()) {
+        return Err(CliError::Validation {
+            reason: format!(
+                "{rule} targets tier `{}`, which the target hierarchy drops. Delete the rule first with \
+                 `elastane route delete {}`",
+                rule.target_tier, rule.position
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn cmd_migrate_tier(db_dir: &Path, plan_path: &Path, apply: bool) -> CliResult<()> {
     let plan = load_plan(plan_path)?;
     let mut manager = transport::open_existing(db_dir)?;
     let state = registry_state_from_manager(&manager, db_dir)?;
     let validated = validate_migration(&plan, &state)?;
+    // Visible in a dry run, before any layer moves.
+    ensure_routing_rules_survive(&manager, &validated.target_hierarchy)?;
 
     print_migration_report(&validated, apply);
     if !apply {
@@ -5576,6 +5627,67 @@ new_parent_layer_id = "shared"
             validated[0].new_parent_layer_id.as_ref().map(|id| id.as_str()),
             Some("shared")
         );
+    }
+
+    #[test]
+    fn migrate_refuses_to_drop_a_tier_a_routing_rule_targets_before_moving_anything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_dir = tmp.path();
+
+        let source = hierarchy(&["shared", "user", "legacy"]);
+        let mut manager = DatabaseManager::open_with_registry(db_dir, source.clone()).unwrap();
+        let shared = LayerId::new("shared").unwrap();
+        let old_notes = LayerId::new("old-notes").unwrap();
+        manager
+            .create_layer(
+                &shared,
+                "Shared",
+                &TierName::new("shared").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .create_layer(
+                &old_notes,
+                "Old Notes",
+                &TierName::new("legacy").unwrap(),
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        manager
+            .registry()
+            .unwrap()
+            .add_routing_rule(
+                None,
+                elastane_core::RoutePattern::CatchAll,
+                &TierName::new("legacy").unwrap(),
+            )
+            .unwrap();
+        drop(manager);
+
+        let plan_path = db_dir.join("migrate.toml");
+        fs::write(
+            &plan_path,
+            r#"
+[[actions]]
+layer_id = "old-notes"
+new_tier = "user"
+new_parent_layer_id = "shared"
+"#,
+        )
+        .unwrap();
+
+        // The refusal shows in a dry run, and no layer has moved.
+        let err = cmd_migrate(db_dir, Some(&plan_path), false, false).unwrap_err();
+        assert!(err.to_string().contains("rule 1"), "{err}");
+        let err = cmd_migrate(db_dir, Some(&plan_path), true, false).unwrap_err();
+        assert!(err.to_string().contains("rule 1"), "{err}");
+
+        let state = load_registry_state(db_dir).unwrap();
+        let layer = state.layers.iter().find(|l| l.layer_id == old_notes).unwrap();
+        assert_eq!(layer.tier, TierName::new("legacy").unwrap());
     }
 
     #[test]

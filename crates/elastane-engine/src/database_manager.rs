@@ -8,7 +8,7 @@ use fs2::FileExt;
 use grafeo::{GrafeoDB, Value};
 
 use elastane_core::{
-    ActivationContext, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, LayerRegistry,
+    ActivationContext, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, LayerRegistration, LayerRegistry,
     ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
     resolve_activation,
 };
@@ -62,6 +62,32 @@ pub struct DatabaseManager {
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
     tier_configs: TierConfigMap,
+}
+
+/// A validated shared-tier layer creation, ready to apply or to show as a
+/// dry run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedLayerPlan {
+    pub layer_id: LayerId,
+    pub tier: TierName,
+    pub parent_layer_id: Option<LayerId>,
+    pub selectors: BTreeMap<String, String>,
+    /// Whether creating this layer is the first layer in the database, which
+    /// fires the one-way tier lock.
+    pub fires_tier_lock: bool,
+    pub warnings: Vec<String>,
+}
+
+/// A validated shared-tier layer removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedLayerRemoval {
+    pub registration: LayerRegistration,
+    pub warnings: Vec<String>,
+}
+
+/// Renders a selector set as JSON for an error message.
+fn selectors_text(selectors: &BTreeMap<String, String>) -> String {
+    serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail")
 }
 
 /// The outcome of [`DatabaseManager::ensure_writable_layer`].
@@ -388,6 +414,9 @@ impl DatabaseManager {
     /// sentinel node, path containment, and the loud
     /// [`TierNotInHierarchy`](elastane_core::Error::TierNotInHierarchy) error for
     /// a tier absent from the hierarchy.
+    ///
+    /// A layer found under that ID must be the identity-tier layer the caller describes: the same tier and the same
+    /// selectors. Anything else fails with [`NotAnIdentityLayer`](Error::NotAnIdentityLayer) instead of resolving.
     pub fn ensure_writable_layer(
         &mut self,
         layer_id: &LayerId,
@@ -401,7 +430,19 @@ impl DatabaseManager {
 
         // Resolve by layer id. `get_layer` returns an owned Option, so the
         // immutable registry borrow ends here before any mutable use of `self`.
-        if registry.get_layer(layer_id)?.is_some() {
+        if let Some(found) = registry.get_layer(layer_id)? {
+            // The seam serves the principal's own layer only. A layer found
+            // under this ID in another tier or with other selectors is not
+            // that layer, so fail instead of writing into it.
+            if found.tier != *tier || found.selectors != *selectors {
+                return Err(Error::NotAnIdentityLayer {
+                    id: layer_id.as_str().to_owned(),
+                    found_tier: found.tier.as_str().to_owned(),
+                    found_selectors: selectors_text(&found.selectors),
+                    expected_tier: tier.as_str().to_owned(),
+                    expected_selectors: selectors_text(selectors),
+                });
+            }
             let db = self.get_layer(layer_id).ok_or_else(|| Error::LayerNotRegistered {
                 id: layer_id.as_str().to_owned(),
             })?;
@@ -425,6 +466,221 @@ impl DatabaseManager {
             tier: tier.clone(),
             db,
         })
+    }
+
+    /// Validates a shared-tier layer creation without applying it.
+    ///
+    /// This is the one place the create command's rules live, so a dry run and
+    /// a real create cannot disagree. It refuses:
+    ///
+    /// - a tier outside the hierarchy, or the identity tier, which keeps
+    ///   get-or-create on first write;
+    /// - any existing identity that already uses the reserved ID prefix, until
+    ///   the operator resolves it;
+    /// - a missing parent, an existing layer, or a selector overlap in the tier.
+    pub fn plan_shared_layer(
+        &self,
+        tier: &TierName,
+        selectors: &BTreeMap<String, String>,
+        parent_layer_id: Option<&LayerId>,
+    ) -> Result<SharedLayerPlan> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        if !hierarchy.contains(tier) {
+            return Err(Error::Core(elastane_core::Error::TierNotInHierarchy {
+                tier: tier.as_str().to_owned(),
+            }));
+        }
+        if tier == hierarchy.identity_tier() {
+            return Err(Error::SharedLayerInvalid {
+                reason: format!(
+                    "tier `{tier}` is the identity tier. Identity-tier layers are created on a principal's first \
+                     write, not by this command"
+                ),
+            });
+        }
+        for (key, value) in selectors {
+            if key.trim().is_empty() || value.trim().is_empty() {
+                return Err(Error::SharedLayerInvalid {
+                    reason: "selector keys and values must not be empty".to_owned(),
+                });
+            }
+        }
+
+        let collisions = registry.reserved_namespace_collisions()?;
+        if !collisions.is_empty() {
+            return Err(Error::SharedLayerConflict {
+                reason: format!(
+                    "the `{}` ID prefix is reserved for shared-tier layers, but {} existing identity use it: {}. \
+                     Resolve each one first: delete the identity-mapping override or rename the token identity",
+                    elastane_core::SHARED_LAYER_ID_PREFIX,
+                    collisions.len(),
+                    collisions.join("; ")
+                ),
+            });
+        }
+
+        if let Some(parent) = parent_layer_id {
+            if registry.get_layer(parent)?.is_none() {
+                return Err(Error::Core(elastane_core::Error::ParentLayerNotFound {
+                    id: parent.as_str().to_owned(),
+                }));
+            }
+        }
+
+        let layer_id = elastane_core::shared_layer_id(tier, selectors);
+        if registry.get_layer(&layer_id)?.is_some() {
+            return Err(Error::SharedLayerConflict {
+                reason: format!("layer `{layer_id}` already exists"),
+            });
+        }
+        registry.check_layer_placement(&layer_id, tier, parent_layer_id, selectors, None)?;
+
+        let warnings = elastane_core::ROUTING_EXCLUDED_SELECTOR_KEYS
+            .iter()
+            .filter(|key| selectors.contains_key(**key))
+            .map(|key| {
+                format!(
+                    "selector key `{key}` is never used when a routed run picks a layer, so this layer can never \
+                     be a routing target"
+                )
+            })
+            .collect();
+
+        Ok(SharedLayerPlan {
+            layer_id,
+            tier: tier.clone(),
+            parent_layer_id: parent_layer_id.cloned(),
+            selectors: selectors.clone(),
+            fires_tier_lock: registry.tiers_with_data()?.is_empty(),
+            warnings,
+        })
+    }
+
+    /// Creates a shared-tier layer, after [`plan_shared_layer`](Self::plan_shared_layer).
+    ///
+    /// The first layer in a database fires the tier lock, a one-way door. That
+    /// needs `confirmed`.
+    pub fn create_shared_layer(
+        &mut self,
+        tier: &TierName,
+        selectors: &BTreeMap<String, String>,
+        parent_layer_id: Option<&LayerId>,
+        confirmed: bool,
+    ) -> Result<(SharedLayerPlan, Arc<GrafeoDB>)> {
+        let plan = self.plan_shared_layer(tier, selectors, parent_layer_id)?;
+        if plan.fires_tier_lock && !confirmed {
+            return Err(Error::ConfirmationRequired {
+                reason: "this is the first layer in the database. Creating it locks the tier hierarchy: afterwards \
+                         a tier that holds a layer can no longer be dropped or reordered. Pass --confirm to proceed, \
+                         or --dry-run to preview"
+                    .to_owned(),
+            });
+        }
+        let db = self.create_layer(
+            &plan.layer_id,
+            plan.layer_id.as_str(),
+            &plan.tier,
+            plan.parent_layer_id.as_ref(),
+            &plan.selectors,
+        )?;
+        Ok((plan, db))
+    }
+
+    /// Validates a shared-tier layer removal without applying it.
+    ///
+    /// A layer is removable while it holds no data: no node besides the
+    /// `_ElastaneMeta` sentinel. It must also have no child layers. Removing
+    /// the last layer of a tier that a routing rule targets succeeds with a
+    /// warning that names the rule.
+    pub fn plan_shared_layer_removal(&self, layer_id: &LayerId) -> Result<SharedLayerRemoval> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
+
+        let registration = registry.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.as_str().to_owned(),
+        })?;
+        if registration.tier == *hierarchy.identity_tier() {
+            return Err(Error::SharedLayerInvalid {
+                reason: format!(
+                    "layer `{layer_id}` is in the identity tier `{}`. This command removes shared-tier layers only",
+                    registration.tier
+                ),
+            });
+        }
+
+        let children: Vec<String> = registry
+            .list_layers()?
+            .into_iter()
+            .filter(|layer| layer.parent_layer_id.as_ref() == Some(layer_id))
+            .map(|layer| layer.layer_id.as_str().to_owned())
+            .collect();
+        if !children.is_empty() {
+            return Err(Error::SharedLayerConflict {
+                reason: format!(
+                    "layer `{layer_id}` is the parent of {}. Remove or move them first",
+                    children.join(", ")
+                ),
+            });
+        }
+
+        let db = self.get_layer(layer_id).ok_or_else(|| Error::LayerNotRegistered {
+            id: layer_id.as_str().to_owned(),
+        })?;
+        let sentinels = db
+            .session()
+            .execute(&format!("MATCH (n:{SENTINEL_LABEL}) RETURN n.layer_id"))
+            .map_err(|e| Error::Core(e.into()))?
+            .rows()
+            .len();
+        let held = db.node_count().saturating_sub(sentinels);
+        if held > 0 {
+            return Err(Error::SharedLayerConflict {
+                reason: format!("layer `{layer_id}` holds {held} node(s). Only a layer with no data can be removed"),
+            });
+        }
+
+        let mut warnings = Vec::new();
+        let others_in_tier = registry
+            .list_layers_by_tier(&registration.tier)?
+            .iter()
+            .any(|layer| layer.layer_id != *layer_id);
+        if !others_in_tier {
+            for rule in registry.routing_rules_targeting(&registration.tier)? {
+                warnings.push(format!(
+                    "this is the last layer in tier `{}`, and {rule} targets it. Routed runs fail until a layer exists there again",
+                    registration.tier
+                ));
+            }
+        }
+
+        Ok(SharedLayerRemoval { registration, warnings })
+    }
+
+    /// Removes an empty shared-tier layer: its grants, its registration, its
+    /// open handle, and its file.
+    pub fn remove_shared_layer(&mut self, layer_id: &LayerId) -> Result<SharedLayerRemoval> {
+        let removal = self.plan_shared_layer_removal(layer_id)?;
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        registry.delete_layer_grants(layer_id)?;
+        registry.delete_layer_registration(layer_id)?;
+        drop(self.databases.remove(layer_id.as_str()));
+
+        let path = self.base_dir.join(&removal.registration.filename);
+        Self::validate_path_containment(&self.base_dir, &path)?;
+        if let Err(remove_err) = fs::remove_file(&path) {
+            // Keep the file out of the way when it cannot be deleted. The
+            // registration is already gone, so a stale file must not linger
+            // under a name a later layer could reuse.
+            let mut tombstone = path.clone().into_os_string();
+            tombstone.push(".deleted");
+            fs::rename(&path, PathBuf::from(tombstone)).map_err(|rename_err| Error::LayerFileRemoval {
+                path: path.display().to_string(),
+                reason: format!("remove failed: {remove_err}; rename to tombstone failed: {rename_err}"),
+            })?;
+        }
+        Ok(removal)
     }
 
     /// Builds a [`LayerStack`] from all registered layers.

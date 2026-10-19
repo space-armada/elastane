@@ -98,6 +98,40 @@ pub enum Error {
     #[error("layer `{id}` is not registered in the registry")]
     LayerNotRegistered { id: String },
 
+    /// The get-or-create seam found a layer that is not the principal's own
+    /// identity-tier layer.
+    ///
+    /// The seam resolves by ID alone. A layer in another tier, or with other
+    /// selectors, under an identity's ID means the registry and the identity
+    /// convention disagree. Writing there would land in the wrong layer.
+    #[error(
+        "layer `{id}` is registered in tier `{found_tier}` with selectors {found_selectors}, but the writable-layer \
+         seam expects identity tier `{expected_tier}` with selectors {expected_selectors}"
+    )]
+    NotAnIdentityLayer {
+        id: String,
+        found_tier: String,
+        found_selectors: String,
+        expected_tier: String,
+        expected_selectors: String,
+    },
+
+    /// A removed layer's database file could not be deleted or set aside.
+    #[error("failed to remove layer file `{path}`: {reason}")]
+    LayerFileRemoval { path: String, reason: String },
+
+    /// A shared-layer request is malformed or targets a tier it must not.
+    #[error("invalid shared-layer request: {reason}")]
+    SharedLayerInvalid { reason: String },
+
+    /// A shared-layer request conflicts with the registry's current state.
+    #[error("shared-layer request refused: {reason}")]
+    SharedLayerConflict { reason: String },
+
+    /// The request would fire the one-way tier lock and was not confirmed.
+    #[error("confirmation required: {reason}")]
+    ConfirmationRequired { reason: String },
+
     /// A registry-dependent method was called without a loaded registry.
     #[error("registry not loaded; use open_with_registry()")]
     RegistryNotLoaded,

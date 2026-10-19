@@ -793,6 +793,78 @@ Remove a tier-level authorization policy (reverts to defaults).
 elastane policy delete --db-dir PATH TIER
 ```
 
+### elastane route add
+
+Add an ingestion routing rule. Rules are checked in order, and the first match wins. A database with no rules sends every run to the principal's own identity layer.
+
+```
+elastane route add [--db-dir PATH] TIER (--branch NAME | --default-branch | --catch-all) [--position N]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `TIER` | Tier that receives matching runs (must exist in the database hierarchy) |
+| `--branch NAME` | Match one literal branch name. Globs and names `git check-ref-format --branch` refuses are rejected |
+| `--default-branch` | Match the default branch each repo names in its `.elastane.toml` |
+| `--catch-all` | Match every named branch. Detached and non-git runs never match |
+| `--position N` | Insert at this 1-based position instead of appending |
+
+The command prints warnings before the rule is relied on. A rule that targets a tier other than the identity tier makes pre-routing CLIs and connectors refuse to ingest, and refuses detached runs. A rule that uses `--default-branch` needs a `default_branch` field in every repo's `.elastane.toml`.
+
+### elastane route list
+
+List the routing rules in evaluation order.
+
+```
+elastane route list [--db-dir PATH]
+```
+
+### elastane route delete
+
+Delete the rule at a 1-based position. Later rules move up by one.
+
+```
+elastane route delete [--db-dir PATH] POSITION
+```
+
+### elastane shared-layer create
+
+Create a layer in a shared (non-identity) tier. Identity-tier layers are created on a principal's first write, so this command refuses the identity tier.
+
+```
+elastane shared-layer create [--db-dir PATH] TIER [--selector KEY=VALUE]... [--parent LAYER] [--dry-run] [--confirm]
+```
+
+| Argument | Description |
+|----------|-------------|
+| `TIER` | Tier of the new layer |
+| `--selector KEY=VALUE` | A selector. Repeat for several. Each key takes one value. With none, the layer matches every repo |
+| `--parent LAYER` | Parent layer ID |
+| `--dry-run` | Validate and report without creating anything |
+| `--confirm` | Required when the layer is the first in the database, which locks the tier hierarchy |
+
+The layer ID is derived, not chosen: `@shared/TIER/KEY=VALUE,KEY=VALUE`, with keys sorted. Every byte outside `A-Za-z0-9._-` is percent-encoded as UTF-8 with uppercase hex. The `@shared/` prefix is reserved. Identity-tier layers, identity-mapping overrides, and `ELASTANE_USER` may not use it.
+
+Two layers in one tier overlap when no selector key they both define has different values. A layer with no selectors overlaps every layer. The registry refuses a new shared-namespace layer that overlaps another layer in its tier. The command warns on `user` and `language` selector keys, because a layer that requires them can never be a routing target.
+
+If an existing identity already uses the reserved prefix, the command refuses and lists each one.
+
+### elastane shared-layer list
+
+List the layers outside the identity tier, and any identity that uses the reserved prefix.
+
+```
+elastane shared-layer list [--db-dir PATH]
+```
+
+### elastane shared-layer delete
+
+Delete a shared-tier layer that holds no data. The command refuses a layer that has data or child layers. It warns when it removes the last layer of a tier that a routing rule targets.
+
+```
+elastane shared-layer delete [--db-dir PATH] LAYER [--dry-run]
+```
+
 ### elastane idp
 
 Manage trusted OIDC/JWT issuers for token authentication. This is server-side

@@ -386,7 +386,9 @@ fn ensure_target_layer(manager: &mut DatabaseManager) -> CliResult<EnsuredLayer>
         })?
         .clone();
 
-    let actor = resolve_local_layer_actor();
+    let actor = resolve_local_layer_actor().map_err(|e| CliError::IngestCommits {
+        reason: format!("invalid actor identity for layer: {e}"),
+    })?;
     let layer_id = LayerId::new(&actor).map_err(|e| CliError::IngestCommits {
         reason: format!("invalid actor identity for layer: {e}"),
     })?;

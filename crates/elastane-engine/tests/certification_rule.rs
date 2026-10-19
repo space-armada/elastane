@@ -32,7 +32,7 @@ fn create(dir: &Path) -> DatabaseManager {
             "Alice",
             &TierName::new("user").unwrap(),
             None,
-            &BTreeMap::new(),
+            &BTreeMap::from([("handle".to_owned(), "alice".to_owned())]),
         )
         .unwrap();
     manager

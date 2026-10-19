@@ -7,9 +7,12 @@ use elastane_secret_scanner::{
 };
 use grafeo::{Config, GrafeoDB, Value};
 
+use crate::routing::{
+    SHARED_LAYER_ID_PREFIX, first_rule_targeting_missing_tier, is_shared_layer_id, rule_set_warnings, selectors_overlap,
+};
 use crate::{
-    ActivateScope, Error, GraphExpansionConfig, LayerId, LayerRegistration, ReadScope, Result, SyncCursor, TierConfig,
-    TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
+    ActivateScope, Error, GraphExpansionConfig, LayerId, LayerRegistration, ReadScope, Result, RoutePattern,
+    RoutingRule, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
 };
 
 /// An explicit identity-to-selector override stored in the registry.
@@ -348,6 +351,17 @@ pub struct AllowlistRecord {
     pub expires_at_ms: Option<i64>,
 }
 
+/// The result of adding a routing rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingRuleAdded {
+    /// The rule as stored, with its final position.
+    pub rule: RoutingRule,
+    /// Every rule after the insert, in evaluation order.
+    pub rules: Vec<RoutingRule>,
+    /// What the operator should know before relying on the rule.
+    pub warnings: Vec<String>,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -488,7 +502,11 @@ impl LayerRegistry {
     ///
     /// Existing `_TierEntry` nodes are deleted before the new hierarchy is
     /// stored. Layer registrations are not modified by this method.
+    ///
+    /// Refused, before anything is deleted, when a routing rule targets a tier
+    /// the new hierarchy drops. The error names the rule.
     pub fn replace_hierarchy(&self, hierarchy: &TierHierarchy, tier_configs: &TierConfigMap) -> Result<()> {
+        self.ensure_rules_survive_hierarchy(hierarchy)?;
         let session = self.db.session();
         session.execute("MATCH (n:_TierEntry) DELETE n")?;
         self.store_hierarchy(hierarchy, tier_configs)
@@ -552,7 +570,7 @@ impl LayerRegistry {
             });
         }
 
-        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
+        self.check_layer_placement(layer_id, tier, parent_layer_id, selectors, None)?;
 
         let created_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -725,7 +743,13 @@ impl LayerRegistry {
             });
         }
 
-        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, &existing.selectors)?;
+        self.check_layer_placement(
+            layer_id,
+            tier,
+            parent_layer_id,
+            &existing.selectors,
+            Some(&existing.tier),
+        )?;
 
         let session = self.db.session();
         let mut params = HashMap::new();
@@ -755,6 +779,120 @@ impl LayerRegistry {
         }
 
         registration_from_row(&result.rows()[0])
+    }
+
+    /// Checks every placement invariant for a layer entering `tier`.
+    ///
+    /// `register_layer` and `update_layer_registration` both call it, so migrations and the shared-layer command
+    /// cannot bypass it. A dry run may call it too. `previous_tier` is the layer's tier before an update, and `None`
+    /// for a new layer.
+    pub fn check_layer_placement(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        parent_layer_id: Option<&LayerId>,
+        selectors: &BTreeMap<String, String>,
+        previous_tier: Option<&TierName>,
+    ) -> Result<()> {
+        self.ensure_unique_branch_identity(layer_id, tier, parent_layer_id, selectors)?;
+        self.ensure_shared_tier_invariants(layer_id, tier, selectors, previous_tier)
+    }
+
+    /// Enforces the shared-tier layer invariants.
+    ///
+    /// - No identity-tier layer may carry an ID in the reserved shared namespace.
+    /// - An identity-tier layer may not move out to a shared tier.
+    /// - Two layers in one tier may not overlap on selectors. An update that keeps the tier cannot change overlap, so
+    ///   it is not rechecked.
+    ///
+    /// Existing legacy layers with bare IDs outside the identity tier stay valid, so migrations can still move them.
+    fn ensure_shared_tier_invariants(
+        &self,
+        layer_id: &LayerId,
+        tier: &TierName,
+        selectors: &BTreeMap<String, String>,
+        previous_tier: Option<&TierName>,
+    ) -> Result<()> {
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
+            let identity_tier = hierarchy.identity_tier();
+            if tier == identity_tier && is_shared_layer_id(layer_id.as_str()) {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` cannot sit in identity tier `{tier}`: the `{SHARED_LAYER_ID_PREFIX}` \
+                         ID prefix is reserved for shared-tier layers"
+                    ),
+                });
+            }
+            // An identity layer follows the convention: it sits in the identity tier, selected by
+            // `<identity tier> = <its own ID>`. Layers that merely sit in the last tier without the convention
+            // selectors, such as legacy layers awaiting migration, may still move.
+            let follows_identity_convention =
+                *selectors == BTreeMap::from([(identity_tier.as_str().to_string(), layer_id.as_str().to_string())]);
+            if previous_tier == Some(identity_tier) && tier != identity_tier && follows_identity_convention {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` is an identity-tier layer in `{identity_tier}`. Moving it to tier \
+                         `{tier}` would put an identity-named layer in a shared tier"
+                    ),
+                });
+            }
+        }
+
+        if previous_tier.is_some_and(|previous| previous == tier) {
+            return Ok(());
+        }
+        for existing in self.list_layers_by_tier(tier)? {
+            if existing.layer_id == *layer_id {
+                continue;
+            }
+            if selectors_overlap(&existing.selectors, selectors) {
+                return Err(Error::LayerInvariantViolation {
+                    reason: format!(
+                        "layer `{layer_id}` with selectors {} overlaps layer `{}` with selectors {} in tier `{tier}`. \
+                         Layers in one tier must not both match a single repo. Two layers overlap when no selector \
+                         key they both define has different values, and a layer with no selectors overlaps every layer",
+                        selectors_json(selectors),
+                        existing.layer_id,
+                        selectors_json(&existing.selectors),
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Lists every place the reserved shared-layer ID prefix is already in use by an identity: identity-tier layers,
+    /// identity-mapping overrides, and token identities.
+    ///
+    /// The shared-layer create command refuses to run while this list is non-empty, because an identity that resolves
+    /// to a reserved ID can never write.
+    pub fn reserved_namespace_collisions(&self) -> Result<Vec<String>> {
+        let mut collisions = Vec::new();
+
+        if let Some((hierarchy, _)) = self.load_hierarchy()? {
+            for layer in self.list_layers_by_tier(hierarchy.identity_tier())? {
+                if is_shared_layer_id(layer.layer_id.as_str()) {
+                    collisions.push(format!(
+                        "identity-tier layer `{}` in tier `{}`",
+                        layer.layer_id, layer.tier
+                    ));
+                }
+            }
+        }
+        for mapping in self.list_all_identity_mappings()? {
+            if is_shared_layer_id(&mapping.selector_value) {
+                collisions.push(format!(
+                    "identity mapping of `{}` to {}=`{}`",
+                    mapping.identity, mapping.selector_key, mapping.selector_value
+                ));
+            }
+        }
+        for token in self.list_tokens()? {
+            if is_shared_layer_id(&token.identity) {
+                collisions.push(format!("token `{}` with identity `{}`", token.label, token.identity));
+            }
+        }
+        Ok(collisions)
     }
 
     fn ensure_unique_branch_identity(
@@ -1593,11 +1731,160 @@ impl LayerRegistry {
         Ok(true)
     }
 
+    // ── Routing rule operations ──────────────────────────────────
+
+    /// Lists the routing rules in evaluation order.
+    pub fn list_routing_rules(&self) -> Result<Vec<RoutingRule>> {
+        let session = self.db.session();
+        let result = session.execute(&format!(
+            "MATCH (n:_RoutingRule) RETURN {ROUTING_RULE_RETURN_COLUMNS} ORDER BY n.position"
+        ))?;
+        result.rows().iter().map(|row| routing_rule_from_row(row)).collect()
+    }
+
+    /// Inserts a rule at a 1-based position, or at the end when `position` is
+    /// `None`. Later rules shift down by one.
+    ///
+    /// Refuses a target tier outside the persisted hierarchy. The outcome
+    /// carries the warnings the operator should read before relying on the rule.
+    pub fn add_routing_rule(
+        &self,
+        position: Option<usize>,
+        pattern: RoutePattern,
+        target_tier: &TierName,
+    ) -> Result<RoutingRuleAdded> {
+        let (hierarchy, _) = self.load_hierarchy()?.ok_or_else(|| Error::InvalidRoutingRule {
+            reason: "the database has no tier hierarchy yet".to_string(),
+        })?;
+        if !hierarchy.contains(target_tier) {
+            let known: Vec<&str> = hierarchy.iter().map(TierName::as_str).collect();
+            return Err(Error::InvalidRoutingRule {
+                reason: format!(
+                    "tier `{target_tier}` is not in the hierarchy (tiers: {})",
+                    known.join(", ")
+                ),
+            });
+        }
+
+        let mut rules = self.list_routing_rules()?;
+        let position = position.unwrap_or(rules.len() + 1);
+        if position == 0 || position > rules.len() + 1 {
+            return Err(Error::InvalidRoutingRule {
+                reason: format!(
+                    "position {position} is out of range: rules are numbered from 1, and the next free position is {}",
+                    rules.len() + 1
+                ),
+            });
+        }
+
+        rules.insert(
+            position - 1,
+            RoutingRule {
+                position,
+                pattern,
+                target_tier: target_tier.clone(),
+            },
+        );
+        for (index, rule) in rules.iter_mut().enumerate() {
+            rule.position = index + 1;
+        }
+        self.rewrite_routing_rules(&rules)?;
+
+        let rule = rules[position - 1].clone();
+        let tier_has_layers = !self.list_layers_by_tier(target_tier)?.is_empty();
+        let warnings = rule_set_warnings(&rules, &rule, hierarchy.identity_tier(), tier_has_layers);
+        Ok(RoutingRuleAdded { rule, rules, warnings })
+    }
+
+    /// Deletes the rule at a 1-based position and closes the gap.
+    pub fn delete_routing_rule(&self, position: usize) -> Result<RoutingRule> {
+        let mut rules = self.list_routing_rules()?;
+        if position == 0 || position > rules.len() {
+            return Err(Error::RoutingRuleNotFound { position });
+        }
+        let removed = rules.remove(position - 1);
+        for (index, rule) in rules.iter_mut().enumerate() {
+            rule.position = index + 1;
+        }
+        self.rewrite_routing_rules(&rules)?;
+        Ok(removed)
+    }
+
+    /// Whether any rule targets a tier other than the identity tier. This is
+    /// the trigger for the old-client gate and the detached-run gate.
+    pub fn has_non_identity_routing_rule(&self) -> Result<bool> {
+        let Some((hierarchy, _)) = self.load_hierarchy()? else {
+            return Ok(false);
+        };
+        Ok(self
+            .list_routing_rules()?
+            .iter()
+            .any(|rule| rule.target_tier != *hierarchy.identity_tier()))
+    }
+
+    /// The rules that target `tier`, in evaluation order.
+    pub fn routing_rules_targeting(&self, tier: &TierName) -> Result<Vec<RoutingRule>> {
+        Ok(self
+            .list_routing_rules()?
+            .into_iter()
+            .filter(|rule| rule.target_tier == *tier)
+            .collect())
+    }
+
+    /// Refuses a hierarchy that drops a tier some rule targets.
+    fn ensure_rules_survive_hierarchy(&self, hierarchy: &TierHierarchy) -> Result<()> {
+        let rules = self.list_routing_rules()?;
+        if let Some(rule) = first_rule_targeting_missing_tier(&rules, hierarchy.tiers()) {
+            return Err(Error::TierHierarchyConflict {
+                reason: format!(
+                    "{rule} targets tier `{}`, which the new hierarchy drops. Delete the rule first with \
+                     `elastane route delete {}`",
+                    rule.target_tier, rule.position
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Replaces the whole rule list. The list is small, so a rewrite is the
+    /// simplest way to keep positions contiguous.
+    fn rewrite_routing_rules(&self, rules: &[RoutingRule]) -> Result<()> {
+        let session = self.db.session();
+        session.execute("MATCH (n:_RoutingRule) DELETE n")?;
+        for rule in rules {
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::Int64(rule.position as i64));
+            params.insert("p1".to_owned(), Value::String(rule.pattern.kind().into()));
+            params.insert(
+                "p2".to_owned(),
+                Value::String(rule.pattern.branch_name().unwrap_or_default().into()),
+            );
+            params.insert("p3".to_owned(), Value::String(rule.target_tier.as_str().into()));
+            session.execute_with_params(
+                "INSERT (:_RoutingRule {position: $p0, kind: $p1, branch: $p2, target_tier: $p3})",
+                params,
+            )?;
+        }
+        Ok(())
+    }
+
     // ── Identity mapping operations ──────────────────────────────
 
     /// Stores an identity-to-selector override mapping. Upserts: if an entry
     /// for the same (identity, selector_key) exists, it is replaced.
+    ///
+    /// Refuses an override in the reserved shared-layer namespace. The override
+    /// can become the principal's own layer ID, and no identity may take that
+    /// prefix.
     pub fn store_identity_mapping(&self, identity: &str, selector_key: &str, selector_value: &str) -> Result<()> {
+        if is_shared_layer_id(selector_value) {
+            return Err(Error::InvalidLayerId {
+                id: selector_value.to_string(),
+                reason: format!(
+                    "the `{SHARED_LAYER_ID_PREFIX}` prefix is reserved for shared-tier layers and cannot be an identity override"
+                ),
+            });
+        }
         let session = self.db.session();
 
         // Delete existing entry for this (identity, selector_key) pair.
@@ -2256,6 +2543,9 @@ const ATTRIBUTE_MAP_RETURN_COLUMNS: &str = "n.attribute_name, n.selector_key";
 /// Columns returned by embedding config entry queries, in fixed order.
 const EMBEDDING_CONFIG_ENTRY_RETURN_COLUMNS: &str = "n.id, n.provider, n.model, n.dimensions, n.digest";
 
+/// Columns returned by routing rule queries, in fixed order.
+const ROUTING_RULE_RETURN_COLUMNS: &str = "n.position, n.kind, n.branch, n.target_tier";
+
 /// Columns returned by tier policy queries, in fixed order.
 const TIER_POLICY_RETURN_COLUMNS: &str = "n.tier_name, n.activate_scope, n.read_scope, n.write_scope";
 
@@ -2305,6 +2595,28 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 fn selectors_json(selectors: &BTreeMap<String, String>) -> String {
     serde_json::to_string(selectors).expect("BTreeMap<String, String> serialization cannot fail")
+}
+
+/// Reconstructs a [`RoutingRule`] from a query result row.
+///
+/// Expects columns in the order defined by [`ROUTING_RULE_RETURN_COLUMNS`].
+fn routing_rule_from_row(row: &[Value]) -> Result<RoutingRule> {
+    let position = match &row[0] {
+        Value::Int64(n) if *n >= 1 => *n as usize,
+        other => {
+            return Err(Error::InvalidRoutingRule {
+                reason: format!("stored rule has an invalid position {other:?}"),
+            });
+        }
+    };
+    let branch = value_as_str(&row[2]).filter(|name| !name.is_empty());
+    let pattern = RoutePattern::from_parts(value_as_str(&row[1]).unwrap_or_default(), branch)?;
+    let target_tier = TierName::new(value_as_str(&row[3]).unwrap_or_default())?;
+    Ok(RoutingRule {
+        position,
+        pattern,
+        target_tier,
+    })
 }
 
 /// Reconstructs a [`TierPolicy`] from a query result row.
@@ -2962,7 +3274,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_branch_identity_allowed_under_different_parents() {
+    fn same_selectors_under_different_parents_are_refused_as_overlap() {
         let reg = LayerRegistry::in_memory().unwrap();
         let shared = layer_id("shared");
         let ts = layer_id("typescript");
@@ -2999,7 +3311,346 @@ mod tests {
             Some(&go),
             &selectors,
         );
-        assert!(second.is_ok());
+        // Same selectors under another parent still overlap: routing matches selectors and ignores the parent.
+        let second = second.unwrap_err();
+        assert!(matches!(second, Error::LayerInvariantViolation { .. }), "{second:?}");
+    }
+
+    // ── shared-tier layer invariants ───────────────────────────────
+
+    fn sel(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn registry_with_hierarchy(names: &[&str]) -> LayerRegistry {
+        let reg = LayerRegistry::in_memory().unwrap();
+        reg.store_hierarchy(&hierarchy(names), &default_configs()).unwrap();
+        reg
+    }
+
+    /// Registers a layer under its derived shared-namespace ID.
+    fn register_shared(reg: &LayerRegistry, t: &str, selectors: &[(&str, &str)]) -> Result<LayerRegistration> {
+        let selectors = sel(selectors);
+        let id = crate::shared_layer_id(&tier(t), &selectors);
+        reg.register_layer(&id, id.as_str(), &tier(t), None, &selectors)
+    }
+
+    #[test]
+    fn overlap_is_refused_within_a_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        register_shared(&reg, "project", &[("project", "api")]).unwrap();
+        register_shared(&reg, "project", &[("project", "web")]).unwrap();
+
+        let err = register_shared(&reg, "project", &[]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("overlaps"), "{err}");
+
+        // A layer on another key overlaps too: no shared key differs.
+        let err = register_shared(&reg, "project", &[("team", "x")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn empty_selector_layer_refuses_every_later_layer_in_its_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        register_shared(&reg, "project", &[]).unwrap();
+        let err = register_shared(&reg, "project", &[("project", "api")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_shared_layer_may_not_overlap_a_legacy_layer_and_the_reverse() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let project = tier("project");
+        reg.register_layer(
+            &layer_id("legacy"),
+            "legacy",
+            &project,
+            None,
+            &sel(&[("project", "api"), ("team", "x")]),
+        )
+        .unwrap();
+        let err = register_shared(&reg, "project", &[("project", "api")]).unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        register_shared(&reg, "project", &[("project", "web")]).unwrap();
+        let err = reg
+            .register_layer(
+                &layer_id("legacy2"),
+                "legacy2",
+                &project,
+                None,
+                &sel(&[("project", "web"), ("team", "y")]),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn bare_id_layers_overlap_like_any_other() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let project = tier("project");
+        reg.register_layer(&layer_id("a"), "a", &project, None, &BTreeMap::new())
+            .unwrap();
+        let err = reg
+            .register_layer(&layer_id("b"), "b", &project, None, &sel(&[("project", "x")]))
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn an_identity_layer_beside_an_empty_selector_layer_is_refused() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let user = tier("user");
+        reg.register_layer(&layer_id("legacy"), "legacy", &user, None, &BTreeMap::new())
+            .unwrap();
+        let err = reg
+            .register_layer(&layer_id("alice"), "alice", &user, None, &sel(&[("user", "alice")]))
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn identity_tier_refuses_the_reserved_shared_prefix() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let err = reg
+            .register_layer(
+                &layer_id("@shared/user/user=x"),
+                "x",
+                &tier("user"),
+                None,
+                &sel(&[("user", "x")]),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("@shared/"), "{err}");
+
+        // The same ID is fine in a shared tier.
+        reg.register_layer(
+            &layer_id("@shared/project/project=x"),
+            "x",
+            &tier("project"),
+            None,
+            &sel(&[("project", "x")]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn identity_layer_cannot_move_out_to_a_shared_tier() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.register_layer(
+            &layer_id("alice"),
+            "alice",
+            &tier("user"),
+            None,
+            &sel(&[("user", "alice")]),
+        )
+        .unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("alice"), &tier("project"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+        assert!(err.to_string().contains("identity-tier layer"), "{err}");
+    }
+
+    #[test]
+    fn shared_layer_cannot_move_into_the_identity_tier_under_a_reserved_id() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.register_layer(
+            &layer_id("@shared/project/project=x"),
+            "x",
+            &tier("project"),
+            None,
+            &sel(&[("project", "x")]),
+        )
+        .unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("@shared/project/project=x"), &tier("user"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn legacy_bare_id_layers_outside_the_identity_tier_stay_movable() {
+        let reg = registry_with_hierarchy(&["org", "project", "user"]);
+        reg.register_layer(
+            &layer_id("legacy-web"),
+            "web",
+            &tier("org"),
+            None,
+            &sel(&[("project", "web")]),
+        )
+        .unwrap();
+        let moved = reg
+            .update_layer_registration(&layer_id("legacy-web"), &tier("project"), None)
+            .unwrap();
+        assert_eq!(moved.tier, tier("project"));
+    }
+
+    #[test]
+    fn a_move_that_creates_an_overlap_is_refused() {
+        let reg = registry_with_hierarchy(&["org", "project", "user"]);
+        reg.register_layer(&layer_id("a"), "a", &tier("org"), None, &sel(&[("project", "web")]))
+            .unwrap();
+        register_shared(&reg, "project", &[("team", "x")]).unwrap();
+        let err = reg
+            .update_layer_registration(&layer_id("a"), &tier("project"), None)
+            .unwrap_err();
+        assert!(matches!(err, Error::LayerInvariantViolation { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn identity_mapping_override_in_the_reserved_namespace_is_refused() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let err = reg
+            .store_identity_mapping("alice", "user", "@shared/project/project=web")
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidLayerId { .. }), "{err:?}");
+        reg.store_identity_mapping("alice", "user", "@acme/alice").unwrap();
+    }
+
+    #[test]
+    fn reserved_namespace_collisions_lists_every_kind() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        assert!(reg.reserved_namespace_collisions().unwrap().is_empty());
+        reg.db()
+            .session()
+            .execute(
+                "INSERT (:_IdentityMapEntry {identity: 'bob', selector_key: 'user', \
+                 selector_value: '@shared/x/', created_at: 1})",
+            )
+            .unwrap();
+        let found = reg.reserved_namespace_collisions().unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].contains("bob"), "{found:?}");
+    }
+
+    // ── routing rules ──────────────────────────────────────────────
+
+    #[test]
+    fn rules_start_empty_and_append_in_order() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        assert!(reg.list_routing_rules().unwrap().is_empty());
+        assert!(!reg.has_non_identity_routing_rule().unwrap());
+
+        reg.add_routing_rule(None, RoutePattern::DefaultBranch, &tier("project"))
+            .unwrap();
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].position, 1);
+        assert_eq!(rules[0].pattern, RoutePattern::DefaultBranch);
+        assert_eq!(rules[1].position, 2);
+        assert_eq!(rules[1].target_tier, tier("user"));
+        assert!(reg.has_non_identity_routing_rule().unwrap());
+    }
+
+    #[test]
+    fn insert_at_a_position_shifts_later_rules_down() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let added = reg
+            .add_routing_rule(Some(1), RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        assert_eq!(added.rule.position, 1);
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules[0].pattern, RoutePattern::Branch("main".to_string()));
+        assert_eq!(rules[1].pattern, RoutePattern::CatchAll);
+        assert_eq!(rules[1].position, 2);
+    }
+
+    #[test]
+    fn position_out_of_range_is_refused() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        for bad in [0, 2] {
+            let err = reg
+                .add_routing_rule(Some(bad), RoutePattern::CatchAll, &tier("user"))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn target_tier_outside_the_hierarchy_is_refused_loudly() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let err = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("nonesuch"))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+        assert!(err.to_string().contains("project, user"), "{err}");
+        assert!(reg.list_routing_rules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rule_without_a_stored_hierarchy_is_refused() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let err = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidRoutingRule { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn delete_closes_the_gap_and_missing_positions_fail() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        reg.add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        let removed = reg.delete_routing_rule(1).unwrap();
+        assert_eq!(removed.pattern, RoutePattern::Branch("main".to_string()));
+        let rules = reg.list_routing_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].position, 1);
+        assert!(matches!(
+            reg.delete_routing_rule(5).unwrap_err(),
+            Error::RoutingRuleNotFound { position: 5 }
+        ));
+    }
+
+    #[test]
+    fn identity_only_rules_do_not_count_as_a_non_identity_rule() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let added = reg
+            .add_routing_rule(None, RoutePattern::CatchAll, &tier("user"))
+            .unwrap();
+        assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+        assert!(!reg.has_non_identity_routing_rule().unwrap());
+    }
+
+    #[test]
+    fn non_identity_rule_returns_the_set_rule_warnings() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let added = reg
+            .add_routing_rule(None, RoutePattern::DefaultBranch, &tier("project"))
+            .unwrap();
+        let joined = added.warnings.join("\n");
+        assert!(joined.contains("default_branch"), "{joined}");
+        assert!(joined.contains("Pre-routing CLIs"), "{joined}");
+        assert!(joined.contains("--branch"), "{joined}");
+        assert!(joined.contains("has no layers"), "{joined}");
+    }
+
+    #[test]
+    fn replace_hierarchy_refuses_to_drop_a_targeted_tier_naming_the_rule() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        reg.add_routing_rule(None, RoutePattern::Branch("main".to_string()), &tier("project"))
+            .unwrap();
+        let err = reg
+            .replace_hierarchy(&hierarchy(&["user"]), &default_configs())
+            .unwrap_err();
+        assert!(matches!(err, Error::TierHierarchyConflict { .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("rule 1") && text.contains("project"), "{text}");
+        // The refusal leaves the stored hierarchy alone.
+        let (kept, _) = reg.load_hierarchy().unwrap().unwrap();
+        assert_eq!(kept.len(), 2);
+
+        reg.delete_routing_rule(1).unwrap();
+        reg.replace_hierarchy(&hierarchy(&["user"]), &default_configs())
+            .unwrap();
     }
 
     // ── tiers_with_data ────────────────────────────────────────────
@@ -3278,7 +3929,7 @@ mod tests {
             .unwrap();
 
         let shared = layer_id("shared");
-        reg.register_layer(&shared, "Shared", &tier("shared"), None, &BTreeMap::new())
+        reg.register_layer(&shared, "Shared", &tier("shared"), None, &sel(&[("scope", "base")]))
             .unwrap();
 
         let alice = layer_id("alice");
@@ -3329,7 +3980,13 @@ mod tests {
             &selectors,
         )
         .unwrap();
-        reg.register_layer(&layer_id("docs"), "Docs", &tier("project"), None, &selectors)
+        // Registration now refuses the overlap, so seed the legacy layout the update check still guards.
+        reg.db()
+            .session()
+            .execute(
+                "INSERT (:_LayerEntry {layer_id: 'docs', name: 'Docs', tier: 'project', created_at: 1, \
+                 filename: 'docs.grafeo', selectors_json: '{\"project\":\"web-frontend\"}'})",
+            )
             .unwrap();
 
         let err = reg

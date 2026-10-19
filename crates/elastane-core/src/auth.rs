@@ -157,8 +157,29 @@ pub const LOCAL_LAYER_ACTOR: &str = "local";
 /// `$ELASTANE_USER` → `$USER`, falling back to the fixed conventional identity
 /// `"local"` (rather than the `"unknown"` provenance sentinel) so the selector
 /// is always clean.
-pub fn resolve_local_layer_actor() -> String {
-    resolve_os_user().unwrap_or_else(|| LOCAL_LAYER_ACTOR.to_string())
+///
+/// An `ELASTANE_USER` in the reserved shared-layer namespace fails, naming the
+/// variable. The actor becomes a layer ID, and no identity may take that prefix.
+pub fn resolve_local_layer_actor() -> crate::Result<String> {
+    if let Ok(value) = std::env::var("ELASTANE_USER") {
+        reject_reserved_user_value(&value)?;
+    }
+    Ok(resolve_os_user().unwrap_or_else(|| LOCAL_LAYER_ACTOR.to_string()))
+}
+
+/// Fails when an `ELASTANE_USER` value is in the reserved shared-layer
+/// namespace, and names the variable.
+pub fn reject_reserved_user_value(value: &str) -> crate::Result<()> {
+    if crate::is_shared_layer_id(value) {
+        return Err(crate::Error::InvalidLayerId {
+            id: value.to_string(),
+            reason: format!(
+                "ELASTANE_USER must not start with `{}`, which is reserved for shared-tier layers",
+                crate::SHARED_LAYER_ID_PREFIX
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// A resolved client-side credential for authenticating to a remote server.
@@ -570,5 +591,26 @@ mod tests {
         // Identity must always be populated — the resolver substitutes
         // `"unknown"` if no env var supplies a username.
         assert!(!resolved.identity.is_empty());
+    }
+
+    #[test]
+    fn reserved_user_value_fails_naming_the_variable() {
+        let err = reject_reserved_user_value("@shared/project/project=web").unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("ELASTANE_USER"), "{text}");
+        assert!(text.contains("@shared/"), "{text}");
+    }
+
+    #[test]
+    fn ordinary_user_values_pass_the_reserved_check() {
+        for value in [
+            "alice",
+            "alice@corp.com",
+            "spiffe://corp/ns/ci",
+            "@acme/web",
+            "shared/x",
+        ] {
+            assert!(reject_reserved_user_value(value).is_ok(), "{value}");
+        }
     }
 }

@@ -161,6 +161,12 @@ impl TierHierarchy {
         &self.tiers
     }
 
+    /// Returns the identity tier: the least-authoritative tier, where each
+    /// principal's own layer lives.
+    pub fn identity_tier(&self) -> &TierName {
+        self.tiers.last().expect("hierarchy is non-empty after construction")
+    }
+
     /// Returns the number of tiers in the hierarchy.
     pub fn len(&self) -> usize {
         self.tiers.len()

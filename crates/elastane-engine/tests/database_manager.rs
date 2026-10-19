@@ -734,6 +734,55 @@ fn ensure_writable_layer_resolves_existing() {
 }
 
 #[test]
+fn ensure_writable_layer_fails_loudly_on_a_layer_in_another_tier() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    // A shared-tier layer registered under the ID an identity would resolve to.
+    let id = LayerId::new("web").unwrap();
+    let mut selectors = BTreeMap::new();
+    selectors.insert("project".to_string(), "web".to_string());
+    mgr.create_layer(&id, "web", &TierName::new("shared").unwrap(), None, &selectors)
+        .unwrap();
+
+    let mut identity_selectors = BTreeMap::new();
+    identity_selectors.insert("user".to_string(), "web".to_string());
+    let err = mgr
+        .ensure_writable_layer(
+            &id,
+            "web",
+            &TierName::new("user").unwrap(),
+            None,
+            &identity_selectors,
+            true,
+        )
+        .err()
+        .expect("the seam must not resolve a non-identity layer");
+    assert!(
+        matches!(err, elastane_engine::Error::NotAnIdentityLayer { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("shared"), "{err}");
+}
+
+#[test]
+fn ensure_writable_layer_fails_loudly_on_identity_layer_with_other_selectors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = hierarchy(&["shared", "user"]);
+    let mut mgr = DatabaseManager::open_with_registry(tmp.path(), h).unwrap();
+
+    let id = LayerId::new("alice").unwrap();
+    let tier = TierName::new("user").unwrap();
+    mgr.create_layer(&id, "Alice", &tier, None, &BTreeMap::new()).unwrap();
+
+    let mut selectors = BTreeMap::new();
+    selectors.insert("user".to_string(), "alice".to_string());
+    let result = mgr.ensure_writable_layer(&id, "Alice", &tier, None, &selectors, true);
+    assert!(matches!(result, Err(elastane_engine::Error::NotAnIdentityLayer { .. })));
+}
+
+#[test]
 fn ensure_writable_layer_without_registry_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let mut mgr = DatabaseManager::open(tmp.path()).unwrap();

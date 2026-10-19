@@ -14,6 +14,7 @@ mod layer;
 mod metadata_filter;
 mod policy;
 mod registry;
+mod routing;
 mod server_keys;
 mod templates;
 mod types;
@@ -23,8 +24,8 @@ pub use activation::{
 };
 pub use auth::{
     AuthenticatedUser, Credential, OperatorIdentity, OperatorIdentitySource, PrincipalType, TokenRecord,
-    engine_autonomous_user, generate_token, hash_token, now_epoch_secs, resolve_credential, resolve_identity_selectors,
-    resolve_local_layer_actor, resolve_operator_identity,
+    engine_autonomous_user, generate_token, hash_token, now_epoch_secs, reject_reserved_user_value, resolve_credential,
+    resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
 };
 pub use context::{ContextPath, ContextTree};
 pub use database_open::{open_database, open_database_read_only, spill_dir_for};
@@ -39,8 +40,13 @@ pub use policy::{
 pub use registry::{
     AllowlistRecord, AllowlistScope, AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig,
     GrantCapability, GranteeKind, IdentityMapping, LayerGrant, LayerRegistry, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, allowlist_scope_applies,
+    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, RoutingRuleAdded, allowlist_scope_applies,
     compile_in_scope_allowlist,
+};
+pub use routing::{
+    ROUTING_EXCLUDED_SELECTOR_KEYS, RoutePattern, RoutingRule, SHARED_LAYER_ID_PREFIX,
+    first_rule_targeting_missing_tier, is_shared_layer_id, rule_set_warnings, selectors_overlap, shared_layer_id,
+    validate_branch_name,
 };
 pub use server_keys::{
     BODY_DERIVED_KEYS, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
