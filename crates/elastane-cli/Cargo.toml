@@ -23,6 +23,7 @@ grafeo.workspace = true
 grafeo-common.workspace = true
 elastane-engine = { path = "../elastane-engine" }
 elastane-inference = { path = "../elastane-inference" }
+elastane-layer = { path = "../elastane-layer" }
 elastane-protocol = { path = "../elastane-protocol" }
 elastane-secret-scanner = { path = "../elastane-secret-scanner" }
 elastane-timeline = { path = "../elastane-timeline" }
@@ -62,7 +63,6 @@ uuid.workspace = true
 yaml-rust2.workspace = true
 
 [dev-dependencies]
-elastane-layer = { path = "../elastane-layer" }
 metrics-util = "0.20"
 reqwest.workspace = true
 tempfile = "3"

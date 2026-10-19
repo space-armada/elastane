@@ -7,10 +7,12 @@
 mod activation;
 pub mod auth;
 mod context;
+mod database_open;
 mod error;
 mod layer;
 mod policy;
 mod registry;
+mod server_keys;
 mod templates;
 mod types;
 
@@ -23,7 +25,8 @@ pub use auth::{
     resolve_local_layer_actor, resolve_operator_identity,
 };
 pub use context::{ContextPath, ContextTree};
-pub use error::{Error, Result};
+pub use database_open::{open_database, open_database_read_only, spill_dir_for};
+pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
 pub use layer::{ContentSynthesizer, Layer};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
@@ -34,6 +37,11 @@ pub use registry::{
     GrantCapability, GranteeKind, IdentityMapping, LayerGrant, LayerRegistry, OidcAttributeClaimRecord,
     OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, allowlist_scope_applies,
     compile_in_scope_allowlist,
+};
+pub use server_keys::{
+    BODY_DERIVED_KEYS, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
+    RECOMPUTED_KEY_PREFIXES, RECOMPUTED_KEYS, RESERVED_KEY_PREFIX, SECRET_SCAN_KEY_PREFIX, ServerKeyClass,
+    is_recomputed_key, is_server_written_key, server_key_class,
 };
 pub use templates::StarterTemplate;
 pub use types::{

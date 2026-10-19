@@ -30,6 +30,7 @@ mod logout_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
+mod memory_write;
 mod migration_notice;
 mod oidc;
 mod otlp;
@@ -2258,7 +2259,9 @@ fn check_embedding_lock(existing: Option<&EmbeddingConfig>, new: &EmbeddingConfi
 ///
 /// Returns `(unstamped, other_stamp)`: nodes with no embedding config stamp, and nodes stamped
 /// with an id other than the target. A `None` target means no entry matches the new config, so
-/// every stamped node counts as `other_stamp`. The counts come from
+/// every stamped node counts as `other_stamp`. A node stamped with the target that holds no
+/// embedding is left out: it is not a config change, so it must not raise the migration
+/// notice. `db reembed` and sync-check still count it. The counts come from
 /// `elastane_engine::reembed::count_pending_nodes`, which builds its query from the same
 /// predicate that `db reembed` uses to select nodes.
 ///
@@ -6693,17 +6696,23 @@ new_parent_layer_id = "shared"
 
         let layer_db = manager.get_or_open_layer(&layer_id).unwrap();
         let layer = elastane_layer::SeparateDbLayer::from_db(layer_db, layer_id.clone(), Priority::new(10));
-        // One unstamped node, one stamped with each of two ids, and one retired unstamped node.
-        let nodes: [(&str, Option<i64>, bool); 4] = [
-            ("unstamped", None, false),
-            ("stamped-1", Some(1), false),
-            ("stamped-2", Some(2), false),
-            ("retired", None, true),
+        // One unstamped node, one embedded node stamped with each of two ids, one
+        // node stamped with id 1 that holds no embedding, and one retired unstamped
+        // node.
+        let nodes: [(&str, Option<i64>, bool, bool); 5] = [
+            ("unstamped", None, false, false),
+            ("stamped-1", Some(1), false, true),
+            ("stamped-2", Some(2), false, true),
+            ("stamped-1-empty", Some(1), false, false),
+            ("retired", None, true, false),
         ];
-        for (cid, stamp, retired) in nodes {
+        for (cid, stamp, retired, embedded) in nodes {
             let mut props = HashMap::new();
             props.insert("canonical_id".to_owned(), grafeo::Value::String(cid.into()));
             props.insert("body".to_owned(), grafeo::Value::String("text".into()));
+            if embedded {
+                props.insert("embedding".to_owned(), grafeo::Value::from(&[0.1_f32, 0.2, 0.3][..]));
+            }
             if let Some(id) = stamp {
                 props.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(id));
             }
@@ -6714,9 +6723,12 @@ new_parent_layer_id = "shared"
         }
         drop(layer);
 
+        // A node stamped with the target that holds no embedding is not a config
+        // change, so it counts in neither half at the target.
         assert_eq!(scan_pending_embeddings(&manager, db_dir, Some(1)).unwrap(), (1, 1));
-        assert_eq!(scan_pending_embeddings(&manager, db_dir, Some(9)).unwrap(), (1, 2));
-        assert_eq!(scan_pending_embeddings(&manager, db_dir, None).unwrap(), (1, 2));
+        // Under another target every stamped node differs, the empty one included.
+        assert_eq!(scan_pending_embeddings(&manager, db_dir, Some(9)).unwrap(), (1, 3));
+        assert_eq!(scan_pending_embeddings(&manager, db_dir, None).unwrap(), (1, 3));
     }
 
     #[test]

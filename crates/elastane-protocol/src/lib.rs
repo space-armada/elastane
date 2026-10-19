@@ -126,9 +126,10 @@ pub struct AckResponse {
 
 /// Single-item ingest request.
 ///
-/// Property names beginning with `secret_scan_` are reserved for scanner-
-/// authored metadata; caller-supplied entries with that prefix are
-/// overwritten by the scanner's writes when persistence happens.
+/// The server refuses metadata keys it writes itself. That covers every key
+/// starting with `_` or `secret_scan_`, and bare keys such as `body`,
+/// `created_at` and `retired_at`. Only add-batch accepts a metadata
+/// `canonical_id`, and only with an `ingest:` prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddRequest {
@@ -339,8 +340,14 @@ pub struct MemoryListRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     /// Cursor: canonical_id of the last item on the previous page.
+    ///
+    /// Pair it with `after_layer`. An `after` alone resumes before every copy
+    /// of that ID, and the page runs past `limit` until it has passed them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Cursor: layer of the last item on the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_layer: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

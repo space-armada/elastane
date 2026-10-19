@@ -22,9 +22,11 @@ use elastane_protocol::{
     MemoryAddResponse,
 };
 use elastane_secret_scanner::SecretScanPolicy;
-use grafeo_common::types::PropertyKey;
 
-use crate::secret_scan::DocumentScanOutcome;
+use crate::memory_write::{
+    BatchItemPlan, MemoryDraft, MetadataScan, compose_properties, plan_batch_item, scan_caller_metadata,
+};
+use crate::secret_scan::{DocumentScanOutcome, PersistedScanHit};
 
 /// Error from the shared ingestion service. Callers map this onto their own
 /// transport: the HTTP handler onto `(StatusCode, String)` via the existing
@@ -35,6 +37,9 @@ use crate::secret_scan::DocumentScanOutcome;
 #[derive(Debug)]
 pub(crate) enum IngestError {
     Engine(elastane_engine::Error),
+    /// The request itself is wrong: a refused key, a bad ID, a secret the policy
+    /// rejects. Callers map it to a client error.
+    Invalid(String),
     Message(String),
 }
 
@@ -54,7 +59,7 @@ impl std::fmt::Display for IngestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             IngestError::Engine(e) => write!(f, "{e}"),
-            IngestError::Message(m) => write!(f, "{m}"),
+            IngestError::Invalid(m) | IngestError::Message(m) => write!(f, "{m}"),
         }
     }
 }
@@ -62,22 +67,29 @@ impl std::fmt::Display for IngestError {
 /// Scanned, redacted, and (optionally) embedded items ready to persist.
 ///
 /// Produced by [`prepare_batch`] without holding the database lock and consumed
-/// by [`persist_batch`] under the lock. `outcomes` is index-aligned with
-/// `items`; `embeddings_by_index` is keyed by item position and only populated
-/// for non-rejected items when a provider was supplied.
+/// by [`persist_batch`] under the lock. `outcomes`, `plans` and `metadata_hits`
+/// are index-aligned with `items`; `embeddings_by_index` is keyed by item
+/// position and only populated for non-rejected items when a provider was
+/// supplied. Each plan holds the item's decided ID and its scanned caller keys,
+/// so persisting never re-reads the ID from the metadata.
 pub(crate) struct PreparedBatch {
     pub items: Vec<MemoryAddRequest>,
     pub outcomes: Vec<DocumentScanOutcome>,
+    pub plans: Vec<BatchItemPlan>,
+    pub metadata_hits: Vec<Vec<PersistedScanHit>>,
     pub embeddings_by_index: HashMap<usize, Vec<f32>>,
 }
 
-/// Step one (no database lock): scan each item against the active policy, redact
-/// in place, and pre-embed the non-rejected items.
+/// Step one (no database lock): validate every item, scan each against the
+/// active policy, redact in place, and pre-embed the non-rejected items.
 ///
-/// The embedding provider sees post-redaction content, and rejected items never
-/// cross the provider trust boundary. Embedding is skipped in dry-run (the
-/// prediction is independent of embedding values) and when no provider is
-/// supplied (local mode).
+/// Validation covers the whole batch before any scan or embedding call, so a
+/// refused batch never reaches the embedding provider and writes nothing. It
+/// refuses a server-written metadata key, a bad metadata `canonical_id`, `infer`
+/// and `decree_strength`. The embedding provider sees post-redaction content, and
+/// rejected items never cross the provider trust boundary. Embedding is skipped
+/// in dry-run (the prediction is independent of embedding values) and when no
+/// provider is supplied (local mode).
 pub(crate) async fn prepare_batch(
     items: Vec<MemoryAddRequest>,
     allowlist_records: &[AllowlistRecord],
@@ -87,6 +99,15 @@ pub(crate) async fn prepare_batch(
     embedding_provider: Option<&Arc<dyn EmbeddingProvider>>,
     dry_run: bool,
 ) -> Result<PreparedBatch, IngestError> {
+    let mut plans: Vec<BatchItemPlan> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        plans.push(plan_batch_item(item).map_err(|e| match e {
+            IngestError::Invalid(m) => IngestError::Invalid(format!("item[{i}]: {m}")),
+            other => other,
+        })?);
+    }
+    let mut metadata_hits: Vec<Vec<PersistedScanHit>> = vec![Vec::new(); items.len()];
+
     // Per-item document scan: classifies each item against the active policy
     // before the pre-embed batch call. Under `reject`, only the offending item
     // ends up rejected — other items proceed, preserving the partial-success
@@ -101,7 +122,7 @@ pub(crate) async fn prepare_batch(
         let item_layer = item.layer_id.as_ref().unwrap_or(default_layer_id);
         let item_allowlist = crate::secret_scan::build_scan_allowlist(allowlist_records, Some(item_layer), None)
             .map_err(IngestError::Message)?;
-        let hits = crate::secret_scan::scan_document_text(&item.content, item_allowlist)
+        let hits = crate::secret_scan::scan_document_text(&item.content, item_allowlist.clone())
             .await
             .map_err(IngestError::Message)?;
         let label_from_meta = crate::serve::memory_add_document_label(item);
@@ -113,13 +134,18 @@ pub(crate) async fn prepare_batch(
         } else {
             label_from_meta
         };
-        item_outcomes.push(crate::secret_scan::enforce_document_scan(
-            &item.content,
-            hits,
-            policy,
-            &document_label,
-            context_chars,
-        ));
+        let mut outcome =
+            crate::secret_scan::enforce_document_scan(&item.content, hits, policy, &document_label, context_chars);
+
+        // Metadata values are scanned too, including strings nested in lists
+        // and maps. A rejection there rejects the item like a body hit does.
+        if !matches!(outcome, DocumentScanOutcome::Reject { .. }) {
+            match scan_caller_metadata(&mut plans[i].caller_keys, &item_allowlist, policy, context_chars).await? {
+                MetadataScan::Rejected(details) => outcome = DocumentScanOutcome::Reject { details },
+                MetadataScan::Hits(found) => metadata_hits[i] = found,
+            }
+        }
+        item_outcomes.push(outcome);
     }
     // Apply redaction in place so the (possibly redacted) content is what gets
     // embedded and persisted.
@@ -164,57 +190,21 @@ pub(crate) async fn prepare_batch(
     Ok(PreparedBatch {
         items: request_items,
         outcomes: item_outcomes,
+        plans,
+        metadata_hits,
         embeddings_by_index,
     })
-}
-
-/// Convert a `serde_json::Value` (the wire shape carried by
-/// [`MemoryAddRequest::metadata`]) into its natural `grafeo::Value`.
-///
-/// This is the single coercion choke point both ingestion paths share: the
-/// local `ingest-docs` path and the remote `/memory/add-batch` handler both
-/// funnel metadata through [`persist_batch`], so converting here keeps locally-
-/// and remotely-ingested documents byte-identical instead of the remote path
-/// silently dropping every non-string value.
-///
-/// The mapping is version-stable: JSON null/bool/string map directly; a JSON
-/// number is `Int64` when it fits an `i64` and `Float64` otherwise (a `u64`
-/// above `i64::MAX` widens to `Float64`, accepting the documented precision
-/// loss); arrays become `List` and objects become `Map`, both recursively.
-fn json_to_grafeo(value: serde_json::Value) -> grafeo::Value {
-    match value {
-        serde_json::Value::Null => grafeo::Value::Null,
-        serde_json::Value::Bool(b) => grafeo::Value::Bool(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                grafeo::Value::Int64(i)
-            } else {
-                // A u64 above i64::MAX, or any non-integral number: f64 is the
-                // widest target the coercion contract commits to. `as_f64`
-                // yields `Some` for every finite JSON number.
-                grafeo::Value::Float64(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => grafeo::Value::String(s.into()),
-        serde_json::Value::Array(items) => grafeo::Value::List(items.into_iter().map(json_to_grafeo).collect()),
-        serde_json::Value::Object(map) => {
-            let converted: std::collections::BTreeMap<PropertyKey, grafeo::Value> = map
-                .into_iter()
-                .map(|(k, v)| (PropertyKey::from(k), json_to_grafeo(v)))
-                .collect();
-            grafeo::Value::Map(Arc::new(converted))
-        }
-    }
 }
 
 /// Step two (database lock held by caller, `stack` already built with its
 /// timeline): persist each prepared item.
 ///
-/// Per item: reject (no write), or build properties, preserve `created_at`,
-/// `upsert_node`, touch `last_ingested_at` on a no-op upsert, and — when
-/// invocation provenance is attached — ensure the layer-local `IngestionRun`
-/// node exists and link the Memory to it with a `PRODUCED_BY` edge. The caller
-/// owns layer resolution, write authorization, and the manager lock.
+/// Per item: reject (no write), or compose properties under the prepared ID and
+/// carry the existing node's server-written keys forward, `upsert_node`, touch
+/// `last_ingested_at` on a no-op upsert, and — when invocation provenance is
+/// attached — ensure the layer-local `IngestionRun` node exists and link the
+/// Memory to it with a `PRODUCED_BY` edge. The caller owns layer resolution,
+/// write authorization, and the manager lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_batch(
     stack: &mut LayerStack,
@@ -238,6 +228,8 @@ pub(crate) fn persist_batch(
     let PreparedBatch {
         items: request_items,
         outcomes: item_outcomes,
+        plans,
+        metadata_hits,
         embeddings_by_index,
     } = prepared;
 
@@ -256,7 +248,13 @@ pub(crate) fn persist_batch(
     // node after the loop even for a layer whose every item was rejected (and so
     // never reached the per-item lazy-create path below).
     let mut layer_actors: HashMap<LayerId, String> = HashMap::new();
-    for (i, (item, outcome)) in request_items.into_iter().zip(item_outcomes).enumerate() {
+    for (i, (((item, outcome), plan), item_metadata_hits)) in request_items
+        .into_iter()
+        .zip(item_outcomes)
+        .zip(plans)
+        .zip(metadata_hits)
+        .enumerate()
+    {
         let layer_id = item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone());
 
         // Reject path: don't persist the item, but record a per-item rejection
@@ -297,52 +295,19 @@ pub(crate) fn persist_batch(
             continue;
         }
 
-        // Build the persistable scan-property pair for this item from the
-        // doc-level outcome. Empty when no hits or under reject (handled above).
-        let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&outcome);
-        let scan_property_pair = crate::secret_scan::persisted_scan_properties(&doc_persisted_hits, policy);
+        // Build the persistable scan-property pair for this item from the body's
+        // hits and the metadata's hits together. Empty when no hits or under
+        // reject (handled above).
+        let mut persisted_hits = crate::secret_scan::document_outcome_hits(&outcome);
+        persisted_hits.extend(item_metadata_hits);
+        let scan_property_pair = crate::secret_scan::persisted_scan_properties(&persisted_hits, policy);
 
-        let mut canonical_id = uuid::Uuid::new_v4().to_string();
-
-        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert(
-            "canonical_id".to_owned(),
-            grafeo::Value::String(canonical_id.clone().into()),
-        );
-        properties.insert("body".to_owned(), grafeo::Value::String(item.content.into()));
-        if let Some(ref mt) = item.memory_type {
-            properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-        }
-        if let Some(metadata) = item.metadata {
-            for (k, v) in metadata {
-                properties.insert(k, json_to_grafeo(v));
-            }
-        }
-        if let Some(vec) = embeddings_by_index.get(&i) {
-            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-        }
-        if let Some(config_id) = embedding_config_id {
-            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-        }
-        // Scanner-authored properties land after the metadata loop so any
-        // caller-supplied `secret_scan_*` keys are overwritten by the
-        // authoritative scanner write.
-        if let Some((action, ref hits_json)) = scan_property_pair {
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
-                grafeo::Value::String(action.to_owned().into()),
-            );
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
-                grafeo::Value::String(hits_json.clone().into()),
-            );
-        }
-
-        // Re-read the canonical_id from properties because metadata may have
-        // overridden the UUID with a client-supplied value.
-        if let Some(grafeo::Value::String(s)) = properties.get("canonical_id") {
-            canonical_id = s.to_string();
-        }
+        // The ID was decided once in `prepare_batch`. It is never read back from
+        // the properties.
+        let BatchItemPlan {
+            canonical_id,
+            caller_keys,
+        } = plan;
 
         // Dry-run against a would-be-created layer: the layer has no contents
         // yet, so every item is a new insert. Predict without touching the stack
@@ -362,17 +327,26 @@ pub(crate) fn persist_batch(
             .get_layer(layer_id.as_str())
             .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
 
-        let preserved_created_at: Option<i64> =
-            layer_ref
-                .export_subgraph(&canonical_id)
-                .ok()
-                .and_then(|sg| match sg.properties.get("created_at") {
-                    Some(grafeo::Value::Int64(ts)) => Some(*ts),
-                    _ => None,
-                });
-        let created_at = preserved_created_at.unwrap_or(now_ms);
-        properties.insert("created_at".to_owned(), grafeo::Value::Int64(created_at));
-        properties.insert("last_ingested_at".to_owned(), grafeo::Value::Int64(now_ms));
+        // The live node this upsert replaces, if any. Its server-written keys
+        // carry forward, so a re-ingest keeps a decree, a certification and the
+        // node's origin provenance.
+        let existing = layer_ref.export_subgraph(&canonical_id).ok().map(|sg| sg.properties);
+        let properties = compose_properties(
+            MemoryDraft {
+                canonical_id: canonical_id.clone(),
+                body: item.content,
+                memory_type: item.memory_type,
+                caller_keys,
+                embedding: embeddings_by_index.get(&i).cloned(),
+                embedding_config_id,
+                scan: scan_property_pair,
+                decree_strength: None,
+                extraction_group: None,
+                created_at: Some(now_ms),
+                last_ingested_at: Some(now_ms),
+            },
+            existing.as_ref(),
+        );
 
         if dry_run {
             let (returned_cid, outcome) =
@@ -967,57 +941,365 @@ mod tests {
         );
     }
 
-    // ── json_to_grafeo coercion ─────────────────────────────────────
+    // ── validation, carry and metadata scan ─────────────────────────
 
-    #[test]
-    fn json_to_grafeo_maps_scalars() {
-        assert_eq!(json_to_grafeo(serde_json::Value::Null), grafeo::Value::Null);
-        assert_eq!(json_to_grafeo(serde_json::json!(true)), grafeo::Value::Bool(true));
-        assert_eq!(
-            json_to_grafeo(serde_json::json!("hi")),
-            grafeo::Value::String("hi".into())
-        );
+    /// An embedding provider that counts its calls.
+    struct CountingProvider {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for CountingProvider {
+        async fn embed(
+            &self,
+            texts: &[&str],
+            _kind: EmbedKind,
+            _progress: Option<&elastane_inference::ProgressCallback>,
+        ) -> elastane_inference::Result<Vec<Vec<f32>>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(texts.iter().map(|_| vec![0.5_f32, 0.5, 0.5]).collect())
+        }
+
+        fn model_id(&self) -> &str {
+            "counting"
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+    }
+
+    fn item_with(canonical_id: &str, body: &str, extra: serde_json::Value) -> MemoryAddRequest {
+        let mut item = doc_item(canonical_id, body);
+        if let (Some(metadata), serde_json::Value::Object(extra)) = (item.metadata.as_mut(), extra) {
+            metadata.extend(extra);
+        }
+        item
+    }
+
+    fn prepare_with(
+        items: Vec<MemoryAddRequest>,
+        layer: &LayerId,
+        policy: SecretScanPolicy,
+    ) -> Result<PreparedBatch, IngestError> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(prepare_batch(items, &[], policy, 64, layer, None, false))
+    }
+
+    fn persist_prepared(
+        dir: &Path,
+        layer: &LayerId,
+        prepared: PreparedBatch,
+        policy: SecretScanPolicy,
+        now_ms: i64,
+    ) -> Vec<MemoryAddResponse> {
+        let mut manager = open_manager(dir);
+        let mut stack = build_stack(&mut manager);
+        let operator = local_operator();
+        persist_batch(
+            &mut stack,
+            prepared,
+            layer,
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            None,
+            policy,
+            false,
+            now_ms,
+            &mut |_, _, _| {},
+        )
+        .unwrap_or_else(|e| panic!("persist_batch failed: {e}"))
+    }
+
+    fn exported(dir: &Path, cid: &str) -> HashMap<String, grafeo::Value> {
+        let manager = open_manager(dir);
+        let stack = manager.build_layer_stack().unwrap();
+        stack.get_layer(LAYER).unwrap().export_subgraph(cid).unwrap().properties
     }
 
     #[test]
-    fn json_to_grafeo_splits_integers_and_floats() {
-        // An integral number fits i64 and stays Int64; a fractional one is Float64.
-        assert_eq!(json_to_grafeo(serde_json::json!(42)), grafeo::Value::Int64(42));
-        assert_eq!(json_to_grafeo(serde_json::json!(-7)), grafeo::Value::Int64(-7));
-        assert_eq!(json_to_grafeo(serde_json::json!(1.5)), grafeo::Value::Float64(1.5));
+    fn a_refused_item_stops_the_batch_before_the_embedding_provider() {
+        let layer = LayerId::new(LAYER).unwrap();
+        let provider = Arc::new(CountingProvider {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dyn_provider: Arc<dyn EmbeddingProvider> = provider.clone();
+        let items = vec![
+            doc_item("ingest:doc:ok", "fine"),
+            item_with(
+                "ingest:doc:bad",
+                "also fine",
+                serde_json::json!({"_decree_strength": "binding"}),
+            ),
+        ];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = match rt.block_on(prepare_batch(
+            items,
+            &[],
+            SecretScanPolicy::default(),
+            64,
+            &layer,
+            Some(&dyn_provider),
+            false,
+        )) {
+            Ok(_) => panic!("expected the batch to be refused"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, IngestError::Invalid(_)));
+        let message = err.to_string();
+        assert!(message.contains("item[1]"), "{message}");
+        assert!(message.contains("_decree_strength"), "{message}");
+        assert!(!message.contains("binding"), "{message}");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]
-    fn json_to_grafeo_widens_oversized_unsigned_to_float() {
-        // A u64 above i64::MAX cannot be Int64; the contract widens it to Float64.
-        let big = serde_json::json!(u64::MAX);
-        match json_to_grafeo(big) {
-            grafeo::Value::Float64(_) => {}
-            other => panic!("expected Float64 for oversized unsigned, got {other:?}"),
+    fn batch_validation_refuses_infer_decree_and_bad_ids_before_any_write() {
+        let layer = LayerId::new(LAYER).unwrap();
+        let mut infer = doc_item("ingest:doc:a", "body");
+        infer.infer = Some(true);
+        let mut decree = doc_item("ingest:doc:b", "body");
+        decree.decree_strength = Some("binding".to_owned());
+        for bad in [
+            infer,
+            decree,
+            doc_item("not-ingest-prefixed", "body"),
+            item_with("ingest:doc:c", "body", serde_json::json!({"canonical_id": 7})),
+        ] {
+            assert!(prepare_with(vec![bad], &layer, SecretScanPolicy::default()).is_err());
         }
     }
 
     #[test]
-    fn json_to_grafeo_maps_arrays_to_lists() {
-        let list = json_to_grafeo(serde_json::json!(["a", "b"]));
-        assert_eq!(
-            list,
-            grafeo::Value::List(vec![grafeo::Value::String("a".into()), grafeo::Value::String("b".into())].into())
+    fn the_decided_id_is_the_stored_and_returned_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item("ingest:doc:decided", "body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
         );
+        assert_eq!(results[0].canonical_id, "ingest:doc:decided");
+        assert!(live_ids(dir.path()).contains(&"ingest:doc:decided".to_owned()));
     }
 
     #[test]
-    fn json_to_grafeo_recurses_into_nested_arrays_and_objects() {
-        let nested = json_to_grafeo(serde_json::json!({"tags": ["x", 1], "count": 3}));
-        let grafeo::Value::Map(map) = nested else {
-            panic!("expected Map for JSON object");
-        };
-        assert_eq!(map.get(&PropertyKey::from("count")), Some(&grafeo::Value::Int64(3)));
-        assert_eq!(
-            map.get(&PropertyKey::from("tags")),
-            Some(&grafeo::Value::List(
-                vec![grafeo::Value::String("x".into()), grafeo::Value::Int64(1)].into()
-            ))
+    fn an_item_without_an_id_is_stored_under_the_uuid_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let mut item = doc_item("ingest:doc:x", "body");
+        item.metadata = None;
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![item],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
         );
+        let returned = &results[0].canonical_id;
+        assert!(uuid::Uuid::parse_str(returned).is_ok());
+        assert!(exported(dir.path(), returned).contains_key("body"));
+    }
+
+    #[test]
+    fn metadata_keeps_its_json_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let item = item_with(
+            "ingest:doc:typed",
+            "body",
+            serde_json::json!({"count": 5, "tags": ["a", "b"], "nested": {"k": true}}),
+        );
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![item],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        let props = exported(dir.path(), "ingest:doc:typed");
+        assert_eq!(props["count"], grafeo::Value::Int64(5));
+        assert!(matches!(props["tags"], grafeo::Value::List(_)));
+        assert!(matches!(props["nested"], grafeo::Value::Map(_)));
+    }
+
+    #[test]
+    fn a_reupsert_carries_decree_certification_and_creation_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:carried";
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "first body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        {
+            let manager = open_manager(dir.path());
+            let stack = manager.build_layer_stack().unwrap();
+            stack
+                .get_layer(LAYER)
+                .unwrap()
+                .execute_query(&format!(
+                    "MATCH (n {{canonical_id: '{cid}'}}) SET n._decree_strength = 'binding', \
+                     n._certification_fingerprint = 'fp', n._provenance_origin_layer = 'alice', \
+                     n._provenance_materialization_type = 'consensus', n.extraction_group = 'g1'"
+                ))
+                .unwrap();
+        }
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "second body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            2_000,
+        );
+
+        let props = exported(dir.path(), cid);
+        assert_eq!(props["body"], grafeo::Value::String("second body".into()));
+        assert_eq!(props["_decree_strength"], grafeo::Value::String("binding".into()));
+        assert_eq!(props["_certification_fingerprint"], grafeo::Value::String("fp".into()));
+        assert_eq!(props["_provenance_origin_layer"], grafeo::Value::String("alice".into()));
+        assert_eq!(props["extraction_group"], grafeo::Value::String("g1".into()));
+        assert_eq!(props["created_at"], grafeo::Value::Int64(1_000));
+        assert_eq!(props["last_ingested_at"], grafeo::Value::Int64(2_000));
+        // The body changed, so the agreement claim no longer holds.
+        assert!(!props.contains_key("_provenance_materialization_type"));
+    }
+
+    #[test]
+    fn an_identical_reupsert_keeps_agreement_and_stays_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:same";
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "stable body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        {
+            let manager = open_manager(dir.path());
+            let stack = manager.build_layer_stack().unwrap();
+            stack
+                .get_layer(LAYER)
+                .unwrap()
+                .execute_query(&format!(
+                    "MATCH (n {{canonical_id: '{cid}'}}) SET n._decree_strength = 'binding', \
+                     n._provenance_materialization_type = 'consensus'"
+                ))
+                .unwrap();
+        }
+        // The decree and agreement keys now differ from what a fresh item builds,
+        // but carrying them makes the re-ingest a no-op.
+        let dry = persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "stable body")],
+            &run_meta(),
+            &local_operator(),
+            true,
+            2_000,
+        );
+        assert_eq!(dry[0].upsert_outcome, Some(UpsertOutcome::Unchanged));
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "stable body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            3_000,
+        );
+        let props = exported(dir.path(), cid);
+        assert_eq!(
+            props["_provenance_materialization_type"],
+            grafeo::Value::String("consensus".into())
+        );
+        assert_eq!(props["last_ingested_at"], grafeo::Value::Int64(3_000));
+    }
+
+    const SYNTHETIC_AKIA_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    #[test]
+    fn a_secret_nested_in_metadata_rejects_only_that_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let nested = item_with(
+            "ingest:doc:nested",
+            "clean body",
+            serde_json::json!({"tags": ["fine", format!("token {SYNTHETIC_AKIA_KEY}")]}),
+        );
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item("ingest:doc:clean", "clean body"), nested],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        assert!(results[0].rejection.is_none());
+        let rejection = results[1].rejection.as_ref().expect("nested secret rejected");
+        let context = rejection.context.clone().unwrap_or_default();
+        assert!(!context.contains(SYNTHETIC_AKIA_KEY), "{context}");
+        assert!(!live_ids(dir.path()).contains(&"ingest:doc:nested".to_owned()));
+    }
+
+    #[test]
+    fn flagged_metadata_secrets_land_in_the_combined_scan_properties() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let item = item_with(
+            "ingest:doc:flagged",
+            &format!("body {SYNTHETIC_AKIA_KEY}"),
+            serde_json::json!({"note": format!("key {SYNTHETIC_AKIA_KEY}")}),
+        );
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Flag).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Flag, 1_000);
+
+        let props = exported(dir.path(), "ingest:doc:flagged");
+        assert_eq!(props["secret_scan_action"], grafeo::Value::String("flagged".into()));
+        let grafeo::Value::String(hits_json) = &props["secret_scan_hits_json"] else {
+            panic!("hits json missing");
+        };
+        let hits: Vec<serde_json::Value> = serde_json::from_str(hits_json).unwrap();
+        assert!(hits.iter().any(|h| h["source"] == "document"));
+        assert!(hits.iter().any(|h| h["source"] == "metadata" && h["field"] == "note"));
+    }
+
+    #[test]
+    fn redacted_metadata_is_stored_without_the_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let item = item_with(
+            "ingest:doc:redacted",
+            "clean body",
+            serde_json::json!({"tags": [format!("x {SYNTHETIC_AKIA_KEY}")]}),
+        );
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Redact).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Redact, 1_000);
+
+        let props = exported(dir.path(), "ingest:doc:redacted");
+        assert!(!format!("{:?}", props["tags"]).contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
     }
 }

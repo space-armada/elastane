@@ -195,9 +195,7 @@ impl LayerStack {
         };
 
         if layer.node_by_canonical_id(&canonical_id)?.is_some() {
-            return Err(Error::Core(elastane_core::Error::InvalidCanonicalId(format!(
-                "node already exists: {canonical_id}"
-            ))));
+            return Err(Error::Core(elastane_core::Error::NodeAlreadyExists { canonical_id }));
         }
 
         if let Some(decree_layer) = self.binding_decree_above(&canonical_id, layer.priority())? {
@@ -3194,6 +3192,30 @@ fn is_consensus_system_property(key: &str) -> bool {
         || key.starts_with("_certification_")
 }
 
+/// Returns `true` when `new` differs from `existing` in a property consensus
+/// compares.
+///
+/// A write that returns `true` makes a node's agreement provenance false, so
+/// the write drops it. The test is built from the predicate consensus uses, so
+/// the two cannot drift. Keys the server recomputes on every write
+/// (`last_ingested_at`, `secret_scan_*`, `embedding_config_id`) are left out,
+/// as are vectors. A re-ingest of identical content, or a scan-policy change,
+/// therefore keeps agreement.
+pub fn changes_consensus_compared_property(existing: &HashMap<String, Value>, new: &HashMap<String, Value>) -> bool {
+    fn compared(properties: &HashMap<String, Value>) -> HashMap<&str, &Value> {
+        properties
+            .iter()
+            .filter(|(k, v)| {
+                !is_consensus_system_property(k)
+                    && !elastane_core::is_recomputed_key(k)
+                    && !matches!(v, Value::Vector(_))
+            })
+            .map(|(k, v)| (k.as_str(), v))
+            .collect()
+    }
+    compared(existing) != compared(new)
+}
+
 /// Reads a node's reserved `_certification_*` properties off `layer`, returning
 /// an empty map when the node is absent or uncertified. Used to carry a
 /// materialized fact's own certification across a re-materialization rebuild.
@@ -4116,6 +4138,70 @@ mod tests {
         CrossLayerFusionExplain, DiversityPolicy, HitClassification, HitExplain, LayerId, Priority, RankedHit,
         RankingPolicy, SearchHit, SearchRequest, decompose_fusion_contributions,
     };
+
+    fn props(entries: &[(&str, Value)]) -> HashMap<String, Value> {
+        entries.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect()
+    }
+
+    #[test]
+    fn compared_property_change_ignores_the_recomputed_class() {
+        let existing = props(&[
+            ("body", Value::String("same".into())),
+            ("last_ingested_at", Value::Int64(1)),
+            ("embedding_config_id", Value::Int64(1)),
+            ("secret_scan_action", Value::String("flagged".into())),
+            ("embedding", Value::from(&[1.0_f32, 2.0][..])),
+            ("_provenance_materialization_type", Value::String("consensus".into())),
+        ]);
+        let new = props(&[
+            ("body", Value::String("same".into())),
+            ("last_ingested_at", Value::Int64(2)),
+            ("embedding_config_id", Value::Int64(2)),
+            ("embedding", Value::from(&[3.0_f32, 4.0][..])),
+        ]);
+        assert!(!super::changes_consensus_compared_property(&existing, &new));
+    }
+
+    #[test]
+    fn compared_property_change_sees_body_type_and_caller_keys() {
+        let base = props(&[
+            ("body", Value::String("a".into())),
+            ("memory_type", Value::String("semantic".into())),
+            ("meta.priority", Value::Int64(1)),
+        ]);
+        for changed in [
+            props(&[
+                ("body", Value::String("b".into())),
+                ("memory_type", Value::String("semantic".into())),
+                ("meta.priority", Value::Int64(1)),
+            ]),
+            props(&[
+                ("body", Value::String("a".into())),
+                ("memory_type", Value::String("episodic".into())),
+                ("meta.priority", Value::Int64(1)),
+            ]),
+            props(&[
+                ("body", Value::String("a".into())),
+                ("memory_type", Value::String("semantic".into())),
+                ("meta.priority", Value::Int64(2)),
+            ]),
+            props(&[
+                ("body", Value::String("a".into())),
+                ("memory_type", Value::String("semantic".into())),
+            ]),
+        ] {
+            assert!(super::changes_consensus_compared_property(&base, &changed));
+        }
+        // Consensus itself ignores timestamps and certification.
+        let stamped = props(&[
+            ("body", Value::String("a".into())),
+            ("memory_type", Value::String("semantic".into())),
+            ("meta.priority", Value::Int64(1)),
+            ("created_at", Value::Int64(5)),
+            ("_certification_fingerprint", Value::String("x".into())),
+        ]);
+        assert!(!super::changes_consensus_compared_property(&base, &stamped));
+    }
 
     #[test]
     fn consensus_properties_filters_system_fields() {

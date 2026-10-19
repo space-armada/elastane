@@ -467,10 +467,10 @@ elastane db migrate-metadata [NAME] [--dry-run]
 
 Rewrite stored embeddings under the currently configured model. Used after
 `db embedding --force` to make existing memories searchable under the new
-model. It selects nodes with no stamp and nodes stamped with another
-configuration id. For the `ollama` provider, it verifies the model artifact
-digest against the Ollama server before embedding, including on `--dry-run`.
-It fails on a mismatch.
+model. It selects nodes with no stamp, nodes stamped with another
+configuration id, and nodes that hold no embedding. For the `ollama` provider,
+it verifies the model artifact digest against the Ollama server before
+embedding, including on `--dry-run`. It fails on a mismatch.
 
 It also clears stale vectors on retired nodes. A retired node is not
 reembedded. If it holds a vector from another configuration, reembed removes
@@ -499,6 +499,13 @@ embedding models without dropping the database.
 `elastane serve` refuses to start when a layer's stored Memory vectors have
 mixed widths. The error names the layer and tells you to run
 `db reembed --all-layers`.
+
+Every database opens with its vector store pinned to RAM, so embeddings stay
+in the `.grafeo` file. A command refuses to open a database whose spill
+directory (`<file>.spill`) holds leftover `vectors_*.bin` files. To recover,
+move the spill directory aside and reopen. Count the live `Memory` nodes that
+hold no embedding. If there are none, delete the moved directory. Otherwise run
+`db reembed`.
 
 ### elastane db crossref
 
@@ -1028,13 +1035,14 @@ Read and write memories against the resolved instance. All actions accept
 Paginated list of memories.
 
 ```
-elastane memory list [--limit N] [--after CURSOR] [--layer ID]
+elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID]
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--limit` | Page size (default: 50) |
 | `--after` | Cursor: canonical ID of the last item on the previous page |
+| `--after-layer` | Cursor: layer of the last item on the previous page. Without it, the page restarts at the first copy of the `--after` ID and runs past `--limit` until it has passed every copy |
 | `--layer` | Restrict to a specific layer |
 
 #### memory get
@@ -1116,6 +1124,14 @@ elastane memory add CONTENT [--layer ID] [--type TYPE] [--actor NAME] \
 | `--infer` | Run LLM fact extraction on the content and store the derived facts |
 | `--decree` | Author the fact as a decree of the given strength (`advisory` or `binding`). See [Decrees](architecture/access-control.md#decrees). Not combinable with `--infer` — a decree is a single directly-authored fact |
 
+Metadata values keep their JSON types. The server refuses keys it writes
+itself, with a 400 that names the key: any key starting with `_` or
+`secret_scan_`, and `canonical_id`, `body`, `memory_type`, `embedding`,
+`embedding_config_id`, `created_at`, `updated_at`, `last_ingested_at`,
+`retired_at`, `extraction_group` and `summarized`. The server scans metadata
+strings for secrets, including strings nested in lists and maps, under the same
+policy as the content.
+
 #### memory update
 
 Replace content and metadata of an existing memory.
@@ -1128,6 +1144,11 @@ elastane memory update ID CONTENT [--type TYPE] [--actor NAME] \
 | Flag | Description |
 |------|-------------|
 | `--decree` | Change the decree strength of the revised node, including `advisory`↔`binding`. When omitted, an existing decree is preserved, so a plain revise never silently demotes one |
+
+An update scans its content and metadata for secrets, as an add does, and
+refuses the same server-written keys. The server carries the keys it writes
+(`created_at`, `memory_type` when omitted, decree, certification and origin
+provenance) onto the revised node. Caller metadata is still replaced whole.
 
 #### memory clear-decree
 

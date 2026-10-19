@@ -57,6 +57,35 @@ fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
     assert_eq!(actual, expected);
 }
 
+// ── Strict insert collision ────────────────────────────────────
+
+#[test]
+fn insert_node_collision_is_its_own_error_that_names_the_id() {
+    let stack = build_stack();
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String("note:taken".into()));
+    props.insert("body".to_owned(), Value::String("first".into()));
+    stack.insert_node("private", "Memory", props.clone(), "tester").unwrap();
+
+    let err = stack.insert_node("private", "Memory", props, "tester").unwrap_err();
+    match &err {
+        elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { canonical_id }) => {
+            assert_eq!(canonical_id, "note:taken");
+        }
+        other => panic!("expected NodeAlreadyExists, got {other:?}"),
+    }
+    assert!(err.to_string().contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE));
+
+    // A missing ID is still a different error.
+    let mut no_id = HashMap::new();
+    no_id.insert("body".to_owned(), Value::String("x".into()));
+    let missing = stack.insert_node("private", "Memory", no_id, "tester").unwrap_err();
+    assert!(!matches!(
+        missing,
+        elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })
+    ));
+}
+
 // ── Consensus scan tests ───────────────────────────────────────
 
 #[test]

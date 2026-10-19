@@ -363,7 +363,7 @@ pub fn restore_chain_to_round(
         })?;
         // Open read-write so the trimmed WAL replays, proving the reconstructed
         // database is usable, not merely a valid container.
-        let db = GrafeoDB::open(&out).map_err(|e| Error::RestoreFailed {
+        let db = elastane_core::open_database(&out).map_err(|e| Error::RestoreFailed {
             db: db_name.clone(),
             reason: format!("restored database failed to open: {e}"),
         })?;

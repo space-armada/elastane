@@ -238,7 +238,7 @@ fn convert_db(base_dir: &Path, legacy_filename: &str) -> Result<()> {
 
     // Verify the converted file opens read-only (single-file format, no WAL
     // replay) before we rely on it.
-    GrafeoDB::open_read_only(&dst_path).map_err(|e| Error::StorageConversionFailed {
+    elastane_core::open_database_read_only(&dst_path).map_err(|e| Error::StorageConversionFailed {
         path: dst_path.display().to_string(),
         reason: format!("converted file failed to re-open: {e}"),
     })?;
@@ -249,7 +249,7 @@ fn convert_db(base_dir: &Path, legacy_filename: &str) -> Result<()> {
 /// names a `.grafeo` database that exists on disk. Aborts the migration (before
 /// any rename) if not.
 fn verify_staged_registry(base_dir: &Path, staged_path: &Path) -> Result<()> {
-    let db = GrafeoDB::open_read_only(staged_path).map_err(|e| Error::StagedRegistryInvalid {
+    let db = elastane_core::open_database_read_only(staged_path).map_err(|e| Error::StagedRegistryInvalid {
         reason: format!("staged registry failed to open: {e}"),
     })?;
     let registry = LayerRegistry::from_db(Arc::new(db));
@@ -349,7 +349,7 @@ fn dir_size(dir: &Path) -> Result<u64> {
 }
 
 fn open_db(path: &Path) -> Result<GrafeoDB> {
-    GrafeoDB::open(path).map_err(|e| Error::DatabaseOpenFailed {
+    elastane_core::open_database(path).map_err(|e| Error::DatabaseOpenFailed {
         path: path.display().to_string(),
         reason: e.to_string(),
     })

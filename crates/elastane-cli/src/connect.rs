@@ -802,6 +802,7 @@ async fn handle_memory_list(
         layer_id: layer.map(|s| elastane_core::LayerId::new(s).unwrap()),
         limit: None,
         after: None,
+        after_layer: None,
     };
 
     let response_bytes = post_json(transport, "/memory/list", &list_request, session_id)

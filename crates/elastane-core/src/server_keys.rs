@@ -1,0 +1,152 @@
+//! Property keys the server writes, and how a write treats each one.
+//!
+//! A caller may set only caller keys. Every other key is written by the
+//! server, and a write carries it forward by its class. The key gate and the
+//! carry rule both read the constants here, so they cannot drift apart.
+
+/// Keys whose value names the node.
+pub const IDENTITY_KEYS: &[&str] = &["canonical_id"];
+
+/// Keys derived from the body. They follow the body and are recomputed only
+/// when it changes.
+pub const BODY_DERIVED_KEYS: &[&str] = &["body", "embedding", "embedding_config_id"];
+
+/// Keys stamped by ingestion. Only an upsert sets them. An update carries them.
+pub const INGESTION_STAMP_KEYS: &[&str] = &["last_ingested_at"];
+
+/// Keys no write carries. A retired node is gone, not edited.
+pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at"];
+
+/// Other server-written keys. A write carries them unless the request names a
+/// value.
+pub const OTHER_SERVER_KEYS: &[&str] = &[
+    "memory_type",
+    "created_at",
+    "updated_at",
+    "extraction_group",
+    "summarized",
+];
+
+/// Prefix of the scanner's keys. The scanner recomputes them on every write.
+pub const SECRET_SCAN_KEY_PREFIX: &str = "secret_scan_";
+
+/// Prefix of reserved system keys such as `_decree_*`, `_provenance_*` and
+/// `_certification_*`. A key with this prefix is never a caller key.
+pub const RESERVED_KEY_PREFIX: &str = "_";
+
+/// Keys the server recomputes on a write.
+///
+/// A change to one of these never changes what a fact says. Consensus and the
+/// agreement keys ignore them. Matching `secret_scan_*` keys are in
+/// [`RECOMPUTED_KEY_PREFIXES`]. Vectors are excluded by value, not by name.
+pub const RECOMPUTED_KEYS: &[&str] = &["last_ingested_at", "embedding_config_id"];
+
+/// Key prefixes the server recomputes on a write.
+pub const RECOMPUTED_KEY_PREFIXES: &[&str] = &[SECRET_SCAN_KEY_PREFIX];
+
+/// How a write treats a server-written key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerKeyClass {
+    /// The node's own ID.
+    Identity,
+    /// Derived from the body.
+    BodyDerived,
+    /// Stamped by ingestion.
+    IngestionStamp,
+    /// Written by the secret scanner.
+    SecretScan,
+    /// Dropped by every write.
+    NeverCarried,
+    /// Carried forward unless the request names a value.
+    Other,
+}
+
+/// Classifies a key, or returns `None` for a caller key.
+pub fn server_key_class(key: &str) -> Option<ServerKeyClass> {
+    if IDENTITY_KEYS.contains(&key) {
+        Some(ServerKeyClass::Identity)
+    } else if BODY_DERIVED_KEYS.contains(&key) {
+        Some(ServerKeyClass::BodyDerived)
+    } else if INGESTION_STAMP_KEYS.contains(&key) {
+        Some(ServerKeyClass::IngestionStamp)
+    } else if NEVER_CARRIED_KEYS.contains(&key) {
+        Some(ServerKeyClass::NeverCarried)
+    } else if key.starts_with(SECRET_SCAN_KEY_PREFIX) {
+        Some(ServerKeyClass::SecretScan)
+    } else if OTHER_SERVER_KEYS.contains(&key) || key.starts_with(RESERVED_KEY_PREFIX) {
+        Some(ServerKeyClass::Other)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the server writes `key`, so a caller may not set it.
+pub fn is_server_written_key(key: &str) -> bool {
+    server_key_class(key).is_some()
+}
+
+/// Returns `true` when a write recomputes `key` rather than carrying it.
+pub fn is_recomputed_key(key: &str) -> bool {
+    RECOMPUTED_KEYS.contains(&key) || RECOMPUTED_KEY_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_listed_key_has_its_class() {
+        for key in IDENTITY_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::Identity));
+        }
+        for key in BODY_DERIVED_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::BodyDerived));
+        }
+        for key in INGESTION_STAMP_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::IngestionStamp));
+        }
+        for key in NEVER_CARRIED_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::NeverCarried));
+        }
+        for key in OTHER_SERVER_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::Other));
+        }
+    }
+
+    #[test]
+    fn prefixes_classify_future_keys() {
+        assert_eq!(server_key_class("_decree_strength"), Some(ServerKeyClass::Other));
+        assert_eq!(server_key_class("_future_system_key"), Some(ServerKeyClass::Other));
+        assert_eq!(server_key_class("secret_scan_action"), Some(ServerKeyClass::SecretScan));
+        assert_eq!(
+            server_key_class("secret_scan_anything"),
+            Some(ServerKeyClass::SecretScan)
+        );
+    }
+
+    #[test]
+    fn caller_keys_are_not_server_written() {
+        for key in [
+            "source_file",
+            "title",
+            "ordinal",
+            "heading_path",
+            "frontmatter.author",
+            "meta.priority",
+            "commit_sha",
+        ] {
+            assert!(!is_server_written_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn recomputed_keys_are_server_written() {
+        for key in RECOMPUTED_KEYS {
+            assert!(is_recomputed_key(key));
+            assert!(is_server_written_key(key));
+        }
+        assert!(is_recomputed_key("secret_scan_hits_json"));
+        assert!(!is_recomputed_key("body"));
+        assert!(!is_recomputed_key("created_at"));
+    }
+}

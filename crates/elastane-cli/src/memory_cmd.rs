@@ -66,8 +66,16 @@ pub(crate) enum MemoryAction {
         limit: usize,
 
         /// Cursor: canonical ID of the last item on the previous page.
+        ///
+        /// An ID can repeat across layers. Pair it with `--after-layer`. Without
+        /// it, the page restarts at the first copy of this ID and runs past
+        /// `--limit` until it has passed every copy.
         #[arg(long)]
         after: Option<String>,
+
+        /// Cursor: layer of the last item on the previous page.
+        #[arg(long, requires = "after")]
+        after_layer: Option<String>,
 
         /// Restrict to a specific layer.
         #[arg(long)]
@@ -567,10 +575,22 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
         MemoryAction::List {
             limit,
             after,
+            after_layer,
             layer,
             output,
             ..
-        } => cmd_list(&transport, session_id.as_deref(), limit, after, layer, output).await,
+        } => {
+            cmd_list(
+                &transport,
+                session_id.as_deref(),
+                limit,
+                after,
+                after_layer,
+                layer,
+                output,
+            )
+            .await
+        }
         MemoryAction::Get { id, output, .. } => cmd_get(&transport, session_id.as_deref(), &id, output).await,
         MemoryAction::Search {
             query,
@@ -764,13 +784,22 @@ async fn cmd_list(
     session_id: Option<&str>,
     limit: usize,
     after: Option<String>,
+    after_layer: Option<String>,
     layer: Option<String>,
     output: OutputFormat,
 ) -> CliResult<()> {
+    let after_layer = after_layer
+        .map(|s| {
+            LayerId::new(&s).map_err(|e| CliError::Validation {
+                reason: format!("invalid --after-layer: {e}"),
+            })
+        })
+        .transpose()?;
     let request = MemoryListRequest {
         layer_id: layer.map(|s| LayerId::new(&s).unwrap()),
         limit: Some(limit),
         after,
+        after_layer,
     };
     let bytes = post_json(transport, "/memory/list", &request, session_id)
         .await
@@ -1360,6 +1389,7 @@ async fn cmd_delete_all(
             layer_id: layer_id.clone(),
             limit: Some(1000),
             after: None,
+            after_layer: None,
         };
         let bytes = post_json(transport, "/memory/list", &request, session_id)
             .await

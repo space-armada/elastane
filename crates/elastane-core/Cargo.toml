@@ -9,6 +9,7 @@ rust-version.workspace = true
 elastane-secret-scanner = { path = "../elastane-secret-scanner" }
 gethostname.workspace = true
 grafeo.workspace = true
+grafeo-common.workspace = true
 grafeo-core.workspace = true
 md5.workspace = true
 serde.workspace = true
@@ -16,3 +17,6 @@ serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

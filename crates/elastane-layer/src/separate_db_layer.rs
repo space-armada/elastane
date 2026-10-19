@@ -43,10 +43,12 @@ impl SeparateDbLayer {
     /// Opens (or creates) a layer database at `{base_dir}/{id}.db`.
     pub fn open(base_dir: &Path, id: LayerId, priority: Priority) -> crate::Result<Self> {
         let db_path = base_dir.join(format!("{}.db", id.as_str()));
-        let db = Arc::new(GrafeoDB::open(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-            path: db_path.display().to_string(),
-            reason: e.to_string(),
-        })?);
+        let db = Arc::new(
+            elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                path: db_path.display().to_string(),
+                reason: e.to_string(),
+            })?,
+        );
         Ok(Self { db, id, priority })
     }
 
@@ -131,6 +133,42 @@ impl SeparateDbLayer {
         Ok(session.execute(gql)?)
     }
 }
+
+/// `_provenance_*` keys that record what consensus agreed on.
+///
+/// They describe a node's content. An edit that changes what consensus
+/// compares makes them false, so a write drops them. Keep in step with
+/// `import_subgraph` below. A test fails when a written key is in neither list.
+pub const AGREEMENT_PROVENANCE_KEYS: &[&str] = &[
+    "_provenance_agreeing_layers",
+    "_provenance_dissenting_layers",
+    "_provenance_materialized_from",
+    "_provenance_materialization_type",
+];
+
+/// `_provenance_*` keys that record where a node came from.
+///
+/// They stay true after an edit, so a write carries them. A `_provenance_*`
+/// key in neither list is carried too.
+pub const ORIGIN_PROVENANCE_KEYS: &[&str] = &[
+    "_provenance_origin_layer",
+    "_provenance_created_by",
+    "_provenance_created_at",
+    "_provenance_promoted_from",
+    "_provenance_promoted_by",
+    "_provenance_demoted_from",
+    "_provenance_demoted_by",
+    "_provenance_internalized_from_entity",
+    "_provenance_internalized_from_layer",
+    "_provenance_internalized_at",
+    "_provenance_internalized_by",
+    "_provenance_transferred_at",
+    "_provenance_derived_from_decree",
+    "_provenance_sync_source_instance",
+    "_provenance_sync_source_layer",
+    "_provenance_sync_rule_id",
+    "_provenance_sync_imported_at",
+];
 
 impl Layer for SeparateDbLayer {
     fn id(&self) -> &LayerId {

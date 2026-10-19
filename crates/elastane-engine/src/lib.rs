@@ -60,9 +60,9 @@ pub use fact_verify::{
 pub use graph_traversal::{
     AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,
 };
-pub use layer_stack::LayerStack;
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
+pub use layer_stack::{LayerStack, changes_consensus_compared_property};
 pub use provenance::{
     DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
 };

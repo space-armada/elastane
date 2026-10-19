@@ -782,6 +782,228 @@ pub(crate) fn enforce_subgraph_scan(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Metadata values
+// ---------------------------------------------------------------------------
+
+/// One step on the way from a metadata key to a string inside its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+/// Renders a path such as `tags[1]` or `outer.inner`. Used in diagnostics and
+/// in the persisted hit's `field`.
+pub(crate) fn render_path(path: &[PathSeg]) -> String {
+    let mut out = String::new();
+    for (i, seg) in path.iter().enumerate() {
+        match seg {
+            PathSeg::Key(k) if i == 0 => out.push_str(k),
+            PathSeg::Key(k) => {
+                out.push('.');
+                out.push_str(k);
+            }
+            PathSeg::Index(n) => out.push_str(&format!("[{n}]")),
+        }
+    }
+    out
+}
+
+/// A scanner hit inside a metadata value.
+#[derive(Debug, Clone)]
+pub(crate) struct MetadataHit {
+    pub path: Vec<PathSeg>,
+    pub hit: Hit,
+}
+
+/// Collects every string inside `value`, recursing into lists and maps.
+fn collect_strings<'a>(value: &'a Value, path: &mut Vec<PathSeg>, out: &mut Vec<(Vec<PathSeg>, &'a str)>) {
+    match value {
+        Value::String(s) => out.push((path.clone(), s.as_ref())),
+        Value::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                path.push(PathSeg::Index(i));
+                collect_strings(item, path, out);
+                path.pop();
+            }
+        }
+        Value::Map(map) => {
+            for (k, v) in map.iter() {
+                path.push(PathSeg::Key(k.as_str().to_owned()));
+                collect_strings(v, path, out);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scans every string inside the metadata values, including strings nested in
+/// lists and maps. Hits come back in key order, then in value order.
+///
+/// Keys are never scanned. The server-written keys are refused before this
+/// runs, so nothing here is scanner or provenance output.
+pub(crate) async fn scan_metadata_values(
+    metadata: &HashMap<String, Value>,
+    allowlist: &Allowlist,
+) -> Result<Vec<MetadataHit>, String> {
+    let mut keys: Vec<&String> = metadata.keys().collect();
+    keys.sort();
+
+    let mut hits = Vec::new();
+    for key in keys {
+        let mut strings = Vec::new();
+        collect_strings(&metadata[key], &mut vec![PathSeg::Key(key.clone())], &mut strings);
+        for (path, text) in strings {
+            for hit in scan_document_text(text, allowlist.clone()).await? {
+                hits.push(MetadataHit {
+                    path: path.clone(),
+                    hit,
+                });
+            }
+        }
+    }
+    Ok(hits)
+}
+
+/// Returns the string at `path`, or `None` when the path no longer leads to one.
+fn string_at<'a>(value: &'a Value, path: &[PathSeg]) -> Option<&'a str> {
+    match (path.split_first(), value) {
+        (None, Value::String(s)) => Some(s.as_ref()),
+        (Some((PathSeg::Index(i), rest)), Value::List(items)) => string_at(items.get(*i)?, rest),
+        (Some((PathSeg::Key(k), rest)), Value::Map(map)) => {
+            string_at(map.get(&grafeo_common::types::PropertyKey::from(k.as_str()))?, rest)
+        }
+        _ => None,
+    }
+}
+
+/// Returns a copy of `value` with the string at `path` replaced.
+fn with_string_at(value: &Value, path: &[PathSeg], replacement: &str) -> Value {
+    match (path.split_first(), value) {
+        (None, Value::String(_)) => Value::String(replacement.into()),
+        (Some((PathSeg::Index(i), rest)), Value::List(items)) => {
+            let rebuilt: Vec<Value> = items
+                .iter()
+                .enumerate()
+                .map(|(n, item)| {
+                    if n == *i {
+                        with_string_at(item, rest, replacement)
+                    } else {
+                        item.clone()
+                    }
+                })
+                .collect();
+            Value::List(rebuilt.into())
+        }
+        (Some((PathSeg::Key(k), rest)), Value::Map(map)) => {
+            let rebuilt: std::collections::BTreeMap<_, _> = map
+                .iter()
+                .map(|(key, item)| {
+                    if key.as_str() == k {
+                        (key.clone(), with_string_at(item, rest, replacement))
+                    } else {
+                        (key.clone(), item.clone())
+                    }
+                })
+                .collect();
+            Value::Map(std::sync::Arc::new(rebuilt))
+        }
+        _ => value.clone(),
+    }
+}
+
+/// Apply `policy` to the metadata hits, producing the outcome the persist layer
+/// should act on.
+///
+/// Mutates `metadata` in place under `Redact`. Each tuple's `field` is the
+/// rendered path, such as `title` or `tags[1]`. A `Reject` outcome names the key
+/// path and carries an elided window, never the matched bytes.
+pub(crate) fn enforce_metadata_scan(
+    metadata: &mut HashMap<String, Value>,
+    hits: Vec<MetadataHit>,
+    policy: SecretScanPolicy,
+    context_chars: usize,
+) -> SubgraphScanOutcome {
+    if hits.is_empty() {
+        return SubgraphScanOutcome::Pass;
+    }
+    let text_of = |metadata: &HashMap<String, Value>, path: &[PathSeg]| -> String {
+        let PathSeg::Key(key) = &path[0] else {
+            return String::new();
+        };
+        metadata
+            .get(key)
+            .and_then(|v| string_at(v, &path[1..]))
+            .unwrap_or("")
+            .to_owned()
+    };
+    match policy {
+        SecretScanPolicy::Reject => {
+            let first = &hits[0];
+            let text = text_of(metadata, &first.path);
+            let document = format!("metadata:{}", render_path(&first.path));
+            SubgraphScanOutcome::Reject {
+                details: RejectionDetails::from_hit(&text, &first.hit, document, context_chars),
+            }
+        }
+        SecretScanPolicy::Redact => {
+            use std::collections::BTreeMap;
+            let mut by_path: BTreeMap<String, (Vec<PathSeg>, Vec<Hit>)> = BTreeMap::new();
+            for mh in hits {
+                by_path
+                    .entry(render_path(&mh.path))
+                    .or_insert_with(|| (mh.path.clone(), Vec::new()))
+                    .1
+                    .push(mh.hit);
+            }
+            let mut tuples = Vec::new();
+            for (label, (path, path_hits)) in by_path {
+                let original = text_of(metadata, &path);
+                let (redacted, redaction_tuples) = redact_text(&original, &path_hits);
+                if let PathSeg::Key(key) = &path[0] {
+                    if let Some(current) = metadata.get(key) {
+                        let rebuilt = with_string_at(current, &path[1..], &redacted);
+                        metadata.insert(key.clone(), rebuilt);
+                    }
+                }
+                for t in redaction_tuples {
+                    tuples.push(MemoryRedactionTuple {
+                        field: label.clone(),
+                        rule_id: t.rule_id,
+                        original_offset: t.original_offset,
+                        redacted_offset: t.redacted_offset,
+                    });
+                }
+            }
+            SubgraphScanOutcome::Redact { tuples }
+        }
+        SecretScanPolicy::Flag => SubgraphScanOutcome::Flag {
+            tuples: hits
+                .into_iter()
+                .map(|mh| MemoryFlagTuple {
+                    field: render_path(&mh.path),
+                    rule_id: mh.hit.rule_id,
+                    offset: mh.hit.start,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// Converts a metadata scan outcome into the persistable hit list. Each hit
+/// names its field, so a reader can tell it from a body hit.
+pub(crate) fn metadata_outcome_hits(outcome: &SubgraphScanOutcome) -> Vec<PersistedScanHit> {
+    subgraph_outcome_hits(outcome)
+        .into_iter()
+        .map(|h| PersistedScanHit {
+            source: "metadata",
+            ..h
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1431,5 +1653,109 @@ mod tests {
         assert!(details.context.contains("see "));
         assert!(details.context.contains("[...]"));
         assert!(!details.context.contains(SYNTHETIC_AKIA_KEY));
+    }
+
+    // ── metadata values ─────────────────────────────────────────────
+
+    fn nested_metadata() -> HashMap<String, Value> {
+        let mut inner = std::collections::BTreeMap::new();
+        inner.insert(
+            grafeo_common::types::PropertyKey::from("token"),
+            Value::String(format!("see {SYNTHETIC_AKIA_KEY}").into()),
+        );
+        let mut m = HashMap::new();
+        m.insert("title".to_owned(), Value::String("clean".into()));
+        m.insert("count".to_owned(), Value::Int64(3));
+        m.insert(
+            "tags".to_owned(),
+            Value::List(
+                vec![
+                    Value::String("fine".into()),
+                    Value::String(format!("see {SYNTHETIC_AKIA_KEY}").into()),
+                ]
+                .into(),
+            ),
+        );
+        m.insert("outer".to_owned(), Value::Map(std::sync::Arc::new(inner)));
+        m
+    }
+
+    #[test]
+    fn render_path_marks_keys_and_indexes() {
+        let path = vec![
+            PathSeg::Key("outer".into()),
+            PathSeg::Key("tags".into()),
+            PathSeg::Index(2),
+        ];
+        assert_eq!(render_path(&path), "outer.tags[2]");
+        assert_eq!(render_path(&[PathSeg::Key("title".into())]), "title");
+    }
+
+    #[tokio::test]
+    async fn scan_metadata_values_reaches_strings_nested_in_lists_and_maps() {
+        let m = nested_metadata();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let paths: Vec<String> = hits.iter().map(|h| render_path(&h.path)).collect();
+        assert_eq!(paths, vec!["outer.token".to_owned(), "tags[1]".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn scan_metadata_values_passes_clean_values() {
+        let mut m = HashMap::new();
+        m.insert("title".to_owned(), Value::String("clean".into()));
+        m.insert("count".to_owned(), Value::Int64(3));
+        assert!(scan_metadata_values(&m, &Allowlist::empty()).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn enforce_metadata_scan_redacts_nested_strings_in_place() {
+        let mut m = nested_metadata();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
+        let persisted = metadata_outcome_hits(&outcome);
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted.iter().all(|h| h.source == "metadata"));
+        let fields: Vec<&str> = persisted.iter().filter_map(|h| h.field.as_deref()).collect();
+        assert!(fields.contains(&"tags[1]") && fields.contains(&"outer.token"));
+
+        let rendered = format!("{m:?}");
+        assert!(
+            !rendered.contains(SYNTHETIC_AKIA_KEY),
+            "redaction left bytes: {rendered}"
+        );
+        // Clean strings and non-strings are untouched.
+        assert_eq!(m["title"], Value::String("clean".into()));
+        assert_eq!(m["count"], Value::Int64(3));
+    }
+
+    #[tokio::test]
+    async fn enforce_metadata_scan_reject_names_the_path_without_the_bytes() {
+        let mut m = nested_metadata();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let SubgraphScanOutcome::Reject { details } = outcome else {
+            panic!("expected reject");
+        };
+        let message = details.render_message();
+        assert!(message.contains("metadata:outer.token"), "{message}");
+        assert!(!message.contains(SYNTHETIC_AKIA_KEY), "{message}");
+    }
+
+    #[tokio::test]
+    async fn enforce_metadata_scan_flag_keeps_values_and_records_fields() {
+        let mut m = nested_metadata();
+        let before = format!("{m:?}").len();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
+        assert_eq!(format!("{m:?}").len(), before);
+        let persisted = metadata_outcome_hits(&outcome);
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted.iter().all(|h| h.redacted_offset.is_none()));
+    }
+
+    #[test]
+    fn scanner_property_keys_sit_under_the_reserved_prefix() {
+        assert!(SECRET_SCAN_ACTION_PROPERTY.starts_with(elastane_core::SECRET_SCAN_KEY_PREFIX));
+        assert!(SECRET_SCAN_HITS_PROPERTY.starts_with(elastane_core::SECRET_SCAN_KEY_PREFIX));
     }
 }

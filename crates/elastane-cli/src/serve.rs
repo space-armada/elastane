@@ -5899,6 +5899,11 @@ async fn memory_add(
     let context_chars = state.secret_scan_context_chars;
     let doc_label = memory_add_document_label(&request);
 
+    // Refuse a server-written metadata key before any scan, extraction or write.
+    // The same gate and typed conversion serve both branches below.
+    let caller_metadata =
+        crate::memory_write::caller_metadata_to_properties(request.metadata.take()).map_err(map_ingest_error)?;
+
     // Resolve the writable target layer and load the active allowlist under
     // one brief manager-lock scope. The lock is dropped before scanning so
     // it doesn't span the embedding/extraction `await` points or the
@@ -5916,25 +5921,23 @@ async fn memory_add(
     // Document-level secret scan: must run before extraction (which would
     // ship the content into the LLM provider's prompt) and before the embed
     // call below. The on-hit diagnostic carries an *elided* context window;
-    // matched bytes never appear in any field of the rejection.
-    let doc_hits = crate::secret_scan::scan_document_text(&request.content, doc_allowlist)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let doc_outcome =
-        crate::secret_scan::enforce_document_scan(&request.content, doc_hits, policy, &doc_label, context_chars);
-    let doc_persisted_hits = crate::secret_scan::document_outcome_hits(&doc_outcome);
-    match doc_outcome {
-        crate::secret_scan::DocumentScanOutcome::Pass => {}
-        crate::secret_scan::DocumentScanOutcome::Reject { details } => {
-            return Err((StatusCode::BAD_REQUEST, details.render_message()));
-        }
-        crate::secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => {
-            request.content = redacted_text;
-        }
-        crate::secret_scan::DocumentScanOutcome::Flag { .. } => {
-            // Flag preserves text; tuples ride on persisted metadata below.
-        }
-    }
+    // matched bytes never appear in any field of the rejection. The metadata
+    // values are scanned in the same pass, including strings nested in lists and
+    // maps, so one combined hit list decides the stored action. Under redact,
+    // both the body and the metadata come back rewritten.
+    let scanned = crate::memory_write::scan_write(
+        std::mem::take(&mut request.content),
+        caller_metadata,
+        &doc_allowlist,
+        policy,
+        context_chars,
+        &doc_label,
+    )
+    .await
+    .map_err(map_ingest_error)?;
+    request.content = scanned.content;
+    let caller_metadata = scanned.metadata;
+    let doc_persisted_hits = scanned.hits;
 
     // Run extraction and embedding BEFORE acquiring the database lock to
     // avoid holding a sync mutex across async await points.
@@ -6073,48 +6076,26 @@ async fn memory_add(
                 continue;
             }
 
-            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-            properties.insert(
-                "canonical_id".to_owned(),
-                grafeo::Value::String(canonical_id.clone().into()),
+            // The assertion time is stamped once at first insert. Existence-skip
+            // leaves a re-add untouched, so this records when the claim was first
+            // asserted — the signal fact-merge survivor selection and provenance
+            // derivation read.
+            let properties = crate::memory_write::compose_properties(
+                crate::memory_write::MemoryDraft {
+                    canonical_id: canonical_id.clone(),
+                    body: fact.text.clone(),
+                    memory_type: request.memory_type.clone(),
+                    caller_keys: caller_metadata.clone(),
+                    embedding: embeddings.get(i).cloned(),
+                    embedding_config_id: state.embedding_config_id,
+                    scan: scan_property_pair.clone(),
+                    decree_strength: None,
+                    extraction_group: Some(group_id.clone()),
+                    created_at: Some(now_epoch_ms()),
+                    last_ingested_at: None,
+                },
+                None,
             );
-            properties.insert("body".to_owned(), grafeo::Value::String(fact.text.clone().into()));
-            // Stamp the assertion time once at first insert. Existence-skip leaves a
-            // re-add untouched, so this records when the claim was first asserted —
-            // the signal fact-merge survivor selection and provenance derivation read.
-            properties.insert("created_at".to_owned(), grafeo::Value::Int64(now_epoch_ms()));
-            properties.insert(
-                "extraction_group".to_owned(),
-                grafeo::Value::String(group_id.clone().into()),
-            );
-            if let Some(ref mt) = request.memory_type {
-                properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-            }
-            if let Some(ref metadata) = request.metadata {
-                for (k, v) in metadata {
-                    if let Some(s) = v.as_str() {
-                        properties.insert(k.clone(), grafeo::Value::String(s.to_owned().into()));
-                    }
-                }
-            }
-            if let Some(vec) = embeddings.get(i) {
-                properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-            }
-            if let Some(config_id) = state.embedding_config_id {
-                properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-            }
-            // Scanner-authored properties land after the metadata loop so any
-            // caller-supplied `secret_scan_*` keys are overwritten.
-            if let Some((action, ref hits_json)) = scan_property_pair {
-                properties.insert(
-                    crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
-                    grafeo::Value::String(action.to_owned().into()),
-                );
-                properties.insert(
-                    crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
-                    grafeo::Value::String(hits_json.clone().into()),
-                );
-            }
 
             stack
                 .insert_node(layer_id.as_str(), "Memory", properties, &actor)
@@ -6140,51 +6121,28 @@ async fn memory_add(
             rejection: None,
         }))
     } else {
-        // Store content as-is (original behavior).
+        // Store content as-is. The ID is decided here once, and the stored node,
+        // the materialization trigger and the response all use it.
         let canonical_id = uuid::Uuid::new_v4().to_string();
 
-        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert(
-            "canonical_id".to_owned(),
-            grafeo::Value::String(canonical_id.clone().into()),
+        // The decree strength is stamped only on this path; the infer path is
+        // rejected up front.
+        let properties = crate::memory_write::compose_properties(
+            crate::memory_write::MemoryDraft {
+                canonical_id: canonical_id.clone(),
+                body: request.content,
+                memory_type: request.memory_type,
+                caller_keys: caller_metadata,
+                embedding: embeddings.into_iter().next(),
+                embedding_config_id: state.embedding_config_id,
+                scan: scan_property_pair,
+                decree_strength,
+                extraction_group: None,
+                created_at: Some(now_epoch_ms()),
+                last_ingested_at: None,
+            },
+            None,
         );
-        properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
-        if let Some(ref mt) = request.memory_type {
-            properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-        }
-        if let Some(metadata) = request.metadata {
-            for (k, v) in metadata {
-                if let Some(s) = v.as_str() {
-                    properties.insert(k, grafeo::Value::String(s.to_owned().into()));
-                }
-            }
-        }
-        if let Some(vec) = embeddings.into_iter().next() {
-            properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-        }
-        if let Some(config_id) = state.embedding_config_id {
-            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-        }
-        // Stamp the decree strength when authoring a decree. Only the
-        // store-as-is path carries it; the infer path is rejected up front.
-        if let Some(strength) = decree_strength {
-            properties.insert(
-                "_decree_strength".to_owned(),
-                grafeo::Value::String(strength.as_str().into()),
-            );
-        }
-        // Scanner-authored properties land after the metadata loop so any
-        // caller-supplied `secret_scan_*` keys are overwritten.
-        if let Some((action, ref hits_json)) = scan_property_pair {
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_ACTION_PROPERTY.to_owned(),
-                grafeo::Value::String(action.to_owned().into()),
-            );
-            properties.insert(
-                crate::secret_scan::SECRET_SCAN_HITS_PROPERTY.to_owned(),
-                grafeo::Value::String(hits_json.clone().into()),
-            );
-        }
 
         stack
             .insert_node(layer_id.as_str(), "Memory", properties, &actor)
@@ -6277,12 +6235,73 @@ async fn memory_update(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<MemoryUpdateRequest>,
+    Json(mut request): Json<MemoryUpdateRequest>,
 ) -> ApiResult<MemoryUpdateResponse> {
-    // Pre-embed new content before acquiring the lock.
+    // Refuse a server-written metadata key (a metadata `canonical_id` included)
+    // before any lookup, scan or write.
+    let caller_metadata =
+        crate::memory_write::caller_metadata_to_properties(request.metadata.take()).map_err(map_ingest_error)?;
+
+    // Find the owning layer and load the active allowlist under one brief lock,
+    // so the scan and the embedding call below run without it. A missing node is
+    // a 404 here, before any content leaves the server.
+    let (scan_layer_id, allowlist_records) = {
+        let manager = lock_manager(&state)?;
+        let (stack, search_layer_ids) = if let Some(sid) = extract_session_id(&headers) {
+            let sessions = state
+                .sessions
+                .read()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+            let session = lookup_session(&sessions, &sid)?;
+            let ids: Vec<String> = session
+                .active_layer_ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            let s = manager
+                .build_active_layer_stack(&session.activation, &session.project)
+                .map_err(map_error)?;
+            (s, ids)
+        } else {
+            let s = manager.build_layer_stack().map_err(map_error)?;
+            let ids: Vec<String> = manager.layer_ids().into_iter().map(String::from).collect();
+            (s, ids)
+        };
+        let owning = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+        let records = match manager.registry() {
+            Some(registry) => registry
+                .load_active_allowlist(now_epoch_ms())
+                .unwrap_or_else(|_| Vec::new()),
+            None => Vec::new(),
+        };
+        (owning, records)
+    };
+    let scan_layer = LayerId::new(&scan_layer_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
+    let allowlist =
+        crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&scan_layer), Some(&request.canonical_id))
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    // Scan the new body and the metadata values together. Update ran no scan
+    // before, so a secret in either went straight to storage.
+    let policy = state.secret_scan_policy;
+    let scanned = crate::memory_write::scan_write(
+        std::mem::take(&mut request.content),
+        caller_metadata,
+        &allowlist,
+        policy,
+        state.secret_scan_context_chars,
+        &request.canonical_id,
+    )
+    .await
+    .map_err(map_ingest_error)?;
+    let scan_property_pair = crate::secret_scan::persisted_scan_properties(&scanned.hits, policy);
+
+    // Pre-embed the new content, redacted when the policy says so, before
+    // acquiring the lock.
     let content_embedding = if let Some(provider) = &state.embedding_provider {
         let vectors = provider
-            .embed(&[request.content.as_str()], EmbedKind::Document, None)
+            .embed(&[scanned.content.as_str()], EmbedKind::Document, None)
             .await
             .map_err(|e| {
                 (
@@ -6320,6 +6339,19 @@ async fn memory_update(
 
     // Find which layer owns this node.
     let owning_layer_id = find_node_layer(&stack, &search_layer_ids, &request.canonical_id)?;
+
+    // The scan above used the allowlist of the layer found before the lock was
+    // dropped. Another writer can move the owning copy in between, and then the
+    // scan ran against the wrong layer's entries. Refuse rather than write.
+    if owning_layer_id != scan_layer_id {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "memory {} changed layers during the update; retry",
+                request.canonical_id
+            ),
+        ));
+    }
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
@@ -6366,47 +6398,27 @@ async fn memory_update(
             .flatten(),
     };
 
-    let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-    properties.insert(
-        "canonical_id".to_owned(),
-        grafeo::Value::String(request.canonical_id.clone().into()),
+    // `upsert_node` fully replaces properties, so the server-written keys the
+    // node already holds are carried by the shared write service. That keeps the
+    // certification, whose fingerprint then speaks: an edit that changes content
+    // no longer matches the stored fingerprint, so the certification goes stale
+    // with its metadata retained rather than vanishing.
+    let properties = crate::memory_write::compose_properties(
+        crate::memory_write::MemoryDraft {
+            canonical_id: request.canonical_id.clone(),
+            body: scanned.content,
+            memory_type: request.memory_type,
+            caller_keys: scanned.metadata,
+            embedding: content_embedding,
+            embedding_config_id: state.embedding_config_id,
+            scan: scan_property_pair,
+            decree_strength: effective_decree_strength,
+            extraction_group: None,
+            created_at: None,
+            last_ingested_at: None,
+        },
+        existing.as_ref().map(|sg| &sg.properties),
     );
-    properties.insert("body".to_owned(), grafeo::Value::String(request.content.into()));
-    if let Some(ref mt) = request.memory_type {
-        properties.insert("memory_type".to_owned(), grafeo::Value::String(mt.clone().into()));
-    }
-    if let Some(metadata) = request.metadata {
-        for (k, v) in metadata {
-            if let Some(s) = v.as_str() {
-                properties.insert(k, grafeo::Value::String(s.to_owned().into()));
-            }
-        }
-    }
-    if let Some(vec) = content_embedding {
-        properties.insert("embedding".to_owned(), grafeo::Value::from(vec.as_slice()));
-    }
-    if let Some(config_id) = state.embedding_config_id {
-        properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-    }
-    if let Some(strength) = effective_decree_strength {
-        properties.insert(
-            "_decree_strength".to_owned(),
-            grafeo::Value::String(strength.as_str().into()),
-        );
-    }
-
-    // Carry the certification onto the revised node. Because `upsert_node`
-    // fully replaces properties, omitting these would drop the review marker
-    // outright. Preserving them lets the content fingerprint speak: an edit that
-    // changes content no longer matches the stored fingerprint, so the
-    // certification goes stale with its metadata retained rather than vanishing.
-    if let Some(ref sg) = existing {
-        for (k, v) in &sg.properties {
-            if k.starts_with("_certification_") {
-                properties.insert(k.clone(), v.clone());
-            }
-        }
-    }
 
     let (_returned_cid, outcome) = stack
         .upsert_node(&owning_layer_id, "Memory", properties, &["embedding"], &actor)
@@ -6781,14 +6793,35 @@ async fn memory_list(
         }
     }
 
-    // Stable sort for cursor-based pagination.
-    memories.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+    // Order by (canonical_id, layer). A client-chosen ID can repeat across
+    // layers, so the ID alone is not a position.
+    memories.sort_by(|a, b| {
+        a.canonical_id
+            .cmp(&b.canonical_id)
+            .then_with(|| a.source_layer.as_str().cmp(b.source_layer.as_str()))
+    });
 
-    // Apply cursor: skip items up to and including the cursor value.
-    if let Some(ref cursor) = request.after
-        && let Some(pos) = memories.iter().position(|m| m.canonical_id == *cursor)
-    {
-        memories.drain(..=pos);
+    if request.after_layer.is_some() && request.after.is_none() {
+        return Err((StatusCode::BAD_REQUEST, "after_layer requires after".to_owned()));
+    }
+
+    // Apply the cursor by comparison, not by position. A cursor whose item has
+    // since been retired or moved still resumes in the right place instead of
+    // restarting from the top.
+    //
+    // An `after` with no `after_layer`, as an older client sends, resumes before
+    // every copy of that ID, so items repeat rather than vanish.
+    let mut copies_to_pass = 0;
+    if let Some(ref after) = request.after {
+        match request.after_layer {
+            Some(ref after_layer) => memories.retain(|m| {
+                (m.canonical_id.as_str(), m.source_layer.as_str()) > (after.as_str(), after_layer.as_str())
+            }),
+            None => {
+                memories.retain(|m| m.canonical_id.as_str() >= after.as_str());
+                copies_to_pass = memories.iter().take_while(|m| m.canonical_id == *after).count();
+            }
+        }
     }
 
     let total_count = memories.len();
@@ -6801,12 +6834,20 @@ async fn memory_list(
         return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
     }
 
+    // The page for an old-form cursor runs past `limit` until it has passed
+    // every copy of the cursor ID and holds one item after them. Otherwise that
+    // client would send the same ID again and never advance.
     let has_more = match request.limit {
-        Some(limit) if total_count > limit => {
-            memories.truncate(limit);
-            true
+        Some(limit) => {
+            let page_len = limit.max(if copies_to_pass > 0 { copies_to_pass + 1 } else { 0 });
+            if total_count > page_len {
+                memories.truncate(page_len);
+                true
+            } else {
+                false
+            }
         }
-        _ => false,
+        None => false,
     };
 
     Ok(Json(MemoryListResponse {
@@ -7011,12 +7052,13 @@ pub(crate) fn fact_canonical_id(layer_id: &str, memory_type: Option<&str>, text:
     format!("fact:{}:{:x}", layer_id, hasher.finalize())
 }
 
-/// Maps a shared-ingestion-service error onto an HTTP response. Engine and core
-/// errors keep their precise status via [`map_error`]; service-authored messages
-/// are internal-class.
+/// Maps a shared write-service error onto an HTTP response. Engine and core
+/// errors keep their precise status via [`map_error`]; a refused request is a
+/// 400; other service-authored messages are internal-class.
 fn map_ingest_error(error: crate::memory_ingest::IngestError) -> (StatusCode, String) {
     match error {
         crate::memory_ingest::IngestError::Engine(e) => map_error(e),
+        crate::memory_ingest::IngestError::Invalid(m) => (StatusCode::BAD_REQUEST, m),
         crate::memory_ingest::IngestError::Message(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
     }
 }
@@ -7749,6 +7791,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         elastane_engine::Error::NotCertified { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
+        elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. }) => StatusCode::CONFLICT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
@@ -8945,7 +8988,7 @@ mod tests {
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
-                "items": [ { "content": "a clean body", "actor": "alice", "metadata": { "canonical_id": "ui-run-1" } } ],
+                "items": [ { "content": "a clean body", "actor": "alice", "metadata": { "canonical_id": "ingest:doc:ui-run-1" } } ],
                 "ingestion_run": { "run_uuid": run_uuid, "argv": ["--directory", "docs"] }
             }))
             .send()
@@ -12280,12 +12323,11 @@ mod tests {
         assert!(hits_json.contains("aws-access-token"));
     }
 
-    /// Caller-supplied metadata with reserved `secret_scan_*` keys must not
-    /// override the scanner's authoritative writes. Persists with an attempt
-    /// to spoof `secret_scan_action: "passed"` and asserts the scanner's
-    /// `"flagged"` value wins.
+    /// Caller-supplied metadata with reserved `secret_scan_*` keys is refused
+    /// before any write. A spoof of `secret_scan_action: "passed"` gets a 400
+    /// that names the key, and nothing is stored.
     #[test]
-    fn memory_add_caller_metadata_cannot_spoof_secret_scan_properties() {
+    fn memory_add_refuses_caller_metadata_that_spoofs_secret_scan_properties() {
         let dir = tempfile::tempdir().unwrap();
         init_search_db(dir.path());
 
@@ -12312,17 +12354,13 @@ mod tests {
             }))
             .send()
             .unwrap();
-        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.status(), 400);
+        let message = resp.text().unwrap();
+        assert!(message.contains("secret_scan_action"), "{message}");
+        assert!(!message.contains("passed"), "{message}");
 
         let listing = list_memories(&server, &client);
-        let mem = &listing["memories"].as_array().unwrap()[0];
-        let props = &mem["properties"];
-        assert_eq!(property_string(props, "secret_scan_action"), Some("flagged"));
-        assert!(
-            property_string(props, "secret_scan_hits_json")
-                .unwrap()
-                .contains("aws-access-token")
-        );
+        assert!(listing["memories"].as_array().unwrap().is_empty());
     }
 
     /// Posts to `/sync/export-subgraph` and returns the parsed `subgraph`
@@ -12808,7 +12846,7 @@ mod tests {
         // properties, including a `canonical_id` value that overrides the
         // server-generated UUID. This gives the test a stable canonical_id to
         // re-ingest against without changing the protocol.
-        let cid = "noop-fixed-cid-1";
+        let cid = "ingest:doc:noop-fixed-cid-1";
         let payload = serde_json::json!({
             "items": [{
                 "content": "stable body",
@@ -12905,7 +12943,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "dry-run-created-cid";
+        let cid = "ingest:doc:dry-run-created-cid";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -12963,7 +13001,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "dry-run-unchanged-cid";
+        let cid = "ingest:doc:dry-run-unchanged-cid";
         let payload = serde_json::json!({
             "items": [{
                 "content": "stable body",
@@ -13029,7 +13067,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "dry-run-updated-cid";
+        let cid = "ingest:doc:dry-run-updated-cid";
 
         let first = client
             .post(format!("{}/memory/add-batch", server.base_url))
@@ -13107,7 +13145,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "ingestion-run-bad-uuid-cid";
+        let cid = "ingest:doc:ingestion-run-bad-uuid-cid";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13155,7 +13193,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "ingestion-run-oversized-argv-cid";
+        let cid = "ingest:doc:ingestion-run-oversized-argv-cid";
         let oversized = "x".repeat(elastane_protocol::INGESTION_RUN_ARGV_ELEMENT_MAX_BYTES + 1);
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
@@ -13203,7 +13241,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "ingestion-run-ok-cid";
+        let cid = "ingest:doc:ingestion-run-ok-cid";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13248,7 +13286,7 @@ mod tests {
 
         // Backward compatibility: a request without `ingestion_run` must
         // continue to behave exactly as before.
-        let cid = "ingestion-run-omitted-cid";
+        let cid = "ingest:doc:ingestion-run-omitted-cid";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13285,7 +13323,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let memory_cid = "ingestion-run-create-mem-cid";
+        let memory_cid = "ingest:doc:ingestion-run-create-mem-cid";
         let run_uuid = "11111111-2222-3333-4444-555555555555";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
@@ -13369,8 +13407,8 @@ mod tests {
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
                 "items": [
-                    { "content": "a perfectly clean body", "actor": "alice", "metadata": { "canonical_id": "run-list-clean" } },
-                    { "content": format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""), "actor": "alice", "metadata": { "canonical_id": "run-list-secret" } }
+                    { "content": "a perfectly clean body", "actor": "alice", "metadata": { "canonical_id": "ingest:doc:run-list-clean" } },
+                    { "content": format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\""), "actor": "alice", "metadata": { "canonical_id": "ingest:doc:run-list-secret" } }
                 ],
                 "ingestion_run": { "run_uuid": run_uuid, "argv": ["--directory", "docs"] }
             }))
@@ -13421,7 +13459,7 @@ mod tests {
 
         let run_a = "66666666-7777-8888-9999-aaaaaaaaaaaa";
         let run_b = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
-        for (run_uuid, cid) in [(run_a, "filter-mem-a"), (run_b, "filter-mem-b")] {
+        for (run_uuid, cid) in [(run_a, "ingest:doc:filter-mem-a"), (run_b, "ingest:doc:filter-mem-b")] {
             let resp = client
                 .post(format!("{}/memory/add-batch", server.base_url))
                 .json(&serde_json::json!({
@@ -13462,8 +13500,8 @@ mod tests {
         let client = reqwest::blocking::Client::new();
 
         let run_uuid = "22222222-3333-4444-5555-666666666666";
-        let mem_first = "ingestion-run-reuse-mem-1";
-        let mem_second = "ingestion-run-reuse-mem-2";
+        let mem_first = "ingest:doc:ingestion-run-reuse-mem-1";
+        let mem_second = "ingest:doc:ingestion-run-reuse-mem-2";
 
         for cid in [mem_first, mem_second] {
             let resp = client
@@ -13516,7 +13554,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "ingestion-run-unchanged-mem";
+        let cid = "ingest:doc:ingestion-run-unchanged-mem";
         let run_a = "33333333-4444-5555-6666-777777777777";
         let run_b = "44444444-5555-6666-7777-888888888888";
         let body = serde_json::json!({
@@ -13578,8 +13616,8 @@ mod tests {
         let client = reqwest::blocking::Client::new();
 
         let run_uuid = "55555555-6666-7777-8888-999999999999";
-        let mem_alice = "cross-layer-alice-mem";
-        let mem_shared = "cross-layer-shared-mem";
+        let mem_alice = "ingest:doc:cross-layer-alice-mem";
+        let mem_shared = "ingest:doc:cross-layer-shared-mem";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13653,7 +13691,7 @@ mod tests {
                 "items": [{
                     "content": "dry-run body",
                     "actor": "alice",
-                    "metadata": { "canonical_id": "dry-run-mem-cid" }
+                    "metadata": { "canonical_id": "ingest:doc:dry-run-mem-cid" }
                 }],
                 "ingestion_run": { "run_uuid": run_uuid, "argv": [] },
                 "dry_run": true
@@ -13671,7 +13709,10 @@ mod tests {
                 "dry-run must not create an IngestionRun node"
             );
             assert!(
-                layer.node_by_canonical_id("dry-run-mem-cid").unwrap().is_none(),
+                layer
+                    .node_by_canonical_id("ingest:doc:dry-run-mem-cid")
+                    .unwrap()
+                    .is_none(),
                 "dry-run must not persist the Memory either"
             );
         });
@@ -13685,7 +13726,7 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "no-run-mem-cid";
+        let cid = "ingest:doc:no-run-mem-cid";
         let resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13720,7 +13761,7 @@ mod tests {
 
         // Pin a stable canonical_id via the metadata pass-through so the
         // history lookup has something to query against.
-        let cid = "memory-update-timeline-cid";
+        let cid = "ingest:doc:memory-update-timeline-cid";
         let add_resp = client
             .post(format!("{}/memory/add-batch", server.base_url))
             .json(&serde_json::json!({
@@ -13813,17 +13854,12 @@ mod tests {
         // and therefore wipes on full overwrite, which would defeat the
         // no-op detection. Strictly user-authored seeds make the no-op
         // semantic observable.
-        let cid = "memory-update-noop-cid";
-        let add_resp = client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
-                "content": "stable body",
-                "actor": "alice",
-                "metadata": { "canonical_id": cid }
-            }))
-            .send()
-            .unwrap();
-        assert_eq!(add_resp.status(), 200);
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "stable body", "actor": "alice" }),
+        );
+        let cid = cid.as_str();
 
         let update_resp = client
             .post(format!("{}/memory/update", server.base_url))
@@ -13895,6 +13931,19 @@ mod tests {
         entries.last().unwrap()["after"].clone()
     }
 
+    /// Adds a memory through `/memory/add` and returns the ID the server stored it
+    /// under. The response ID is the stored ID, so tests need not pick one.
+    fn add_memory(client: &reqwest::blocking::Client, base_url: &str, body: serde_json::Value) -> String {
+        let resp = client
+            .post(format!("{base_url}/memory/add"))
+            .json(&body)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let parsed: serde_json::Value = resp.json().unwrap();
+        parsed["canonical_id"].as_str().unwrap().to_owned()
+    }
+
     #[test]
     fn memory_add_with_decree_marks_the_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -13902,20 +13951,17 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "decree-add-cid";
-        let resp = client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({
                 "content": "S3 buckets must not be public",
                 "actor": "svc",
-                "metadata": { "canonical_id": cid },
                 "decree_strength": "binding"
-            }))
-            .send()
-            .unwrap();
-        assert_eq!(resp.status(), 200);
+            }),
+        );
 
-        let after = latest_after_snapshot(&client, &server.base_url, cid);
+        let after = latest_after_snapshot(&client, &server.base_url, &cid);
         assert_eq!(
             after["_decree_strength"]["String"].as_str(),
             Some("binding"),
@@ -13969,17 +14015,16 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "decree-preserve-cid";
-        client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({
                 "content": "original",
                 "actor": "svc",
-                "metadata": { "canonical_id": cid },
                 "decree_strength": "binding"
-            }))
-            .send()
-            .unwrap();
+            }),
+        );
+        let cid = cid.as_str();
 
         // A plain revise (no decree flag) must not silently demote the decree.
         let resp = client
@@ -14013,17 +14058,16 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "decree-flip-cid";
-        client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({
                 "content": "policy",
                 "actor": "svc",
-                "metadata": { "canonical_id": cid },
                 "decree_strength": "binding"
-            }))
-            .send()
-            .unwrap();
+            }),
+        );
+        let cid = cid.as_str();
 
         let resp = client
             .post(format!("{}/memory/update", server.base_url))
@@ -14052,17 +14096,16 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "decree-clear-cid";
-        client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({
                 "content": "policy",
                 "actor": "svc",
-                "metadata": { "canonical_id": cid },
                 "decree_strength": "binding"
-            }))
-            .send()
-            .unwrap();
+            }),
+        );
+        let cid = cid.as_str();
 
         let resp = client
             .post(format!("{}/memory/clear-decree", server.base_url))
@@ -14103,16 +14146,12 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let cid = "not-a-decree-cid";
-        client
-            .post(format!("{}/memory/add", server.base_url))
-            .json(&serde_json::json!({
-                "content": "plain fact",
-                "actor": "svc",
-                "metadata": { "canonical_id": cid }
-            }))
-            .send()
-            .unwrap();
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "plain fact", "actor": "svc" }),
+        );
+        let cid = cid.as_str();
 
         let resp = client
             .post(format!("{}/memory/clear-decree", server.base_url))
@@ -14120,6 +14159,468 @@ mod tests {
             .send()
             .unwrap();
         assert_eq!(resp.status(), 409, "clearing a non-decree must be a loud error");
+    }
+
+    // ── shared write service: key gate, IDs, typed values, carry ────
+
+    fn post_status_and_text(client: &reqwest::blocking::Client, url: String, body: serde_json::Value) -> (u16, String) {
+        let resp = client.post(url).json(&body).send().unwrap();
+        (resp.status().as_u16(), resp.text().unwrap_or_default())
+    }
+
+    fn extract_properties(server: &TestServer, client: &reqwest::blocking::Client, cid: &str) -> serde_json::Value {
+        let resp = client
+            .post(format!("{}/memory/extract", server.base_url))
+            .json(&serde_json::json!({ "canonical_id": cid }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.json::<serde_json::Value>().unwrap()["properties"].clone()
+    }
+
+    #[test]
+    fn add_batch_refuses_a_reserved_metadata_key_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let (status, text) = post_status_and_text(
+            &client,
+            format!("{}/memory/add-batch", server.base_url),
+            serde_json::json!({ "items": [
+                { "content": "fine", "actor": "a", "metadata": { "canonical_id": "ingest:doc:fine" } },
+                { "content": "forged", "actor": "a", "metadata": {
+                    "canonical_id": "ingest:doc:forged", "_decree_strength": "binding-value" } }
+            ]}),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("_decree_strength"), "{text}");
+        assert!(!text.contains("binding-value"), "{text}");
+        assert!(
+            list_memories(&server, &client)["memories"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn add_batch_refuses_bad_ids_infer_and_decree_strength() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let url = format!("{}/memory/add-batch", server.base_url);
+
+        let bad_items = [
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": "plain" } }),
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": 5 } }),
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": "" } }),
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": "ingest:a\nb" } }),
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": "ingest: padded " } }),
+            serde_json::json!({ "content": "x", "actor": "a", "metadata": { "canonical_id": format!("ingest:{}", "a".repeat(2048)) } }),
+            serde_json::json!({ "content": "x", "actor": "a", "infer": true }),
+            serde_json::json!({ "content": "x", "actor": "a", "decree_strength": "binding" }),
+        ];
+        for item in bad_items {
+            let (status, text) = post_status_and_text(&client, url.clone(), serde_json::json!({ "items": [item] }));
+            assert_eq!(status, 400, "{text}");
+        }
+        assert!(
+            list_memories(&server, &client)["memories"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn add_refuses_metadata_canonical_id_and_server_written_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let url = format!("{}/memory/add", server.base_url);
+
+        for key in [
+            "canonical_id",
+            "retired_at",
+            "body",
+            "_decree_strength",
+            "_provenance_x",
+            "created_at",
+        ] {
+            let (status, text) = post_status_and_text(
+                &client,
+                url.clone(),
+                serde_json::json!({ "content": "x", "actor": "a", "metadata": { key: "v" } }),
+            );
+            assert_eq!(status, 400, "{key}: {text}");
+            assert!(text.contains(key), "{key}: {text}");
+        }
+        // The same keys are refused on the infer branch, before extraction.
+        let (status, _) = post_status_and_text(
+            &client,
+            url,
+            serde_json::json!({ "content": "x", "actor": "a", "infer": true, "metadata": { "_x": "v" } }),
+        );
+        assert_eq!(status, 400);
+        assert!(
+            list_memories(&server, &client)["memories"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn add_stores_typed_metadata_and_created_at_under_the_returned_id() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({
+                "content": "typed", "actor": "a",
+                "metadata": { "count": 5, "tags": ["x", "y"], "title": "T" }
+            }),
+        );
+        let props = extract_properties(&server, &client, &cid);
+        assert_eq!(props["count"]["Int64"].as_i64(), Some(5));
+        assert!(props["tags"].get("List").is_some(), "{props}");
+        assert_eq!(property_string(&props, "title"), Some("T"));
+        assert!(props["created_at"]["Int64"].as_i64().is_some(), "{props}");
+    }
+
+    #[test]
+    fn update_refuses_reserved_metadata_and_leaves_the_node_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "original", "actor": "a" }),
+        );
+
+        for key in [
+            "canonical_id",
+            "retired_at",
+            "_certification_fingerprint",
+            "secret_scan_action",
+        ] {
+            let (status, text) = post_status_and_text(
+                &client,
+                format!("{}/memory/update", server.base_url),
+                serde_json::json!({ "canonical_id": cid, "content": "changed", "actor": "a", "metadata": { key: "v" } }),
+            );
+            assert_eq!(status, 400, "{key}: {text}");
+            assert!(text.contains(key), "{key}: {text}");
+        }
+        let props = extract_properties(&server, &client, &cid);
+        assert_eq!(property_string(&props, "body"), Some("original"));
+    }
+
+    #[test]
+    fn update_keeps_creation_time_and_stores_typed_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "original", "actor": "a", "memory_type": "episodic" }),
+        );
+        let before = extract_properties(&server, &client, &cid);
+
+        let (status, text) = post_status_and_text(
+            &client,
+            format!("{}/memory/update", server.base_url),
+            serde_json::json!({
+                "canonical_id": cid, "content": "revised", "actor": "a",
+                "metadata": { "count": 7, "tags": ["a"] }
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let after = extract_properties(&server, &client, &cid);
+        assert_eq!(after["created_at"], before["created_at"]);
+        assert_eq!(property_string(&after, "memory_type"), Some("episodic"));
+        assert_eq!(after["count"]["Int64"].as_i64(), Some(7));
+        assert!(after["tags"].get("List").is_some(), "{after}");
+    }
+
+    #[test]
+    fn update_scans_content_and_nested_metadata_under_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "original", "actor": "a" }),
+        );
+        let url = format!("{}/memory/update", server.base_url);
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url.clone(),
+            serde_json::json!({ "canonical_id": cid, "content": format!("key {SYNTHETIC_AKIA_KEY}"), "actor": "a" }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(!text.contains(SYNTHETIC_AKIA_KEY), "{text}");
+
+        let (status, text) = post_status_and_text(
+            &client,
+            url,
+            serde_json::json!({
+                "canonical_id": cid, "content": "clean", "actor": "a",
+                "metadata": { "tags": ["ok", format!("key {SYNTHETIC_AKIA_KEY}")] }
+            }),
+        );
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("metadata:tags[1]"), "{text}");
+        assert!(!text.contains(SYNTHETIC_AKIA_KEY), "{text}");
+        let props = extract_properties(&server, &client, &cid);
+        assert_eq!(property_string(&props, "body"), Some("original"));
+    }
+
+    #[test]
+    fn update_flags_secrets_in_content_and_metadata_together() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                manager
+                    .registry()
+                    .unwrap()
+                    .store_secret_scan_policy(SecretScanPolicy::Flag)
+                    .unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+        let cid = add_memory(
+            &client,
+            &server.base_url,
+            serde_json::json!({ "content": "original", "actor": "a" }),
+        );
+
+        let (status, text) = post_status_and_text(
+            &client,
+            format!("{}/memory/update", server.base_url),
+            serde_json::json!({
+                "canonical_id": cid, "content": format!("key {SYNTHETIC_AKIA_KEY}"), "actor": "a",
+                "metadata": { "note": format!("also {SYNTHETIC_AKIA_KEY}") }
+            }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let props = extract_properties(&server, &client, &cid);
+        assert_eq!(property_string(&props, "secret_scan_action"), Some("flagged"));
+        let hits = property_string(&props, "secret_scan_hits_json").unwrap();
+        assert!(hits.contains("\"source\":\"document\""), "{hits}");
+        assert!(hits.contains("\"source\":\"metadata\""), "{hits}");
+    }
+
+    #[test]
+    fn add_batch_reupsert_keeps_a_decree() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        // A batch can only reach an ingest: ID. Seed one, decree it by update,
+        // then re-upsert it through the batch.
+        let batch_cid = "ingest:doc:decreed";
+        let (status, _) = post_status_and_text(
+            &client,
+            format!("{}/memory/add-batch", server.base_url),
+            serde_json::json!({ "items": [{
+                "content": "v1", "actor": "a", "metadata": { "canonical_id": batch_cid } }] }),
+        );
+        assert_eq!(status, 200);
+        let (status, text) = post_status_and_text(
+            &client,
+            format!("{}/memory/update", server.base_url),
+            serde_json::json!({
+                "canonical_id": batch_cid, "content": "v1", "actor": "a", "decree_strength": "binding" }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = post_status_and_text(
+            &client,
+            format!("{}/memory/add-batch", server.base_url),
+            serde_json::json!({ "items": [{
+                "content": "v2", "actor": "a", "metadata": { "canonical_id": batch_cid } }] }),
+        );
+        assert_eq!(status, 200, "{text}");
+
+        let props = extract_properties(&server, &client, batch_cid);
+        assert_eq!(property_string(&props, "_decree_strength"), Some("binding"));
+        assert_eq!(property_string(&props, "body"), Some("v2"));
+    }
+
+    #[test]
+    fn collision_maps_to_409_naming_the_id() {
+        let (status, message) = map_error(elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists {
+            canonical_id: "note:taken".to_owned(),
+        }));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(
+            message.contains(elastane_core::NODE_ALREADY_EXISTS_MESSAGE),
+            "{message}"
+        );
+        assert!(message.contains("note:taken"), "{message}");
+    }
+
+    // ── list cursor over (canonical_id, layer_id) ───────────────────
+
+    fn list_page(
+        client: &reqwest::blocking::Client,
+        server: &TestServer,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let resp = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&body)
+            .send()
+            .unwrap();
+        (resp.status().as_u16(), resp.json().unwrap_or(serde_json::Value::Null))
+    }
+
+    fn page_keys(page: &serde_json::Value) -> Vec<(String, String)> {
+        page["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["canonical_id"].as_str().unwrap().to_owned(),
+                    m["source_layer"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Seeds `ingest:doc:aaa` (alice), `ingest:doc:dup` (alice and shared) and
+    /// `ingest:doc:zzz` (alice).
+    fn seed_repeating_ids(server: &TestServer, client: &reqwest::blocking::Client) {
+        let item = |cid: &str, layer: Option<&str>| {
+            let mut v = serde_json::json!({
+                "content": format!("body {cid}"), "actor": "a", "metadata": { "canonical_id": cid }
+            });
+            if let Some(layer) = layer {
+                v["layer_id"] = serde_json::json!(layer);
+            }
+            v
+        };
+        let (status, text) = post_status_and_text(
+            client,
+            format!("{}/memory/add-batch", server.base_url),
+            serde_json::json!({ "items": [
+                item("ingest:doc:aaa", None),
+                item("ingest:doc:dup", None),
+                item("ingest:doc:dup", Some("shared")),
+                item("ingest:doc:zzz", None),
+            ]}),
+        );
+        assert_eq!(status, 200, "{text}");
+    }
+
+    #[test]
+    fn list_cursor_walks_repeated_ids_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        seed_repeating_ids(&server, &client);
+
+        let mut seen = Vec::new();
+        let mut cursor: Option<(String, String)> = None;
+        for _ in 0..10 {
+            let mut body = serde_json::json!({ "limit": 1 });
+            if let Some((after, layer)) = &cursor {
+                body["after"] = serde_json::json!(after);
+                body["after_layer"] = serde_json::json!(layer);
+            }
+            let (status, page) = list_page(&client, &server, body);
+            assert_eq!(status, 200);
+            let keys = page_keys(&page);
+            seen.extend(keys.clone());
+            if !page["has_more"].as_bool().unwrap() {
+                break;
+            }
+            cursor = keys.last().cloned();
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("ingest:doc:aaa".to_owned(), "alice".to_owned()),
+                ("ingest:doc:dup".to_owned(), "alice".to_owned()),
+                ("ingest:doc:dup".to_owned(), "shared".to_owned()),
+                ("ingest:doc:zzz".to_owned(), "alice".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn list_cursor_without_a_layer_resumes_before_every_copy_and_passes_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        seed_repeating_ids(&server, &client);
+
+        let (status, page) = list_page(
+            &client,
+            &server,
+            serde_json::json!({ "limit": 1, "after": "ingest:doc:dup" }),
+        );
+        assert_eq!(status, 200);
+        let keys = page_keys(&page);
+        // Both copies and the next item, though the limit is 1.
+        assert_eq!(
+            keys,
+            vec![
+                ("ingest:doc:dup".to_owned(), "alice".to_owned()),
+                ("ingest:doc:dup".to_owned(), "shared".to_owned()),
+                ("ingest:doc:zzz".to_owned(), "alice".to_owned()),
+            ]
+        );
+        assert_eq!(page["has_more"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn list_cursor_for_an_id_that_no_longer_exists_does_not_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        seed_repeating_ids(&server, &client);
+
+        for body in [
+            serde_json::json!({ "after": "ingest:doc:dup2", "after_layer": "alice" }),
+            serde_json::json!({ "after": "ingest:doc:dup2" }),
+        ] {
+            let (status, page) = list_page(&client, &server, body);
+            assert_eq!(status, 200);
+            assert_eq!(
+                page_keys(&page),
+                vec![("ingest:doc:zzz".to_owned(), "alice".to_owned())]
+            );
+        }
+    }
+
+    #[test]
+    fn list_after_layer_without_after_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let (status, _) = list_page(&client, &server, serde_json::json!({ "after_layer": "alice" }));
+        assert_eq!(status, 400);
     }
 
     #[test]

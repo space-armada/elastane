@@ -32,7 +32,7 @@ impl Timeline {
     /// The path should point to a dedicated timeline file (e.g.,
     /// `{base_dir}/_timeline.db`), separate from any layer database.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let db = Arc::new(GrafeoDB::open(db_path)?);
+        let db = Arc::new(elastane_core::open_database(db_path)?);
         Ok(Self {
             next_id: AtomicU64::new(next_entry_id(&db)?),
             db,

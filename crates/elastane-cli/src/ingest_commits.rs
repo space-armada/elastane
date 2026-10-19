@@ -910,8 +910,10 @@ fn run_local(
                 ""
             }
             Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("node already exists") {
+                if matches!(
+                    e,
+                    elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })
+                ) {
                     already_ingested += 1;
                     " (skipped — already ingested)"
                 } else {

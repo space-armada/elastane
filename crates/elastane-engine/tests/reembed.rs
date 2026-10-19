@@ -447,3 +447,58 @@ async fn reembed_no_op_when_all_migrated() {
     assert_eq!(result.nodes_skipped, 2);
     assert!(!result.index_rebuilt);
 }
+
+// ── nodes with no embedding ──────────────────────────────────
+
+/// Insert a Memory node that holds no embedding, as a provider-less write leaves it.
+fn insert_without_embedding(l: &dyn Layer, cid: &str, body: &str, config_id: Option<i64>) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    if let Some(id) = config_id {
+        props.insert("embedding_config_id".to_owned(), Value::Int64(id));
+    }
+    l.insert_node("Memory", props).unwrap();
+}
+
+#[tokio::test]
+async fn reembed_selects_nodes_with_no_embedding_even_when_stamped_at_the_target() {
+    let l = layer("re_missing", 0);
+    insert_memory(&l, "m-ok", "has a vector", &[1.0, 0.0, 0.0], 2);
+    // Stamped at the target, but the vector is gone.
+    insert_without_embedding(&l, "m-stamped", "stamped but empty", Some(2));
+    insert_without_embedding(&l, "m-unstamped", "never embedded", None);
+
+    let provider = MockProvider::new(3);
+    let result = reembed_layer(&l, &provider, &run_config(2, false), None).await.unwrap();
+
+    assert_eq!(result.nodes_pending, 2);
+    assert_eq!(result.nodes_migrated, 2);
+    assert_eq!(result.nodes_skipped, 1);
+    assert_eq!(read_embedding(&l, "m-stamped").unwrap()[0], 17.0);
+    assert_eq!(read_embedding(&l, "m-unstamped").unwrap()[0], 14.0);
+    assert_eq!(read_config_id(&l, "m-unstamped"), Some(2));
+    // The node that already had a vector is untouched.
+    assert_eq!(read_embedding(&l, "m-ok").unwrap(), vec![1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn pending_count_includes_nodes_with_no_embedding_without_double_counting() {
+    let l = layer("re_count", 0);
+    insert_memory(&l, "m-ok", "has a vector", &[1.0, 0.0, 0.0], 2);
+    insert_memory(&l, "m-old", "old config", &[1.0, 0.0, 0.0], 1);
+    insert_without_embedding(&l, "m-stamped", "stamped but empty", Some(2));
+    insert_without_embedding(&l, "m-other", "other stamp, empty", Some(1));
+    insert_without_embedding(&l, "m-unstamped", "never embedded", None);
+
+    let counts = elastane_engine::reembed::count_pending_nodes(&l, Some(2)).unwrap();
+    assert_eq!(counts.unstamped, 1);
+    // Only the node stamped with another id is a config change.
+    assert_eq!(counts.other_stamp, 2);
+    assert_eq!(counts.missing_embedding, 1);
+    assert_eq!(counts.total(), 4);
+
+    // Sync-check counts with the same function.
+    let none = elastane_engine::reembed::count_pending_nodes(&l, None).unwrap();
+    assert_eq!(none.total(), 5);
+}

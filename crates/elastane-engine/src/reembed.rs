@@ -47,7 +47,7 @@ struct PendingNode {
 }
 
 /// Reembeds all Memory nodes in `layer` whose `embedding_config_id` differs
-/// from `config.target_config_id`.
+/// from `config.target_config_id`, and every node that holds no embedding.
 ///
 /// Each node update is atomic: the new embedding vector and updated
 /// `embedding_config_id` are written together. This makes the operation
@@ -195,27 +195,47 @@ pub struct PendingCounts {
     pub unstamped: u64,
     /// Nodes stamped with an id other than the target.
     pub other_stamp: u64,
+    /// Nodes stamped with the target that hold no embedding. This is not a config change.
+    pub missing_embedding: u64,
 }
 
 impl PendingCounts {
     /// Every node a reembed would migrate.
     pub fn total(&self) -> u64 {
-        self.unstamped + self.other_stamp
+        self.unstamped + self.other_stamp + self.missing_embedding
     }
 }
 
-/// The two halves of the pending-node predicate, as WHERE fragments over `n`.
+/// The parts of the pending-node predicate, as WHERE fragments over `n`.
 ///
 /// This is the single source of truth. `scan_pending_nodes` and `count_pending_nodes` both
 /// build their queries from it. A `Some` target binds `$target_id`. A `None` target means no
 /// config matches, so every stamped node is pending.
-fn pending_predicates(target: Option<i64>) -> (&'static str, &'static str) {
-    let unstamped = "n.embedding_config_id IS NULL";
-    let other = match target {
-        Some(_) => "n.embedding_config_id <> $target_id",
-        None => "n.embedding_config_id IS NOT NULL",
-    };
-    (unstamped, other)
+///
+/// A node with no embedding is pending whatever its stamp. Writes without a provider leave
+/// such nodes, and so does a vector store that lost its embeddings. The parts partition the
+/// pending nodes by stamp, so a node is never counted twice. A missing embedding under the
+/// target stamp is its own part, so callers that report config changes can leave it out.
+struct PendingPredicates {
+    unstamped: &'static str,
+    other: &'static str,
+    /// Absent for a `None` target, since no stamp equals it.
+    missing_embedding: Option<&'static str>,
+}
+
+fn pending_predicates(target: Option<i64>) -> PendingPredicates {
+    match target {
+        Some(_) => PendingPredicates {
+            unstamped: "n.embedding_config_id IS NULL",
+            other: "(n.embedding_config_id IS NOT NULL AND n.embedding_config_id <> $target_id)",
+            missing_embedding: Some("(n.embedding_config_id = $target_id AND n.embedding IS NULL)"),
+        },
+        None => PendingPredicates {
+            unstamped: "n.embedding_config_id IS NULL",
+            other: "n.embedding_config_id IS NOT NULL",
+            missing_embedding: None,
+        },
+    }
 }
 
 /// Reads a `count(...)` cell. Only a non-negative `Int64` is a count.
@@ -238,30 +258,34 @@ fn strict_count(result: &grafeo::QueryResult) -> Result<u64> {
 /// This shares its predicate with `scan_pending_nodes`. A malformed count is an error. Reading
 /// it as zero would silently hide pending nodes.
 pub fn count_pending_nodes(layer: &dyn Layer, target: Option<i64>) -> Result<PendingCounts> {
-    let (unstamped_pred, other_pred) = pending_predicates(target);
-    let unstamped = strict_count(&layer.execute_query(&format!(
-        "MATCH (n:Memory) WHERE n.retired_at IS NULL AND {unstamped_pred} RETURN count(n)"
-    ))?)?;
-
-    let other_query = format!("MATCH (n:Memory) WHERE n.retired_at IS NULL AND {other_pred} RETURN count(n)");
-    let other_result = match target {
-        Some(id) => {
-            let mut params = HashMap::new();
-            params.insert("target_id".to_owned(), Value::Int64(id));
-            layer.execute_query_with_params(&other_query, params)?
-        }
-        None => layer.execute_query(&other_query)?,
+    let preds = pending_predicates(target);
+    let count = |pred: &str| -> Result<u64> {
+        let query = format!("MATCH (n:Memory) WHERE n.retired_at IS NULL AND {pred} RETURN count(n)");
+        let result = match target {
+            Some(id) => {
+                let mut params = HashMap::new();
+                params.insert("target_id".to_owned(), Value::Int64(id));
+                layer.execute_query_with_params(&query, params)?
+            }
+            None => layer.execute_query(&query)?,
+        };
+        strict_count(&result)
     };
     Ok(PendingCounts {
-        unstamped,
-        other_stamp: strict_count(&other_result)?,
+        unstamped: count(preds.unstamped)?,
+        other_stamp: count(preds.other)?,
+        missing_embedding: match preds.missing_embedding {
+            Some(pred) => count(pred)?,
+            None => 0,
+        },
     })
 }
 
 /// Finds Memory nodes whose `embedding_config_id` does not match the target.
 ///
-/// Returns nodes that either have a different config ID or are missing the
-/// property entirely (NULL). The predicate is shared with `count_pending_nodes`.
+/// Returns nodes that have a different config ID, are missing the stamp
+/// entirely (NULL), or hold no embedding. The predicate is shared with
+/// `count_pending_nodes`.
 ///
 /// A node whose `canonical_id` or `body` is not a string is an error. Skipping it would leave
 /// the node unmigrated while the pending count still includes it.
@@ -269,11 +293,17 @@ fn scan_pending_nodes(layer: &dyn Layer, target_config_id: i64) -> Result<Vec<Pe
     let mut params = HashMap::new();
     params.insert("target_id".to_owned(), Value::Int64(target_config_id));
 
-    let (unstamped_pred, other_pred) = pending_predicates(Some(target_config_id));
+    let preds = pending_predicates(Some(target_config_id));
+    let unstamped_pred = preds.unstamped;
+    let other_pred = preds.other;
+    // A `Some` target always has this part.
+    let missing_pred = preds
+        .missing_embedding
+        .ok_or_else(|| crate::Error::Reembed("pending predicate lost its missing-embedding part".to_owned()))?;
     let result = layer.execute_query_with_params(
         &format!(
             "MATCH (n:Memory) \
-             WHERE n.retired_at IS NULL AND ({unstamped_pred} OR {other_pred}) \
+             WHERE n.retired_at IS NULL AND ({unstamped_pred} OR {other_pred} OR {missing_pred}) \
              RETURN n.canonical_id, n.body, n.embedding"
         ),
         params,
@@ -348,15 +378,19 @@ mod tests {
 
     #[test]
     fn pending_predicates_with_a_target_compare_against_it() {
-        let (unstamped, other) = pending_predicates(Some(3));
-        assert_eq!(unstamped, "n.embedding_config_id IS NULL");
-        assert_eq!(other, "n.embedding_config_id <> $target_id");
+        let preds = pending_predicates(Some(3));
+        assert_eq!(preds.unstamped, "n.embedding_config_id IS NULL");
+        assert!(preds.other.contains("n.embedding_config_id <> $target_id"));
+        let missing = preds.missing_embedding.unwrap();
+        assert!(missing.contains("n.embedding_config_id = $target_id"));
+        assert!(missing.contains("n.embedding IS NULL"));
     }
 
     #[test]
     fn pending_predicates_without_a_target_count_every_stamp() {
-        let (_, other) = pending_predicates(None);
-        assert_eq!(other, "n.embedding_config_id IS NOT NULL");
+        let preds = pending_predicates(None);
+        assert_eq!(preds.other, "n.embedding_config_id IS NOT NULL");
+        assert!(preds.missing_embedding.is_none());
     }
 
     #[test]
@@ -364,8 +398,9 @@ mod tests {
         let counts = PendingCounts {
             unstamped: 2,
             other_stamp: 5,
+            missing_embedding: 3,
         };
-        assert_eq!(counts.total(), 7);
+        assert_eq!(counts.total(), 10);
     }
 
     #[test]
