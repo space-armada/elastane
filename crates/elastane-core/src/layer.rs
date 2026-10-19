@@ -161,9 +161,12 @@ pub trait Layer: Send + Sync {
         fusion: Option<&PerLayerFusion>,
     ) -> Result<Vec<(SearchHit, HitExplain)>>;
 
-    /// Creates or updates an HNSW vector index on a node property.
+    /// Creates an HNSW vector index on a node property, replacing any existing one.
     ///
-    /// Idempotent — safe to call when the index already exists.
+    /// Replaces any existing index. A repeat call with the same arguments succeeds. The build
+    /// scans every node with the label, retired ones included. It errors when a stored vector
+    /// has a different width than `dimensions`. Indexes are not persisted, so each process
+    /// must build its own.
     ///
     /// - `dimensions`: expected vector size (inferred from data if `None`)
     /// - `metric`: `"cosine"` (default), `"euclidean"`, `"dot_product"`, or `"manhattan"`

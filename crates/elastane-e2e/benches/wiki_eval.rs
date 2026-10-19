@@ -326,7 +326,6 @@ fn main() {
                     dry_run: false,
                 },
                 None,
-                None,
             ))
             .expect("populate embeddings");
     }

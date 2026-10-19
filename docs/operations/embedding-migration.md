@@ -141,14 +141,24 @@ elastane db reembed <slug> --layer <layer-id>
 
 Useful flags:
 
-- `--dry-run` reports `nodes_pending` and `nodes_skipped` per layer without
-  writing.
-- `--rebuild-index` drops and rebuilds the HNSW index after the migration.
-  This happens automatically when the new dimensions differ from the old;
-  pass it explicitly when dimensions are the same but you want a clean
-  index after a bulk update.
+- `--dry-run` reports `nodes_pending`, `nodes_skipped` and `retired_cleared`
+  per layer without writing.
+- `--rebuild-index` forces one more rebuild of the HNSW index after the
+  migration. Indexes are not stored on disk. Every `serve` start builds its
+  own. So this flag only affects the reembed process itself.
 - `--force` overrides sync-source ordering warnings on layers populated by
   the sync pipeline.
+
+Retired nodes are not reembedded. A retired node that still holds a vector
+from the old configuration has that vector and its stamp removed. The report
+counts these as `retired_cleared`. If the node is later un-retired, it counts
+as pending and the next reembed embeds it.
+
+This matters on a dimension change. The vector index spans every Memory node,
+retired ones included. One old-width vector stops the index from building.
+After a real run, reembed builds each layer's index at the new width. It
+fails with an error naming the layer when a stored vector has another width.
+For example, a layer left out of a `--layer` run keeps its old vectors.
 
 If the run fails partway through (e.g. provider rate limit, network blip),
 re-run the same command. Atomic per-node updates mean already-migrated nodes
@@ -159,6 +169,10 @@ are skipped on the second pass.
 Start the server only after reembed completes. A server builds its embedding
 provider and configuration id once, when it starts. Starting it earlier
 loads a configuration that does not match the stored vectors.
+
+After a dimension change, the server refuses to start while any layer's
+stored vectors have mixed widths. The error names the layer. Run
+`db reembed --all-layers` and start the server again.
 
 ## Step 5 — Verify
 
@@ -182,8 +196,8 @@ Expected:
   ```
 
   If the search returns zero results or wildly off-topic ones, the new
-  vectors don't match the configured model. Re-run step 3 with
-  `--rebuild-index` to rule out a stale HNSW.
+  vectors don't match the configured model. Re-run step 3 to rule out
+  unmigrated nodes.
 
 ## Recovery
 

@@ -833,6 +833,20 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
     assert_eq!(preview["dry_run"], true, "got {preview}");
     assert_eq!(preview["total_pending"].as_u64(), Some(pending), "got {preview}");
     assert_eq!(preview["total_migrated"], 0, "got {preview}");
+    let retired = count(&preview["layers"][0]["retired_cleared"], "preview retired_cleared");
+    assert!(retired > 0, "the preview counts the retired memory; got {preview}");
+
+    // Before the reembed the stored vectors have mixed widths. The server refuses to start
+    // instead of running without a vector index.
+    {
+        let mut refused = ServeChild::spawn(&project);
+        let status = refused
+            .wait_with_timeout(Duration::from_secs(20))
+            .expect("serve exits instead of running on mixed widths");
+        assert!(!status.success(), "serve must fail on mixed widths");
+        let stderr = String::from_utf8_lossy(&refused.stderr_buffer()).into_owned();
+        assert!(stderr.contains("db reembed"), "stderr: {stderr}");
+    }
 
     let mut migrate = project.cmd();
     migrate.args(step_args(&changed, 1)).arg("--json");
@@ -843,6 +857,12 @@ fn forced_dimension_change_then_noticed_commands_leave_search_working() {
         Some(pending),
         "reembed must migrate every pending node; got {migrate}",
     );
+    assert_eq!(
+        migrate["layers"][0]["retired_cleared"].as_u64(),
+        Some(retired),
+        "reembed must clear the retired nodes the preview counted; got {migrate}"
+    );
+    assert_eq!(migrate["layers"][0]["dimension_change"], true, "got {migrate}");
 
     // The third step: start the server on the new configuration, then search.
     let serve = ServeChild::spawn(&project);

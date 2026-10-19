@@ -126,7 +126,7 @@ async fn reembed_migrates_nodes_with_mismatched_config() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
@@ -160,7 +160,7 @@ async fn reembed_skips_already_migrated_nodes() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -204,7 +204,7 @@ async fn reembed_resumes_after_partial_migration() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     // Only m-2 and m-3 should be migrated.
     assert_eq!(result.nodes_pending, 2);
@@ -226,7 +226,7 @@ async fn reembed_dry_run_does_not_modify() {
         dry_run: true,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     // Dry run reports the would-be count via nodes_pending.
     assert_eq!(result.nodes_pending, 1);
@@ -259,7 +259,7 @@ async fn reembed_dimension_change_triggers_index_rebuild() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -269,6 +269,102 @@ async fn reembed_dimension_change_triggers_index_rebuild() {
     // Embedding should now be 4-dimensional.
     let emb = read_embedding(&l, "m-1").unwrap();
     assert_eq!(emb.len(), 4);
+}
+
+// ── retired nodes ────────────────────────────────────────────
+
+/// Marks a node retired.
+fn retire(l: &dyn Layer, cid: &str) {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(cid.into()));
+    l.execute_query_with_params(
+        "MATCH (n:Memory WHERE n.canonical_id = $cid) SET n.retired_at = 1",
+        params,
+    )
+    .unwrap();
+}
+
+fn run_config(target: i64, dry_run: bool) -> ReembedConfig {
+    ReembedConfig {
+        target_config_id: target,
+        rebuild_index: false,
+        dry_run,
+    }
+}
+
+#[tokio::test]
+async fn reembed_dry_run_counts_retired_vectors_without_clearing() {
+    let l = layer("re_retired_dry", 0);
+    insert_memory(&l, "live", "hello", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "gone", "bye", &[0.0, 1.0, 0.0], 1);
+    retire(&l, "gone");
+
+    let result = reembed_layer(&l, &MockProvider::new(4), &run_config(2, true), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.retired_cleared, 1);
+    assert_eq!(read_embedding(&l, "gone"), Some(vec![0.0, 1.0, 0.0]));
+    assert_eq!(read_config_id(&l, "gone"), Some(1));
+}
+
+#[tokio::test]
+async fn reembed_clears_retired_vectors_and_the_index_builds_at_the_new_width() {
+    let l = layer("re_retired_clear", 0);
+    insert_memory(&l, "live", "hello", &[1.0, 0.0, 0.0], 1);
+    insert_memory(&l, "gone", "bye", &[0.0, 1.0, 0.0], 1);
+    retire(&l, "gone");
+
+    let result = reembed_layer(&l, &MockProvider::new(4), &run_config(2, false), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.retired_cleared, 1);
+    assert_eq!(result.nodes_migrated, 1);
+    assert!(result.dimension_change);
+    assert_eq!(read_embedding(&l, "gone"), None);
+    assert_eq!(read_config_id(&l, "gone"), None);
+    assert_eq!(read_embedding(&l, "live").map(|v| v.len()), Some(4));
+    assert_eq!(read_config_id(&l, "live"), Some(2));
+    l.create_vector_index("Memory", "embedding", Some(4), Some("cosine"))
+        .unwrap();
+
+    // A second run has nothing left to clear or migrate.
+    let again = reembed_layer(&l, &MockProvider::new(4), &run_config(2, false), None)
+        .await
+        .unwrap();
+    assert_eq!(again.retired_cleared, 0);
+    assert_eq!(again.nodes_pending, 0);
+}
+
+#[tokio::test]
+async fn reembed_keeps_a_retired_vector_already_at_the_target() {
+    let l = layer("re_retired_keep", 0);
+    insert_memory(&l, "gone", "bye", &[0.0, 1.0, 0.0], 2);
+    retire(&l, "gone");
+
+    let result = reembed_layer(&l, &MockProvider::new(3), &run_config(2, false), None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.retired_cleared, 0);
+    assert_eq!(read_embedding(&l, "gone"), Some(vec![0.0, 1.0, 0.0]));
+}
+
+#[tokio::test]
+async fn reembed_fails_loudly_when_a_skipped_node_keeps_the_old_width() {
+    let l = layer("re_mixed", 0);
+    insert_memory(&l, "live", "hello", &[1.0, 0.0, 0.0], 1);
+    // Stamped with the target, so reembed skips it, yet it holds a 3-wide vector.
+    insert_memory(&l, "odd", "odd", &[1.0, 0.0, 0.0], 2);
+
+    let err = reembed_layer(&l, &MockProvider::new(4), &run_config(2, false), None)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("re_mixed"), "{err}");
+    assert!(err.contains("4 dimensions"), "{err}");
 }
 
 // ── rebuild-index flag ───────────────────────────────────────
@@ -287,7 +383,7 @@ async fn reembed_rebuild_index_flag() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 1);
     assert_eq!(result.nodes_migrated, 1);
@@ -322,9 +418,7 @@ async fn reembed_invokes_progress_callback() {
         ControlFlow::Continue(())
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), Some(&callback))
-        .await
-        .unwrap();
+    let result = reembed_layer(&l, &provider, &config, Some(&callback)).await.unwrap();
 
     assert_eq!(result.nodes_pending, 2);
     assert_eq!(result.nodes_migrated, 2);
@@ -346,7 +440,7 @@ async fn reembed_no_op_when_all_migrated() {
         dry_run: false,
     };
 
-    let result = reembed_layer(&l, &provider, &config, Some(3), None).await.unwrap();
+    let result = reembed_layer(&l, &provider, &config, None).await.unwrap();
 
     assert_eq!(result.nodes_pending, 0);
     assert_eq!(result.nodes_migrated, 0);

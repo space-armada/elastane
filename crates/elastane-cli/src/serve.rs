@@ -1002,7 +1002,7 @@ pub(crate) async fn router(
 
     // Ensure text and vector indexes exist on all layers.
     let embedding_dims = embedding_provider.as_ref().map(|p| p.dimensions());
-    if let Err(msg) = ensure_indexes(&manager, embedding_dims) {
+    for msg in ensure_indexes(&manager, embedding_dims)? {
         warn!(error = %msg, "failed to create indexes");
     }
 
@@ -3978,21 +3978,49 @@ async fn admin_gc_lineage_revert(
 
 /// Creates text and vector indexes on all layers for `Memory` nodes.
 ///
-/// Idempotent — safe to call on every server startup.
-fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> Result<(), String> {
-    let stack = manager.build_layer_stack().map_err(|e| e.to_string())?;
+/// Safe to call on every server startup. Indexes are not persisted, so each start rebuilds them.
+///
+/// Returns the non-fatal problems, which the caller logs. A text-index failure is non-fatal:
+/// search falls back to the other arm. A failed layer does not stop later layers from getting
+/// their indexes.
+///
+/// A Memory vector index that cannot be built is an error. It means the stored vectors have
+/// mixed widths. Serving would silently degrade hybrid search to text only.
+fn ensure_indexes(manager: &DatabaseManager, embedding_dims: Option<usize>) -> Result<Vec<String>, String> {
+    let mut warnings = Vec::new();
+    let stack = match manager.build_layer_stack() {
+        Ok(stack) => stack,
+        Err(e) => {
+            warnings.push(format!("layer stack for indexing: {e}"));
+            return Ok(warnings);
+        }
+    };
+    let mut fatal = Vec::new();
     for id in manager.layer_ids() {
-        let layer = stack.get_layer(id).ok_or_else(|| format!("layer not found: {id}"))?;
-        layer
-            .create_text_index("Memory", "body")
-            .map_err(|e| format!("text index on {id}: {e}"))?;
-        if let Some(dims) = embedding_dims {
-            layer
-                .create_vector_index("Memory", "embedding", Some(dims), Some("cosine"))
-                .map_err(|e| format!("vector index on {id}: {e}"))?;
+        let Some(layer) = stack.get_layer(id) else {
+            warnings.push(format!("layer not found: {id}"));
+            continue;
+        };
+        if let Err(e) = layer.create_text_index("Memory", "body") {
+            warnings.push(format!("text index on {id}: {e}"));
+        }
+        if let Some(dims) = embedding_dims
+            && let Err(e) = layer.create_vector_index("Memory", "embedding", Some(dims), Some("cosine"))
+        {
+            fatal.push(format!("layer `{id}`: {e}"));
         }
     }
-    Ok(())
+    if fatal.is_empty() {
+        return Ok(warnings);
+    }
+    Err(format!(
+        "cannot build the Memory vector index at the configured {} dimensions: {}. Stored vectors \
+         have mixed widths, usually after an embedding dimension change. Run \
+         `elastane db reembed <name> --all-layers`, then start the server again. If this persists, \
+         a node already stamped with the current config holds a vector of another width",
+        embedding_dims.unwrap_or_default(),
+        fatal.join("; "),
+    ))
 }
 
 pub(crate) fn lock_manager(state: &AppState) -> HandlerResult<std::sync::MutexGuard<'_, DatabaseManager>> {

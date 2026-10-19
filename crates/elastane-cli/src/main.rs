@@ -791,7 +791,7 @@ enum DbAction {
         #[arg(long, default_value_t = false)]
         all_layers: bool,
 
-        /// Drop and rebuild the HNSW index after migration.
+        /// Force one more rebuild of the HNSW index after migration.
         #[arg(long, default_value_t = false)]
         rebuild_index: bool,
 
@@ -2702,7 +2702,6 @@ fn cmd_db_reembed(
     let current_config = registry.load_embedding_config()?.ok_or_else(|| CliError::Validation {
         reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
     })?;
-    let old_dimensions = Some(current_config.dimensions);
 
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
 
@@ -2788,6 +2787,7 @@ fn cmd_db_reembed(
         nodes_pending: u64,
         nodes_migrated: u64,
         nodes_skipped: u64,
+        retired_cleared: u64,
         dimension_change: bool,
         index_rebuilt: bool,
     }
@@ -2806,7 +2806,6 @@ fn cmd_db_reembed(
             layer,
             provider.as_ref(),
             &cfg,
-            old_dimensions,
             None,
         ))?;
 
@@ -2820,6 +2819,7 @@ fn cmd_db_reembed(
                 nodes_pending: result.nodes_pending,
                 nodes_migrated: result.nodes_migrated,
                 nodes_skipped: result.nodes_skipped,
+                retired_cleared: result.retired_cleared,
                 dimension_change: result.dimension_change,
                 index_rebuilt: result.index_rebuilt,
             });
@@ -2828,14 +2828,23 @@ fn cmd_db_reembed(
                 "Layer {}: {} node(s) would be reembedded, {} already at config ID {target_config_id}",
                 layer_reg.layer_id, result.nodes_pending, result.nodes_skipped,
             );
+            if result.retired_cleared > 0 {
+                println!(
+                    "  {} retired node(s) would have their stale vector cleared",
+                    result.retired_cleared
+                );
+            }
             if result.dimension_change {
-                println!("  (dimension change detected; index would be rebuilt)");
+                println!("  (dimension change detected)");
             }
         } else {
             print!(
                 "Layer {}: reembedded {} node(s), {} already at config ID {target_config_id}",
                 layer_reg.layer_id, result.nodes_migrated, result.nodes_skipped,
             );
+            if result.retired_cleared > 0 {
+                print!(", cleared {} retired node(s)", result.retired_cleared);
+            }
             if result.dimension_change {
                 print!(" [dimension change → index rebuilt]");
             } else if result.index_rebuilt {

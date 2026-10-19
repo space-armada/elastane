@@ -472,6 +472,13 @@ configuration id. For the `ollama` provider, it verifies the model artifact
 digest against the Ollama server before embedding, including on `--dry-run`.
 It fails on a mismatch.
 
+It also clears stale vectors on retired nodes. A retired node is not
+reembedded. If it holds a vector from another configuration, reembed removes
+the vector and the stamp. The report shows the count as `retired_cleared`.
+After a real run, reembed builds each layer's vector index at the new width.
+It fails with an error naming the layer if any stored vector has another
+width.
+
 ```
 elastane db reembed [NAME] (--layer ID | --all-layers) [--rebuild-index] [--dry-run] [--force]
 ```
@@ -481,13 +488,17 @@ elastane db reembed [NAME] (--layer ID | --all-layers) [--rebuild-index] [--dry-
 | `NAME` | Database slug (default: `default`) |
 | `--layer` | Reembed a single layer by ID (mutually exclusive with `--all-layers`) |
 | `--all-layers` | Reembed every registered layer in sequence |
-| `--rebuild-index` | Drop and rebuild the HNSW vector index after the migration |
-| `--dry-run` | Preview without modifying nodes |
+| `--rebuild-index` | Force a second rebuild of the HNSW vector index after the migration. Indexes are not persisted, so this only affects the running command |
+| `--dry-run` | Preview without modifying nodes. Counts `retired_cleared` without clearing |
 | `--force` | Override sync source ordering warnings |
 
 The pipeline is resumable: re-running with the same arguments picks up where
 a previous run left off. Re-embedding is the only supported way to switch
 embedding models without dropping the database.
+
+`elastane serve` refuses to start when a layer's stored Memory vectors have
+mixed widths. The error names the layer and tells you to run
+`db reembed --all-layers`.
 
 ### elastane db crossref
 
