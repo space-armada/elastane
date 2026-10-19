@@ -606,6 +606,120 @@ impl IngestionRunReport {
     }
 }
 
+/// Where a run's content came from, for routing.
+///
+/// The server matches routing rules against it. Serde cannot deny unknown fields on an internally tagged enum, so
+/// reading goes through a flat struct that does, and a field the kind does not take is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", try_from = "RawRouteSource")]
+pub enum RouteSourceDto {
+    /// A git checkout on a named branch.
+    Branch { name: String },
+    /// A git checkout with no branch.
+    Detached,
+    /// A run with no git checkout, such as a connector.
+    NotAGitSource,
+    /// An explicit tier that skips rule matching.
+    TargetTier { tier: String },
+}
+
+/// The flat wire form of [`RouteSourceDto`], which can deny unknown fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRouteSource {
+    kind: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+impl TryFrom<RawRouteSource> for RouteSourceDto {
+    type Error = String;
+
+    fn try_from(raw: RawRouteSource) -> Result<Self, String> {
+        let RawRouteSource { kind, name, tier } = raw;
+        let reject = |field: &str| format!("route source `{kind}` takes no `{field}` field");
+        let require = |field: &str| format!("route source `{kind}` needs a `{field}` field");
+        match kind.as_str() {
+            "branch" => {
+                if tier.is_some() {
+                    return Err(reject("tier"));
+                }
+                name.map(|name| Self::Branch { name }).ok_or_else(|| require("name"))
+            }
+            "target-tier" => {
+                if name.is_some() {
+                    return Err(reject("name"));
+                }
+                tier.map(|tier| Self::TargetTier { tier })
+                    .ok_or_else(|| require("tier"))
+            }
+            "detached" | "not-a-git-source" => {
+                if name.is_some() {
+                    return Err(reject("name"));
+                }
+                if tier.is_some() {
+                    return Err(reject("tier"));
+                }
+                Ok(if kind == "detached" {
+                    Self::Detached
+                } else {
+                    Self::NotAGitSource
+                })
+            }
+            other => Err(format!(
+                "unknown route source `{other}` (expected: branch, detached, not-a-git-source, target-tier)"
+            )),
+        }
+    }
+}
+
+/// Asks the server which layer a run writes to, before the run writes anything.
+///
+/// The session header supplies the principal, the active layers, and the requested selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteResolveRequest {
+    pub source: RouteSourceDto,
+    /// The repo's `default_branch` value, when its `.elastane.toml` has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+}
+
+/// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteResolveResponse {
+    pub layer_id: LayerId,
+    pub tier: String,
+    /// The rule that matched, or `None` when no rule applied or an explicit tier skipped the rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<RoutingRuleDto>,
+    pub authorization: RouteAuthorizationDto,
+}
+
+/// Why the write to the routed layer is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteAuthorizationDto {
+    /// `unrestricted`, `own-layer`, `service-only`, or `explicit-grant`.
+    pub basis: String,
+    /// The matched grant, for `explicit-grant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
+}
+
+/// The routing input every ingestion batch carries. The server resolves it again and rejects a batch whose answer
+/// differs from `target_layer_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingInput {
+    pub source: RouteSourceDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// The layer the pre-flight resolution returned.
+    pub target_layer_id: LayerId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryAddBatchRequest {
@@ -625,6 +739,10 @@ pub struct MemoryAddBatchRequest {
     /// server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_revision: Option<u32>,
+    /// Where the run's content came from and the layer it resolved to. Omitted, never null, when the client has no
+    /// routing to declare, so a server that predates routing never sees the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<RoutingInput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2958,6 +3076,68 @@ mod tests {
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["remove_metadata"], serde_json::json!(["k"]));
         assert_eq!(json["layer_id"], serde_json::json!("shared"));
+    }
+
+    #[test]
+    fn a_batch_without_routing_never_serializes_the_field() {
+        let mut request = MemoryAddBatchRequest {
+            items: vec![],
+            ingestion_run: None,
+            dry_run: false,
+            write_revision: None,
+            routing: None,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert!(json.get("routing").is_none(), "{json}");
+
+        request.routing = Some(RoutingInput {
+            source: RouteSourceDto::Branch {
+                name: "main".to_owned(),
+            },
+            default_branch: None,
+            target_layer_id: LayerId::new("shared").unwrap(),
+        });
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["routing"]["source"]["kind"], "branch");
+        assert_eq!(json["routing"]["source"]["name"], "main");
+        assert!(json["routing"].get("default_branch").is_none(), "{json}");
+        let back: MemoryAddBatchRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+    }
+
+    #[test]
+    fn route_requests_reject_unknown_fields_and_responses_accept_them() {
+        let bad = serde_json::json!({ "source": { "kind": "detached" }, "extra": 1 });
+        assert!(serde_json::from_value::<RouteResolveRequest>(bad).is_err());
+        for bad_source in [
+            serde_json::json!({ "kind": "branch", "name": "x", "extra": 1 }),
+            serde_json::json!({ "kind": "detached", "extra": 1 }),
+            serde_json::json!({ "kind": "detached", "name": "x" }),
+            serde_json::json!({ "kind": "branch" }),
+            serde_json::json!({ "kind": "target-tier", "tier": "t", "name": "x" }),
+            serde_json::json!({ "kind": "bogus" }),
+        ] {
+            assert!(
+                serde_json::from_value::<RouteSourceDto>(bad_source.clone()).is_err(),
+                "{bad_source}"
+            );
+            assert!(
+                serde_json::from_value::<RouteResolveRequest>(serde_json::json!({ "source": bad_source })).is_err()
+            );
+        }
+        let good: RouteSourceDto =
+            serde_json::from_value(serde_json::json!({ "kind": "target-tier", "tier": "t" })).unwrap();
+        assert_eq!(good, RouteSourceDto::TargetTier { tier: "t".to_owned() });
+
+        let response = serde_json::json!({
+            "layer_id": "shared",
+            "tier": "project",
+            "authorization": { "basis": "service-only", "future": true },
+            "catch_up": { "tips": [] }
+        });
+        let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
+        assert_eq!(parsed.authorization.basis, "service-only");
+        assert!(parsed.rule.is_none());
     }
 
     #[test]

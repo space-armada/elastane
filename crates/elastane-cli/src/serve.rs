@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(test)]
 use std::path::Path;
 use std::path::PathBuf;
@@ -81,6 +81,10 @@ use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
     TokenIntrospector,
 };
+use crate::routing::{
+    RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
+    check_ingest_gate, decide_write_scope, grant_matches, not_own_layer_message, resolve_route,
+};
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
@@ -93,6 +97,9 @@ struct SessionState {
     activation: ActivationContext,
     project: ProjectActivationConfig,
     identity: Option<String>,
+    /// The selectors the client asked for. `activation` holds the merged set, and `Mapped` scope drops requested keys
+    /// from it, so route resolution reads these instead.
+    requested_selectors: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Name of the browser session cookie set by the operator UI login. Opaque; its
@@ -394,6 +401,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/internalize",
     "/memory/add",
     "/memory/add-batch",
+    "/route/resolve",
     "/memory/extract",
     "/memory/update",
     "/memory/clear-decree",
@@ -1133,6 +1141,7 @@ pub(crate) async fn router(
         .route("/internalize", post(internalize))
         .route("/memory/add", post(memory_add))
         .route("/memory/add-batch", post(memory_add_batch))
+        .route("/route/resolve", post(route_resolve))
         .route("/memory/extract", post(memory_extract))
         .route("/memory/update", post(memory_update))
         .route("/memory/clear-decree", post(memory_clear_decree))
@@ -4617,13 +4626,7 @@ fn check_write_authorization(
             .as_ref()
             .ok_or_else(|| (StatusCode::FORBIDDEN, "no writable layer in session".to_string()))?;
         if writable.as_str() != target_layer_id {
-            return Err((
-                StatusCode::FORBIDDEN,
-                format!(
-                    "access denied: user `{}` cannot write to layer `{}`",
-                    user.identity, target_layer_id
-                ),
-            ));
+            return Err((StatusCode::FORBIDDEN, not_own_layer_message(user, target_layer_id)));
         }
         return Ok(None);
     }
@@ -4631,13 +4634,7 @@ fn check_write_authorization(
     // Session-less path: resolve writable layer from identity.
     let writable = resolve_identity_writable_layer(user, manager)?;
     if writable.as_str() != target_layer_id {
-        return Err((
-            StatusCode::FORBIDDEN,
-            format!(
-                "access denied: user `{}` cannot write to layer `{}`",
-                user.identity, target_layer_id
-            ),
-        ));
+        return Err((StatusCode::FORBIDDEN, not_own_layer_message(user, target_layer_id)));
     }
 
     Ok(None)
@@ -4684,22 +4681,6 @@ fn check_certify_authorization(
     }
 }
 
-/// Returns true when a layer write grant admits the authenticated user.
-///
-/// An identity grant matches the user's identity string. An attribute grant
-/// matches when the user carries the grant's value under the grant's attribute
-/// key; only attribute-providing auth protocols populate `attributes`, so a
-/// static API key satisfies identity grants only.
-fn grant_matches(grant: &elastane_core::LayerGrant, user: &AuthenticatedUser) -> bool {
-    match grant.grantee_kind {
-        elastane_core::GranteeKind::Identity => grant.grantee_value == user.identity,
-        elastane_core::GranteeKind::Attribute => user
-            .attributes
-            .get(&grant.grantee_key)
-            .is_some_and(|values| values.iter().any(|v| v == &grant.grantee_value)),
-    }
-}
-
 /// Builds grant provenance from the matched grant and acting principal, for the
 /// timeline audit of an explicit-grant write.
 fn provenance_from_grant(grant: &elastane_core::LayerGrant, user: &AuthenticatedUser) -> WriteProvenance {
@@ -4712,26 +4693,10 @@ fn provenance_from_grant(grant: &elastane_core::LayerGrant, user: &Authenticated
     }
 }
 
-/// Outcome of the tier-level write_scope check for a target layer.
-#[derive(Debug)]
-enum WriteScopeDecision {
-    /// The scope fully authorizes the write. No writable-layer match is
-    /// required: `service-only` for a service/engine principal (no grant), or
-    /// `explicit` with the matching grant carried for audit provenance.
-    Authorized(Option<elastane_core::LayerGrant>),
-    /// Scope is `own` (or a defer-to-existing case). The caller must still
-    /// confirm the target is the principal's personal writable layer.
-    RequireOwnLayer,
-}
-
 /// Checks the tier-level write_scope policy for the target layer.
 ///
-/// - `Own`: defers to the existing writable-layer check (`RequireOwnLayer`).
-/// - `ServiceOnly`: rejects interactive (non-service) users; a service or engine
-///   principal is `Authorized` without a writable-layer match.
-/// - `Explicit`: admits only a principal matching a write grant on the target
-///   layer (by identity or attribute), returning `Authorized`. No principal type
-///   bypasses this.
+/// Reads the layer's tier and the policy from the registry, then decides through
+/// [`decide_write_scope`], the same core the route resolution uses.
 fn check_write_scope_policy(
     manager: &DatabaseManager,
     target_layer_id: &str,
@@ -4760,52 +4725,18 @@ fn check_write_scope_policy(
         None => return Ok(WriteScopeDecision::RequireOwnLayer),
     };
 
-    let explicit_policy = registry.load_tier_policy(&target_tier).map_err(map_core_error)?;
-    let effective = resolve_effective_policy(
-        &target_tier,
-        explicit_policy.as_ref(),
-        &identity_tier,
-        true, // auth_required is true (caller already checked)
-    );
+    // auth_required is true here: the caller already checked.
+    let policy = RegistryPolicy {
+        registry,
+        identity_tier: &identity_tier,
+    };
+    decide_write_scope(&policy, &target_lid, &target_tier, user).map_err(map_write_error)
+}
 
-    match effective.write_scope {
-        elastane_core::WriteScope::Own => {
-            // Deferred to the existing writable-layer comparison.
-            Ok(WriteScopeDecision::RequireOwnLayer)
-        }
-        elastane_core::WriteScope::ServiceOnly => {
-            if user.principal_type.is_service_or_engine() {
-                Ok(WriteScopeDecision::Authorized(None))
-            } else {
-                Err((
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "access denied: tier `{}` write_scope is service-only; \
-                         interactive user `{}` cannot write to layer `{}`",
-                        target_tier, user.identity, target_layer_id
-                    ),
-                ))
-            }
-        }
-        elastane_core::WriteScope::Explicit => {
-            let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
-            // Only write-capability grants authorize a write; a certify-only
-            // grant confers no content-write authority.
-            match grants
-                .into_iter()
-                .find(|g| g.capability == elastane_core::GrantCapability::Write && grant_matches(g, user))
-            {
-                Some(grant) => Ok(WriteScopeDecision::Authorized(Some(grant))),
-                None => Err((
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "access denied: tier `{}` write_scope is explicit; \
-                         principal `{}` has no matching grant on layer `{}`",
-                        target_tier, user.identity, target_layer_id
-                    ),
-                )),
-            }
-        }
+fn map_write_error(error: WriteError) -> (StatusCode, String) {
+    match error {
+        WriteError::Forbidden(message) => (StatusCode::FORBIDDEN, message),
+        WriteError::Core(e) => map_core_error(e),
     }
 }
 
@@ -5123,6 +5054,7 @@ fn resolve_session(
         activation,
         project,
         identity,
+        requested_selectors,
     };
 
     Ok((session_state, filtered_layers))
@@ -7097,6 +7029,128 @@ fn map_ingest_error(error: crate::memory_ingest::IngestError) -> (StatusCode, St
     }
 }
 
+// ---------------------------------------------------------------------------
+// Ingestion route resolution
+// ---------------------------------------------------------------------------
+
+/// Maps a refusal to a status. Never 404, which a client reads as a server that predates routing.
+fn route_refusal_status(refusal: &RouteRefusal) -> StatusCode {
+    match refusal {
+        RouteRefusal::InvalidInput(_) | RouteRefusal::ClientTooOld => StatusCode::BAD_REQUEST,
+        RouteRefusal::DefaultBranchMissing { .. } | RouteRefusal::UnknownTier { .. } => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        RouteRefusal::DetachedNeedsBranch { .. }
+        | RouteRefusal::NoLayer { .. }
+        | RouteRefusal::Ambiguous { .. }
+        | RouteRefusal::TargetChanged { .. } => StatusCode::CONFLICT,
+        RouteRefusal::Forbidden { .. } => StatusCode::FORBIDDEN,
+        RouteRefusal::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Resolves a route for the request's session: the layer, the matched rule, and the authorization verdict.
+///
+/// Pre-flight and the batch re-check both call this, so they cannot disagree. A missing or unknown session is a 400
+/// here, since a 404 would read as a server without the endpoint.
+fn resolve_session_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    auth_user: Option<&AuthenticatedUser>,
+    source: &elastane_protocol::RouteSourceDto,
+    default_branch: Option<&str>,
+) -> HandlerResult<crate::routing::ResolvedRoute> {
+    let source = RouteSource::from_dto(source).map_err(|r| (route_refusal_status(&r), r.message()))?;
+    let session_id = extract_session_id(headers).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("route resolution needs a session: send the `{SESSION_HEADER}` header"),
+        )
+    })?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let hierarchy = manager
+        .hierarchy()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no hierarchy loaded".to_string()))?;
+    // Registry failures are internal errors here. `map_core_error` can answer 404, which a client reads as a server
+    // that predates routing.
+    let internal = |e: elastane_core::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let rules = registry.list_routing_rules().map_err(internal)?;
+    let layers = registry.list_layers().map_err(internal)?;
+
+    let sessions = state
+        .sessions
+        .read()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+    let session = sessions.get(&session_id).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("session not found: {session_id}. Create a new session and retry"),
+        )
+    })?;
+    let own_layer = match &session.writable_layer_id {
+        Some(id) => id.clone(),
+        None => {
+            request_writable_layer_target(manager, auth_user)
+                .map_err(|(status, message)| {
+                    let status = if status == StatusCode::NOT_FOUND {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        status
+                    };
+                    (status, message)
+                })?
+                .0
+        }
+    };
+    // Auth off means nothing restricts the write, as for every other write.
+    let principal = if state.auth_required.load(Ordering::Acquire) {
+        auth_user
+    } else {
+        None
+    };
+    let policy = RegistryPolicy {
+        registry,
+        identity_tier: hierarchy.identity_tier(),
+    };
+    resolve_route(
+        &RouteFacts {
+            rules: &rules,
+            hierarchy,
+            layers: &layers,
+            active_layer_ids: &session.active_layer_ids,
+            requested_selectors: &session.requested_selectors,
+            own_layer: &own_layer,
+            principal,
+            policy: &policy,
+        },
+        &source,
+        default_branch,
+    )
+    .map_err(|r| (route_refusal_status(&r), r.message()))
+}
+
+async fn route_resolve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<elastane_protocol::RouteResolveRequest>,
+) -> ApiResult<elastane_protocol::RouteResolveResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let route = resolve_session_route(
+        &state,
+        &headers,
+        &manager,
+        auth,
+        &request.source,
+        request.default_branch.as_deref(),
+    )?;
+    Ok(Json(route.to_response()))
+}
+
 #[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run, feature = "ingestion"))]
 async fn memory_add_batch(
     State(state): State<AppState>,
@@ -7116,19 +7170,60 @@ async fn memory_add_batch(
         meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
 
+    // An ingesting client that sends no routing input would write to the identity layer, whatever the rules say.
+    // Once a rule targets a non-identity tier, refuse it. Batches that are not ingestion runs are unaffected.
+    if let Some(registry) = lock_manager(&state)?.registry() {
+        check_ingest_gate(registry, request.ingestion_run.is_some(), request.routing.is_some())
+            .map_err(|r| (route_refusal_status(&r), r.message()))?;
+    }
+
+    // Resolve the declared routing again with the function the pre-flight call used. A batch whose answer differs
+    // from its declared target fails before any write, for example after a rule changed mid-run.
+    let routed = match request.routing.as_ref() {
+        Some(routing) => {
+            let manager = lock_manager(&state)?;
+            let route = resolve_session_route(
+                &state,
+                &headers,
+                &manager,
+                auth_user.as_ref().map(|axum::Extension(u)| u),
+                &routing.source,
+                routing.default_branch.as_deref(),
+            )?;
+            check_declared_target(&routing.target_layer_id, &route.layer_id)
+                .map_err(|r| (route_refusal_status(&r), r.message()))?;
+            Some(route)
+        }
+        None => None,
+    };
+    // A routed non-identity layer is the batch's default layer. It exists already and is never created here.
+    let routed_shared = routed.as_ref().filter(|route| !route.identity_target);
+
     // Resolve the default writable layer and load the active allowlist under
     // one brief manager-lock scope. Each item's effective layer is its own
     // override or the default; an `Allowlist` is built per item with the
     // effective layer in scope so layer-scoped entries fire correctly even
     // for items that override the default. Permanently dropping the lock
     // here keeps it from spanning the embedding `await` below.
-    let (default_layer_id, allowlist_records) = resolve_layer_and_allowlist(
-        &headers,
-        &state,
-        None,
-        auth_user.as_ref().map(|axum::Extension(u)| u),
-        !dry_run,
-    )?;
+    let (default_layer_id, allowlist_records) = match routed_shared {
+        Some(route) => {
+            let manager = lock_manager(&state)?;
+            let records = match manager.registry() {
+                Some(registry) => registry
+                    .load_active_allowlist(now_epoch_ms())
+                    .unwrap_or_else(|_| Vec::new()),
+                None => Vec::new(),
+            };
+            (route.layer_id.clone(), records)
+        }
+        None => resolve_layer_and_allowlist(
+            &headers,
+            &state,
+            None,
+            auth_user.as_ref().map(|axum::Extension(u)| u),
+            !dry_run,
+        )?,
+    };
 
     // Scan, redact, and pre-embed every item with no database lock held; the
     // provider call must not span a lock. Embeddings stay server-only — the
@@ -7161,7 +7256,9 @@ async fn memory_add_batch(
     // to authorize against until it exists. When a grant authorized the default
     // layer (an authority layer), its provenance is stamped on the batch's audit
     // entries.
-    let write_provenance = if default_layer_exists {
+    //
+    // A routed layer is always authorized, so the absent-layer skip never applies to it.
+    let write_provenance = if default_layer_exists || routed_shared.is_some() {
         check_write_authorization(&state, &headers, &manager, default_layer_id.as_str(), auth)?
     } else {
         None
@@ -9736,6 +9833,7 @@ mod tests {
                     .route("/internalize", post(internalize))
                     .route("/memory/add", post(memory_add))
                     .route("/memory/add-batch", post(memory_add_batch))
+                    .route("/route/resolve", post(route_resolve))
                     .route("/memory/extract", post(memory_extract))
                     .route("/memory/update", post(memory_update))
                     .route("/memory/clear-decree", post(memory_clear_decree))
@@ -18307,11 +18405,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 26, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 27, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            33,
-            "total data-plane endpoint count drifted from audited surface (33)"
+            34,
+            "total data-plane endpoint count drifted from audited surface (34)"
         );
     }
 
@@ -20260,6 +20358,437 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 403);
         let body = resp.text().unwrap();
         assert!(body.contains("explicit"), "expected explicit-scope denial: {body}");
+    }
+
+    // ── Ingestion route resolution ───────────────────────────────────
+
+    /// A setup hook that stores one rule, appended after any earlier ones.
+    fn with_rule(
+        pattern: elastane_core::RoutePattern,
+        tier: &'static str,
+    ) -> impl FnOnce(&DatabaseManager) + Send + 'static {
+        move |manager: &DatabaseManager| {
+            manager
+                .registry()
+                .unwrap()
+                .add_routing_rule(None, pattern, &TierName::new(tier).unwrap())
+                .unwrap();
+        }
+    }
+
+    fn main_branch() -> elastane_core::RoutePattern {
+        elastane_core::RoutePattern::Branch("main".to_string())
+    }
+
+    fn resolve_route_call(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        session_id: Option<&str>,
+        body: serde_json::Value,
+    ) -> reqwest::blocking::Response {
+        let mut request = client
+            .post(format!("{}/route/resolve", server.base_url))
+            .header("Authorization", format!("Bearer {token}"));
+        if let Some(session_id) = session_id {
+            request = request.header("x-elastane-session", session_id);
+        }
+        request.json(&body).send().unwrap()
+    }
+
+    fn main_source() -> serde_json::Value {
+        serde_json::json!({ "source": { "kind": "branch", "name": "main" } })
+    }
+
+    #[test]
+    fn route_resolve_reports_layer_rule_and_grant_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = resolve_route_call(&server, &client, &alice_token, Some(&session_id), main_source());
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"], "infra-policy");
+        assert_eq!(body["tier"], "shared");
+        assert_eq!(body["rule"]["position"], 1);
+        assert_eq!(body["authorization"]["basis"], "explicit-grant");
+        assert!(body["authorization"]["grant_id"].as_str().is_some());
+    }
+
+    #[test]
+    fn route_resolve_without_rules_returns_the_identity_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        for source in [
+            serde_json::json!({ "kind": "branch", "name": "main" }),
+            serde_json::json!({ "kind": "detached" }),
+            serde_json::json!({ "kind": "not-a-git-source" }),
+        ] {
+            let resp = resolve_route_call(
+                &server,
+                &client,
+                &alice_token,
+                Some(&session_id),
+                serde_json::json!({ "source": source }),
+            );
+            assert_eq!(resp.status().as_u16(), 200);
+            let body: serde_json::Value = resp.json().unwrap();
+            assert_eq!(body["layer_id"], "alice");
+            assert_eq!(body["tier"], "user");
+            assert_eq!(body["authorization"]["basis"], "own-layer");
+            assert!(body.get("rule").is_none());
+        }
+    }
+
+    #[test]
+    fn route_resolve_refuses_an_ungranted_principal_with_remedies() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &bob_token, "bob@test.com");
+
+        let resp = resolve_route_call(&server, &client, &bob_token, Some(&session_id), main_source());
+        assert_eq!(resp.status().as_u16(), 403);
+        let text = resp.text().unwrap();
+        assert!(text.contains("branch `main`"), "{text}");
+        assert!(text.contains("rule 1"), "{text}");
+        assert!(text.contains("tier `shared`"), "{text}");
+        assert!(text.contains("service token"), "{text}");
+        assert!(text.contains("elastane policy grant"), "{text}");
+        assert!(text.contains("--target-tier user"), "{text}");
+    }
+
+    #[test]
+    fn route_resolve_honors_an_explicit_target_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = resolve_route_call(
+            &server,
+            &client,
+            &alice_token,
+            Some(&session_id),
+            serde_json::json!({ "source": { "kind": "target-tier", "tier": "user" } }),
+        );
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["layer_id"], "alice");
+    }
+
+    #[test]
+    fn route_resolve_never_answers_404_for_its_own_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().unwrap();
+            let tier = TierName::new("shared").unwrap();
+            registry
+                .add_routing_rule(None, elastane_core::RoutePattern::DefaultBranch, &tier)
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let status = |session: Option<&str>, body: serde_json::Value| {
+            resolve_route_call(&server, &client, &alice_token, session, body)
+                .status()
+                .as_u16()
+        };
+
+        // No session, and an unknown session.
+        assert_eq!(status(None, main_source()), 400);
+        assert_eq!(status(Some("no-such-session"), main_source()), 400);
+        // A token rule with no default branch.
+        let resp = resolve_route_call(&server, &client, &alice_token, Some(&session_id), main_source());
+        assert_eq!(resp.status().as_u16(), 422);
+        assert!(resp.text().unwrap().contains("default_branch"));
+        // A detached run while a rule targets a non-identity tier.
+        assert_eq!(
+            status(
+                Some(&session_id),
+                serde_json::json!({ "source": { "kind": "detached" } })
+            ),
+            409
+        );
+        // A tier the database does not have.
+        assert_eq!(
+            status(
+                Some(&session_id),
+                serde_json::json!({ "source": { "kind": "target-tier", "tier": "nope" } })
+            ),
+            422
+        );
+        // A branch name git refuses.
+        assert_eq!(
+            status(
+                Some(&session_id),
+                serde_json::json!({ "source": { "kind": "branch", "name": "HEAD" } })
+            ),
+            400
+        );
+        // A matching default branch routes.
+        assert_eq!(
+            status(
+                Some(&session_id),
+                serde_json::json!({ "source": { "kind": "branch", "name": "main" }, "default_branch": "trunk" })
+            ),
+            200
+        );
+    }
+
+    #[test]
+    fn route_resolve_no_matching_layer_is_a_conflict_that_lists_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        // The rule targets a tier whose only layer is gone.
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let registry = manager.registry().unwrap();
+            registry
+                .add_routing_rule(None, main_branch(), &TierName::new("shared").unwrap())
+                .unwrap();
+            registry
+                .delete_layer_registration(&LayerId::new("infra-policy").unwrap())
+                .unwrap();
+        });
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = resolve_route_call(&server, &client, &alice_token, Some(&session_id), main_source());
+        assert_eq!(resp.status().as_u16(), 409);
+        let text = resp.text().unwrap();
+        assert!(text.contains("tier `shared`"), "{text}");
+        assert!(text.contains("elastane shared-layer create"), "{text}");
+        assert!(text.contains("--target-tier user"), "{text}");
+    }
+
+    #[test]
+    fn batch_with_a_stale_routing_target_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &alice_token,
+            &session_id,
+            serde_json::json!({
+                "items": [{ "content": "stale target", "actor": "alice" }],
+                "ingestion_run": ingestion_run_json(),
+                "routing": {
+                    "source": { "kind": "branch", "name": "main" },
+                    "target_layer_id": "alice"
+                }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 409);
+        let text = resp.text().unwrap();
+        assert!(text.contains("`alice`"), "{text}");
+        assert!(text.contains("`infra-policy`"), "{text}");
+    }
+
+    fn ingestion_run_json() -> serde_json::Value {
+        serde_json::json!({
+            "run_uuid": "11111111-2222-3333-4444-555555555555",
+            "source_repo_revision": "deadbeef",
+            "argv": ["--directory", "docs"]
+        })
+    }
+
+    fn add_batch_call(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        session_id: &str,
+        body: serde_json::Value,
+    ) -> reqwest::blocking::Response {
+        client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", session_id)
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    #[test]
+    fn routed_batch_writes_the_routed_layer_and_stamps_grant_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &alice_token,
+            &session_id,
+            serde_json::json!({
+                "items": [{
+                    "content": "routed to the shared tier",
+                    "actor": "alice",
+                    "metadata": { "canonical_id": "ingest:doc:routed-1" }
+                }],
+                "ingestion_run": ingestion_run_json(),
+                "routing": {
+                    "source": { "kind": "branch", "name": "main" },
+                    "target_layer_id": "infra-policy"
+                }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["results"][0]["layer_id"], "infra-policy");
+
+        let history: serde_json::Value = client
+            .post(format!("{}/memory/history", server.base_url))
+            .header("Authorization", format!("Bearer {alice_token}"))
+            .header("x-elastane-session", &session_id)
+            .json(&serde_json::json!({ "canonical_id": "ingest:doc:routed-1" }))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let provenance = &history["entries"][0]["provenance"];
+        assert_eq!(provenance["grantee_value"], "alice@test.com", "{history}");
+        assert!(provenance["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn routed_dry_run_is_authorized_and_refuses_an_ungranted_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &bob_token, "bob@test.com");
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &bob_token,
+            &session_id,
+            serde_json::json!({
+                "items": [{ "content": "dry run", "actor": "bob" }],
+                "ingestion_run": ingestion_run_json(),
+                "dry_run": true,
+                "routing": {
+                    "source": { "kind": "branch", "name": "main" },
+                    "target_layer_id": "infra-policy"
+                }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn old_clients_are_refused_only_once_a_non_identity_rule_exists() {
+        let ingest = serde_json::json!({
+            "items": [{ "content": "from an old client", "actor": "alice" }],
+            "ingestion_run": ingestion_run_json(),
+        });
+        let plain = serde_json::json!({
+            "items": [{ "content": "from memory add", "actor": "alice" }],
+        });
+
+        // A non-identity rule gates ingestion runs and spares plain batches.
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &token, "alice@test.com");
+        let resp = add_batch_call(&server, &client, &token, &session_id, ingest.clone());
+        assert_eq!(resp.status().as_u16(), 400);
+        let text = resp.text().unwrap();
+        assert!(text.contains("Upgrade"), "{text}");
+        assert!(text.contains("/route/resolve"), "{text}");
+        let resp = add_batch_call(&server, &client, &token, &session_id, plain.clone());
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        drop(server);
+
+        // A rule that targets only the identity tier changes no outcome.
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "user"));
+        let session_id = open_session(&server, &client, &token, "alice@test.com");
+        let resp = add_batch_call(&server, &client, &token, &session_id, ingest.clone());
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        drop(server);
+
+        // No rules at all.
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let session_id = open_session(&server, &client, &token, "alice@test.com");
+        let resp = add_batch_call(&server, &client, &token, &session_id, ingest);
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+    }
+
+    #[test]
+    fn a_batch_routed_to_the_identity_layer_still_writes_the_identity_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &token, "alice@test.com");
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [{ "content": "own layer by override", "actor": "alice" }],
+                "ingestion_run": ingestion_run_json(),
+                "routing": {
+                    "source": { "kind": "target-tier", "tier": "user" },
+                    "target_layer_id": "alice"
+                }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let body: serde_json::Value = resp.json().unwrap();
+        assert_eq!(body["results"][0]["layer_id"], "alice");
     }
 
     #[test]

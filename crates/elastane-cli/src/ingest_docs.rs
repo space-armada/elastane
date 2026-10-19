@@ -1661,6 +1661,7 @@ pub(crate) async fn persist_documents_remote(
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
+            routing: None,
         };
         let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
             .await

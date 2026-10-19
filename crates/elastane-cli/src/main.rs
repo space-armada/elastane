@@ -41,6 +41,7 @@ mod policy_cmd;
 mod project_config;
 mod restore_cmd;
 mod route_cmd;
+mod routing;
 mod secret_allowlist_cmd;
 mod secret_policy_cmd;
 mod secret_rules_cmd;
