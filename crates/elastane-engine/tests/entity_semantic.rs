@@ -277,6 +277,34 @@ async fn scan_separates_entity_types() {
 }
 
 #[tokio::test]
+async fn scan_scopes_each_entity_type_and_skips_retired_entities() {
+    // The filter is built once per type. A retired entity keeps its vector in the
+    // index but is not a live candidate.
+    let stack = build_stack();
+    insert_entity(&stack, "e:pg", "Postgres", "Technology");
+    insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
+    insert_entity(&stack, "e:old", "Postgres legacy", "Technology");
+    insert_entity(&stack, "e:redis", "Redis", "Company");
+    insert_entity(&stack, "e:redis2", "Redis Labs", "Company");
+
+    generate_resolution_embeddings(
+        layer(&stack),
+        &DirectedProvider,
+        &ResolutionEmbeddingConfig::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    layer(&stack).remove_node("e:old").unwrap();
+
+    let scan = semantic_scan_layer(&stack, LAYER, &SemanticScanConfig::default()).unwrap();
+
+    assert!(find_pair(&scan.candidates, "e:pg", "e:pgsql").is_some());
+    assert!(find_pair(&scan.candidates, "e:redis", "e:redis2").is_some());
+    assert!(!involves(&scan.candidates, "e:old"));
+}
+
+#[tokio::test]
 async fn resolution_index_isolated_from_fact_retrieval() {
     let stack = build_stack();
     let l = layer(&stack);

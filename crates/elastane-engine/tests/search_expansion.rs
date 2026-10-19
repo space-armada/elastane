@@ -82,6 +82,7 @@ fn text_request(query: &str, k: usize) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 
@@ -286,7 +287,6 @@ fn mmr_reranks_the_union_including_injected_neighbors() {
             property: "embedding".to_owned(),
             query_vector: vec![1.0, 0.0, 0.0],
             ef: None,
-            filters: None,
         }),
         text: Some(TextQuery {
             property: "body".to_owned(),
@@ -302,6 +302,7 @@ fn mmr_reranks_the_union_including_injected_neighbors() {
             fetch_k: None,
         }),
         expansion: None,
+        filter: None,
     };
 
     // Sanity: the neighbor is not a direct hit (it would be deduped if it were).

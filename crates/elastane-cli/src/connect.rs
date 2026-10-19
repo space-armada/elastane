@@ -115,6 +115,10 @@ fn memory_search_tool_definition() -> serde_json::Value {
                 "min_score": {
                     "type": "number",
                     "description": "Minimum score threshold. Results below this score are excluded."
+                },
+                "filter": {
+                    "type": "object",
+                    "description": FILTER_DESCRIPTION
                 }
             },
             "required": ["query"]
@@ -157,6 +161,9 @@ fn memory_related_tool_definition() -> serde_json::Value {
         }
     })
 }
+
+/// The `filter` property description shared by `memory_search` and `memory_list`.
+const FILTER_DESCRIPTION: &str = "Optional property filter. Keys are fully qualified, as a read returns them: `meta.priority` for a key you set through metadata, `frontmatter.author` for document frontmatter. Do not drop the `meta.` prefix here. A value is a string, number or boolean (equality), or a list of them (matches any). Every key must match. A number matches a stored number of the same kind, so `5` matches a stored 5 and not 5.0. Maps, null and empty lists are refused. Retired memories never match.";
 
 /// The `metadata` property description shared by `memory_add` and the batch item schema.
 const METADATA_DESCRIPTION: &str = "Optional typed metadata. Keys match [a-z0-9][a-z0-9_-]* (no dots, at most 128 bytes) and are stored as `meta.<key>`. Do not add the `meta.` prefix yourself. Values may be strings, numbers, booleans, lists or objects. CLI keys stay bare, so a note written from the CLI and one written here keep their keys in different namespaces.";
@@ -291,13 +298,17 @@ fn memory_delete_all_tool_definition() -> serde_json::Value {
 fn memory_list_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_list",
-        "description": "List all stored memories. Returns memories across active layers.",
+        "description": "List stored memories. Returns memories across active layers, or only those that match `filter`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "layer": {
                     "type": "string",
                     "description": "Optional layer ID to restrict listing to a single layer."
+                },
+                "filter": {
+                    "type": "object",
+                    "description": FILTER_DESCRIPTION
                 }
             }
         }
@@ -504,6 +515,7 @@ async fn handle_memory_search(
         // --explain`), not exposed to agents through this MCP tool.
         explain: false,
         certified_only: false,
+        filter: filter_argument(arguments)?,
     };
 
     let response_bytes = post_json(transport, "/search", &search_request, session_id)
@@ -645,6 +657,20 @@ fn agent_storage_key(key: &str) -> Result<String, JsonRpcError> {
         )));
     }
     Ok(format!("{AGENT_KEY_PREFIX}{key}"))
+}
+
+/// Reads an optional `filter` object argument.
+///
+/// Filter keys are fully qualified, so they pass through unmapped: an agent filters on
+/// `meta.priority`, the key a read returns. The server checks the values.
+fn filter_argument(
+    arguments: &serde_json::Value,
+) -> Result<Option<std::collections::HashMap<String, serde_json::Value>>, JsonRpcError> {
+    match arguments.get("filter") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Object(map)) => Ok(Some(map.clone().into_iter().collect())),
+        Some(_) => Err(invalid_params("`filter` must be an object of key to value".to_owned())),
+    }
 }
 
 /// Reads an optional `metadata` object argument and maps its keys.
@@ -1035,6 +1061,7 @@ async fn handle_memory_list(
         limit: None,
         after: None,
         after_layer: None,
+        filter: filter_argument(arguments)?,
     };
 
     let response_bytes = post_json(transport, "/memory/list", &list_request, session_id)
@@ -2360,6 +2387,111 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("memory not found"), "{}", err.message);
+    }
+
+    #[test]
+    fn filter_arguments_pass_through_with_fully_qualified_keys() {
+        assert!(filter_argument(&serde_json::json!({})).unwrap().is_none());
+        assert!(
+            filter_argument(&serde_json::json!({ "filter": null }))
+                .unwrap()
+                .is_none()
+        );
+        let filter = filter_argument(&serde_json::json!({ "filter": { "meta.priority": 5, "meta.tag": ["a"] } }))
+            .unwrap()
+            .unwrap();
+        // The keys are not mapped: a filter names the key a read returns.
+        assert_eq!(filter["meta.priority"], serde_json::json!(5));
+        assert_eq!(filter["meta.tag"], serde_json::json!(["a"]));
+        let err = filter_argument(&serde_json::json!({ "filter": "meta.priority=5" })).unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[test]
+    fn search_and_list_tools_advertise_the_filter() {
+        for tool in [memory_search_tool_definition(), memory_list_tool_definition()] {
+            let filter = &tool["inputSchema"]["properties"]["filter"];
+            assert_eq!(filter["type"], "object");
+            let text = filter["description"].as_str().unwrap();
+            assert!(text.contains("meta.priority"), "{text}");
+            assert!(text.contains("frontmatter.author"), "{text}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_and_search_tools_filter_on_the_meta_keys_a_read_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), None);
+
+        handle_memory_add_batch(
+            &transport,
+            None,
+            &serde_json::json!({ "items": [
+                { "content": "heron one", "canonical_id": "notes:f:one", "metadata": { "priority": 5, "tag": "red" } },
+                { "content": "heron two", "canonical_id": "notes:f:two", "metadata": { "priority": 7, "tag": "blue" } },
+                { "content": "heron three", "canonical_id": "notes:f:three", "metadata": { "priority": 5, "tag": "blue" } },
+            ]}),
+        )
+        .await
+        .unwrap();
+
+        let listed = |filter: serde_json::Value| {
+            let transport = &transport;
+            async move {
+                let result = handle_memory_list(transport, None, &serde_json::json!({ "filter": filter }))
+                    .await
+                    .unwrap();
+                let mut ids: Vec<String> = result["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|c| c["text"].as_str())
+                    .filter(|t| t.starts_with('['))
+                    .filter_map(|t| t.split(']').next())
+                    .map(|t| t.trim_start_matches('[').to_owned())
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(
+            listed(serde_json::json!({ "meta.priority": 5 })).await,
+            vec!["notes:f:one", "notes:f:three"]
+        );
+        assert_eq!(
+            listed(serde_json::json!({ "meta.priority": 5, "meta.tag": "blue" })).await,
+            vec!["notes:f:three"]
+        );
+        // The bare key an agent wrote is not a stored key, so it matches nothing.
+        assert!(listed(serde_json::json!({ "priority": 5 })).await.is_empty());
+
+        let searched = handle_memory_search(
+            &transport,
+            None,
+            &serde_json::json!({ "query": "heron", "filter": { "meta.tag": ["blue"] } }),
+        )
+        .await
+        .unwrap();
+        let text: String = searched["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .collect();
+        assert!(text.contains("notes:f:two") && text.contains("notes:f:three"), "{text}");
+        assert!(!text.contains("notes:f:one"), "{text}");
+
+        // A value the server cannot match is its loud 400, naming the key.
+        let err = handle_memory_list(
+            &transport,
+            None,
+            &serde_json::json!({ "filter": { "meta.priority": { "$gt": 1 } } }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("meta.priority"), "{}", err.message);
     }
 
     #[tokio::test(flavor = "multi_thread")]

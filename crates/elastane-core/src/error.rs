@@ -145,6 +145,19 @@ pub enum Error {
         count: usize,
     },
 
+    /// A metadata filter could not be applied as written.
+    #[error("invalid filter: {0}")]
+    InvalidFilter(String),
+
+    /// A query vector's width differs from the vector index's.
+    #[error("query vector has {actual} dimensions, but the index on `{label}.{property}` holds {expected}")]
+    VectorDimensionMismatch {
+        label: String,
+        property: String,
+        expected: usize,
+        actual: usize,
+    },
+
     /// An error propagated from Grafeo.
     #[error(transparent)]
     Grafeo(#[from] grafeo::Error),

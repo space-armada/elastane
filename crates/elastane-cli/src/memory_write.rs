@@ -8,14 +8,12 @@
 //! the body and the metadata together.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use elastane_core::{DecreeStrength, ServerKeyClass, server_key_class};
+use elastane_core::{DecreeStrength, ServerKeyClass, json_to_grafeo, server_key_class};
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
 use elastane_protocol::{MemoryAddRequest, MemoryUpdateRequest};
 use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
 use grafeo::Value;
-use grafeo_common::types::PropertyKey;
 
 use crate::memory_ingest::IngestError;
 use crate::secret_scan::{self, PersistedScanHit, RejectionDetails};
@@ -63,44 +61,6 @@ pub(crate) fn check_write_revision(revision: Option<u32>) -> Result<(), IngestEr
             elastane_protocol::WRITE_REVISION
         ))),
         _ => Ok(()),
-    }
-}
-
-/// Convert a `serde_json::Value` (the wire shape carried by
-/// [`MemoryAddRequest::metadata`]) into its natural `grafeo::Value`.
-///
-/// This is the single coercion choke point every write path shares: single add,
-/// its `infer` branch, update, and batch. Converting here keeps a note written
-/// over any route byte-identical instead of one route silently dropping every
-/// non-string value.
-///
-/// The mapping is version-stable: JSON null/bool/string map directly; a JSON
-/// number is `Int64` when it fits an `i64` and `Float64` otherwise (a `u64`
-/// above `i64::MAX` widens to `Float64`, accepting the documented precision
-/// loss); arrays become `List` and objects become `Map`, both recursively.
-pub(crate) fn json_to_grafeo(value: serde_json::Value) -> Value {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(b),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Value::Int64(i)
-            } else {
-                // A u64 above i64::MAX, or any non-integral number: f64 is the
-                // widest target the coercion contract commits to. `as_f64`
-                // yields `Some` for every finite JSON number.
-                Value::Float64(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        serde_json::Value::String(s) => Value::String(s.into()),
-        serde_json::Value::Array(items) => Value::List(items.into_iter().map(json_to_grafeo).collect()),
-        serde_json::Value::Object(map) => {
-            let converted: std::collections::BTreeMap<PropertyKey, Value> = map
-                .into_iter()
-                .map(|(k, v)| (PropertyKey::from(k), json_to_grafeo(v)))
-                .collect();
-            Value::Map(Arc::new(converted))
-        }
     }
 }
 
@@ -669,6 +629,8 @@ pub(crate) fn compose_properties(
 
 #[cfg(test)]
 mod tests {
+    use grafeo_common::types::PropertyKey;
+
     use super::*;
 
     fn s(v: &str) -> Value {

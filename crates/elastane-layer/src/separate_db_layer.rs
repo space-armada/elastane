@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,11 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
 use grafeo_common::types::PropertyKey;
 
+use grafeo_core::graph::GraphStore;
 use grafeo_core::index::text::{FusionMethod, fuse_results};
+use grafeo_core::index::vector::{PropertyVectorAccessor, compute_distance};
 
 use elastane_core::{
-    HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId, PerLayerFusion, PerLayerFusionExplain,
-    Priority, SearchHit, Subgraph, SubgraphEdge, decompose_fusion_contributions,
+    FilterCondition, HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId, MetadataFilter,
+    NodeMatch, PerLayerFusion, PerLayerFusionExplain, Priority, SearchHit, Subgraph, SubgraphEdge,
+    decompose_fusion_contributions,
 };
 
 use crate::Error;
@@ -26,6 +29,33 @@ pub struct SeparateDbLayer {
     db: Arc<GrafeoDB>,
     id: LayerId,
     priority: Priority,
+}
+
+/// The floor grafeo puts under the allowlist-to-index ratio when it widens the beam for a filter.
+///
+/// Below this ratio (one in a hundred) the beam stops growing, so a walk with a sparser allowlist
+/// can return short. Kept as a divisor so the cut is exact integer math.
+const BEAM_SELECTIVITY_FLOOR_DIVISOR: usize = 100;
+
+/// The largest allowlist that is scored exactly instead of walked through the index.
+///
+/// Two limits apply, and the larger wins. Scoring `beam * links` vectors costs no more than the
+/// distance computations one beam walk makes, so the exact answer is free below that. Below the
+/// selectivity floor the walk's beam no longer widens, so the walk cannot be trusted there at
+/// any cost.
+fn exact_scoring_threshold(beam: usize, links: usize, indexed: usize) -> usize {
+    let walk_cost = beam.saturating_mul(links);
+    let below_floor = indexed.div_ceil(BEAM_SELECTIVITY_FLOOR_DIVISOR);
+    walk_cost.max(below_floor)
+}
+
+/// The error for a search over an index that does not exist.
+///
+/// It carries the same wording as grafeo's own error for the unfiltered call.
+fn missing_index_error(kind: &str, label: &str, property: &str) -> grafeo::Error {
+    grafeo::Error::Internal(format!(
+        "No {kind} index found for :{label}({property}). Call create_{kind}_index() first."
+    ))
 }
 
 /// Render a property name as a GQL delimited identifier.
@@ -122,6 +152,107 @@ impl SeparateDbLayer {
             });
         }
         hits
+    }
+
+    /// The node IDs of the live nodes that match `filter`.
+    fn allowlist(&self, label: &str, filter: &MetadataFilter) -> elastane_core::Result<HashSet<NodeId>> {
+        Ok(self
+            .matching_nodes(label, filter)?
+            .into_iter()
+            .map(|m| m.node_id)
+            .collect())
+    }
+
+    /// Every text match that is also on `allowlist`, best first, cut to `fetch`.
+    ///
+    /// Takes every match from the index and then intersects. BM25 scores come from index-wide
+    /// statistics, so a filter never changes a node's score. Returns `None` when the text index
+    /// is missing.
+    fn text_leg(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        fetch: usize,
+        allowlist: &HashSet<NodeId>,
+    ) -> Option<Vec<(NodeId, f64)>> {
+        let index = self.db.store().get_text_index(label, property)?;
+        let mut matches = index.read().search_with_threshold(query, f64::NEG_INFINITY);
+        matches.retain(|(id, _)| allowlist.contains(id));
+        matches.truncate(fetch);
+        Some(matches)
+    }
+
+    /// The nearest vectors to `query`, as `(node, distance)` pairs.
+    ///
+    /// Returns `None` when the vector index is missing. A query of the wrong width is an error,
+    /// checked before either path runs. Without an allowlist this is grafeo's own search. With
+    /// one, a small allowlist is scored exactly and a large one is walked through the index.
+    fn vector_leg(
+        &self,
+        label: &str,
+        property: &str,
+        query: &[f32],
+        fetch: usize,
+        ef: Option<usize>,
+        allowlist: Option<&HashSet<NodeId>>,
+    ) -> elastane_core::Result<Option<Vec<(NodeId, f32)>>> {
+        let store = self.db.store();
+        let Some(index) = store.get_vector_index(label, property) else {
+            return Ok(None);
+        };
+        let config = index.config();
+        if query.len() != config.dimensions {
+            return Err(elastane_core::Error::VectorDimensionMismatch {
+                label: label.to_owned(),
+                property: property.to_owned(),
+                expected: config.dimensions,
+                actual: query.len(),
+            });
+        }
+        let Some(allowlist) = allowlist else {
+            return Ok(Some(self.db.vector_search(label, property, query, fetch, ef, None)?));
+        };
+        if allowlist.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let beam = ef.unwrap_or(config.ef);
+        let score_exactly = || {
+            let key = PropertyKey::new(property);
+            let mut scored: Vec<(NodeId, f32)> = allowlist
+                .iter()
+                .filter(|id| index.contains(**id))
+                .filter_map(|id| match store.get_node_property(*id, &key) {
+                    Some(Value::Vector(v)) if v.len() == config.dimensions => {
+                        Some((*id, compute_distance(query, &v, config.metric)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            scored.truncate(fetch);
+            scored
+        };
+        if allowlist.len() <= exact_scoring_threshold(beam, config.m_max, index.len()) {
+            return Ok(Some(score_exactly()));
+        }
+
+        // The vector store is pinned to RAM (see `open_database`), so a plain property accessor
+        // sees every vector.
+        let graph: &dyn GraphStore = &**store;
+        let accessor = PropertyVectorAccessor::new(graph, property);
+        let found = match ef {
+            Some(ef) => index.search_with_ef_and_filter(query, fetch, ef, allowlist, &accessor),
+            None => index.search_with_filter(query, fetch, allowlist, &accessor),
+        };
+        // The walk is a post-filter beam. A cluster of excluded nodes nearer than the beam is wide
+        // can trap it, and it then comes back short or empty. Score the whole allowlist exactly
+        // when that happens.
+        if found.len() < fetch.min(allowlist.len()) {
+            return Ok(Some(score_exactly()));
+        }
+        Ok(Some(found))
     }
 
     /// Inserts data into this layer by executing a GQL mutation.
@@ -436,6 +567,37 @@ impl Layer for SeparateDbLayer {
         })
     }
 
+    fn matching_nodes(&self, label: &str, filter: &MetadataFilter) -> elastane_core::Result<Vec<NodeMatch>> {
+        let store = self.db.store();
+        let retired_key = PropertyKey::new("retired_at");
+        let canonical_key = PropertyKey::new("canonical_id");
+        let tests: Vec<(PropertyKey, &FilterCondition)> = filter
+            .conditions()
+            .map(|(key, condition)| (PropertyKey::new(key), condition))
+            .collect();
+
+        let mut matches = Vec::new();
+        for node_id in store.nodes_by_label(label) {
+            if store.get_node_property(node_id, &retired_key).is_some() {
+                continue;
+            }
+            let all_pass = tests.iter().all(|(key, condition)| {
+                store
+                    .get_node_property(node_id, key)
+                    .is_some_and(|stored| condition.matches(&stored))
+            });
+            if !all_pass {
+                continue;
+            }
+            let canonical_id = match store.get_node_property(node_id, &canonical_key) {
+                Some(Value::String(s)) => Some(s.to_string()),
+                _ => None,
+            };
+            matches.push(NodeMatch { node_id, canonical_id });
+        }
+        Ok(matches)
+    }
+
     fn vector_search(
         &self,
         label: &str,
@@ -443,14 +605,38 @@ impl Layer for SeparateDbLayer {
         query: &[f32],
         k: usize,
         ef: Option<usize>,
-        filters: Option<&HashMap<String, Value>>,
+        filter: Option<&MetadataFilter>,
     ) -> elastane_core::Result<Vec<SearchHit>> {
-        let raw = self.db.vector_search(label, property, query, k * 2, ef, filters)?;
+        let allowlist = filter.map(|f| self.allowlist(label, f)).transpose()?;
+        let raw = match self.vector_leg(label, property, query, k * 2, ef, allowlist.as_ref())? {
+            Some(raw) => raw,
+            // An absent index is loud here, as it is in the unfiltered call into grafeo.
+            None => return Err(missing_index_error("vector", label, property).into()),
+        };
         Ok(self.resolve_hits(raw.into_iter().map(|(id, dist)| (id, f64::from(dist))), k))
     }
 
     fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> elastane_core::Result<Vec<SearchHit>> {
         let raw = self.db.text_search(label, property, query, k * 2)?;
+        Ok(self.resolve_hits(raw, k))
+    }
+
+    fn text_search_filtered(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+        filter: &MetadataFilter,
+    ) -> elastane_core::Result<Vec<SearchHit>> {
+        // The index check comes first, so a filter that matches nothing cannot hide a missing index.
+        if self.db.store().get_text_index(label, property).is_none() {
+            return Err(missing_index_error("text", label, property).into());
+        }
+        let allowlist = self.allowlist(label, filter)?;
+        let raw = self
+            .text_leg(label, property, query, k * 2, &allowlist)
+            .unwrap_or_default();
         Ok(self.resolve_hits(raw, k))
     }
 
@@ -494,6 +680,7 @@ impl Layer for SeparateDbLayer {
         query_vector: &[f32],
         k: usize,
         fusion: Option<&PerLayerFusion>,
+        filter: Option<&MetadataFilter>,
     ) -> elastane_core::Result<Vec<(SearchHit, HitExplain)>> {
         let grafeo_fusion = fusion
             .map(|f| match f {
@@ -513,15 +700,23 @@ impl Layer for SeparateDbLayer {
         // source, k*2 after fusion, k after resolve_hits) so the result set
         // this produces is identical to the non-explain path.
         //
-        // A missing index is silently omitted, matching hybrid_search's
-        // documented contract, rather than propagated as an error.
-        let text_results = self
-            .db
-            .text_search(label, text_property, query_text, k * 4)
-            .unwrap_or_default();
+        // A missing index is silently omitted, matching hybrid_search's documented contract,
+        // rather than propagated as an error. A query vector of the wrong width is an error.
+        //
+        // With a filter, both legs score only the allowlisted nodes. The fusion below is
+        // unchanged, so a filter never changes a node's score within a leg.
+        let allowlist = filter.map(|f| self.allowlist(label, f)).transpose()?;
+        let text_results = match &allowlist {
+            Some(allowlist) => self
+                .text_leg(label, text_property, query_text, k * 4, allowlist)
+                .unwrap_or_default(),
+            None => self
+                .db
+                .text_search(label, text_property, query_text, k * 4)
+                .unwrap_or_default(),
+        };
         let vector_results = self
-            .db
-            .vector_search(label, vector_property, query_vector, k * 4, None, None)
+            .vector_leg(label, vector_property, query_vector, k * 4, None, allowlist.as_ref())?
             .unwrap_or_default();
 
         let raw_text_score: HashMap<NodeId, f64> = text_results.iter().copied().collect();
@@ -782,5 +977,31 @@ impl Layer for SeparateDbLayer {
             edges_imported,
             dropped_edges,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_scoring_limit_is_the_cost_of_one_beam_walk() {
+        // Default index: beam 50, 32 links. A walk touches about 1600 vectors.
+        assert_eq!(exact_scoring_threshold(50, 32, 2000), 1600);
+        assert_eq!(exact_scoring_threshold(50, 32, 10), 1600);
+        // A wider beam raises the limit with it.
+        assert_eq!(exact_scoring_threshold(100, 32, 2000), 3200);
+    }
+
+    #[test]
+    fn exact_scoring_limit_covers_everything_below_the_selectivity_floor() {
+        // Past 160,000 nodes the floor (1%) is the larger limit.
+        assert_eq!(exact_scoring_threshold(50, 32, 160_000), 1600);
+        assert_eq!(exact_scoring_threshold(50, 32, 200_000), 2000);
+    }
+
+    #[test]
+    fn exact_scoring_limit_does_not_overflow() {
+        assert_eq!(exact_scoring_threshold(usize::MAX, 32, 10), usize::MAX);
     }
 }

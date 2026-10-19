@@ -70,6 +70,7 @@ fn text_request(query: &str, k: usize) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 

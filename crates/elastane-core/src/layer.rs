@@ -1,8 +1,20 @@
 use std::collections::HashMap;
 
-use grafeo::{QueryResult, Value};
+use grafeo::{NodeId, QueryResult, Value};
 
-use crate::{HitExplain, ImportMetadata, ImportResult, LayerId, PerLayerFusion, Priority, Result, SearchHit, Subgraph};
+use crate::{
+    HitExplain, ImportMetadata, ImportResult, LayerId, MetadataFilter, PerLayerFusion, Priority, Result, SearchHit,
+    Subgraph,
+};
+
+/// A live node that matched a [`MetadataFilter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeMatch {
+    /// The Grafeo node ID.
+    pub node_id: NodeId,
+    /// The node's `canonical_id`, if it has a string one.
+    pub canonical_id: Option<String>,
+}
 
 /// A knowledge layer backed by a Grafeo named graph.
 ///
@@ -102,10 +114,20 @@ pub trait Layer: Send + Sync {
     /// to missing targets are dropped and reported in the [`ImportResult`].
     fn import_subgraph(&self, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<ImportResult>;
 
+    /// Returns the live nodes with `label` that match `filter`.
+    ///
+    /// This is the one allowlist primitive. List, the text leg and the vector leg all use it.
+    /// Retired nodes are excluded, so a predecessor kept by an upsert never matches on its old
+    /// values.
+    fn matching_nodes(&self, label: &str, filter: &MetadataFilter) -> Result<Vec<NodeMatch>>;
+
     /// Searches for the k nearest neighbors of a query vector.
     ///
     /// Uses the HNSW index created by [`Self::create_vector_index`].
     /// Excludes soft-deleted nodes.
+    ///
+    /// With a `filter`, only matching nodes can appear. The result is exact when the filter
+    /// matches few nodes. A query whose width differs from the index's is an error.
     fn vector_search(
         &self,
         label: &str,
@@ -113,7 +135,7 @@ pub trait Layer: Send + Sync {
         query: &[f32],
         k: usize,
         ef: Option<usize>,
-        filters: Option<&HashMap<String, Value>>,
+        filter: Option<&MetadataFilter>,
     ) -> Result<Vec<SearchHit>>;
 
     /// Searches a text index using BM25 scoring.
@@ -121,6 +143,18 @@ pub trait Layer: Send + Sync {
     /// Returns up to `k` results sorted by descending relevance score.
     /// Excludes soft-deleted nodes.
     fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> Result<Vec<SearchHit>>;
+
+    /// As [`Self::text_search`], but scores only nodes that match `filter`.
+    ///
+    /// A missing text index is an error, even when the filter matches nothing.
+    fn text_search_filtered(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        k: usize,
+        filter: &MetadataFilter,
+    ) -> Result<Vec<SearchHit>>;
 
     /// Performs hybrid search combining text (BM25) and vector similarity.
     ///
@@ -149,6 +183,9 @@ pub trait Layer: Send + Sync {
     /// fused score is identical — this is not a re-derivation. A source
     /// whose index is missing is silently omitted (matching
     /// [`Self::hybrid_search`]'s contract), not an error.
+    ///
+    /// With a `filter`, both legs score only matching nodes. [`Self::hybrid_search`] takes no
+    /// filter, so a filtered hybrid search goes through here.
     #[allow(clippy::too_many_arguments)]
     fn hybrid_search_explained(
         &self,
@@ -159,6 +196,7 @@ pub trait Layer: Send + Sync {
         query_vector: &[f32],
         k: usize,
         fusion: Option<&PerLayerFusion>,
+        filter: Option<&MetadataFilter>,
     ) -> Result<Vec<(SearchHit, HitExplain)>>;
 
     /// Creates an HNSW vector index on a node property, replacing any existing one.

@@ -1433,6 +1433,7 @@ dependencies = [
  "grafeo",
  "grafeo-common",
  "grafeo-core",
+ "serde_json",
  "thiserror",
 ]
 

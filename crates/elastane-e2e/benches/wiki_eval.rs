@@ -350,7 +350,6 @@ fn main() {
                 property: VECTOR_PROPERTY.to_owned(),
                 query_vector: query_vectors[qi].clone(),
                 ef: None,
-                filters: None,
             });
             let request = SearchRequest {
                 label: NODE_LABEL.to_owned(),
@@ -365,6 +364,7 @@ fn main() {
                 include_derivations: false,
                 diversity: None,
                 expansion: None,
+                filter: None,
             };
             let start = Instant::now();
             let hits = stack
@@ -467,6 +467,7 @@ fn graph_citation(stack: &LayerStack, case: &GraphQueryCase) -> GraphCitation {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     };
     let hits = stack.search_with_expansion(&request, None).expect("direct search");
     let direct_pages = dedup_pages(

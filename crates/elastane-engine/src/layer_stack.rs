@@ -12,9 +12,9 @@ use elastane_core::{
     CERTIFICATION_REF, CascadeMaterializationResult, Certification, ConflictPolicy, ConflictReport, ConflictResolver,
     ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain,
     DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
-    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, PerLayerFusion, Priority,
-    Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
-    content_fingerprint, decompose_fusion_contributions,
+    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
+    PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
+    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
@@ -1627,9 +1627,9 @@ impl LayerStack {
         query: &[f32],
         k: usize,
         ef: Option<usize>,
-        filters: Option<&HashMap<String, Value>>,
+        filter: Option<&MetadataFilter>,
     ) -> Result<Vec<SearchHit>> {
-        self.search_dedup(|layer| layer.vector_search(label, property, query, k, ef, filters))
+        self.search_dedup(|layer| layer.vector_search(label, property, query, k, ef, filter))
     }
 
     /// Searches a text index using BM25 scoring across all layers.
@@ -1709,14 +1709,23 @@ impl LayerStack {
             return Err(Error::DiversityRequiresVector);
         }
 
+        // A filter matches each copy's own metadata, so ordinary priority shadowing stays
+        // per-copy. A decree is the exception: it wins by fiat, even when the decreed copy fails
+        // the filter, so its shadowed copies drop either way.
         let mut layer_results = self.search_fan_out_for_request(request)?;
         if decree_prepass_applies(&request.ranking, request.include_derivations) {
-            layer_results = apply_decree_prepass_layer_results(layer_results)?;
+            let unmatched = self.decrees_the_filter_hid(
+                request.filter.is_some(),
+                layer_results
+                    .iter()
+                    .flat_map(|lr| lr.hits.iter().filter_map(|h| h.canonical_id.as_deref())),
+            )?;
+            layer_results = apply_decree_prepass_layer_results(layer_results, &unmatched)?;
         }
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
         if let Some(policy) = expansion {
-            let neighbors = self.expand_neighbors(&fused, policy)?;
+            let neighbors = self.expand_neighbors(&fused, policy, request.filter.as_ref())?;
             fused.extend(neighbors);
             fused.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         }
@@ -1743,15 +1752,22 @@ impl LayerStack {
             return Err(Error::DiversityRequiresVector);
         }
 
+        // See `search_with_expansion` for how a filter meets shadowing and decrees.
         let mut layer_results = self.search_fan_out_for_request_explained(request)?;
         if decree_prepass_applies(&request.ranking, request.include_derivations) {
-            layer_results = apply_decree_prepass_explained(layer_results)?;
+            let unmatched = self.decrees_the_filter_hid(
+                request.filter.is_some(),
+                layer_results
+                    .iter()
+                    .flat_map(|lr| lr.hits.iter().filter_map(|(h, _)| h.canonical_id.as_deref())),
+            )?;
+            layer_results = apply_decree_prepass_explained(layer_results, &unmatched)?;
         }
         let mut fused =
             fuse_cross_layer_explained(layer_results, &request.ranking, request.k, request.include_derivations);
 
         if let Some(policy) = expansion {
-            let neighbors = self.expand_neighbors_explained(&fused, policy)?;
+            let neighbors = self.expand_neighbors_explained(&fused, policy, request.filter.as_ref())?;
             fused.extend(neighbors);
             fused.sort_by(|a, b| b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal));
         }
@@ -1761,6 +1777,41 @@ impl LayerStack {
         }
 
         Ok(fused)
+    }
+
+    /// The winning decree layer for each ID in `cids`, looked up across the whole stack.
+    ///
+    /// A filtered search fetches only the copies that match, so a decreed copy that fails the
+    /// filter never reaches the decree pre-pass. Without this lookup, a lower copy that does match
+    /// would survive a decree that overrides it. Unfiltered searches see every copy already, so
+    /// they skip the lookup.
+    fn decrees_the_filter_hid<'a>(
+        &self,
+        filtered: bool,
+        cids: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, i32>> {
+        let mut winners = HashMap::new();
+        if !filtered {
+            return Ok(winners);
+        }
+        let layers = self.layers_by_priority();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for cid in cids {
+            if !seen.insert(cid) {
+                continue;
+            }
+            for layer in &layers {
+                if layer.node_by_canonical_id(cid)?.is_none() {
+                    continue;
+                }
+                let subgraph = layer.export_subgraph(cid)?;
+                if elastane_core::decree_strength_from(&subgraph.properties)?.is_some() {
+                    winners.insert(cid.to_owned(), layer.priority().value());
+                    break;
+                }
+            }
+        }
+        Ok(winners)
     }
 
     /// Walks each fused survivor's layer-local edges and returns the connected
@@ -1773,7 +1824,12 @@ impl LayerStack {
     /// already present as direct hits are dropped — the direct hit represents
     /// them at full score — and a neighbor reached from several anchors keeps
     /// its highest decayed score.
-    fn expand_neighbors(&self, fused: &[RankedHit], policy: &ExpansionPolicy) -> Result<Vec<RankedHit>> {
+    fn expand_neighbors(
+        &self,
+        fused: &[RankedHit],
+        policy: &ExpansionPolicy,
+        filter: Option<&MetadataFilter>,
+    ) -> Result<Vec<RankedHit>> {
         let direct: HashSet<&str> = fused.iter().filter_map(|h| h.canonical_id.as_deref()).collect();
         let mut injected: HashMap<String, RankedHit> = HashMap::new();
 
@@ -1793,6 +1849,10 @@ impl LayerStack {
                     continue;
                 };
                 if direct.contains(ncid.as_str()) {
+                    continue;
+                }
+                // A request filter holds for neighbours too: an expanded hit must match it.
+                if filter.is_some_and(|f| !f.matches_properties(&neighbor.properties)) {
                     continue;
                 }
                 neighbor.score = discounted;
@@ -1831,6 +1891,7 @@ impl LayerStack {
         &self,
         fused: &[(RankedHit, HitExplain)],
         policy: &ExpansionPolicy,
+        filter: Option<&MetadataFilter>,
     ) -> Result<Vec<(RankedHit, HitExplain)>> {
         let direct: HashSet<&str> = fused
             .iter()
@@ -1854,6 +1915,9 @@ impl LayerStack {
                     continue;
                 };
                 if direct.contains(ncid.as_str()) {
+                    continue;
+                }
+                if filter.is_some_and(|f| !f.matches_properties(&neighbor.properties)) {
                     continue;
                 }
                 neighbor.score = discounted;
@@ -2142,8 +2206,24 @@ impl LayerStack {
         let results: Vec<Result<_>> = layers
             .par_iter()
             .map(|layer| {
-                let mut hits = match (&request.vector, &request.text) {
-                    (Some(v), Some(t)) => layer.hybrid_search(
+                let mut hits = match (&request.vector, &request.text, request.filter.as_ref()) {
+                    // A filtered hybrid search fuses its two legs here, as the explain path does.
+                    // Grafeo's own fused call takes no filter.
+                    (Some(v), Some(t), Some(filter)) => layer
+                        .hybrid_search_explained(
+                            &request.label,
+                            &t.property,
+                            &v.property,
+                            &t.query_text,
+                            &v.query_vector,
+                            effective_k,
+                            request.per_layer_fusion.as_ref(),
+                            Some(filter),
+                        )?
+                        .into_iter()
+                        .map(|(hit, _)| hit)
+                        .collect(),
+                    (Some(v), Some(t), None) => layer.hybrid_search(
                         &request.label,
                         &t.property,
                         &v.property,
@@ -2152,16 +2232,16 @@ impl LayerStack {
                         effective_k,
                         request.per_layer_fusion.as_ref(),
                     )?,
-                    (Some(v), None) => layer.vector_search(
-                        &request.label,
-                        &v.property,
-                        &v.query_vector,
-                        effective_k,
-                        v.ef,
-                        v.filters.as_ref(),
-                    )?,
-                    (None, Some(t)) => layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?,
-                    (None, None) => {
+                    (Some(v), None, filter) => {
+                        layer.vector_search(&request.label, &v.property, &v.query_vector, effective_k, v.ef, filter)?
+                    }
+                    (None, Some(t), Some(filter)) => {
+                        layer.text_search_filtered(&request.label, &t.property, &t.query_text, effective_k, filter)?
+                    }
+                    (None, Some(t), None) => {
+                        layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?
+                    }
+                    (None, None, _) => {
                         return Ok(LayerSearchResult {
                             layer_id: layer.id().clone(),
                             priority: layer.priority(),
@@ -2221,6 +2301,7 @@ impl LayerStack {
                         &v.query_vector,
                         effective_k,
                         request.per_layer_fusion.as_ref(),
+                        request.filter.as_ref(),
                     )?,
                     (Some(v), None) => layer
                         .vector_search(
@@ -2229,7 +2310,7 @@ impl LayerStack {
                             &v.query_vector,
                             effective_k,
                             v.ef,
-                            v.filters.as_ref(),
+                            request.filter.as_ref(),
                         )?
                         .into_iter()
                         .map(|hit| {
@@ -2244,21 +2325,29 @@ impl LayerStack {
                             (hit, explain)
                         })
                         .collect(),
-                    (None, Some(t)) => layer
-                        .text_search(&request.label, &t.property, &t.query_text, effective_k)?
-                        .into_iter()
-                        .map(|hit| {
-                            let explain = HitExplain {
-                                text_score: Some(hit.score),
-                                vector_score: None,
-                                per_layer_fusion: None,
-                                cross_layer_fusion: None,
-                                expansion: None,
-                                classification: HitClassification::Direct,
-                            };
-                            (hit, explain)
-                        })
-                        .collect(),
+                    (None, Some(t)) => match request.filter.as_ref() {
+                        Some(filter) => layer.text_search_filtered(
+                            &request.label,
+                            &t.property,
+                            &t.query_text,
+                            effective_k,
+                            filter,
+                        )?,
+                        None => layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?,
+                    }
+                    .into_iter()
+                    .map(|hit| {
+                        let explain = HitExplain {
+                            text_score: Some(hit.score),
+                            vector_score: None,
+                            per_layer_fusion: None,
+                            cross_layer_fusion: None,
+                            expansion: None,
+                            classification: HitClassification::Direct,
+                        };
+                        (hit, explain)
+                    })
+                    .collect(),
                     (None, None) => {
                         return Ok(LayerSearchResultExplained {
                             layer_id: layer.id().clone(),
@@ -3303,8 +3392,15 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
 ///
 /// Every hit's `_decree_strength` is validated, so an unrecognized value
 /// anywhere is a loud error even when that copy is not duplicated.
-fn decree_winner_priorities<'a>(hits: impl Iterator<Item = (i32, &'a SearchHit)>) -> Result<HashMap<String, i32>> {
-    let mut winners: HashMap<String, i32> = HashMap::new();
+///
+/// `unmatched` holds decree winners that no hit carries because a search filter
+/// excluded the decree copy. They count the same, so a shadowed copy that does
+/// match the filter is still dropped.
+fn decree_winner_priorities<'a>(
+    hits: impl Iterator<Item = (i32, &'a SearchHit)>,
+    unmatched: &HashMap<String, i32>,
+) -> Result<HashMap<String, i32>> {
+    let mut winners: HashMap<String, i32> = unmatched.clone();
     for (priority, hit) in hits {
         if hit.decree_strength().map_err(Error::Core)?.is_some() {
             if let Some(cid) = &hit.canonical_id {
@@ -3339,7 +3435,10 @@ fn survives_decree_prepass(canonical_id: Option<&str>, priority: i32, winners: &
 /// decree copy the resolved representative regardless of ranking or conflict
 /// policy. Returns the fan-out unchanged when no copy is a decree.
 fn apply_decree_prepass(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Result<Vec<(i32, Vec<SearchHit>)>> {
-    let winners = decree_winner_priorities(fan_out.iter().flat_map(|(p, hits)| hits.iter().map(move |h| (*p, h))))?;
+    let winners = decree_winner_priorities(
+        fan_out.iter().flat_map(|(p, hits)| hits.iter().map(move |h| (*p, h))),
+        &HashMap::new(),
+    )?;
     if winners.is_empty() {
         return Ok(fan_out);
     }
@@ -3357,11 +3456,15 @@ fn apply_decree_prepass(fan_out: Vec<(i32, Vec<SearchHit>)>) -> Result<Vec<(i32,
 
 /// As [`apply_decree_prepass`], for the [`LayerSearchResult`] fan-out shape used
 /// by the ranked search path.
-fn apply_decree_prepass_layer_results(layer_results: Vec<LayerSearchResult>) -> Result<Vec<LayerSearchResult>> {
+fn apply_decree_prepass_layer_results(
+    layer_results: Vec<LayerSearchResult>,
+    unmatched: &HashMap<String, i32>,
+) -> Result<Vec<LayerSearchResult>> {
     let winners = decree_winner_priorities(
         layer_results
             .iter()
             .flat_map(|lr| lr.hits.iter().map(move |h| (lr.priority.value(), h))),
+        unmatched,
     )?;
     if winners.is_empty() {
         return Ok(layer_results);
@@ -3381,11 +3484,13 @@ fn apply_decree_prepass_layer_results(layer_results: Vec<LayerSearchResult>) -> 
 /// carry a stage-1 breakdown alongside each [`SearchHit`].
 fn apply_decree_prepass_explained(
     layer_results: Vec<LayerSearchResultExplained>,
+    unmatched: &HashMap<String, i32>,
 ) -> Result<Vec<LayerSearchResultExplained>> {
     let winners = decree_winner_priorities(
         layer_results
             .iter()
             .flat_map(|lr| lr.hits.iter().map(move |(h, _)| (lr.priority.value(), h))),
+        unmatched,
     )?;
     if winners.is_empty() {
         return Ok(layer_results);
@@ -5336,7 +5441,6 @@ mod tests {
                 property: "emb".to_string(),
                 query_vector: vec![1.0, 0.0],
                 ef: None,
-                filters: None,
             }),
             text: None,
             k,
@@ -5345,6 +5449,7 @@ mod tests {
             include_derivations: false,
             diversity,
             expansion: None,
+            filter: None,
         }
     }
 
@@ -5395,6 +5500,7 @@ mod tests {
             include_derivations: false,
             diversity: Some(DiversityPolicy::default()),
             expansion: None,
+            filter: None,
         };
 
         let mut stack = super::LayerStack::new();

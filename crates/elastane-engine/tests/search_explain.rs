@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use grafeo::Value;
 
 use elastane_core::{
-    CrossLayerFusionExplain, ExpansionPolicy, HitClassification, Layer, LayerId, PerLayerFusionExplain, Priority,
-    RankedHit, RankingPolicy, SearchRequest, TextQuery, VectorQuery,
+    CrossLayerFusionExplain, ExpansionPolicy, HitClassification, Layer, LayerId, MetadataFilter, PerLayerFusionExplain,
+    Priority, RankedHit, RankingPolicy, SearchRequest, TextQuery, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
@@ -106,6 +106,7 @@ fn text_request(query: &str, k: usize) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 
@@ -116,7 +117,6 @@ fn hybrid_request(query: &str, embedding: &[f32], k: usize) -> SearchRequest {
             property: "embedding".to_owned(),
             query_vector: embedding.to_vec(),
             ef: None,
-            filters: None,
         }),
         text: Some(TextQuery {
             property: "body".to_owned(),
@@ -128,6 +128,7 @@ fn hybrid_request(query: &str, embedding: &[f32], k: usize) -> SearchRequest {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     }
 }
 
@@ -343,4 +344,213 @@ fn explain_mode_matches_the_ranking_of_plain_search() {
             "explain mode must reproduce the exact same score as the plain path"
         );
     }
+}
+
+// ── Metadata filter ──────────────────────────────────────────
+
+fn tagged_fact(stack: &LayerStack, layer_name: &str, cid: &str, body: &str, embedding: &[f32], tag: &str) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("embedding".to_owned(), Value::from(embedding));
+    props.insert("meta.tag".to_owned(), Value::String(tag.into()));
+    layer_named(stack, layer_name).insert_node("Memory", props).unwrap();
+}
+
+fn tag_filter(tag: &str) -> MetadataFilter {
+    MetadataFilter::equals("meta.tag", Value::String(tag.into()))
+}
+
+/// Three facts. `best` is the strongest hit on both legs and is tagged `other`.
+fn filtered_stack() -> LayerStack {
+    let stack = build_stack();
+    tagged_fact(&stack, LAYER, "best", "learning algorithms", &[1.0, 0.0, 0.0], "other");
+    tagged_fact(&stack, LAYER, "ok", "learning to cook", &[0.7, 0.3, 0.0], "wanted");
+    tagged_fact(&stack, LAYER, "off", "cooking recipes", &[0.0, 0.0, 1.0], "wanted");
+    index_text(&stack);
+    index_vector(&stack);
+    stack
+}
+
+#[test]
+fn filtered_hybrid_search_no_longer_drops_the_filter() {
+    let stack = filtered_stack();
+    let mut request = hybrid_request("learning", &[1.0, 0.0, 0.0], 10);
+
+    let unfiltered = stack.search(&request).unwrap();
+    assert!(cids(&unfiltered).contains(&"best".to_owned()));
+
+    request.filter = Some(tag_filter("wanted"));
+    let hits = stack.search(&request).unwrap();
+    let got = cids(&hits);
+    assert!(!got.contains(&"best".to_owned()), "{got:?}");
+    assert!(got.contains(&"ok".to_owned()), "{got:?}");
+}
+
+#[test]
+fn filtered_text_only_and_vector_only_search_apply_the_filter() {
+    let stack = filtered_stack();
+
+    let mut text = text_request("learning", 10);
+    text.filter = Some(tag_filter("wanted"));
+    assert_eq!(cids(&stack.search(&text).unwrap()), vec!["ok".to_owned()]);
+
+    let mut vector = hybrid_request("unused", &[1.0, 0.0, 0.0], 10);
+    vector.text = None;
+    vector.filter = Some(tag_filter("wanted"));
+    let mut got = cids(&stack.search(&vector).unwrap());
+    got.sort();
+    assert_eq!(got, vec!["off".to_owned(), "ok".to_owned()]);
+}
+
+#[test]
+fn filtered_explain_mode_ranks_like_filtered_plain_search() {
+    let stack = filtered_stack();
+    let mut request = hybrid_request("learning", &[1.0, 0.0, 0.0], 10);
+    request.filter = Some(tag_filter("wanted"));
+
+    let plain = stack.search_with_expansion(&request, None).unwrap();
+    let explained = stack.search_with_expansion_explained(&request, None).unwrap();
+    assert_eq!(
+        cids(&plain),
+        explained
+            .iter()
+            .filter_map(|(h, _)| h.canonical_id.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_filter_that_matches_nothing_returns_no_hits_but_a_missing_text_index_still_fails() {
+    let stack = filtered_stack();
+    let mut request = text_request("learning", 10);
+    request.filter = Some(tag_filter("nobody"));
+    assert!(stack.search(&request).unwrap().is_empty());
+
+    let bare = build_stack();
+    tagged_fact(&bare, LAYER, "a", "learning", &[1.0, 0.0, 0.0], "wanted");
+    let err = bare.search(&request).unwrap_err();
+    assert!(err.to_string().contains("No text index"), "{err}");
+}
+
+#[test]
+fn graph_expansion_only_injects_neighbours_that_match_the_filter() {
+    let stack = build_stack();
+    entity(&stack, "entity:a");
+    tagged_fact(&stack, LAYER, "anchor", "alpha anchor", &[1.0, 0.0, 0.0], "wanted");
+    tagged_fact(&stack, LAYER, "kin", "gamma kin", &[0.0, 1.0, 0.0], "wanted");
+    tagged_fact(&stack, LAYER, "stranger", "delta stranger", &[0.0, 0.0, 1.0], "other");
+    for cid in ["anchor", "kin", "stranger"] {
+        mention(&stack, cid, "entity:a");
+    }
+    index_text(&stack);
+
+    let mut request = text_request("alpha", 10);
+    let expand = policy(0.5, 5);
+
+    // Without a filter both neighbours are injected.
+    let mut all = cids(&stack.search_with_expansion(&request, Some(&expand)).unwrap());
+    all.sort();
+    assert_eq!(all, vec!["anchor", "kin", "stranger"]);
+
+    request.filter = Some(tag_filter("wanted"));
+    let mut plain = cids(&stack.search_with_expansion(&request, Some(&expand)).unwrap());
+    plain.sort();
+    assert_eq!(plain, vec!["anchor", "kin"]);
+
+    let explained = stack.search_with_expansion_explained(&request, Some(&expand)).unwrap();
+    let mut explained: Vec<String> = explained.iter().filter_map(|(h, _)| h.canonical_id.clone()).collect();
+    explained.sort();
+    assert_eq!(explained, vec!["anchor", "kin"]);
+}
+
+fn decreed_fact(stack: &LayerStack, layer_name: &str, cid: &str, tag: &str, decree: bool) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+    props.insert("body".to_owned(), Value::String("learning policy".into()));
+    props.insert("meta.tag".to_owned(), Value::String(tag.into()));
+    if decree {
+        props.insert("_decree_strength".to_owned(), Value::String("binding".into()));
+    }
+    layer_named(stack, layer_name).insert_node("Memory", props).unwrap();
+}
+
+#[test]
+fn a_decree_that_fails_the_filter_still_shadows_lower_copies() {
+    let stack = build_two_layer_stack();
+    // The decree sits in the higher-authority layer and fails the filter. The lower copy passes.
+    decreed_fact(&stack, LAYER_A, "policy", "other", true);
+    decreed_fact(&stack, LAYER_B, "policy", "wanted", false);
+    decreed_fact(&stack, LAYER_B, "plain", "wanted", false);
+    index_text_in(&stack, LAYER_A);
+    index_text_in(&stack, LAYER_B);
+
+    let mut request = text_request("learning", 10);
+    let unfiltered = stack.search(&request).unwrap();
+    let got: Vec<_> = unfiltered
+        .iter()
+        .filter(|h| h.canonical_id.as_deref() == Some("policy"))
+        .map(|h| h.source_layer.as_str().to_owned())
+        .collect();
+    assert_eq!(got, vec![LAYER_A.to_owned()]);
+
+    // The decree wins by fiat, so the shadowed copy does not come back through the filter.
+    request.filter = Some(tag_filter("wanted"));
+    for explained in [false, true] {
+        let got = if explained {
+            let hits = stack.search_with_expansion_explained(&request, None).unwrap();
+            hits.into_iter().filter_map(|(h, _)| h.canonical_id).collect::<Vec<_>>()
+        } else {
+            cids(&stack.search(&request).unwrap())
+        };
+        assert_eq!(got, vec!["plain".to_owned()], "explained {explained}");
+    }
+}
+
+#[test]
+fn ordinary_shadowing_stays_per_copy_under_a_filter() {
+    let stack = build_two_layer_stack();
+    decreed_fact(&stack, LAYER_A, "note", "other", false);
+    decreed_fact(&stack, LAYER_B, "note", "wanted", false);
+    index_text_in(&stack, LAYER_A);
+    index_text_in(&stack, LAYER_B);
+
+    let mut request = text_request("learning", 10);
+    request.filter = Some(tag_filter("wanted"));
+    let hits = stack.search(&request).unwrap();
+    assert_eq!(cids(&hits), vec!["note".to_owned()]);
+    assert_eq!(hits[0].source_layer.as_str(), LAYER_B);
+}
+
+#[test]
+fn the_filter_applies_in_every_layer() {
+    let stack = build_two_layer_stack();
+    for layer in [LAYER_A, LAYER_B] {
+        tagged_fact(
+            &stack,
+            layer,
+            &format!("{layer}-keep"),
+            "learning",
+            &[1.0, 0.0, 0.0],
+            "wanted",
+        );
+        tagged_fact(
+            &stack,
+            layer,
+            &format!("{layer}-drop"),
+            "learning",
+            &[1.0, 0.0, 0.0],
+            "other",
+        );
+        layer_named(&stack, layer).create_text_index("Memory", "body").unwrap();
+        layer_named(&stack, layer)
+            .create_vector_index("Memory", "embedding", Some(3), Some("cosine"))
+            .unwrap();
+    }
+    let mut request = hybrid_request("learning", &[1.0, 0.0, 0.0], 10);
+    request.filter = Some(tag_filter("wanted"));
+
+    let mut got = cids(&stack.search(&request).unwrap());
+    got.sort();
+    assert_eq!(got, vec!["private-keep".to_owned(), "shared-keep".to_owned()]);
 }

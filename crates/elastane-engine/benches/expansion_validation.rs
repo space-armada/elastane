@@ -225,6 +225,7 @@ fn build_scenario(shape: &Shape) -> Scenario {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     };
 
     Scenario {

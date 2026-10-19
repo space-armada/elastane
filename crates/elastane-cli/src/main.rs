@@ -32,6 +32,7 @@ mod logout_cmd;
 mod materialize_config_cmd;
 mod memory_cmd;
 mod memory_ingest;
+mod memory_list;
 mod memory_write;
 mod migration_notice;
 mod oidc;

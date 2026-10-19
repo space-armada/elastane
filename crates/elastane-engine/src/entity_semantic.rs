@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use grafeo::Value;
 
-use elastane_core::Layer;
+use elastane_core::{Layer, MetadataFilter};
 use elastane_inference::{EmbedKind, EmbeddingProvider, ProgressCallback};
 
 use crate::entity_fuzzy::ordered_pair;
@@ -291,16 +291,28 @@ pub fn semantic_scan_layer(
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut candidates: Vec<SemanticCandidate> = Vec::new();
 
+    // One filter per entity type, built before the loop.
+    let type_filters: HashMap<&str, MetadataFilter> = embedded
+        .iter()
+        .map(|(_, entity_type, _)| entity_type.as_str())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|entity_type| {
+            (
+                entity_type,
+                MetadataFilter::equals("entity_type", Value::String(entity_type.into())),
+            )
+        })
+        .collect();
+
     for (cid, entity_type, vector) in &embedded {
-        let mut filters = HashMap::new();
-        filters.insert("entity_type".to_owned(), Value::String(entity_type.clone().into()));
         let hits = layer.vector_search(
             ENTITY_LABEL,
             RESOLUTION_EMBEDDING_PROP,
             vector,
             config.top_k,
             config.ef,
-            Some(&filters),
+            type_filters.get(entity_type.as_str()),
         )?;
 
         for hit in hits {

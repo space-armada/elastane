@@ -9,7 +9,9 @@ pub mod auth;
 mod context;
 mod database_open;
 mod error;
+mod json_value;
 mod layer;
+mod metadata_filter;
 mod policy;
 mod registry;
 mod server_keys;
@@ -27,7 +29,9 @@ pub use auth::{
 pub use context::{ContextPath, ContextTree};
 pub use database_open::{open_database, open_database_read_only, spill_dir_for};
 pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
-pub use layer::{ContentSynthesizer, Layer};
+pub use json_value::json_to_grafeo;
+pub use layer::{ContentSynthesizer, Layer, NodeMatch};
+pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, resolve_effective_policy,

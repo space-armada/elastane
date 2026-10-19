@@ -213,7 +213,6 @@ fn rrf_ranking_shape_unchanged_by_supersedes_edges() {
             property: "embedding".to_owned(),
             query_vector: vec![1.0, 0.0, 0.0],
             ef: None,
-            filters: None,
         }),
         text: Some(TextQuery {
             property: "body".to_owned(),
@@ -225,6 +224,7 @@ fn rrf_ranking_shape_unchanged_by_supersedes_edges() {
         include_derivations: false,
         diversity: None,
         expansion: None,
+        filter: None,
     };
 
     fn seed_ranking_corpus(stack: &LayerStack) {

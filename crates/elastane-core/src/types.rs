@@ -6,7 +6,7 @@ use std::sync::Arc;
 use grafeo::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
+use crate::{Error, MetadataFilter};
 
 /// Unique identifier for a layer. Also serves as the Grafeo named-graph name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -973,8 +973,6 @@ pub struct VectorQuery {
     pub query_vector: Vec<f32>,
     /// Optional HNSW ef parameter for search quality.
     pub ef: Option<usize>,
-    /// Optional property filters to narrow the search.
-    pub filters: Option<HashMap<String, Value>>,
 }
 
 /// Parameters for a text (BM25) search.
@@ -1263,6 +1261,8 @@ pub struct SearchRequest {
     /// When `None`, the instance config decides. When set, it is authoritative
     /// and can force expansion on (with its own decay/cap) or off.
     pub expansion: Option<ExpansionRequest>,
+    /// Optional property filter. Both the text and the vector leg score only nodes that match it.
+    pub filter: Option<MetadataFilter>,
 }
 
 /// A single search result with cross-layer fused score and source layer info.
@@ -1803,7 +1803,6 @@ mod tests {
                 property: "embedding".to_string(),
                 query_vector: vec![0.1, 0.2, 0.3],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "content".to_string(),
@@ -1815,6 +1814,7 @@ mod tests {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_some());
@@ -1829,7 +1829,6 @@ mod tests {
                 property: "embedding".to_string(),
                 query_vector: vec![1.0, 2.0],
                 ef: Some(128),
-                filters: None,
             }),
             text: None,
             k: 5,
@@ -1838,6 +1837,7 @@ mod tests {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         };
         assert!(req.vector.is_some());
         assert!(req.text.is_none());
@@ -1858,6 +1858,7 @@ mod tests {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         };
         assert!(req.text.is_some());
         assert!(req.vector.is_none());
@@ -1923,7 +1924,6 @@ mod tests {
                 property: "embedding".to_string(),
                 query_vector: vec![0.1, 0.2],
                 ef: None,
-                filters: None,
             }),
             text: Some(TextQuery {
                 property: "content".to_string(),
@@ -1938,6 +1938,7 @@ mod tests {
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
         };
         assert!(req.per_layer_fusion.is_some());
         assert_eq!(
@@ -1976,7 +1977,6 @@ mod tests {
                 property: "embedding".to_string(),
                 query_vector: vec![0.1, 0.2],
                 ef: None,
-                filters: None,
             }),
             text: None,
             k: 10,
@@ -1985,6 +1985,7 @@ mod tests {
             include_derivations: false,
             diversity: Some(DiversityPolicy::default()),
             expansion: None,
+            filter: None,
         };
         let cloned = req.clone();
         assert_eq!(req, cloned);

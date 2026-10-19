@@ -525,6 +525,7 @@ async fn search(State(state): State<AppState>, headers: HeaderMap, Query(params)
             include_derivations: false,
             diversity: None,
             expansion: None,
+            filter: None,
             tier_names: None,
             min_score: None,
             explain,

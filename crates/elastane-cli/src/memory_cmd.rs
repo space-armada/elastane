@@ -81,6 +81,19 @@ pub(crate) enum MemoryAction {
         #[arg(long)]
         layer: Option<String>,
 
+        /// Keep only memories whose property equals a value: key=value.
+        ///
+        /// Repeat the flag to require several properties. The key is the stored property
+        /// name, so a key written with `--metadata source=x` is `source`. A value parses as
+        /// JSON when it can, so `count=5` matches the number 5. A JSON list such as
+        /// `tag=["a","b"]` matches any of its values.
+        #[arg(long)]
+        filter: Vec<String>,
+
+        /// A JSON object of filters, merged over `--filter`.
+        #[arg(long)]
+        filter_json: Option<String>,
+
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
         output: OutputFormat,
@@ -162,6 +175,16 @@ pub(crate) enum MemoryAction {
         /// anchor/decay/discount. Captured during the actual scoring pass.
         #[arg(long)]
         explain: bool,
+
+        /// Score only memories whose property equals a value: key=value.
+        ///
+        /// Repeat the flag to require several properties. See `memory list --filter`.
+        #[arg(long)]
+        filter: Vec<String>,
+
+        /// A JSON object of filters, merged over `--filter`.
+        #[arg(long)]
+        filter_json: Option<String>,
 
         /// Output format.
         #[arg(short, long, value_enum, default_value_t = OutputFormat::Table)]
@@ -610,6 +633,8 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             after,
             after_layer,
             layer,
+            filter,
+            filter_json,
             output,
             ..
         } => {
@@ -620,6 +645,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 after,
                 after_layer,
                 layer,
+                parse_filter(&filter, filter_json.as_deref())?,
                 output,
             )
             .await
@@ -639,6 +665,8 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
             certified_only,
             ranking,
             explain,
+            filter,
+            filter_json,
             output,
             ..
         } => {
@@ -656,6 +684,7 @@ async fn run_memory_async(action: MemoryAction) -> CliResult<()> {
                 certified_only,
                 ranking.as_deref(),
                 explain,
+                parse_filter(&filter, filter_json.as_deref())?,
                 output,
             )
             .await
@@ -830,6 +859,7 @@ fn extract_common(action: &MemoryAction) -> (Option<&Path>, Option<&str>) {
 // Handlers
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn cmd_list(
     transport: &Transport,
     session_id: Option<&str>,
@@ -837,6 +867,7 @@ async fn cmd_list(
     after: Option<String>,
     after_layer: Option<String>,
     layer: Option<String>,
+    filter: Option<HashMap<String, serde_json::Value>>,
     output: OutputFormat,
 ) -> CliResult<()> {
     let after_layer = after_layer
@@ -851,6 +882,7 @@ async fn cmd_list(
         limit: Some(limit),
         after,
         after_layer,
+        filter,
     };
     let bytes = post_json(transport, "/memory/list", &request, session_id)
         .await
@@ -944,6 +976,7 @@ async fn cmd_search(
     certified_only: bool,
     ranking: Option<&str>,
     explain: bool,
+    filter: Option<HashMap<String, serde_json::Value>>,
     output: OutputFormat,
 ) -> CliResult<()> {
     let ranking_dto = match ranking {
@@ -1013,6 +1046,7 @@ async fn cmd_search(
         min_score,
         explain,
         certified_only,
+        filter,
     };
 
     let bytes = post_json(transport, "/search", &request, session_id)
@@ -1218,23 +1252,39 @@ fn parse_metadata(
     metadata: &[String],
     metadata_json: Option<&str>,
 ) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
+    parse_key_values(metadata, metadata_json, "--metadata", "--metadata-json")
+}
+
+/// Parses `--filter` and `--filter-json` into one map, in the same shape as `--metadata`.
+///
+/// The server checks the grammar, so a map value or an empty list is refused there by key.
+fn parse_filter(filter: &[String], filter_json: Option<&str>) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
+    parse_key_values(filter, filter_json, "--filter", "--filter-json")
+}
+
+fn parse_key_values(
+    entries: &[String],
+    json: Option<&str>,
+    flag: &str,
+    json_flag: &str,
+) -> CliResult<Option<HashMap<String, serde_json::Value>>> {
     let mut map = HashMap::new();
 
-    for entry in metadata {
+    for entry in entries {
         let (key, value) = entry.split_once('=').ok_or_else(|| CliError::Validation {
-            reason: format!("invalid --metadata format `{entry}`: expected key=value"),
+            reason: format!("invalid {flag} format `{entry}`: expected key=value"),
         })?;
         let parsed: serde_json::Value =
             serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
         map.insert(key.to_string(), parsed);
     }
 
-    if let Some(json_str) = metadata_json {
+    if let Some(json_str) = json {
         let obj: HashMap<String, serde_json::Value> =
             serde_json::from_str(json_str).map_err(|e| CliError::Validation {
-                reason: format!("invalid --metadata-json: {e}"),
+                reason: format!("invalid {json_flag}: {e}"),
             })?;
-        // --metadata-json wins on key conflict.
+        // The JSON flag wins on key conflict.
         map.extend(obj);
     }
 
@@ -1493,6 +1543,7 @@ async fn cmd_delete_all(
             limit: Some(1000),
             after: None,
             after_layer: None,
+            filter: None,
         };
         let bytes = post_json(transport, "/memory/list", &request, session_id)
             .await
@@ -1990,5 +2041,37 @@ mod tests {
         assert_eq!(parse_metadata(&[], None).unwrap(), None);
         let parsed = parse_metadata(&["count=5".to_owned()], None).unwrap().unwrap();
         assert_eq!(parsed["count"], serde_json::json!(5));
+    }
+
+    #[test]
+    fn filter_flags_parse_like_metadata_with_bare_stored_keys() {
+        assert_eq!(parse_filter(&[], None).unwrap(), None);
+        assert_eq!(parse_filter(&[], Some("{}")).unwrap(), None);
+        let parsed = parse_filter(
+            &[
+                "count=5".to_owned(),
+                "tag=[\"a\",\"b\"]".to_owned(),
+                "source=docs".to_owned(),
+            ],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed["count"], serde_json::json!(5));
+        assert_eq!(parsed["tag"], serde_json::json!(["a", "b"]));
+        assert_eq!(parsed["source"], serde_json::json!("docs"));
+        // The JSON flag wins on a conflict.
+        let parsed = parse_filter(&["count=5".to_owned()], Some("{\"count\": 6}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed["count"], serde_json::json!(6));
+    }
+
+    #[test]
+    fn a_bad_filter_flag_names_the_flag() {
+        let err = parse_filter(&["no-equals".to_owned()], None).unwrap_err().to_string();
+        assert!(err.contains("--filter"), "{err}");
+        let err = parse_filter(&[], Some("[1]")).unwrap_err().to_string();
+        assert!(err.contains("--filter-json"), "{err}");
     }
 }

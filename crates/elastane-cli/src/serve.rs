@@ -5425,7 +5425,6 @@ pub(crate) async fn run_search(
                 property: "embedding".to_string(),
                 query_vector: vec,
                 ef: None,
-                filters: None,
             });
         }
     }
@@ -5435,7 +5434,7 @@ pub(crate) async fn run_search(
     let certified_only = request.certified_only;
     let explain = request.explain;
 
-    let engine_request = request.into_engine_request();
+    let engine_request = request.into_engine_request().map_err(map_core_error)?;
     let manager = lock_manager(state)?;
 
     let mut stack = if let Some(sid) = extract_session_id(headers) {
@@ -6734,6 +6733,8 @@ async fn memory_list(
         None => visible,
     };
 
+    let filter = crate::memory_list::parse_filter(&request).map_err(map_core_error)?;
+
     let mut memories = Vec::new();
     for layer_id in &layer_ids {
         let layer = stack.get_layer(layer_id).ok_or_else(|| {
@@ -6742,7 +6743,9 @@ async fn memory_list(
                 format!("layer not found: {layer_id}"),
             )
         })?;
-        let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+        let mut canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
+        // Filter before the page is cut, so the cursor and the counts see only matches.
+        crate::memory_list::retain_matching(layer, filter.as_ref(), &mut canonical_ids).map_err(map_core_error)?;
         for cid in canonical_ids {
             if let Some(_qr) = layer.node_by_canonical_id(&cid).map_err(map_core_error)? {
                 let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
@@ -6777,67 +6780,11 @@ async fn memory_list(
         }
     }
 
-    // Order by (canonical_id, layer). A client-chosen ID can repeat across
-    // layers, so the ID alone is not a position.
-    memories.sort_by(|a, b| {
-        a.canonical_id
-            .cmp(&b.canonical_id)
-            .then_with(|| a.source_layer.as_str().cmp(b.source_layer.as_str()))
-    });
-
-    if request.after_layer.is_some() && request.after.is_none() {
-        return Err((StatusCode::BAD_REQUEST, "after_layer requires after".to_owned()));
-    }
-
-    // Apply the cursor by comparison, not by position. A cursor whose item has
-    // since been retired or moved still resumes in the right place instead of
-    // restarting from the top.
-    //
-    // An `after` with no `after_layer`, as an older client sends, resumes before
-    // every copy of that ID, so items repeat rather than vanish.
-    let mut copies_to_pass = 0;
-    if let Some(ref after) = request.after {
-        match request.after_layer {
-            Some(ref after_layer) => memories.retain(|m| {
-                (m.canonical_id.as_str(), m.source_layer.as_str()) > (after.as_str(), after_layer.as_str())
-            }),
-            None => {
-                memories.retain(|m| m.canonical_id.as_str() >= after.as_str());
-                copies_to_pass = memories.iter().take_while(|m| m.canonical_id == *after).count();
-            }
-        }
-    }
-
-    let total_count = memories.len();
-
-    // Enforce hard max of 1000; reject explicit requests above it.
-    const HARD_MAX: usize = 1000;
-    if let Some(limit) = request.limit
-        && limit > HARD_MAX
-    {
-        return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
-    }
-
-    // The page for an old-form cursor runs past `limit` until it has passed
-    // every copy of the cursor ID and holds one item after them. Otherwise that
-    // client would send the same ID again and never advance.
-    let has_more = match request.limit {
-        Some(limit) => {
-            let page_len = limit.max(if copies_to_pass > 0 { copies_to_pass + 1 } else { 0 });
-            if total_count > page_len {
-                memories.truncate(page_len);
-                true
-            } else {
-                false
-            }
-        }
-        None => false,
-    };
-
+    let page = crate::memory_list::page(memories, &request).map_err(|reason| (StatusCode::BAD_REQUEST, reason))?;
     Ok(Json(MemoryListResponse {
-        memories,
-        total_count,
-        has_more,
+        memories: page.memories,
+        total_count: page.total_count,
+        has_more: page.has_more,
     }))
 }
 
@@ -7916,6 +7863,9 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         elastane_engine::Error::DiversityRequiresVector => StatusCode::BAD_REQUEST,
         elastane_engine::Error::Core(elastane_core::Error::ActivationPolicyViolation { .. }) => StatusCode::FORBIDDEN,
         elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. }) => StatusCode::CONFLICT,
+        elastane_engine::Error::Core(
+            elastane_core::Error::InvalidFilter(_) | elastane_core::Error::VectorDimensionMismatch { .. },
+        ) => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.to_string())
@@ -10172,6 +10122,213 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), 400);
+    }
+
+    /// Inserts a searchable Memory node with a typed `meta.priority` and a `meta.tag`.
+    fn insert_tagged_node(layer: &dyn Layer, canonical_id: &str, body: &str, priority: i64, tag: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        props.insert("meta.priority".to_owned(), Value::Int64(priority));
+        props.insert("meta.tag".to_owned(), Value::String(tag.into()));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    fn post_search(server: &TestServer, body: serde_json::Value) -> reqwest::blocking::Response {
+        reqwest::blocking::Client::new()
+            .post(format!("{}/search", server.base_url))
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    fn hit_ids(resp: reqwest::blocking::Response) -> Vec<String> {
+        let status = resp.status();
+        let text = resp.text().unwrap();
+        assert_eq!(status, 200, "search failed: {text}");
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut ids: Vec<String> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["canonical_id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn filter_search_server(dir: &Path) -> TestServer {
+        init_search_db(dir);
+        with_layer(dir, "shared", |layer| {
+            insert_tagged_node(layer, "mem-1", "fox one", 5, "red");
+            insert_tagged_node(layer, "mem-2", "fox two", 7, "blue");
+            insert_tagged_node(layer, "mem-3", "fox three", 5, "blue");
+        });
+        spawn_server_with_setup(dir.to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn memory_search_filters_on_typed_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = filter_search_server(dir.path());
+        let query = |filter: serde_json::Value| {
+            serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "k": 10,
+                "filter": filter
+            })
+        };
+
+        // A number in the filter matches a stored Int64.
+        let resp = post_search(&server, query(serde_json::json!({ "meta.priority": 5 })));
+        assert_eq!(hit_ids(resp), vec!["mem-1", "mem-3"]);
+
+        let resp = post_search(&server, query(serde_json::json!({ "meta.tag": ["red", "blue"] })));
+        assert_eq!(hit_ids(resp), vec!["mem-1", "mem-2", "mem-3"]);
+
+        let resp = post_search(
+            &server,
+            query(serde_json::json!({ "meta.priority": 5, "meta.tag": "blue" })),
+        );
+        assert_eq!(hit_ids(resp), vec!["mem-3"]);
+
+        // No filter, an empty filter and a filter that matches nothing.
+        let resp = post_search(
+            &server,
+            serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "k": 10
+            }),
+        );
+        assert_eq!(hit_ids(resp).len(), 3);
+        assert_eq!(hit_ids(post_search(&server, query(serde_json::json!({})))).len(), 3);
+        assert!(hit_ids(post_search(&server, query(serde_json::json!({ "meta.tag": "green" })))).is_empty());
+    }
+
+    #[test]
+    fn memory_search_refuses_an_unusable_filter_by_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = filter_search_server(dir.path());
+        for bad in [
+            serde_json::json!({ "meta.priority": { "$gt": 1 } }),
+            serde_json::json!({ "meta.priority": null }),
+            serde_json::json!({ "meta.priority": [] }),
+        ] {
+            let resp = post_search(
+                &server,
+                serde_json::json!({
+                    "label": "Memory",
+                    "text": { "property": "body", "query_text": "fox" },
+                    "k": 10,
+                    "filter": bad
+                }),
+            );
+            assert_eq!(resp.status(), 400);
+            let text = resp.text().unwrap();
+            assert!(text.contains("meta.priority"), "{text}");
+            assert!(!text.contains("$gt"), "{text}");
+        }
+    }
+
+    #[test]
+    fn memory_search_refuses_the_removed_vector_filters_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = filter_search_server(dir.path());
+        let resp = post_search(
+            &server,
+            serde_json::json!({
+                "label": "Memory",
+                "vector": { "property": "embedding", "query_vector": [1.0, 0.0], "filters": { "meta.tag": "red" } },
+                "k": 10
+            }),
+        );
+        // Unknown request fields are rejected before the handler runs, as for every route.
+        assert_eq!(resp.status(), 422);
+        let text = resp.text().unwrap();
+        assert!(text.contains("filters"), "{text}");
+    }
+
+    #[test]
+    fn memory_list_filters_before_it_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            for (i, tag) in ["red", "blue", "red", "blue", "red"].iter().enumerate() {
+                insert_tagged_node(layer, &format!("mem-{i}"), "body", i as i64, tag);
+            }
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let list = |extra: serde_json::Value| -> serde_json::Value {
+            let mut body = serde_json::json!({ "filter": { "meta.tag": "red" }, "limit": 2 });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let resp = client
+                .post(format!("{}/memory/list", server.base_url))
+                .json(&body)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json().unwrap()
+        };
+        let ids = |page: &serde_json::Value| -> Vec<String> {
+            page["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["canonical_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let first = list(serde_json::json!({}));
+        assert_eq!(ids(&first), vec!["mem-0", "mem-2"]);
+        assert_eq!(first["total_count"], 3);
+        assert_eq!(first["has_more"], true);
+
+        let second = list(serde_json::json!({ "after": "mem-2", "after_layer": "shared" }));
+        assert_eq!(ids(&second), vec!["mem-4"]);
+        assert_eq!(second["total_count"], 1);
+        assert_eq!(second["has_more"], false);
+    }
+
+    #[test]
+    fn memory_list_filter_matches_numbers_and_refuses_bad_values() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_tagged_node(layer, "mem-a", "body", 5, "red");
+            insert_tagged_node(layer, "mem-b", "body", 6, "red");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        let resp = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({ "filter": { "meta.priority": [5] } }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let page: serde_json::Value = resp.json().unwrap();
+        assert_eq!(page["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(page["memories"][0]["canonical_id"], "mem-a");
+
+        let resp = client
+            .post(format!("{}/memory/list", server.base_url))
+            .json(&serde_json::json!({ "filter": { "meta.priority": { "$in": [5] } } }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(resp.text().unwrap().contains("meta.priority"));
     }
 
     /// Inserts a searchable Memory node already carrying certification

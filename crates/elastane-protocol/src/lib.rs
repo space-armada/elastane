@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use elastane_core::{
     ActivationContext, CrossLayerFusionExplain, DiversityPolicy, ExpansionExplain, ExpansionRequest, HitClassification,
-    HitExplain, ImportMetadata, LayerId, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
-    OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain, ProjectActivationConfig,
-    RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery, VectorQuery,
+    HitExplain, ImportMetadata, LayerId, MetadataFilter, OidcAttributeClaimRecord, OidcIssuerRecord,
+    OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PathLanguageContext, PerLayerFusion, PerLayerFusionExplain,
+    ProjectActivationConfig, RankedHit, RankingPolicy, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, TextQuery,
+    VectorQuery,
 };
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
@@ -413,6 +414,10 @@ pub struct MemoryListRequest {
     /// Cursor: layer of the last item on the previous page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_layer: Option<LayerId>,
+    /// Property filter, in the grammar `MemorySearchRequest::filter` uses. It applies before
+    /// the page is cut, so the cursor stays correct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -831,8 +836,6 @@ pub struct VectorQueryDto {
     pub query_vector: Vec<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ef: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filters: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1016,6 +1019,11 @@ pub struct MemorySearchRequest {
     /// into the engine query.
     #[serde(default)]
     pub certified_only: bool,
+    /// Property filter. Keys are fully qualified, such as `meta.priority` or
+    /// `frontmatter.author`. A value is a scalar (equality) or a list of scalars
+    /// (membership). Both the text and the vector leg score only matching nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1305,18 +1313,18 @@ impl SessionCreateRequest {
 // ---------------------------------------------------------------------------
 
 impl MemorySearchRequest {
-    pub fn into_engine_request(self) -> SearchRequest {
-        SearchRequest {
+    /// Converts the request, refusing a filter that cannot be applied as written.
+    pub fn into_engine_request(self) -> Result<SearchRequest, elastane_core::Error> {
+        let filter = match self.filter {
+            Some(map) => MetadataFilter::from_json(map)?,
+            None => None,
+        };
+        Ok(SearchRequest {
             label: self.label,
             vector: self.vector.map(|v| VectorQuery {
                 property: v.property,
                 query_vector: v.query_vector,
                 ef: v.ef,
-                filters: v.filters.map(|f| {
-                    f.into_iter()
-                        .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|gv| (k, gv)))
-                        .collect()
-                }),
             }),
             text: self.text.map(|t| TextQuery {
                 property: t.property,
@@ -1348,7 +1356,8 @@ impl MemorySearchRequest {
                 decay: e.decay,
                 max_per_anchor: e.max_per_anchor,
             }),
-        }
+            filter,
+        })
     }
 }
 

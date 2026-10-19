@@ -40,6 +40,7 @@ results with provenance.
 | `per_layer_fusion` | no | Stage-1 fusion override: `{ "type": "Rrf", "k": 60 }` or `{ "type": "Weighted", "text_weight": 0.5, "vector_weight": 0.5 }` |
 | `min_score` | no | Drop results below this score |
 | `expansion` | no | Per-request override of the instance graph-expansion gate: `{ "enabled": true }` (optionally with `decay` / `max_per_anchor`) or `{ "enabled": false }` |
+| `filter` | no | Property filter, for example `{ "meta.priority": 5, "meta.tag": ["a", "b"] }`. See [Metadata filters](#metadata-filters) |
 
 The federated search algorithm is described in [search.md](search.md).
 Search-time **graph expansion** runs server-side as part of this tool: after
@@ -89,6 +90,33 @@ List memories across the active layer set.
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `layer` | no | Restrict to a single layer ID |
+| `filter` | no | Property filter, in the grammar `memory_search` uses. See [Metadata filters](#metadata-filters) |
+
+#### Metadata filters
+
+`memory_search` and `memory_list` take a `filter` object. Each entry names a
+stored property. A memory must match every entry.
+
+- A value is a string, a number or a boolean, which tests equality. A list of
+  those matches any of its values.
+- Keys are fully qualified, as a read returns them. The `metadata` you pass to a
+  write tool uses bare keys and is stored as `meta.<key>`. A filter names the
+  stored key: write `{ "meta.priority": 5 }`, not `{ "priority": 5 }`. A filter
+  on `priority` matches nothing. Document frontmatter is `frontmatter.<key>`.
+- Types compare exactly. `5` matches a stored 5, and not 5.0 or `"5"`.
+- A map, null or an empty list is refused, and the error names the key.
+- Retired memories never match.
+
+The CLI differs in one way. Its `--metadata` keys stay bare, and so do its
+`--filter` keys. See [`memory search`](../reference.md#memory-search) and
+[Metadata filters](../reference.md#metadata-filters) in the CLI reference.
+
+A filter selects before it ranks. A search with a filter returns the best
+matches among the memories that pass, even when none would reach the unfiltered
+top results. The vector side scores a small set of matches exactly. For a large
+set it walks the vector index and, if the walk comes back short, scores the whole
+set exactly. Graph expansion respects the filter: a neighbour it adds must match
+too.
 
 #### `memory_history`
 

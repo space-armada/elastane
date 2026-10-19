@@ -1058,7 +1058,8 @@ Read and write memories against the resolved instance. All actions accept
 Paginated list of memories.
 
 ```
-elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID]
+elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID] \
+    [--filter K=V]... [--filter-json JSON]
 ```
 
 | Flag | Description |
@@ -1067,6 +1068,51 @@ elastane memory list [--limit N] [--after CURSOR [--after-layer ID]] [--layer ID
 | `--after` | Cursor: canonical ID of the last item on the previous page |
 | `--after-layer` | Cursor: layer of the last item on the previous page. Without it, the page restarts at the first copy of the `--after` ID and runs past `--limit` until it has passed every copy |
 | `--layer` | Restrict to a specific layer |
+| `--filter K=V` | Repeatable. Keep only memories whose property `K` matches `V`. See [Metadata filters](#metadata-filters) |
+| `--filter-json` | A JSON object of filters, merged over `--filter` (key conflicts: `--filter-json` wins) |
+
+The filter applies before the page is cut. `total_count`, `has_more` and the
+cursor count only the memories that match.
+
+#### Metadata filters
+
+`memory list` and `memory search` take a property filter. The same grammar
+applies over HTTP (`filter` on `/memory/list` and `/search`), over MCP (the
+`filter` argument) and on the CLI (`--filter`).
+
+- A filter is an object of property name to value. A memory must match every
+  entry.
+- A value is a string, a number or a boolean, which tests equality. A list of
+  those tests membership, so `{"tag": ["a", "b"]}` matches `a` or `b`.
+- Types compare exactly. The value `5` matches a stored integer 5. It does not
+  match the float 5.0 or the string `"5"`. Values go through the same JSON
+  conversion as writes.
+- A map, a null and an empty list are refused with a 400 that names the key.
+  Grafeo's `$` operators are not part of the grammar, and a stored map with `$`
+  keys is plain data.
+- Keys are always the stored property names, as a read returns them. A key an
+  MCP agent wrote as `priority` is `meta.priority`. Document frontmatter is
+  `frontmatter.<key>`. A key written from the CLI is bare, so `--metadata
+  source=docs` is filtered with `--filter source=docs`.
+- Only live memories match. A node an upsert replaced keeps its old values but
+  never matches.
+
+A filtered search scores only the memories that match, on both the text and the
+vector leg, and fuses the two legs per layer. A filtered text search takes every
+text match, keeps the ones that match the filter, and then cuts to the result
+size. So a selective filter still finds its matches when they would not rank in
+the unfiltered top results. A filter that matches nothing returns no hits.
+
+The vector leg scores a small set of matches exactly. For a large set it walks
+the vector index, and when the walk comes back with fewer hits than it should, it
+scores the whole set exactly instead. A filtered search therefore does not return
+short while matches exist. A query vector whose width differs from the index's is refused
+with a 400.
+
+The `vector.filters` field on `/search` is removed. It passed a raw Grafeo
+property map to the vector leg only, dropped plain JSON values, and was ignored
+by hybrid search. A request that still sends it is rejected with an error that
+names `filters`. Use the top-level `filter` field instead.
 
 #### memory get
 
@@ -1105,6 +1151,8 @@ elastane memory search QUERY [flags]
 | `--include-derivations` | Include materialized memories |
 | `--certified-only` | Return only hits with a current certification; stale and uncertified hits are dropped. See [Certification](architecture/access-control.md#certification) |
 | `--ranking S` | Cross-layer ranking: `rrf`, `priority-weighted`, `relevance-only` |
+| `--filter K=V` | Repeatable. Score only memories whose property `K` matches `V`. See [Metadata filters](#metadata-filters) |
+| `--filter-json` | A JSON object of filters, merged over `--filter` (key conflicts: `--filter-json` wins) |
 | `--explain` | Emit a per-hit scoring breakdown (text/vector scores, per-layer and cross-layer fusion method+contributions, graph-expansion anchor/decay/discount, `direct`/`derived`/`expanded` classification), captured during the actual scoring pass. Table mode prints it to stderr; `--output json` threads it into the response. See [workflows/operator-inspection.md](workflows/operator-inspection.md#explaining-why-a-result-ranked-where-it-did) |
 
 The table output includes a `CERT` column showing each hit's certification status:
