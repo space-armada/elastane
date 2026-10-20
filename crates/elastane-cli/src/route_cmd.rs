@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
 
-use elastane_core::{RoutePattern, RoutingRule, TierName};
+use elastane_core::{RoutePattern, TierName};
 use elastane_protocol::{
     AdminRouteAddRequest, AdminRouteAddResponse, AdminRouteDeleteRequest, AdminRouteDeleteResponse,
     AdminRouteListResponse, RoutingRuleDto,
 };
 
+use crate::ingest_route::describe_rule;
+use crate::routing::rule_to_dto;
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
 use crate::{CliError, CliResult};
 
@@ -168,7 +170,7 @@ fn cmd_add_local(db_dir: &Path, tier: &str, pattern: RoutePattern, position: Opt
         .add_routing_rule(position, pattern, &tier_name)
         .map_err(CliError::Core)?;
 
-    print_added(&dto_from_rule(&added.rule), &added.warnings);
+    print_added(&rule_to_dto(&added.rule), &added.warnings);
     Ok(())
 }
 
@@ -178,7 +180,7 @@ fn cmd_list_local(db_dir: &Path) -> CliResult<()> {
         reason: "database has no registry".to_string(),
     })?;
     let rules = registry.list_routing_rules().map_err(CliError::Core)?;
-    print_rules(&rules.iter().map(dto_from_rule).collect::<Vec<_>>());
+    print_rules(&rules.iter().map(rule_to_dto).collect::<Vec<_>>());
     Ok(())
 }
 
@@ -188,7 +190,7 @@ fn cmd_delete_local(db_dir: &Path, position: usize) -> CliResult<()> {
         reason: "database has no registry".to_string(),
     })?;
     let deleted = registry.delete_routing_rule(position).map_err(CliError::Core)?;
-    print_deleted(&dto_from_rule(&deleted));
+    print_deleted(&rule_to_dto(&deleted));
     Ok(())
 }
 
@@ -240,27 +242,11 @@ async fn cmd_delete_remote(transport: &Transport, position: usize) -> CliResult<
     Ok(())
 }
 
-fn dto_from_rule(rule: &RoutingRule) -> RoutingRuleDto {
-    RoutingRuleDto {
-        position: rule.position,
-        kind: rule.pattern.kind().to_string(),
-        branch: rule.pattern.branch_name().map(str::to_string),
-        target_tier: rule.target_tier.to_string(),
-    }
-}
-
-fn describe_pattern(rule: &RoutingRuleDto) -> String {
-    match &rule.branch {
-        Some(branch) => format!("{} {branch}", rule.kind),
-        None => rule.kind.clone(),
-    }
-}
-
 fn print_added(rule: &RoutingRuleDto, warnings: &[String]) {
     eprintln!(
         "Rule {} added: {} -> tier `{}`.",
         rule.position,
-        describe_pattern(rule),
+        describe_rule(rule),
         rule.target_tier
     );
     for warning in warnings {
@@ -272,7 +258,7 @@ fn print_deleted(rule: &RoutingRuleDto) {
     eprintln!(
         "Rule {} deleted: {} -> tier `{}`. Later rules moved up by one.",
         rule.position,
-        describe_pattern(rule),
+        describe_rule(rule),
         rule.target_tier
     );
 }
@@ -284,12 +270,7 @@ fn print_rules(rules: &[RoutingRuleDto]) {
     }
     println!("{:<4} {:<28} TIER", "#", "MATCH");
     for rule in rules {
-        println!(
-            "{:<4} {:<28} {}",
-            rule.position,
-            describe_pattern(rule),
-            rule.target_tier
-        );
+        println!("{:<4} {:<28} {}", rule.position, describe_rule(rule), rule.target_tier);
     }
 }
 

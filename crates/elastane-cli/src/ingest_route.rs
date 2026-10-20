@@ -404,7 +404,8 @@ impl TargetReport {
     }
 }
 
-fn describe_rule(rule: &RoutingRuleDto) -> String {
+/// Names what a rule matches, for the target line and the route command's output.
+pub(crate) fn describe_rule(rule: &RoutingRuleDto) -> String {
     match (rule.kind.as_str(), &rule.branch) {
         ("branch", Some(name)) => format!("branch `{name}`"),
         ("default-branch", _) => "the default branch".to_string(),
@@ -511,7 +512,14 @@ pub(crate) async fn resolve_remote(
             );
             Ok(RemoteRoute::unrouted())
         }
-        Err(failure) => Err(kind.error(format!("routing refused the run before any write: {}", failure.message))),
+        // Only a refusal by the routing rules says the run was refused. Any other failure says what failed.
+        Err(failure) if matches!(failure.status, Some(403 | 409 | 422)) => {
+            Err(kind.error(format!("routing refused the run before any write: {}", failure.message)))
+        }
+        Err(failure) => Err(kind.error(format!(
+            "could not resolve the run's target before any write: {}",
+            failure.message
+        ))),
     }
 }
 

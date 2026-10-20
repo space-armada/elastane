@@ -23,6 +23,27 @@ const MAX_FIELD_BYTES: usize = 1024;
 /// Longest content hash, in bytes.
 const MAX_HASH_BYTES: usize = 128;
 
+/// Most doc keys one catch-up query may name.
+const MAX_CATCH_UP_KEYS: usize = 64;
+
+/// Refuses a catch-up query over the limits, before any record is read.
+pub(crate) fn check_catch_up_query(query: &CatchUpQuery) -> Result<(), IngestError> {
+    if query.doc_keys.len() > MAX_CATCH_UP_KEYS {
+        return Err(IngestError::Invalid(format!(
+            "{} doc keys exceed the limit of {MAX_CATCH_UP_KEYS} per query",
+            query.doc_keys.len()
+        )));
+    }
+    let too_long = query.doc_keys.iter().any(|key| key.len() > MAX_FIELD_BYTES)
+        || query.repo.as_ref().is_some_and(|repo| repo.len() > MAX_FIELD_BYTES);
+    if too_long {
+        return Err(IngestError::Invalid(format!(
+            "a catch-up repo or doc key is over the limit of {MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads the records a run asked for from the target layer's registration.
 ///
 /// A layer that is not registered yet, such as a principal's own layer before its first write, has none.
@@ -69,6 +90,11 @@ pub(crate) fn check_request(
         ));
     }
     if let Some(tip) = tip {
+        if tip.repo.len() > MAX_FIELD_BYTES {
+            return Err(IngestError::Invalid(format!(
+                "the tip's repo is over the limit of {MAX_FIELD_BYTES} bytes"
+            )));
+        }
         let run = ingestion_run
             .ok_or_else(|| IngestError::Invalid("a tip needs the batch's `ingestion_run` block".to_string()))?;
         if run.source_repo_revision.as_deref() != Some(tip.sha.as_str()) {
@@ -385,6 +411,33 @@ mod tests {
             .collect();
         assert!(matches!(
             check_request(None, &many, many.len(), true, None),
+            Err(IngestError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn catch_up_queries_and_tips_over_the_caps_are_refused() {
+        let query = |repo: Option<String>, doc_keys: Vec<String>| CatchUpQuery { repo, doc_keys };
+        assert!(check_catch_up_query(&query(Some("github.com/o/r".to_string()), vec!["docs".to_string()])).is_ok());
+        let many = (0..=MAX_CATCH_UP_KEYS).map(|n| format!("k{n}")).collect();
+        assert!(check_catch_up_query(&query(None, many)).is_err());
+        assert!(check_catch_up_query(&query(None, vec!["k".repeat(MAX_FIELD_BYTES + 1)])).is_err());
+        assert!(check_catch_up_query(&query(Some("r".repeat(MAX_FIELD_BYTES + 1)), Vec::new())).is_err());
+
+        let sha = "a".repeat(40);
+        let run = IngestionRunMeta {
+            run_uuid: "00000000-0000-4000-8000-000000000000".to_string(),
+            source_repo_revision: Some(sha.clone()),
+            argv: Vec::new(),
+        };
+        let tip = TipAdd {
+            repo: "r".repeat(MAX_FIELD_BYTES + 1),
+            sha,
+            rejected_shas: Vec::new(),
+            resolved_shas: Vec::new(),
+        };
+        assert!(matches!(
+            check_request(Some(&tip), &[], 0, true, Some(&run)),
             Err(IngestError::Invalid(_))
         ));
     }

@@ -2874,10 +2874,15 @@ struct TipRow {
     dirty: bool,
 }
 
+/// Whether `sha` is 40 or 64 lowercase hex digits.
+pub fn is_full_commit_sha(sha: &str) -> bool {
+    let hex = sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (sha.len() == 40 || sha.len() == 64) && hex
+}
+
 /// Refuses a commit SHA that is not 40 or 64 lowercase hex digits.
 fn check_commit_sha(sha: &str) -> Result<()> {
-    let hex = sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if (sha.len() == 40 || sha.len() == 64) && hex {
+    if is_full_commit_sha(sha) {
         Ok(())
     } else {
         Err(Error::InvalidIngestState {

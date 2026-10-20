@@ -71,6 +71,12 @@ pub(crate) const DEFAULT_CHUNK_MAX_TOKENS: usize = 800;
 /// items one-by-one.
 pub(crate) const REMOTE_BATCH_SIZE: usize = 100;
 
+/// Bytes per HTTP sub-batch, as a soft cap.
+///
+/// Half of the 2 MB request body that the server's JSON extractor accepts by default. A single item over the cap goes
+/// alone.
+pub(crate) const REMOTE_BATCH_MAX_BYTES: usize = 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -1155,10 +1161,10 @@ pub(crate) fn run(
         argv: argv_subset,
     };
 
-    // Resolve the catch-up state file path once, target-agnostic. Local mode
-    // keeps state in the per-database directory; remote mode keeps it in
-    // `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay
-    // isolated.
+    // Resolve the catch-up state file path once, target-agnostic. A run that resolved a route keeps its state in the
+    // registry that holds the target layer, and never reads this file. The file serves a dry run against a database
+    // with no registry, and a server that predates routing. Local mode keeps it in the per-database directory. Remote
+    // mode keeps it in `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay isolated.
     let state_path: PathBuf = match &target {
         ResolvedInstance::Local { db_dir } => doc_state_path(db_dir, &source_dir),
         ResolvedInstance::Remote { base_url } => instance::ensure_remote_state_dir(base_url)
@@ -1193,7 +1199,7 @@ pub(crate) fn run(
                 dry_run,
                 json,
             };
-            let mut ready = match select_documents(&inputs)? {
+            let ready = match select_documents(&inputs)? {
                 DocSelection::Ready(ready) => ready,
                 empty => return report_empty_selection(&empty, &directory, mode, target, json),
             };
@@ -1221,9 +1227,6 @@ pub(crate) fn run(
                 &db_dir,
                 &ready.prepared,
                 &ingestion_run,
-                &mut ready.client_state,
-                &state_path,
-                route.is_some(),
                 ready.files_skipped,
                 routed_layer,
                 target,
@@ -1759,9 +1762,6 @@ fn run_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    client_state: &mut Option<DocState>,
-    state_path: &Path,
-    registry_state: bool,
     files_skipped: usize,
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
@@ -1781,24 +1781,14 @@ fn run_local(
 
     // The batch is all-or-nothing — any persist error early-returns above — so on reaching here every document was
     // written, except the chunks a secret scan rejected. Record each file's hash so a later catch-up run skips it, and
-    // leave out a file with a rejected chunk, which did not land whole.
+    // leave out a file with a rejected chunk, which did not land whole. Opening the database above needs a registry,
+    // so a local write always has one to record into.
     let files = doc_file_entries(&prepared.iter().collect::<Vec<_>>());
-    if registry_state {
-        let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
-            reason: "registry unavailable after opening database".to_string(),
-        })?;
-        crate::ingest_state::record(registry, &layer_id, None, &files, &results)
-            .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
-    } else if let Some(state) = client_state.as_mut() {
-        let rejected = rejected_paths(&files, &results);
-        for doc in prepared
-            .iter()
-            .filter(|doc| !rejected.contains(doc.relative_path.as_str()))
-        {
-            state.files.insert(doc.relative_path.clone(), doc.content_hash.clone());
-        }
-        save_doc_state(state_path, state)?;
-    }
+    let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
+        reason: "registry unavailable after opening database".to_string(),
+    })?;
+    crate::ingest_state::record(registry, &layer_id, None, &files, &results)
+        .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
 
     // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
     // runs, scoped to just the chunks this invocation wrote. The open stack,
@@ -1917,31 +1907,84 @@ fn rejected_paths<'a>(files: &'a [DocFileDone], results: &[MemoryAddResponse]) -
         .collect()
 }
 
-/// One request's worth of whole files.
+/// One request's items, and the whole files among them that earn a skip entry.
 struct DocBatch {
     items: Vec<MemoryAddRequest>,
     files: Vec<DocFileDone>,
 }
 
-/// Groups documents into requests that split only between files.
+/// The size of one item on the wire, close enough for a cap.
+fn item_wire_bytes(item: &MemoryAddRequest) -> usize {
+    serde_json::to_vec(item).map_or(item.content.len(), |bytes| bytes.len())
+}
+
+/// Packs items into requests of up to `batch_size` items and about `max_bytes` bytes.
 ///
-/// A request holds up to `batch_size` items, except that a file with more chunks than that goes alone in a request of
-/// its own. A file is never cut across two requests, since the server writes its skip entry only when it sees the
-/// file's last chunk land in the same request.
-fn plan_doc_batches(prepared: &[SourceDocument], batch_size: usize) -> Vec<DocBatch> {
+/// A single item over the byte cap goes alone. No request names any files.
+fn pack_items(items: Vec<MemoryAddRequest>, batch_size: usize, max_bytes: usize) -> Vec<DocBatch> {
+    let mut batches = Vec::new();
+    let mut current: Vec<MemoryAddRequest> = Vec::new();
+    let mut current_bytes = 0usize;
+    for item in items {
+        let bytes = item_wire_bytes(&item);
+        if !current.is_empty() && (current.len() >= batch_size || current_bytes + bytes > max_bytes) {
+            batches.push(DocBatch {
+                items: std::mem::take(&mut current),
+                files: Vec::new(),
+            });
+            current_bytes = 0;
+        }
+        current_bytes += bytes;
+        current.push(item);
+    }
+    if !current.is_empty() {
+        batches.push(DocBatch {
+            items: current,
+            files: Vec::new(),
+        });
+    }
+    batches
+}
+
+/// Groups documents into requests.
+///
+/// With `keep_files_whole`, requests split only between files. The server writes a file's skip entry only when it sees
+/// the file's last chunk land in the same request. A file over the item or byte cap cannot be kept whole. It is split
+/// across requests and gets no skip entry. The next run sends it again, and the unchanged probe keeps that cheap.
+///
+/// Without `keep_files_whole`, nothing records skip entries. Items are packed without regard to file boundaries.
+fn plan_doc_batches(
+    prepared: &[SourceDocument],
+    batch_size: usize,
+    max_bytes: usize,
+    keep_files_whole: bool,
+) -> Vec<DocBatch> {
+    if !keep_files_whole {
+        return pack_items(source_documents_to_items(prepared), batch_size, max_bytes);
+    }
     let mut batches = Vec::new();
     let mut docs: Vec<&SourceDocument> = Vec::new();
     let mut items: Vec<MemoryAddRequest> = Vec::new();
+    let mut bytes = 0usize;
     for doc in prepared {
         let doc_items = source_documents_to_items(std::slice::from_ref(doc));
-        if !items.is_empty() && items.len() + doc_items.len() > batch_size {
+        let doc_bytes: usize = doc_items.iter().map(item_wire_bytes).sum();
+        let oversized = doc_items.len() > batch_size || doc_bytes > max_bytes;
+        let overflows = items.len() + doc_items.len() > batch_size || bytes + doc_bytes > max_bytes;
+        if !items.is_empty() && (oversized || overflows) {
             batches.push(DocBatch {
                 files: doc_file_entries(&docs),
                 items: std::mem::take(&mut items),
             });
             docs.clear();
+            bytes = 0;
+        }
+        if oversized {
+            batches.extend(pack_items(doc_items, batch_size, max_bytes));
+            continue;
         }
         docs.push(doc);
+        bytes += doc_bytes;
         items.extend(doc_items);
     }
     if !items.is_empty() {
@@ -1960,9 +2003,10 @@ fn plan_doc_batches(prepared: &[SourceDocument], batch_size: usize) -> Vec<DocBa
 /// the Markdown ingest path and the wiki connector runner both build on. Sync
 /// state is the caller's concern; this core only posts chunks.
 ///
-/// Sub-batches split between files, so a file never spans two requests. With `record_files`, and a server that
-/// resolved the route, each request also names its files, and the server records a skip entry for each file whose
-/// chunks all landed. A connector keeps its own sync state and passes `false`.
+/// With `record_files`, and a server that resolved the route, sub-batches split between files. Each request names its
+/// files, and the server records a skip entry for each file whose chunks all landed. A file too large for one request
+/// is split and gets no entry. A connector keeps its own sync state and passes `false`. Then sub-batches split by item
+/// count and size alone.
 ///
 /// The caller owns the connection and the pre-flight route. Every batch carries the route's routing input, or none
 /// against a server that predates routing.
@@ -1995,7 +2039,8 @@ pub(crate) async fn persist_documents_remote(
         );
     }
 
-    for batch in plan_doc_batches(prepared, REMOTE_BATCH_SIZE) {
+    let keep_files_whole = record_files && route.server_holds_state();
+    for batch in plan_doc_batches(prepared, REMOTE_BATCH_SIZE, REMOTE_BATCH_MAX_BYTES, keep_files_whole) {
         let request = MemoryAddBatchRequest {
             items: batch.items,
             ingestion_run: Some(ingestion_run.clone()),
@@ -2003,11 +2048,7 @@ pub(crate) async fn persist_documents_remote(
             write_revision: None,
             routing: route.routing.clone(),
             tip: None,
-            doc_files: if record_files && route.server_holds_state() {
-                batch.files.clone()
-            } else {
-                Vec::new()
-            },
+            doc_files: batch.files.clone(),
         };
         let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
@@ -2523,7 +2564,7 @@ mod tests {
     fn batches_split_between_files_and_never_inside_one() {
         let docs = vec![doc_of("a.md", 4), doc_of("b.md", 4), doc_of("c.md", 4)];
 
-        let batches = plan_doc_batches(&docs, 10);
+        let batches = plan_doc_batches(&docs, 10, usize::MAX, true);
 
         // 4 + 4 fits in 10. The third file would make 12, so it starts a new request.
         assert_eq!(batches.len(), 2);
@@ -2535,27 +2576,51 @@ mod tests {
     }
 
     #[test]
-    fn a_file_larger_than_the_batch_goes_alone_and_whole() {
+    fn a_file_larger_than_the_batch_is_split_and_gets_no_entry() {
         let docs = vec![doc_of("small.md", 2), doc_of("big.md", 7), doc_of("tail.md", 2)];
 
-        let batches = plan_doc_batches(&docs, 5);
+        let batches = plan_doc_batches(&docs, 5, usize::MAX, true);
 
-        assert_eq!(batches.len(), 3);
-        assert_eq!(
-            batches[1].items.len(),
-            7,
-            "the oversized file is kept whole in one request"
-        );
-        assert_eq!(batches[1].files.len(), 1);
-        assert_eq!(batches[1].files[0].relative_path, "big.md");
-        assert_eq!(batches[0].items.len() + batches[2].items.len(), 4);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
+        assert_eq!(sizes, vec![2, 5, 2, 2]);
+        let paths = |batch: &DocBatch| batch.files.iter().map(|f| f.relative_path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&batches[0]), vec!["small.md"]);
+        assert!(batches[1].files.is_empty());
+        assert!(batches[2].files.is_empty());
+        assert_eq!(paths(&batches[3]), vec!["tail.md"]);
+    }
+
+    #[test]
+    fn a_file_over_the_byte_cap_is_split_and_gets_no_entry() {
+        let docs = vec![doc_of("big.md", 6), doc_of("tail.md", 1)];
+        let one = item_wire_bytes(&source_documents_to_items(&docs[1..])[0]);
+
+        let batches = plan_doc_batches(&docs, 100, one * 3, true);
+
+        assert!(batches.len() >= 3, "{} requests", batches.len());
+        let last = batches.last().unwrap();
+        assert_eq!(last.files.len(), 1);
+        assert_eq!(last.files[0].relative_path, "tail.md");
+        assert!(batches[..batches.len() - 1].iter().all(|b| b.files.is_empty()));
+        assert_eq!(batches.iter().map(|b| b.items.len()).sum::<usize>(), 7);
+    }
+
+    #[test]
+    fn without_skip_entries_batches_split_by_item_count() {
+        let docs = vec![doc_of("a.md", 4), doc_of("b.md", 4), doc_of("c.md", 4)];
+
+        let batches = plan_doc_batches(&docs, 5, usize::MAX, false);
+
+        let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
+        assert_eq!(sizes, vec![5, 5, 2]);
+        assert!(batches.iter().all(|b| b.files.is_empty()));
     }
 
     #[test]
     fn file_entries_name_consecutive_item_ranges_within_their_batch() {
         let docs = vec![doc_of("a.md", 3), doc_of("b.md", 2)];
 
-        let batches = plan_doc_batches(&docs, 100);
+        let batches = plan_doc_batches(&docs, 100, usize::MAX, true);
 
         assert_eq!(batches.len(), 1);
         let files = &batches[0].files;
@@ -2591,7 +2656,7 @@ mod tests {
         .unwrap();
 
         assert!(doc_file_entries(&[&empty]).is_empty());
-        let batches = plan_doc_batches(&[empty], 100);
+        let batches = plan_doc_batches(&[empty], 100, usize::MAX, true);
 
         assert!(batches.is_empty(), "an empty request would only cost a round trip");
     }

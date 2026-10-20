@@ -887,7 +887,7 @@ elastane shared-layer create [--db-dir PATH] TIER [--selector KEY=VALUE]... [--p
 
 The layer ID is derived, not chosen: `@shared/TIER/KEY=VALUE,KEY=VALUE`, with keys sorted. Every byte outside `A-Za-z0-9._-` is percent-encoded as UTF-8 with uppercase hex. The `@shared/` prefix is reserved. Identity-tier layers, identity-mapping overrides, and `ELASTANE_USER` may not use it.
 
-Two layers in one tier overlap when no selector key they both define has different values. A layer with no selectors overlaps every layer. The registry refuses a new shared-namespace layer that overlaps another layer in its tier. The command warns on `user` and `language` selector keys, because a layer that requires them can never be a routing target.
+Two layers in one tier overlap when no selector key they both define has different values. A layer with no selectors overlaps every layer. The registry refuses a layer that overlaps another layer in the tier it enters, for every pair of layers in every tier. The command warns on `user` and `language` selector keys, because a layer that requires them can never be a routing target.
 
 If an existing identity already uses the reserved prefix, the command refuses and lists each one.
 

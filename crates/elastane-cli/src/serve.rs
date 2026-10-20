@@ -68,9 +68,9 @@ use elastane_protocol::{
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
     PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse,
-    RoutingRuleDto, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto,
+    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
+    VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -3022,15 +3022,6 @@ async fn admin_policy_delete(
 // Admin — ingestion routing rules and shared-tier layers
 // ---------------------------------------------------------------------------
 
-fn routing_rule_to_dto(rule: &elastane_core::RoutingRule) -> RoutingRuleDto {
-    RoutingRuleDto {
-        position: rule.position,
-        kind: rule.pattern.kind().to_string(),
-        branch: rule.pattern.branch_name().map(str::to_string),
-        target_tier: rule.target_tier.to_string(),
-    }
-}
-
 async fn admin_route_add(
     State(state): State<AppState>,
     Json(req): Json<AdminRouteAddRequest>,
@@ -3048,8 +3039,8 @@ async fn admin_route_add(
         .map_err(map_core_error)?;
 
     Ok(Json(AdminRouteAddResponse {
-        rule: routing_rule_to_dto(&added.rule),
-        rules: added.rules.iter().map(routing_rule_to_dto).collect(),
+        rule: crate::routing::rule_to_dto(&added.rule),
+        rules: added.rules.iter().map(crate::routing::rule_to_dto).collect(),
         warnings: added.warnings,
     }))
 }
@@ -3061,7 +3052,7 @@ async fn admin_route_list(State(state): State<AppState>) -> ApiResult<AdminRoute
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
     let rules = registry.list_routing_rules().map_err(map_core_error)?;
     Ok(Json(AdminRouteListResponse {
-        rules: rules.iter().map(routing_rule_to_dto).collect(),
+        rules: rules.iter().map(crate::routing::rule_to_dto).collect(),
     }))
 }
 
@@ -3076,8 +3067,8 @@ async fn admin_route_delete(
     let deleted = registry.delete_routing_rule(req.position).map_err(map_core_error)?;
     let rules = registry.list_routing_rules().map_err(map_core_error)?;
     Ok(Json(AdminRouteDeleteResponse {
-        deleted: routing_rule_to_dto(&deleted),
-        rules: rules.iter().map(routing_rule_to_dto).collect(),
+        deleted: crate::routing::rule_to_dto(&deleted),
+        rules: rules.iter().map(crate::routing::rule_to_dto).collect(),
     }))
 }
 
@@ -7152,6 +7143,9 @@ async fn route_resolve(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<elastane_protocol::RouteResolveRequest>,
 ) -> ApiResult<elastane_protocol::RouteResolveResponse> {
+    if let Some(query) = request.catch_up.as_ref() {
+        crate::ingest_state::check_catch_up_query(query).map_err(map_ingest_error)?;
+    }
     let manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let route = resolve_session_route(
@@ -7279,6 +7273,14 @@ async fn memory_add_batch(
             !dry_run,
         )?,
     };
+
+    // The layer the batch writes to must be the declared one. An identity-target batch writes to the session's writable
+    // layer, which can differ from the routed one if the session layer was deleted or moved mid-session. Checking the
+    // written layer makes the write and its recorded state land where the pre-flight said they would.
+    if let Some(routing) = request.routing.as_ref() {
+        check_declared_target(&routing.target_layer_id, &default_layer_id)
+            .map_err(|r| (route_refusal_status(&r), r.message()))?;
+    }
 
     // A skip entry may name only that file's own chunks, written to the layer the skip entries belong to.
     crate::ingest_state::check_doc_file_items(&request.doc_files, &request.items, &default_layer_id)

@@ -115,18 +115,15 @@ fn run_git(repo_path: &Path, args: &[&str]) -> CliResult<String> {
     })
 }
 
-/// Whether `sha` is a full lowercase object name. Anything else is not sent to git as an object name, since git would
-/// read `HEAD` or a branch name as one.
-fn is_full_sha(sha: &str) -> bool {
-    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// The members of `shas` that are commit objects in the clone, from one `git cat-file --batch-check` call.
 ///
 /// A blob or a tree is not a commit, and a SHA the clone lacks is not present. Both are left out. A name that is not a
-/// full SHA is left out without asking git.
+/// full lowercase SHA is left out without asking git, which would read `HEAD` or a branch name as an object name.
 fn commits_present(repo_path: &Path, shas: &[String]) -> CliResult<HashSet<String>> {
-    let wanted: Vec<&String> = shas.iter().filter(|sha| is_full_sha(sha)).collect();
+    let wanted: Vec<&String> = shas
+        .iter()
+        .filter(|sha| elastane_core::is_full_commit_sha(sha))
+        .collect();
     if wanted.is_empty() {
         return Ok(HashSet::new());
     }
@@ -772,10 +769,10 @@ pub(crate) fn run(
         argv: argv_subset,
     };
 
-    // Resolve the catch-up state file path once, target-agnostic. Local mode
-    // keeps state in the per-database directory; remote mode keeps it in
-    // `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay
-    // isolated.
+    // Resolve the catch-up state file path once, target-agnostic. A run that resolved a route keeps its state in the
+    // registry that holds the target layer, and never reads this file. The file serves a dry run against a database
+    // with no registry, and a server that predates routing. Local mode keeps it in the per-database directory. Remote
+    // mode keeps it in `$XDG_CACHE_HOME/elastane/state/{instance-key}/` so two instances stay isolated.
     let state_path: PathBuf = match &target {
         ResolvedInstance::Local { db_dir } => commit_state_path(db_dir, &repo_name),
         ResolvedInstance::Remote { base_url } => instance::ensure_remote_state_dir(base_url)
@@ -821,8 +818,6 @@ pub(crate) fn run(
                 &repo_identity,
                 &selected,
                 ingestion_run.source_repo_revision.as_deref().unwrap_or_default(),
-                &state_path,
-                route.is_some(),
                 route.as_ref().and_then(|route| route.routed_layer.as_ref()),
                 target,
                 json,
@@ -1177,14 +1172,11 @@ fn run_local(
     repo_identity: &str,
     selected: &SelectedCommits,
     head_sha: &str,
-    state_path: &Path,
-    registry_state: bool,
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
     json: bool,
 ) -> CliResult<()> {
     let filtered = selected.filtered.as_slice();
-    let latest_sha = selected.latest_sha.as_str();
     let skipped = selected.skipped;
     if !json {
         println!(
@@ -1297,21 +1289,18 @@ fn run_local(
 
     // Record the run only when every commit landed. A commit that failed to write is behind the tip otherwise, and no
     // later run would send it. Without a record, the next run walks the same commits again.
-    if registry_state {
-        let registry = manager.registry().ok_or_else(|| CliError::IngestCommits {
-            reason: "registry unavailable after opening database".to_string(),
-        })?;
-        record_local_run(
-            registry,
-            &layer_id,
-            repo_identity,
-            head_sha,
-            &resolved_shas(&selected.resent, &[]),
-            &errors,
-        )?;
-    } else if errors.is_empty() {
-        save_commit_state(state_path, latest_sha)?;
-    }
+    // Opening the database above needs a registry, so a local write always has one to record into.
+    let registry = manager.registry().ok_or_else(|| CliError::IngestCommits {
+        reason: "registry unavailable after opening database".to_string(),
+    })?;
+    record_local_run(
+        registry,
+        &layer_id,
+        repo_identity,
+        head_sha,
+        &resolved_shas(&selected.resent, &[]),
+        &errors,
+    )?;
 
     if json {
         emit_run_json_local(processed, already_ingested, skipped, &errors, target)?;
