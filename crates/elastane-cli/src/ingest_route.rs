@@ -7,6 +7,7 @@
 //! A server that predates routing answers 404 to the resolve call. The run then ingests exactly as before and sends
 //! no routing input.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -236,6 +237,9 @@ pub(crate) struct RunSetup {
     /// `config_path` was found above it, so an unrelated ancestor file cannot redirect the run.
     pub instance_config: PathBuf,
     pub default_branch: Option<String>,
+    /// The `[ingest.target]` table of `config_path`: one value per selector key. It chooses the layer inside a shared
+    /// tier. Empty when the file has none.
+    pub write_target: BTreeMap<String, String>,
     /// The ingested directory, for error text.
     pub directory: PathBuf,
 }
@@ -245,10 +249,13 @@ pub(crate) fn plan_run(kind: RunKind, dir: &Path, flags: &RouteFlags) -> CliResu
     let toplevel = git_toplevel(dir)?;
     let source = choose_source(kind, dir, toplevel.as_deref(), flags)?;
     let config_path = locate_config(dir, toplevel.as_deref(), flags);
-    let default_branch = if config_path.is_file() {
-        project_config::load_ingest_default_branch(&config_path)?
+    let (default_branch, write_target) = if config_path.is_file() {
+        (
+            project_config::load_ingest_default_branch(&config_path)?,
+            project_config::load_ingest_target(&config_path)?,
+        )
     } else {
-        None
+        (None, BTreeMap::new())
     };
     let instance_config = if toplevel.is_some() {
         config_path.clone()
@@ -261,6 +268,7 @@ pub(crate) fn plan_run(kind: RunKind, dir: &Path, flags: &RouteFlags) -> CliResu
         config_path,
         instance_config,
         default_branch,
+        write_target,
         directory: dir.to_path_buf(),
     })
 }
@@ -269,10 +277,15 @@ pub(crate) fn plan_run(kind: RunKind, dir: &Path, flags: &RouteFlags) -> CliResu
 ///
 /// A connector sends `not-a-git-source` unless it names `--target-tier`. It reads the project config the CLI already
 /// resolves for connectors, `config_path`.
-pub(crate) fn plan_connector_run(config_path: &Path, flags: &RouteFlags) -> RunSetup {
+pub(crate) fn plan_connector_run(config_path: &Path, flags: &RouteFlags) -> CliResult<RunSetup> {
     let source = match &flags.target_tier {
         Some(tier) => RouteSourceDto::TargetTier { tier: tier.clone() },
         None => RouteSourceDto::NotAGitSource,
+    };
+    let write_target = if config_path.is_file() {
+        project_config::load_ingest_target(config_path)?
+    } else {
+        BTreeMap::new()
     };
     let directory = config_path
         .parent()
@@ -280,14 +293,15 @@ pub(crate) fn plan_connector_run(config_path: &Path, flags: &RouteFlags) -> RunS
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    RunSetup {
+    Ok(RunSetup {
         source,
         toplevel: None,
         config_path: config_path.to_path_buf(),
         instance_config: config_path.to_path_buf(),
         default_branch: None,
+        write_target,
         directory,
-    }
+    })
 }
 
 /// Connects to `instance` and opens a session whose selectors come from the run's config file.
@@ -441,6 +455,9 @@ pub(crate) struct RemoteRoute {
     /// Whether the target is the principal's own identity-tier layer. A server that predates routing writes there,
     /// so it counts as one. A response that does not say reads as a shared target.
     pub identity_target: bool,
+    /// Whether the server mints and retires by the repo-scoped doc ID forms. A server that predates routing, and a
+    /// response that does not say, read as `false`, so the run keeps the legacy form and sends no migration.
+    pub repo_scoped_doc_ids: bool,
 }
 
 impl RemoteRoute {
@@ -451,6 +468,7 @@ impl RemoteRoute {
             target: None,
             catch_up: None,
             identity_target: true,
+            repo_scoped_doc_ids: false,
         }
     }
 
@@ -483,6 +501,7 @@ pub(crate) async fn resolve_remote(
     let request = RouteResolveRequest {
         source: setup.source.clone(),
         default_branch: setup.default_branch.clone(),
+        write_target: setup.write_target.clone(),
         catch_up: catch_up.cloned(),
     };
     match post_json_status(transport, "/route/resolve", &request, session_id).await {
@@ -493,6 +512,7 @@ pub(crate) async fn resolve_remote(
                 routing: Some(RoutingInput {
                     source: setup.source.clone(),
                     default_branch: setup.default_branch.clone(),
+                    write_target: setup.write_target.clone(),
                     target_layer_id: response.layer_id.clone(),
                 }),
                 target: Some(TargetReport {
@@ -502,6 +522,7 @@ pub(crate) async fn resolve_remote(
                 }),
                 catch_up: response.catch_up,
                 identity_target: response.identity_target,
+                repo_scoped_doc_ids: response.repo_scoped_doc_ids,
             })
         }
         Err(failure) if failure.status == Some(404) => {
@@ -592,6 +613,7 @@ pub(crate) fn resolve_local(
     let route = resolve_local_route(
         &manager,
         &selectors,
+        &setup.write_target,
         &own_layer,
         &source,
         setup.default_branch.as_deref(),
@@ -909,6 +931,7 @@ mod tests {
             config_path: dir.path().join(".elastane.toml"),
             instance_config: dir.path().join(".elastane.toml"),
             default_branch: None,
+            write_target: BTreeMap::new(),
             directory: dir.path().to_path_buf(),
         };
         assert_eq!(unconfigured_target_tier(&setup), Some("project"));
@@ -938,6 +961,51 @@ mod tests {
         format!("http://{addr}")
     }
 
+    /// Like [`canned_server`], and keeps the body of the last request it read.
+    async fn recording_server(status: &str, body: &str) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let recorded = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                // Read until the declared body has arrived.
+                loop {
+                    let Ok(read) = socket.read(&mut buf).await else { break };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let Some((head, payload)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let declared = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())?
+                        })
+                        .unwrap_or(0);
+                    if payload.len() >= declared {
+                        *recorded.lock().unwrap() = payload.to_string();
+                        break;
+                    }
+                }
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
     fn branch_setup() -> RunSetup {
         RunSetup {
             source: RouteSourceDto::Branch {
@@ -947,6 +1015,7 @@ mod tests {
             config_path: PathBuf::from("/nowhere/.elastane.toml"),
             instance_config: PathBuf::from("/nowhere/.elastane.toml"),
             default_branch: Some("main".to_string()),
+            write_target: BTreeMap::new(),
             directory: PathBuf::from("/nowhere"),
         }
     }
@@ -961,6 +1030,101 @@ mod tests {
         assert!(route.routing.is_none());
         assert!(route.target.is_none());
         assert!(!route.server_holds_state(), "a server without routing holds no state");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_say_it_reads_the_new_doc_ids_is_taken_not_to() {
+        let transport = |base: String| Transport::remote_static(base, None);
+        // A pre-routing server and a routing server whose answer lacks the capability both read as `false`.
+        let base = canned_server("404 Not Found", "").await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(!route.repo_scoped_doc_ids);
+
+        const WITHOUT: &str = r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"}}"#;
+        let base = canned_server("200 OK", WITHOUT).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(route.server_holds_state());
+        assert!(
+            !route.repo_scoped_doc_ids,
+            "an answer without the field keeps the legacy IDs"
+        );
+
+        const WITH: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"repo_scoped_doc_ids":true}"#;
+        let base = canned_server("200 OK", WITH).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(route.repo_scoped_doc_ids);
+    }
+
+    #[tokio::test]
+    async fn the_write_target_rides_the_resolve_call_and_the_routing_input() {
+        const BODY: &str = r#"{"layer_id":"@shared/project/project=web","tier":"project","authorization":{"basis":"service-only"},"repo_scoped_doc_ids":true}"#;
+        let (base, seen) = recording_server("200 OK", BODY).await;
+        let transport = Transport::remote_static(base, None);
+        let mut setup = branch_setup();
+        setup.write_target = BTreeMap::from([("project".to_string(), "web".to_string())]);
+
+        let route = resolve_remote(RunKind::Docs, &transport, Some("s"), &setup, None)
+            .await
+            .unwrap();
+
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()).unwrap();
+        assert_eq!(sent["write_target"]["project"], "web", "{sent}");
+        let routing = route.routing.unwrap();
+        assert_eq!(routing.write_target["project"], "web");
+
+        // A repo with no target sends no field at all.
+        let (base, seen) = recording_server("200 OK", BODY).await;
+        resolve_remote(
+            RunKind::Docs,
+            &Transport::remote_static(base, None),
+            Some("s"),
+            &branch_setup(),
+            None,
+        )
+        .await
+        .unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()).unwrap();
+        assert!(sent.get("write_target").is_none(), "{sent}");
+    }
+
+    #[test]
+    fn the_run_setup_reads_the_ingest_target_beside_the_default_branch() {
+        let repo = repo_with_commit();
+        fs::write(
+            repo.path().join(".elastane.toml"),
+            "[project.selectors]\nproject = [\"api\", \"web\"]\n\n[ingest]\ndefault_branch = \"main\"\n\n[ingest.target]\nproject = \"web\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(repo.path().join("docs")).unwrap();
+        let setup = plan_run(
+            RunKind::Docs,
+            &repo.path().join("docs").canonicalize().unwrap(),
+            &RouteFlags::default(),
+        )
+        .unwrap();
+        assert_eq!(setup.write_target["project"], "web");
+        assert_eq!(setup.default_branch.as_deref(), Some("main"));
+
+        // A bad target stops the run before it connects.
+        fs::write(
+            repo.path().join(".elastane.toml"),
+            "[ingest.target]\nuser = \"alice\"\n",
+        )
+        .unwrap();
+        let err = plan_run(
+            RunKind::Docs,
+            &repo.path().join("docs").canonicalize().unwrap(),
+            &RouteFlags::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("never counts"), "{err}");
     }
 
     #[tokio::test]

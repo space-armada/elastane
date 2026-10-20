@@ -263,6 +263,49 @@ impl SeparateDbLayer {
         let session = self.db.session();
         Ok(session.execute(gql)?)
     }
+
+    /// Writes an edge between the nodes with the two canonical IDs. With `live_only`, each end is pinned to its live
+    /// copy, so a retired copy of the same ID gains no edge.
+    fn run_insert_edge(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+        live_only: bool,
+    ) -> elastane_core::Result<()> {
+        let mut params = HashMap::new();
+        params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
+        params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+
+        let filter = if live_only {
+            " WHERE a.retired_at IS NULL AND b.retired_at IS NULL"
+        } else {
+            ""
+        };
+        let query = if properties.is_empty() {
+            format!(
+                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}){filter} \
+                 INSERT (a)-[:{edge_type}]->(b)"
+            )
+        } else {
+            let mut prop_parts = Vec::new();
+            for (i, (key, value)) in properties.iter().enumerate() {
+                let param_name = format!("ep{i}");
+                prop_parts.push(format!("{}: ${param_name}", quote_property_key(key)));
+                params.insert(param_name, value.clone());
+            }
+            let props_str = prop_parts.join(", ");
+            format!(
+                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}){filter} \
+                 INSERT (a)-[:{edge_type} {{{props_str}}}]->(b)"
+            )
+        };
+
+        let session = self.db.session();
+        session.execute_with_params(&query, params)?;
+        Ok(())
+    }
 }
 
 /// `_provenance_*` keys that record what consensus agreed on.
@@ -394,32 +437,23 @@ impl Layer for SeparateDbLayer {
         edge_type: &str,
         properties: HashMap<String, Value>,
     ) -> elastane_core::Result<()> {
-        let mut params = HashMap::new();
-        params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
-        params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+        self.run_insert_edge(from_canonical_id, to_canonical_id, edge_type, properties, false)
+    }
 
-        let query = if properties.is_empty() {
-            format!(
-                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}) \
-                 INSERT (a)-[:{edge_type}]->(b)"
-            )
-        } else {
-            let mut prop_parts = Vec::new();
-            for (i, (key, value)) in properties.iter().enumerate() {
-                let param_name = format!("ep{i}");
-                prop_parts.push(format!("{}: ${param_name}", quote_property_key(key)));
-                params.insert(param_name, value.clone());
-            }
-            let props_str = prop_parts.join(", ");
-            format!(
-                "MATCH (a {{canonical_id: $from_cid}}), (b {{canonical_id: $to_cid}}) \
-                 INSERT (a)-[:{edge_type} {{{props_str}}}]->(b)"
-            )
-        };
-
-        let session = self.db.session();
-        session.execute_with_params(&query, params)?;
-        Ok(())
+    fn insert_edge_between_live(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+    ) -> elastane_core::Result<bool> {
+        if self.node_by_canonical_id(from_canonical_id)?.is_none()
+            || self.node_by_canonical_id(to_canonical_id)?.is_none()
+        {
+            return Ok(false);
+        }
+        self.run_insert_edge(from_canonical_id, to_canonical_id, edge_type, properties, true)?;
+        Ok(true)
     }
 
     fn remove_edge(
@@ -473,6 +507,28 @@ impl Layer for SeparateDbLayer {
 
         let session = self.db.session();
         session.execute_with_params("MATCH (n {canonical_id: $cid}) SET n.retired_at = $retired", params)?;
+        Ok(true)
+    }
+
+    fn retire_live_node(&self, canonical_id: &str) -> elastane_core::Result<bool> {
+        if self.node_by_canonical_id(canonical_id)?.is_none() {
+            return Ok(false);
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before Unix epoch")
+            .as_millis() as i64;
+
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+        params.insert("retired".to_owned(), Value::Int64(now_ms));
+
+        let session = self.db.session();
+        session.execute_with_params(
+            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.retired_at = $retired",
+            params,
+        )?;
         Ok(true)
     }
 

@@ -1,0 +1,471 @@
+//! Journey #29 — doc IDs carry the repo, and a file's legacy page is retired.
+//!
+//! Cross-crate wiring: `ingest-docs` reads the repo identity from `--repo-name` or the `origin` remote and mints
+//! `ingest:doc:@repo/{identity}:{toplevel-relative path}:{anchor}`. A directory outside git that names a corpus mints
+//! `@corpus/{name}`. After a run's content has landed, the run asks the layer to retire the file's legacy-form page, the
+//! one keyed by the directory basename, and to link each new section to the section it replaces. The step covers files
+//! the run skipped as unchanged, and it never retires a page while the file's own page is not live.
+//!
+//! The journey covers two repos that hold the same doc path in one shared layer, the migration of a legacy node over a
+//! local database and a server, the liveness check, the repo-name and corpus-name requirements for shared tiers, the
+//! reserved markers, and a repo that requests several projects and names the one it writes.
+//!
+//! Scope guard: asserts on exit status, the run's JSON report, and the canonical IDs and `SUPERSEDES` edges in the
+//! database after the run. It does NOT inspect chunk text or embeddings.
+
+use std::path::{Path, PathBuf};
+
+use elastane_e2e::{
+    Project, ServeChild, commit_file, free_tcp_port, git_add_origin, git_remove_origin, git_repo, live_doc_ids,
+    supersedes_edges, tempdir,
+};
+
+/// The ID `shared-layer create project --selector project=web` derives.
+const SHARED_LAYER: &str = "@shared/project/project=web";
+
+const CONFIG: &str = "[project.selectors]\nproject = \"web\"\n\n[ingest]\ndefault_branch = \"main\"\n";
+
+const GUIDE: &str = "# Guide\n\nHow the web app works.\n";
+
+/// The legacy and the repo-scoped ID of `docs/guide.md`'s only section, for the repo `github.com/acme/web`.
+const LEGACY_GUIDE: &str = "ingest:doc:docs:guide.md:guide";
+const REPO_GUIDE: &str = "ingest:doc:@repo/github.com/acme/web:docs/guide.md:guide";
+
+fn str_path(path: &Path) -> &str {
+    path.to_str().expect("utf8 path")
+}
+
+/// A repo on `main` with a config and `docs/guide.md`, and no `origin` remote.
+fn originless_repo(root: &Path, name: &str) -> PathBuf {
+    let repo = root.join(name);
+    git_repo(&repo);
+    commit_file(&repo, ".elastane.toml", CONFIG, "chore: add config");
+    commit_file(&repo, "docs/guide.md", GUIDE, "docs: add guide");
+    repo
+}
+
+fn rule_and_layers(project: &Project, projects: &[&str]) {
+    for name in projects {
+        project
+            .cmd()
+            .args([
+                "shared-layer",
+                "create",
+                "project",
+                "--selector",
+                &format!("project={name}"),
+                "--confirm",
+                "--db-dir",
+            ])
+            .arg(project.db_dir())
+            .assert()
+            .success();
+    }
+    project
+        .cmd()
+        .args(["route", "add", "project", "--default-branch", "--db-dir"])
+        .arg(project.db_dir())
+        .assert()
+        .success();
+}
+
+/// Runs `ingest-docs` over `<repo>/docs` and returns the parsed JSON report.
+fn docs_json(project: &Project, repo: &Path, instance: &str, extra: &[&str]) -> serde_json::Value {
+    let docs = repo.join("docs");
+    let mut args = vec![
+        "ingest-docs",
+        "--directory",
+        str_path(&docs),
+        "--instance",
+        instance,
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let assert = project.cmd().args(args).assert().success();
+    serde_json::from_slice(&assert.get_output().stdout).expect("--json output is valid JSON")
+}
+
+/// Runs `ingest-docs` over `<repo>/docs`, expects it to fail, and returns stderr.
+fn docs_failure(project: &Project, dir: &Path, instance: &str, extra: &[&str]) -> String {
+    let mut args = vec![
+        "ingest-docs",
+        "--bulk",
+        "--directory",
+        str_path(dir),
+        "--instance",
+        instance,
+    ];
+    args.extend_from_slice(extra);
+    let assert = project.cmd().args(args).assert().failure();
+    String::from_utf8_lossy(&assert.get_output().stderr).to_string()
+}
+
+fn count(report: &serde_json::Value, pointer: &str) -> u64 {
+    report
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_else(|| panic!("no `{pointer}` in {report}"))
+}
+
+fn local(project: &Project) -> String {
+    format!("local://{}", project.slug())
+}
+
+#[test]
+fn two_repos_with_the_same_doc_path_stay_apart_in_one_shared_layer() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web"]);
+    let web = originless_repo(tmp.path(), "web");
+    let api = originless_repo(tmp.path(), "api");
+    git_add_origin(&web, "https://github.com/acme/web.git");
+    git_add_origin(&api, "git@github.com:acme/api.git");
+    // The second repo's doc has other content under the same path.
+    commit_file(
+        &api,
+        "docs/guide.md",
+        "# Guide\n\nHow the api works.\n",
+        "docs: api guide",
+    );
+
+    let instance = local(&project);
+    docs_json(&project, &web, &instance, &["--bulk"]);
+    docs_json(&project, &api, &instance, &["--bulk"]);
+
+    let ids = live_doc_ids(project.db_dir(), SHARED_LAYER);
+    assert_eq!(
+        ids,
+        vec![
+            "ingest:doc:@repo/github.com/acme/api:docs/guide.md:guide".to_owned(),
+            "ingest:doc:@repo/github.com/acme/web:docs/guide.md:guide".to_owned(),
+        ],
+        "both repos keep a page of their own"
+    );
+
+    // Re-ingesting one repo with an edit leaves the other repo's page alone.
+    commit_file(
+        &web,
+        "docs/guide.md",
+        "# Guide\n\nEdited for the web app.\n",
+        "docs: edit",
+    );
+    docs_json(&project, &web, &instance, &["--bulk"]);
+    assert_eq!(live_doc_ids(project.db_dir(), SHARED_LAYER).len(), 2);
+}
+
+#[test]
+fn a_legacy_node_is_retired_with_a_supersedes_edge_and_again_for_an_unchanged_file() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    let instance = local(&project);
+
+    // With no origin and no `--repo-name`, a run into the principal's own layer keeps the legacy form.
+    let legacy = docs_json(&project, &repo, &instance, &["--bulk"]);
+    assert!(legacy.get("form_migration").is_none(), "{legacy}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![LEGACY_GUIDE.to_owned()]);
+
+    // The repo gains an origin. The file is unchanged, but its key changed, so it is written under its new ID and
+    // the legacy page is retired and linked.
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let migrated = docs_json(&project, &repo, &instance, &["--catch-up"]);
+    assert_eq!(count(&migrated, "/form_migration/targets"), 1, "{migrated}");
+    assert_eq!(count(&migrated, "/form_migration/retired_nodes"), 1, "{migrated}");
+    assert_eq!(count(&migrated, "/form_migration/edges"), 1, "{migrated}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+    assert_eq!(
+        supersedes_edges(project.db_dir(), "e2e"),
+        vec![(REPO_GUIDE.to_owned(), LEGACY_GUIDE.to_owned())]
+    );
+
+    // An older client revives the legacy page. The next run skips the unchanged file and still retires the page.
+    git_remove_origin(&repo);
+    docs_json(&project, &repo, &instance, &["--bulk"]);
+    assert_eq!(
+        live_doc_ids(project.db_dir(), "e2e"),
+        vec![REPO_GUIDE.to_owned(), LEGACY_GUIDE.to_owned()],
+        "the legacy page is live again beside the repo-scoped one"
+    );
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let skipped = docs_json(&project, &repo, &instance, &["--catch-up"]);
+    assert_eq!(count(&skipped, "/processed"), 0, "the file is unchanged: {skipped}");
+    assert_eq!(count(&skipped, "/skipped"), 1, "{skipped}");
+    assert_eq!(count(&skipped, "/form_migration/retired_nodes"), 1, "{skipped}");
+    assert_eq!(
+        count(&skipped, "/form_migration/edges"),
+        0,
+        "the first edge still stands: {skipped}"
+    );
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+}
+
+#[test]
+fn a_server_run_retires_the_legacy_node_too() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    docs_json(&project, &repo, &url, &["--bulk"]);
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+
+    // A dry run names the target and retires nothing.
+    let dry = docs_json(&project, &repo, &url, &["--bulk", "--dry-run"]);
+    assert_eq!(count(&dry, "/form_migration/retired_nodes"), 0, "{dry}");
+
+    let migrated = docs_json(&project, &repo, &url, &["--bulk"]);
+    assert_eq!(count(&migrated, "/form_migration/retired_nodes"), 1, "{migrated}");
+    assert_eq!(count(&migrated, "/form_migration/edges"), 1, "{migrated}");
+
+    // The unchanged file is skipped on a catch-up run, and nothing is left to retire.
+    let again = docs_json(&project, &repo, &url, &["--catch-up"]);
+    assert_eq!(count(&again, "/processed"), 0, "{again}");
+    assert_eq!(count(&again, "/form_migration/targets"), 0, "{again}");
+
+    drop(serve);
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+    assert_eq!(
+        supersedes_edges(project.db_dir(), "e2e"),
+        vec![(REPO_GUIDE.to_owned(), LEGACY_GUIDE.to_owned())]
+    );
+}
+
+#[test]
+fn a_dry_run_reports_the_targets_and_retires_nothing() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    let instance = local(&project);
+    docs_json(&project, &repo, &instance, &["--bulk"]);
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    // The new page is not written yet, so a dry run counts the file as one with no live page of its own.
+    let dry = docs_json(&project, &repo, &instance, &["--bulk", "--dry-run"]);
+    assert_eq!(count(&dry, "/form_migration/own_not_live"), 1, "{dry}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![LEGACY_GUIDE.to_owned()]);
+}
+
+#[test]
+fn a_file_whose_own_page_is_not_live_keeps_its_legacy_page() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    let instance = local(&project);
+    docs_json(&project, &repo, &instance, &["--bulk"]);
+
+    // Every chunk of the edited file holds a secret, so the scan rejects them all and no page of its own lands.
+    commit_file(
+        &repo,
+        "docs/guide.md",
+        "# Guide\n\naws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"\n",
+        "docs: leak",
+    );
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let run = docs_json(&project, &repo, &instance, &["--bulk"]);
+
+    assert_eq!(count(&run, "/form_migration/own_not_live"), 1, "{run}");
+    assert_eq!(count(&run, "/form_migration/retired_nodes"), 0, "{run}");
+    assert_eq!(
+        live_doc_ids(project.db_dir(), "e2e"),
+        vec![LEGACY_GUIDE.to_owned()],
+        "one form always survives"
+    );
+}
+
+#[test]
+fn a_repo_with_no_identity_cannot_write_a_shared_tier_and_names_the_flag() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web"]);
+    let repo = originless_repo(tmp.path(), "web");
+    let instance = local(&project);
+    let docs = repo.join("docs");
+
+    let stderr = docs_failure(&project, &docs, &instance, &[]);
+    assert!(stderr.contains("--repo-name"), "{stderr}");
+    assert!(stderr.contains("`project`"), "{stderr}");
+
+    // The flag supplies the identity, and the IDs carry it.
+    docs_json(&project, &repo, &instance, &["--bulk", "--repo-name", "acme-web"]);
+    assert_eq!(
+        live_doc_ids(project.db_dir(), SHARED_LAYER),
+        vec!["ingest:doc:@repo/acme-web:docs/guide.md:guide".to_owned()]
+    );
+
+    // A run into the principal's own layer keeps the legacy form without the flag.
+    docs_json(&project, &repo, &instance, &["--bulk", "--target-tier", "user"]);
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![LEGACY_GUIDE.to_owned()]);
+}
+
+#[test]
+fn a_server_run_without_an_identity_names_the_flag_too() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web"]);
+    let repo = originless_repo(tmp.path(), "web");
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    let stderr = docs_failure(&project, &repo.join("docs"), &url, &[]);
+    assert!(stderr.contains("--repo-name"), "{stderr}");
+    let ok = docs_json(&project, &repo, &url, &["--bulk", "--repo-name", "acme-web"]);
+    assert_eq!(ok["target"]["layer_id"], SHARED_LAYER, "{ok}");
+}
+
+#[test]
+fn a_directory_outside_git_needs_a_corpus_name_for_a_shared_tier() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web"]);
+    let notes = tmp.path().join("notes");
+    std::fs::create_dir_all(&notes).expect("notes dir");
+    std::fs::write(notes.join(".elastane.toml"), "[project.selectors]\nproject = \"web\"\n").expect("config");
+    std::fs::write(notes.join("a.md"), "# Notes\n\nA page.\n").expect("page");
+    let instance = local(&project);
+
+    let stderr = docs_failure(&project, &notes, &instance, &["--target-tier", "project"]);
+    assert!(stderr.contains("corpus name"), "{stderr}");
+    assert!(stderr.contains("source_system"), "{stderr}");
+
+    project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            str_path(&notes),
+            "--instance",
+            &instance,
+            "--target-tier",
+            "project",
+            "--source-system",
+            "team-notes",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        live_doc_ids(project.db_dir(), SHARED_LAYER),
+        vec!["ingest:doc:@corpus/team-notes:a.md:notes".to_owned()]
+    );
+}
+
+#[test]
+fn the_reserved_markers_and_colons_are_refused() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    let docs = repo.join("docs");
+    let instance = local(&project);
+
+    for bad in ["@repo/github.com/acme/web", "@corpus/wiki"] {
+        let stderr = docs_failure(&project, &docs, &instance, &["--repo-name", bad]);
+        assert!(stderr.contains("--repo-name") && stderr.contains(bad), "{stderr}");
+        let assert = project
+            .cmd()
+            .args(["ingest-commits", "--bulk", "--repo-name", bad, "--repo"])
+            .arg(&repo)
+            .assert()
+            .failure();
+        let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+        assert!(stderr.contains("--repo-name"), "{stderr}");
+        let stderr = docs_failure(&project, &docs, &instance, &["--source-system", bad]);
+        assert!(stderr.contains("source_system") && stderr.contains(bad), "{stderr}");
+    }
+
+    // A colon lands in a doc ID, so the docs run refuses it. The commit run's IDs are never parsed.
+    let stderr = docs_failure(&project, &docs, &instance, &["--repo-name", "team:web"]);
+    assert!(stderr.contains("colon-free"), "{stderr}");
+    project
+        .cmd()
+        .args([
+            "ingest-commits",
+            "--bulk",
+            "--dry-run",
+            "--repo-name",
+            "team:web",
+            "--instance",
+            &instance,
+            "--repo",
+        ])
+        .arg(&repo)
+        .assert()
+        .success();
+}
+
+#[test]
+fn a_write_target_lets_a_repo_that_requests_several_projects_route() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web", "lib"]);
+    let repo = tmp.path().join("web");
+    git_repo(&repo);
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let several = "[project.selectors]\nproject = [\"web\", \"lib\"]\n\n[ingest]\ndefault_branch = \"main\"\n";
+    commit_file(&repo, ".elastane.toml", several, "chore: add config");
+    commit_file(&repo, "docs/guide.md", GUIDE, "docs: add guide");
+    let instance = local(&project);
+    let docs = repo.join("docs");
+
+    // Two projects and no target: no one layer can be chosen, and the error names the table.
+    let stderr = docs_failure(&project, &docs, &instance, &[]);
+    assert!(stderr.contains("[ingest.target]"), "{stderr}");
+    assert!(stderr.contains("`project`"), "{stderr}");
+
+    let with_target = format!("{several}\n[ingest.target]\nproject = \"web\"\n");
+    commit_file(&repo, ".elastane.toml", &with_target, "chore: name the write target");
+    let routed = docs_json(&project, &repo, &instance, &["--bulk"]);
+    assert_eq!(routed["target"]["layer_id"], SHARED_LAYER, "{routed}");
+    assert_eq!(
+        live_doc_ids(project.db_dir(), SHARED_LAYER),
+        vec![REPO_GUIDE.to_owned()]
+    );
+
+    // A target the repo does not request is refused.
+    let wrong = format!("{several}\n[ingest.target]\nproject = \"other\"\n");
+    commit_file(&repo, ".elastane.toml", &wrong, "chore: wrong target");
+    let stderr = docs_failure(&project, &docs, &instance, &[]);
+    assert!(stderr.contains("not among the values"), "{stderr}");
+
+    // A key that never counts is refused before any run starts.
+    let excluded = format!("{several}\n[ingest.target]\nuser = \"alice\"\n");
+    commit_file(&repo, ".elastane.toml", &excluded, "chore: excluded key");
+    let stderr = docs_failure(&project, &docs, &instance, &[]);
+    assert!(stderr.contains("never counts"), "{stderr}");
+}
+
+#[test]
+fn a_write_target_routes_a_server_run_too() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    rule_and_layers(&project, &["web", "lib"]);
+    let repo = tmp.path().join("web");
+    git_repo(&repo);
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let config = "[project.selectors]\nproject = [\"web\", \"lib\"]\n\n[ingest]\ndefault_branch = \"main\"\n";
+    commit_file(&repo, ".elastane.toml", config, "chore: add config");
+    commit_file(&repo, "docs/guide.md", GUIDE, "docs: add guide");
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+    let docs = repo.join("docs");
+
+    let stderr = docs_failure(&project, &docs, &url, &[]);
+    assert!(stderr.contains("[ingest.target]"), "{stderr}");
+
+    commit_file(
+        &repo,
+        ".elastane.toml",
+        &format!("{config}\n[ingest.target]\nproject = \"lib\"\n"),
+        "chore: name the write target",
+    );
+    let routed = docs_json(&project, &repo, &url, &["--bulk"]);
+    assert_eq!(routed["target"]["layer_id"], "@shared/project/project=lib", "{routed}");
+}

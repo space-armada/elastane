@@ -42,6 +42,7 @@ mod oidc;
 mod otlp;
 mod policy_cmd;
 mod project_config;
+mod repo_identity;
 mod restore_cmd;
 mod route_cmd;
 mod routing;
@@ -292,6 +293,12 @@ enum Command {
         #[arg(long)]
         source_system: Option<String>,
 
+        /// Override the origin-derived repo identity that scopes document IDs
+        /// (max 256 bytes). Use when the repository has no `origin` remote.
+        /// Pass the same value to `ingest-commits`.
+        #[arg(long, value_parser = repo_identity::parse_repo_name)]
+        repo_name: Option<String>,
+
         /// Route as if the checkout were on this branch. Use it where CI checks
         /// out a detached commit. Takes a short name, not `origin/main`.
         #[arg(long, value_parser = ingest_route::parse_branch_flag, conflicts_with = "target_tier")]
@@ -330,7 +337,7 @@ enum Command {
 
         /// Override origin-derived repo identity (max 256 bytes).
         /// Use when the repository has no `origin` remote configured.
-        #[arg(long, value_parser = ingest_commits::parse_repo_name)]
+        #[arg(long, value_parser = repo_identity::parse_repo_name)]
         repo_name: Option<String>,
 
         /// Disable trivial commit filtering.
@@ -1580,6 +1587,7 @@ fn run(cli: Cli) -> CliResult<()> {
             dry_run,
             instance,
             source_system,
+            repo_name,
             branch,
             target_tier,
             infer,
@@ -1605,6 +1613,10 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--source-system".to_string());
                 argv.push(system.clone());
             }
+            if let Some(name) = &repo_name {
+                argv.push("--repo-name".to_string());
+                argv.push(name.clone());
+            }
             argv.extend(route_flags.argv());
             if infer {
                 argv.push("--infer".to_string());
@@ -1615,6 +1627,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 instance.as_deref(),
                 source_system.as_deref(),
+                repo_name.as_deref(),
                 &route_flags,
                 argv,
                 infer,

@@ -1154,6 +1154,7 @@ fn build_batch_request(arguments: &serde_json::Value) -> Result<MemoryAddBatchRe
         routing: None,
         tip: None,
         doc_files: Vec::new(),
+        form_migration: None,
     })
 }
 

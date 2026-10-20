@@ -486,6 +486,66 @@ impl LayerStack {
         Ok(removed)
     }
 
+    /// Soft-deletes only the live copy of a node and records a changelog entry when a timeline is configured.
+    ///
+    /// Unlike [`Self::remove_node`], a retired copy of the same ID keeps its own `retired_at`. Returns `Ok(false)`
+    /// when the ID has no live copy, and records nothing then.
+    pub fn retire_live_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let retired = layer.retire_live_node(canonical_id)?;
+        if retired {
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None);
+        }
+        Ok(retired)
+    }
+
+    /// Inserts an edge between the live copies of two nodes and records a node update entry for the source node.
+    ///
+    /// Unlike [`Self::insert_edge`], a retired copy of either end gains no edge. Returns `Ok(false)` when either end
+    /// has no live copy, and records nothing then.
+    pub fn insert_edge_between_live(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+    ) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
+        let before = layer
+            .export_subgraph(from_canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let inserted = layer.insert_edge_between_live(from_canonical_id, to_canonical_id, edge_type, properties)?;
+        if inserted {
+            self.record_timeline_entry(
+                actor,
+                layer.id(),
+                ChangeAction::Update,
+                from_canonical_id,
+                before,
+                || {
+                    layer
+                        .export_subgraph(from_canonical_id)
+                        .ok()
+                        .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+                },
+            );
+        }
+        Ok(inserted)
+    }
+
     /// Inverse of [`Self::remove_node`]: clears `retired_at` on a soft-deleted
     /// node and records a `ChangeAction::Update` timeline entry with `actor`.
     ///

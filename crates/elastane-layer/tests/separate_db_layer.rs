@@ -321,6 +321,61 @@ fn removed_node_excluded_from_counts_and_lists() {
     assert_eq!(result.row_count(), 1);
 }
 
+// ── retire_live_node (per-copy retire) ─────────────────────────
+
+#[test]
+fn retire_live_node_leaves_earlier_retired_copies_alone() {
+    let l = layer("retire_live", 0);
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 1, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 2})").unwrap();
+
+    assert!(l.retire_live_node("c").unwrap());
+
+    assert!(l.node_by_canonical_id("c").unwrap().is_none(), "no live copy remains");
+    let first = l
+        .execute_query("MATCH (n {canonical_id: 'c'}) WHERE n.gen = 1 RETURN n.retired_at")
+        .unwrap();
+    assert_eq!(
+        first.rows()[0][0],
+        grafeo::Value::Int64(100),
+        "the earlier copy keeps its own time"
+    );
+    let second = l
+        .execute_query("MATCH (n {canonical_id: 'c'}) WHERE n.gen = 2 RETURN n.retired_at")
+        .unwrap();
+    assert_ne!(second.rows()[0][0], grafeo::Value::Int64(100));
+    assert_ne!(second.rows()[0][0], grafeo::Value::Null, "the live copy is retired now");
+
+    assert!(!l.retire_live_node("c").unwrap(), "a second retire finds no live copy");
+    assert!(!l.retire_live_node("missing").unwrap());
+}
+
+#[test]
+fn insert_edge_between_live_pins_both_ends_to_the_live_copy() {
+    let l = layer("edge_live", 0);
+    l.insert("INSERT (:Item {canonical_id: 'x'})").unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'y', gen: 1, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'y', gen: 2})").unwrap();
+
+    assert!(l.insert_edge_between_live("x", "y", "LINK", HashMap::new()).unwrap());
+
+    let edges = l
+        .execute_query("MATCH (a {canonical_id: 'x'})-[r:LINK]->(b) RETURN b.gen")
+        .unwrap();
+    assert_eq!(edges.row_count(), 1, "only the live copy gains an edge");
+    assert_eq!(edges.rows()[0][0], grafeo::Value::Int64(2));
+
+    // An end with no live copy writes nothing.
+    l.retire_live_node("y").unwrap();
+    assert!(!l.insert_edge_between_live("x", "y", "LINK", HashMap::new()).unwrap());
+    assert!(
+        !l.insert_edge_between_live("nobody", "x", "LINK", HashMap::new())
+            .unwrap()
+    );
+}
+
 // ── export_subgraph ─────────────────────────────────────────────
 
 #[test]

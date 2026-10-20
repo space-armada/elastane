@@ -30,6 +30,10 @@ struct DefaultsSection {
 struct IngestSection {
     source_system: Option<String>,
     default_branch: Option<String>,
+    /// The `[ingest.target]` table: the selectors that choose the layer inside a shared tier. Read as selector values
+    /// so a list gets a clear error instead of a parse failure.
+    #[serde(default)]
+    target: BTreeMap<String, SelectorValue>,
 }
 
 /// The `[connector]` section: how a connector run reaches its source system. All
@@ -171,6 +175,49 @@ pub(crate) fn load_ingest_default_branch(path: &Path) -> CliResult<Option<String
     })?;
 
     Ok(raw.ingest.default_branch.filter(|value| !value.trim().is_empty()))
+}
+
+/// Load the `[ingest.target]` table from `.elastane.toml`: one value per selector key.
+///
+/// A repo that requests several values for a key, such as `project = ["api", "shared-lib"]`, names the one its writes
+/// belong to here. The table must be a subset of the requested selectors, and the server and a local run check that.
+/// This loader refuses what no layer match can use: a key that never counts for routing (`user`, `language`), a list,
+/// and an empty value.
+pub(crate) fn load_ingest_target(path: &Path) -> CliResult<BTreeMap<String, String>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let invalid = |reason: String| CliError::Validation {
+        reason: format!("`[ingest.target]` in {}: {reason}", path.display()),
+    };
+    let mut target = BTreeMap::new();
+    for (key, value) in raw.ingest.target {
+        if elastane_core::ROUTING_EXCLUDED_SELECTOR_KEYS.contains(&key.as_str()) {
+            return Err(invalid(format!(
+                "`{key}` never counts for routing. Remove it. Keys that never count: {}",
+                elastane_core::ROUTING_EXCLUDED_SELECTOR_KEYS.join(", ")
+            )));
+        }
+        match value {
+            SelectorValue::Single(value) if !value.trim().is_empty() => {
+                target.insert(key, value);
+            }
+            SelectorValue::Single(_) => return Err(invalid(format!("`{key}` is empty. Name one value"))),
+            SelectorValue::Multiple(_) => {
+                return Err(invalid(format!(
+                    "`{key}` is a list. Name one value, since the target picks one layer"
+                )));
+            }
+        }
+    }
+    Ok(target)
 }
 
 /// Find the nearest `.elastane.toml` at or above `start`.
@@ -664,5 +711,51 @@ email = "ingest@example.com"
         let (selectors, config) = load_full_project_config(&path).unwrap();
         assert!(selectors.is_empty());
         assert!(config.contexts.is_empty());
+    }
+
+    fn target_of(body: &str) -> CliResult<BTreeMap<String, String>> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = touch_config(dir.path(), body);
+        load_ingest_target(&path)
+    }
+
+    #[test]
+    fn the_ingest_target_is_one_value_per_key() {
+        let target =
+            target_of("[project.selectors]\nproject = [\"api\", \"lib\"]\n\n[ingest.target]\nproject = \"api\"\n")
+                .unwrap();
+        assert_eq!(target, BTreeMap::from([("project".to_string(), "api".to_string())]));
+    }
+
+    #[test]
+    fn a_file_with_no_ingest_target_has_an_empty_one() {
+        assert!(target_of("[ingest]\ndefault_branch = \"main\"\n").unwrap().is_empty());
+        assert!(target_of("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_ingest_target_refuses_what_no_layer_match_can_use() {
+        for (body, needle) in [
+            ("[ingest.target]\nuser = \"alice\"\n", "never counts"),
+            ("[ingest.target]\nlanguage = \"rust\"\n", "never counts"),
+            ("[ingest.target]\nproject = [\"a\", \"b\"]\n", "is a list"),
+            ("[ingest.target]\nproject = \"  \"\n", "is empty"),
+        ] {
+            let err = target_of(body).unwrap_err().to_string();
+            assert!(err.contains(needle), "{body:?} gave: {err}");
+            assert!(err.contains("[ingest.target]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_ingest_target_table_sits_beside_the_other_ingest_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = touch_config(
+            dir.path(),
+            "[ingest]\nsource_system = \"wiki\"\ndefault_branch = \"main\"\n\n[ingest.target]\nproject = \"web\"\n",
+        );
+        assert_eq!(load_ingest_source_system(&path).unwrap().as_deref(), Some("wiki"));
+        assert_eq!(load_ingest_default_branch(&path).unwrap().as_deref(), Some("main"));
+        assert_eq!(load_ingest_target(&path).unwrap()["project"], "web");
     }
 }

@@ -685,6 +685,10 @@ pub struct RouteResolveRequest {
     /// The repo's `default_branch` value, when its `.elastane.toml` has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// The repo's `[ingest.target]` selectors, which pick the layer inside a shared tier. Omitted when the repo has
+    /// none. The server refuses a map that is not a subset of the selectors the session asked for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub write_target: BTreeMap<String, String>,
     /// The catch-up state the run wants with the answer. Omitted by a caller that only wants the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpQuery>,
@@ -737,6 +741,12 @@ pub struct RouteResolveResponse {
     /// uses it to decide whether uncommitted files may be written.
     #[serde(default)]
     pub identity_target: bool,
+    /// Whether the server understands the repo-scoped doc ID forms and the form-migration step.
+    ///
+    /// A client mints the new forms and sends a migration only when this is true. A response without the field reads
+    /// as `false`, so a server that cannot retire a file's legacy pages never sees IDs it would leave beside them.
+    #[serde(default)]
+    pub repo_scoped_doc_ids: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -791,8 +801,66 @@ pub struct RoutingInput {
     pub source: RouteSourceDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// The `[ingest.target]` selectors the pre-flight resolution used. Omitted when the repo has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub write_target: BTreeMap<String, String>,
     /// The layer the pre-flight resolution returned.
     pub target_layer_id: LayerId,
+}
+
+/// The two ID segments that name one document page: the first segment, marker included, and the second.
+///
+/// A path-form page is `(first segment, relative path)`. A page-ID page is `(source system, page ID)`. Every chunk of
+/// the page has a doc ID that starts `ingest:doc:{namespace}:{name}:`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocPageKey {
+    pub namespace: String,
+    pub name: String,
+}
+
+/// One file of a run's listing, with the page it writes and the page its legacy form would have used.
+///
+/// The client names both and the server computes what to retire. A later identity switch adds its own keys here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigratedFile {
+    /// The page the file's own chunks are written under. It is never retired.
+    pub own: DocPageKey,
+    /// The legacy-form page of the same file: this run's `--directory` basename and the path relative to it.
+    pub legacy: DocPageKey,
+}
+
+/// The form-migration step of an ingest run.
+///
+/// It rides on the run's last request, which carries no items. For each file the server retires the legacy page, but
+/// only when the file's own page has live chunks in the layer. It then links each new section to the legacy section
+/// with the same anchor. The request needs the batch's routing input. With `dry_run` on the batch, the server reports
+/// the targets and retires nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormMigrationRequest {
+    pub files: Vec<MigratedFile>,
+}
+
+/// What a form-migration step found and did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormMigrationReport {
+    /// The files in the request.
+    #[serde(default)]
+    pub files: usize,
+    /// The legacy pages that were live beside a live page of the file's own. On a dry run these are the targets.
+    #[serde(default)]
+    pub targets: usize,
+    /// Files whose own page has no live chunk in the layer, so nothing was retired for them.
+    #[serde(default)]
+    pub own_not_live: usize,
+    /// The legacy nodes retired. Zero on a dry run.
+    #[serde(default)]
+    pub retired_nodes: usize,
+    /// The `SUPERSEDES` edges written. Zero on a dry run.
+    #[serde(default)]
+    pub edges: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -825,11 +893,18 @@ pub struct MemoryAddBatchRequest {
     /// Files whose chunks all sit in this batch. Omitted when empty, and refused without `routing`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doc_files: Vec<DocFileDone>,
+    /// The run's form-migration step, set on its last request. Omitted, never null. The server refuses it without
+    /// `routing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_migration: Option<FormMigrationRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryAddBatchResponse {
     pub results: Vec<MemoryAddResponse>,
+    /// What the request's form-migration step found and did. Absent when the request carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_migration: Option<FormMigrationReport>,
 }
 
 // ---------------------------------------------------------------------------
@@ -3170,25 +3245,78 @@ mod tests {
             routing: None,
             tip: None,
             doc_files: vec![],
+            form_migration: None,
         };
         let json = serde_json::to_value(&request).unwrap();
         assert!(json.get("routing").is_none(), "{json}");
         assert!(json.get("tip").is_none(), "{json}");
         assert!(json.get("doc_files").is_none(), "{json}");
+        assert!(json.get("form_migration").is_none(), "{json}");
 
         request.routing = Some(RoutingInput {
             source: RouteSourceDto::Branch {
                 name: "main".to_owned(),
             },
             default_branch: None,
+            write_target: BTreeMap::new(),
             target_layer_id: LayerId::new("shared").unwrap(),
         });
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["routing"]["source"]["kind"], "branch");
         assert_eq!(json["routing"]["source"]["name"], "main");
         assert!(json["routing"].get("default_branch").is_none(), "{json}");
+        assert!(json["routing"].get("write_target").is_none(), "{json}");
         let back: MemoryAddBatchRequest = serde_json::from_value(json).unwrap();
         assert_eq!(back, request);
+    }
+
+    #[test]
+    fn a_form_migration_rides_the_batch_and_refuses_unknown_fields() {
+        let page = |namespace: &str, name: &str| DocPageKey {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        };
+        let request = MemoryAddBatchRequest {
+            items: vec![],
+            ingestion_run: None,
+            dry_run: false,
+            write_revision: None,
+            routing: None,
+            tip: None,
+            doc_files: vec![],
+            form_migration: Some(FormMigrationRequest {
+                files: vec![MigratedFile {
+                    own: page("@repo/github.com/o/r", "docs/a.md"),
+                    legacy: page("docs", "a.md"),
+                }],
+            }),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["form_migration"]["files"][0]["legacy"]["namespace"], "docs");
+        let back: MemoryAddBatchRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+
+        let bad = serde_json::json!({ "items": [], "form_migration": { "files": [], "extra": 1 } });
+        assert!(serde_json::from_value::<MemoryAddBatchRequest>(bad).is_err());
+    }
+
+    #[test]
+    fn the_resolve_response_reads_a_missing_capability_as_false() {
+        let response = serde_json::json!({
+            "layer_id": "alice",
+            "tier": "user",
+            "authorization": { "basis": "own-layer" },
+        });
+        let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
+        assert!(!parsed.repo_scoped_doc_ids);
+        let with: RouteResolveResponse = serde_json::from_value(serde_json::json!({
+            "layer_id": "alice",
+            "tier": "user",
+            "authorization": { "basis": "own-layer" },
+            "repo_scoped_doc_ids": true,
+        }))
+        .unwrap();
+        assert!(with.repo_scoped_doc_ids);
     }
 
     #[test]
@@ -3236,9 +3364,11 @@ mod tests {
         let request = RouteResolveRequest {
             source: RouteSourceDto::Detached,
             default_branch: None,
+            write_target: BTreeMap::from([("project".to_owned(), "web".to_owned())]),
             catch_up: Some(query),
         };
         let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["write_target"]["project"], "web");
         assert_eq!(serde_json::from_value::<RouteResolveRequest>(json).unwrap(), request);
         // A caller that wants no records sends no field.
         let bare = serde_json::to_value(RouteResolveRequest {

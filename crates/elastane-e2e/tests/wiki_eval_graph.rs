@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use elastane_e2e::wiki_eval::{
-    GraphQueryCase, load_wiki_query_set, reference_node_slug, resolve_section, wiki_corpus_dir,
+    GraphQueryCase, copy_wiki_corpus, load_wiki_query_set, reference_node_slug, resolve_section,
 };
 use elastane_e2e::{Project, ServeChild, tempdir};
 
@@ -152,7 +152,7 @@ fn reference_node(entries: &[serde_json::Value], case: &GraphQueryCase) -> (Stri
 fn graph_citation_queries_recall_complete_citer_set() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
-    let corpus = wiki_corpus_dir();
+    let corpus = copy_wiki_corpus(tmp.path());
 
     let ingested = ingest(&project, &corpus);
     assert!(

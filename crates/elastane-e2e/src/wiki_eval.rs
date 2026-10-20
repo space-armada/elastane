@@ -136,6 +136,17 @@ pub fn wiki_corpus_dir() -> PathBuf {
     wiki_fixtures_dir().join("corpus")
 }
 
+/// Copies the wiki corpus to `<into>/corpus` and returns that path.
+///
+/// Ingest the copy, not [`wiki_corpus_dir`]. The fixtures live inside the repo's checkout, which is a git source, so
+/// ingesting them in place keys each page by the checkout's origin and its repo-relative path. The labels in
+/// `queries.toml` name pages by their path under the corpus, so the copy sits outside git, as the labels expect.
+pub fn copy_wiki_corpus(into: &std::path::Path) -> PathBuf {
+    let corpus = into.join("corpus");
+    crate::copy_dir_all(&wiki_corpus_dir(), &corpus);
+    corpus
+}
+
 /// Loads and parses the query/relevance fixtures from `queries.toml`.
 ///
 /// Panics if the file is missing or malformed; the fixtures are committed

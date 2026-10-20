@@ -32,8 +32,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use elastane_e2e::wiki_eval::{Section, load_wiki_query_set, resolve_section, wiki_corpus_dir};
-use elastane_e2e::{Project, ServeChild, copy_dir_all, tempdir};
+use elastane_e2e::wiki_eval::{Section, copy_wiki_corpus, load_wiki_query_set, resolve_section};
+use elastane_e2e::{Project, ServeChild, tempdir};
 
 /// Top-k cutoff for the must-hit gate and the duplicate-result scan. Matches the
 /// dev report's `MAX_K`; the recorded baseline has `recall_primary@10 = 1.0`, so
@@ -130,7 +130,7 @@ fn search_canonical_ids(project: &Project, query: &str) -> Vec<String> {
 fn reingesting_unchanged_corpus_creates_no_duplicates() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
-    let corpus = wiki_corpus_dir();
+    let corpus = copy_wiki_corpus(tmp.path());
 
     // First ingest: a clean writable layer, no orphans.
     let first = ingest(&project, &corpus);
@@ -193,8 +193,7 @@ fn removed_section_is_flagged_as_stale() {
     let project = Project::bootstrap(tmp.path());
 
     // Work on a mutable copy of the read-only fixture corpus.
-    let corpus = tmp.path().join("corpus");
-    copy_dir_all(&wiki_corpus_dir(), &corpus);
+    let corpus = copy_wiki_corpus(tmp.path());
 
     let first = ingest(&project, &corpus);
     assert!(
@@ -227,7 +226,7 @@ fn must_hit_queries_recall_primary_section() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
 
-    let ingested = ingest(&project, &wiki_corpus_dir());
+    let ingested = ingest(&project, &copy_wiki_corpus(tmp.path()));
     assert!(
         ingested["errors"].as_array().expect("errors array").is_empty(),
         "ingest must not error; got {ingested}",

@@ -7033,9 +7033,10 @@ fn map_ingest_error(error: crate::memory_ingest::IngestError) -> (StatusCode, St
 fn route_refusal_status(refusal: &RouteRefusal) -> StatusCode {
     match refusal {
         RouteRefusal::InvalidInput(_) | RouteRefusal::ClientTooOld => StatusCode::BAD_REQUEST,
-        RouteRefusal::DefaultBranchMissing { .. } | RouteRefusal::UnknownTier { .. } => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        RouteRefusal::DefaultBranchMissing { .. }
+        | RouteRefusal::UnknownTier { .. }
+        | RouteRefusal::WriteTargetInvalid { .. }
+        | RouteRefusal::WriteTargetNeeded { .. } => StatusCode::UNPROCESSABLE_ENTITY,
         RouteRefusal::DetachedNeedsBranch { .. }
         | RouteRefusal::NoLayer { .. }
         | RouteRefusal::Ambiguous { .. }
@@ -7056,6 +7057,7 @@ fn resolve_session_route(
     auth_user: Option<&AuthenticatedUser>,
     source: &elastane_protocol::RouteSourceDto,
     default_branch: Option<&str>,
+    write_target: &BTreeMap<String, String>,
 ) -> HandlerResult<crate::routing::ResolvedRoute> {
     let source = RouteSource::from_dto(source).map_err(|r| (route_refusal_status(&r), r.message()))?;
     let session_id = extract_session_id(headers).ok_or_else(|| {
@@ -7127,6 +7129,7 @@ fn resolve_session_route(
             layers: &layers,
             active_layer_ids: &session.active_layer_ids,
             requested_selectors: &session.requested_selectors,
+            write_target,
             own_layer: &own_layer,
             principal,
             policy: &policy,
@@ -7155,6 +7158,7 @@ async fn route_resolve(
         auth,
         &request.source,
         request.default_branch.as_deref(),
+        &request.write_target,
     )?;
     let mut response = route.to_response();
     // The write was authorized to resolve the route, so the principal may read the target's catch-up records.
@@ -7213,6 +7217,7 @@ async fn memory_add_batch(
     crate::ingest_state::check_request(
         request.tip.as_ref(),
         &request.doc_files,
+        request.form_migration.as_ref(),
         request.items.len(),
         request.routing.is_some(),
         request.ingestion_run.as_ref(),
@@ -7238,6 +7243,7 @@ async fn memory_add_batch(
                 auth_user.as_ref().map(|axum::Extension(u)| u),
                 &routing.source,
                 routing.default_branch.as_deref(),
+                &routing.write_target,
             )?;
             check_declared_target(&routing.target_layer_id, &route.layer_id)
                 .map_err(|r| (route_refusal_status(&r), r.message()))?;
@@ -7418,7 +7424,20 @@ async fn memory_add_batch(
         .map_err(map_ingest_error)?;
     }
 
-    Ok(Json(MemoryAddBatchResponse { results }))
+    // Retire each file's legacy page once the file's own page is live. The request is routed, so the layer is the
+    // routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
+    let form_migration = match (request.form_migration.as_ref(), routed.as_ref()) {
+        (Some(migration), Some(_)) => Some(
+            crate::ingest_state::migrate_forms(&stack, &default_layer_id, migration, dry_run)
+                .map_err(map_ingest_error)?,
+        ),
+        _ => None,
+    };
+
+    Ok(Json(MemoryAddBatchResponse {
+        results,
+        form_migration,
+    }))
 }
 
 async fn memory_history(
@@ -20511,6 +20530,142 @@ mod tests {
         assert_eq!(body["rule"]["position"], 1);
         assert_eq!(body["authorization"]["basis"], "explicit-grant");
         assert!(body["authorization"]["grant_id"].as_str().is_some());
+        assert_eq!(
+            body["repo_scoped_doc_ids"], true,
+            "the answer says the server reads the repo-scoped doc ID forms: {body}"
+        );
+    }
+
+    /// A setup hook that stores the `main -> shared` rule and lets a session request any value of the `shared` selector.
+    ///
+    /// The policy keeps the tier's other scopes as `init_authority_db` set them.
+    fn with_rule_and_open_shared_selector(manager: &DatabaseManager) {
+        let registry = manager.registry().unwrap();
+        registry
+            .store_tier_policy(&elastane_core::TierPolicy {
+                tier_name: TierName::new("shared").unwrap(),
+                activate_scope: elastane_core::ActivateScope::All,
+                read_scope: elastane_core::ReadScope::Ancestors,
+                write_scope: elastane_core::WriteScope::Explicit,
+            })
+            .unwrap();
+        registry
+            .add_routing_rule(None, main_branch(), &TierName::new("shared").unwrap())
+            .unwrap();
+    }
+
+    /// Opens a session that asks for `selectors` beside the principal's own `user` selector.
+    fn open_session_requesting(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        selectors: serde_json::Value,
+    ) -> String {
+        let resp = client
+            .post(format!("{}/session/create", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&serde_json::json!({ "selectors": selectors }))
+            .send()
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            200,
+            "session create failed: {}",
+            resp.text().unwrap()
+        );
+        let body: serde_json::Value = resp.json().unwrap();
+        body["session_id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn route_resolve_needs_a_write_target_when_a_selector_has_several_values() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule_and_open_shared_selector);
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session_requesting(
+            &server,
+            &client,
+            &alice_token,
+            serde_json::json!({ "user": ["alice@test.com"], "shared": ["api", "web"] }),
+        );
+        let body = |write_target: serde_json::Value| {
+            serde_json::json!({
+                "source": { "kind": "branch", "name": "main" },
+                "write_target": write_target,
+            })
+        };
+
+        // Two projects and no target: one layer cannot be chosen, and the error names the key and the table.
+        let resp = resolve_route_call(&server, &client, &alice_token, Some(&session_id), main_source());
+        assert_eq!(resp.status().as_u16(), 422);
+        let text = resp.text().unwrap();
+        assert!(text.contains("`shared`"), "{text}");
+        assert!(text.contains("[ingest.target]"), "{text}");
+
+        // A target that names one of the requested values routes.
+        let resp = resolve_route_call(
+            &server,
+            &client,
+            &alice_token,
+            Some(&session_id),
+            body(serde_json::json!({ "shared": "web" })),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        // A target outside the requested set is refused, and so is a key that never counts.
+        for (target, needle) in [
+            (serde_json::json!({ "shared": "other" }), "not among the values"),
+            (serde_json::json!({ "user": "alice@test.com" }), "never counts"),
+        ] {
+            let resp = resolve_route_call(&server, &client, &alice_token, Some(&session_id), body(target));
+            assert_eq!(resp.status().as_u16(), 422);
+            let text = resp.text().unwrap();
+            assert!(text.contains(needle), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_batch_re_resolves_with_its_write_target() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule_and_open_shared_selector);
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session_requesting(
+            &server,
+            &client,
+            &alice_token,
+            serde_json::json!({ "user": ["alice@test.com"], "shared": ["api", "web"] }),
+        );
+        let batch = |routing: serde_json::Value| {
+            serde_json::json!({
+                "items": [{ "content": "routed", "actor": "alice", "metadata": { "canonical_id": "ingest:doc:t-1" } }],
+                "ingestion_run": ingestion_run_json(),
+                "routing": routing,
+            })
+        };
+
+        let with_target = batch(serde_json::json!({
+            "source": { "kind": "branch", "name": "main" },
+            "write_target": { "shared": "web" },
+            "target_layer_id": "infra-policy",
+        }));
+        let resp = add_batch_call(&server, &client, &alice_token, &session_id, with_target);
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        // The same routing without its target would resolve differently, so the batch is refused.
+        let without = batch(serde_json::json!({
+            "source": { "kind": "branch", "name": "main" },
+            "target_layer_id": "infra-policy",
+        }));
+        let resp = add_batch_call(&server, &client, &alice_token, &session_id, without);
+        assert_eq!(resp.status().as_u16(), 422);
     }
 
     #[test]
@@ -20778,6 +20933,134 @@ mod tests {
         let provenance = &history["entries"][0]["provenance"];
         assert_eq!(provenance["grantee_value"], "alice@test.com", "{history}");
         assert!(provenance["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    const NEW_PAGE: &str = "ingest:doc:@repo/github.com/o/r:docs/a.md";
+    const OLD_PAGE: &str = "ingest:doc:docs:a.md";
+
+    fn item_with_id(canonical_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "content": format!("body of {canonical_id}"),
+            "actor": "alice",
+            "metadata": { "canonical_id": canonical_id },
+        })
+    }
+
+    fn migration_of(own: (&str, &str), legacy: (&str, &str)) -> serde_json::Value {
+        serde_json::json!({ "files": [{
+            "own": { "namespace": own.0, "name": own.1 },
+            "legacy": { "namespace": legacy.0, "name": legacy.1 },
+        }] })
+    }
+
+    #[test]
+    fn a_form_migration_retires_the_legacy_page_once_the_new_page_is_live() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+        let call = |body: serde_json::Value| add_batch_call(&server, &client, &alice_token, &session_id, body);
+        let migration = || migration_of(("@repo/github.com/o/r", "docs/a.md"), ("docs", "a.md"));
+        let migrate = |dry_run: bool| {
+            let resp = call(serde_json::json!({
+                "items": [],
+                "ingestion_run": ingestion_run_json(),
+                "routing": routed_to_shared(),
+                "dry_run": dry_run,
+                "form_migration": migration(),
+            }));
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+            let body: serde_json::Value = resp.json().unwrap();
+            body["form_migration"].clone()
+        };
+
+        // A legacy page from an earlier run is live in the shared layer, and the new page is not written yet.
+        let resp = call(serde_json::json!({
+            "items": [item_with_id(&format!("{OLD_PAGE}:intro"))],
+            "ingestion_run": ingestion_run_json(),
+            "routing": routed_to_shared(),
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let report = migrate(false);
+        assert_eq!(report["own_not_live"], 1, "{report}");
+        assert_eq!(report["retired_nodes"], 0, "one form always survives: {report}");
+
+        // The new page lands. A dry run reports the target and retires nothing.
+        let resp = call(serde_json::json!({
+            "items": [item_with_id(&format!("{NEW_PAGE}:intro"))],
+            "ingestion_run": ingestion_run_json(),
+            "routing": routed_to_shared(),
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let dry = migrate(true);
+        assert_eq!(
+            (dry["targets"].as_u64(), dry["retired_nodes"].as_u64()),
+            (Some(1), Some(0)),
+            "{dry}"
+        );
+
+        let real = migrate(false);
+        assert_eq!(real["retired_nodes"], 1, "{real}");
+        assert_eq!(real["edges"], 1, "the new section supersedes the legacy one: {real}");
+
+        // A second run finds nothing left to retire.
+        let again = migrate(false);
+        assert_eq!(
+            (again["targets"].as_u64(), again["retired_nodes"].as_u64()),
+            (Some(0), Some(0)),
+            "{again}"
+        );
+    }
+
+    #[test]
+    fn a_form_migration_is_refused_without_routing_or_over_the_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+        let routing = serde_json::json!({
+            "source": { "kind": "branch", "name": "main" },
+            "target_layer_id": "alice"
+        });
+        let post = |routing: Option<serde_json::Value>, form_migration: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "items": [],
+                "ingestion_run": ingestion_run_json(),
+                "form_migration": form_migration,
+            });
+            if let Some(routing) = routing {
+                body["routing"] = routing;
+            }
+            add_batch_call(&server, &client, &alice_token, &session_id, body)
+                .status()
+                .as_u16()
+        };
+
+        let one = migration_of(("@repo/r", "a.md"), ("docs", "a.md"));
+        assert_eq!(post(None, one.clone()), 400, "a migration needs the routing input");
+        assert_eq!(post(Some(routing.clone()), one), 200);
+
+        let too_many: Vec<serde_json::Value> = (0..=1000)
+            .map(|n| {
+                serde_json::json!({
+                    "own": { "namespace": "@repo/r", "name": format!("{n}.md") },
+                    "legacy": { "namespace": "docs", "name": format!("{n}.md") },
+                })
+            })
+            .collect();
+        assert_eq!(
+            post(Some(routing.clone()), serde_json::json!({ "files": too_many })),
+            400
+        );
+        let coloned = migration_of(("@repo/r", "a:b.md"), ("docs", "a.md"));
+        assert_eq!(post(Some(routing), coloned), 400);
     }
 
     #[test]

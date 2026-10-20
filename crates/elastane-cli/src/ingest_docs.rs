@@ -14,8 +14,8 @@ use elastane_core::LayerId;
 use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    CatchUpQuery, DocFileDone, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
-    MemoryAddResponse, UpsertOutcome,
+    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
@@ -24,6 +24,7 @@ use crate::git_tree::{self, UncommittedFile};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
 use crate::project_config;
+use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
     SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata, frontmatter_passthrough,
     resolve_frontmatter_identity,
@@ -533,21 +534,203 @@ fn derive_source_dir(directory: &Path) -> CliResult<String> {
 /// never from per-file frontmatter, which would let the namespace vary
 /// file-to-file. A whitespace-only value is treated as unset.
 fn resolve_source_system(flag: Option<&str>, config_path: &Path) -> CliResult<Option<String>> {
+    let checked = |system: &str| -> CliResult<String> {
+        repo_identity::reject_marker("source_system", system).map_err(|reason| CliError::IngestDocs { reason })?;
+        Ok(system.to_string())
+    };
     if let Some(system) = flag {
         let trimmed = system.trim();
         if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_string()));
+            return checked(trimmed).map(Some);
         }
     }
     if config_path.exists() {
         if let Some(system) = project_config::load_ingest_source_system(config_path)? {
             let trimmed = system.trim();
             if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_string()));
+                return checked(trimmed).map(Some);
             }
         }
     }
     Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Doc ID forms
+// ---------------------------------------------------------------------------
+
+/// How a run keys the path-form doc IDs of the files that carry no frontmatter page ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocIdForm {
+    /// `ingest:doc:{directory basename}:{path relative to --directory}:{anchor}`. A run keeps it against a server that
+    /// predates the other forms, and for a repo that has no identity and writes its own layer.
+    Legacy,
+    /// `ingest:doc:@repo/{repo identity}:{path relative to the git toplevel}:{anchor}`.
+    Repo,
+    /// `ingest:doc:@corpus/{corpus name}:{path relative to --directory}:{anchor}`, for a source outside git.
+    Corpus,
+}
+
+/// The doc ID keying of one run, fixed once the route is known.
+///
+/// `first_segment` is what the path-form doc IDs start with after `ingest:doc:`, marker included. It is also the skip
+/// key and the `source_directory` the chunks carry, so everything keyed per document follows the IDs.
+#[derive(Debug, Clone)]
+struct DocKeying {
+    form: DocIdForm,
+    first_segment: String,
+    /// The `--directory` basename. It names the legacy page of every file, and is the legacy first segment.
+    legacy_dir: String,
+    /// The directory that `relative_path` is measured from: the git toplevel for the repo form, else `--directory`.
+    path_root: PathBuf,
+    /// The `--directory`. The legacy page's path is measured from it, whatever the form.
+    directory: PathBuf,
+}
+
+impl DocKeying {
+    fn legacy(legacy_dir: &str, directory: &Path) -> Self {
+        Self {
+            form: DocIdForm::Legacy,
+            first_segment: legacy_dir.to_string(),
+            legacy_dir: legacy_dir.to_string(),
+            path_root: directory.to_path_buf(),
+            directory: directory.to_path_buf(),
+        }
+    }
+
+    fn repo(identity: &str, legacy_dir: &str, toplevel: &Path, directory: &Path) -> Self {
+        Self {
+            form: DocIdForm::Repo,
+            first_segment: format!("{REPO_MARKER}{identity}"),
+            legacy_dir: legacy_dir.to_string(),
+            path_root: toplevel.to_path_buf(),
+            directory: directory.to_path_buf(),
+        }
+    }
+
+    fn corpus(name: &str, legacy_dir: &str, directory: &Path) -> Self {
+        Self {
+            form: DocIdForm::Corpus,
+            first_segment: format!("{CORPUS_MARKER}{name}"),
+            legacy_dir: legacy_dir.to_string(),
+            path_root: directory.to_path_buf(),
+            directory: directory.to_path_buf(),
+        }
+    }
+
+    /// Whether the run mints a form that has a legacy page to retire.
+    fn mints_new_form(&self) -> bool {
+        self.form != DocIdForm::Legacy
+    }
+
+    /// A file's path as its doc IDs and chunk metadata carry it.
+    fn relative_path<'a>(&self, path: &'a Path) -> &'a Path {
+        path.strip_prefix(&self.path_root).unwrap_or(path)
+    }
+
+    /// The page key of a file's legacy form: this run's `--directory` basename and the path relative to it.
+    fn legacy_page(&self, path: &Path) -> DocPageKey {
+        DocPageKey {
+            namespace: self.legacy_dir.clone(),
+            name: path.strip_prefix(&self.directory).unwrap_or(path).display().to_string(),
+        }
+    }
+}
+
+/// What a git checkout says about its repo identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepoIdentity {
+    /// The `--repo-name` value, or the normalized `origin` URL.
+    Known(String),
+    /// There is no `--repo-name` and no usable `origin`. The reason says which, for the error or the note.
+    Unknown(String),
+}
+
+/// Reads the repo identity of a checkout, with `--repo-name` first.
+///
+/// Only a repo with no `origin` leaves the identity unknown. A run that writes the principal's own layer then keeps
+/// the legacy form, as it did before the repo form existed. An `origin` that cannot be normalized, such as a local
+/// path, or that is over the cap, is an error whatever the tier, and the error names `--repo-name`. A failure to run
+/// git is an error too.
+fn lookup_repo_identity(toplevel: &Path, repo_name: Option<&str>) -> CliResult<RepoIdentity> {
+    match repo_identity::find_repo_identity(RunKind::Docs, toplevel, repo_name) {
+        Ok(Some(identity)) => Ok(RepoIdentity::Known(identity)),
+        Ok(None) => Ok(RepoIdentity::Unknown("it has no `origin` remote".to_string())),
+        Err(error) => Err(error),
+    }
+}
+
+/// Picks the doc ID form of a run, once its route is known.
+///
+/// `new_forms` says the target can take the repo-scoped forms: always for a local run, and for a remote run when the
+/// server says it understands them. Without it the run keeps the legacy form. A run that writes a layer others read
+/// needs an identity in its doc IDs, so a shared-tier run with no repo identity (git) or no corpus name (no git) fails
+/// here, before anything is written.
+fn choose_keying(
+    setup: &RunSetup,
+    directory: &Path,
+    legacy_dir: &str,
+    identity: &RepoIdentity,
+    corpus: Option<&str>,
+    new_forms: bool,
+    shared_target: Option<&str>,
+) -> CliResult<DocKeying> {
+    let fail = |reason: String| CliError::IngestDocs { reason };
+    if !new_forms {
+        return Ok(DocKeying::legacy(legacy_dir, directory));
+    }
+    match (setup.toplevel.as_deref(), identity, corpus) {
+        (Some(toplevel), RepoIdentity::Known(identity), _) => {
+            repo_identity::reject_doc_id_colon("repo identity", identity).map_err(fail)?;
+            repo_identity::reject_marker("repo identity", identity).map_err(fail)?;
+            Ok(DocKeying::repo(identity, legacy_dir, toplevel, directory))
+        }
+        (Some(_), RepoIdentity::Unknown(reason), _) => match shared_target {
+            Some(tier) => Err(fail(format!(
+                "this run writes to the shared tier `{tier}`, so its doc IDs must name the repo, and this checkout has \
+                 no usable identity: {reason}. Pass `--repo-name <name>`, or write your own tier with \
+                 `--target-tier <your own tier>`"
+            ))),
+            None => Ok(DocKeying::legacy(legacy_dir, directory)),
+        },
+        (None, _, Some(corpus)) => {
+            repo_identity::reject_doc_id_colon("source_system", corpus).map_err(fail)?;
+            Ok(DocKeying::corpus(corpus, legacy_dir, directory))
+        }
+        (None, _, None) => match shared_target {
+            Some(tier) => Err(fail(format!(
+                "this run reads a directory outside git and writes to the shared tier `{tier}`. Two directories with \
+                 the same name would collide there, so the run needs a corpus name. Set `source_system` under \
+                 `[ingest]` in `.elastane.toml`, or pass `--source-system <name>`"
+            ))),
+            None => Ok(DocKeying::legacy(legacy_dir, directory)),
+        },
+    }
+}
+
+/// The doc skip keys a run may write under, for the pre-flight catch-up query.
+///
+/// The query goes out before the route resolves, so the form is not known yet. It names the legacy key, the repo or
+/// corpus key the run would mint, and the page-ID source system. A key the run does not end up writing under is a
+/// small read that finds nothing.
+fn doc_skip_keys(
+    legacy_dir: &str,
+    setup: &RunSetup,
+    identity: &RepoIdentity,
+    source_system: Option<&str>,
+) -> Vec<String> {
+    let mut keys = vec![legacy_dir.to_string()];
+    match (&setup.toplevel, identity, source_system) {
+        (Some(_), RepoIdentity::Known(identity), _) => keys.push(format!("{REPO_MARKER}{identity}")),
+        (None, _, Some(corpus)) => keys.push(format!("{CORPUS_MARKER}{corpus}")),
+        _ => {}
+    }
+    if let Some(system) = source_system {
+        keys.push(system.to_string());
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 /// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
@@ -726,7 +909,7 @@ pub(crate) fn chunk_markdown_body(
 /// canonical ID hashes for sub-chunk disambiguation.
 fn build_source_document(
     relative_path: &Path,
-    source_dir: &str,
+    keying: &DocKeying,
     source_system: Option<&str>,
     frontmatter: &Frontmatter,
     body: &str,
@@ -757,13 +940,15 @@ fn build_source_document(
         enrich_chunk(relative_path, frontmatter, heading_path, sub)
     });
 
+    // `source_dir` holds the first segment of the path form, which is what the doc IDs and the skip key start with.
+    // The collection stays the plain directory name.
     let mut doc = SourceDocument {
         source_system: resolved_system,
-        source_collection: source_dir.to_string(),
+        source_collection: keying.legacy_dir.clone(),
         source_page_id: identity.source_page_id,
         source_url: identity.source_url,
         title: identity.title,
-        source_dir: source_dir.to_string(),
+        source_dir: keying.first_segment.clone(),
         relative_path: relative_path_str,
         updated_at: None,
         revision_id: None,
@@ -993,9 +1178,10 @@ impl SkipSet {
 
 /// The key of a file's skip entries: the first segment of its doc IDs.
 ///
-/// A file with a frontmatter page ID takes the corpus `source_system`, and any other file takes the source directory's
-/// basename. The key is resolved per file, so one directory that mixes the two writes under both. A change to the doc
-/// ID form changes only this function, and the entries follow the IDs without a migration.
+/// A file with a frontmatter page ID takes the corpus `source_system`. Any other file takes the first segment of the
+/// run's path form (`source_dir` here): the repo or corpus key with its marker, or the directory basename in the legacy
+/// form. The key is resolved per file, so one directory that mixes the two writes under both. A change to the doc ID
+/// form changes only the first segment passed in, and the entries follow the IDs without a migration.
 fn doc_skip_key(source_dir: &str, source_system: &str, has_page_id: bool) -> String {
     if has_page_id {
         source_system.to_string()
@@ -1004,44 +1190,72 @@ fn doc_skip_key(source_dir: &str, source_system: &str, has_page_id: bool) -> Str
     }
 }
 
-/// The skip key for a file that has not been parsed into a document yet.
-///
-/// A file whose frontmatter does not parse takes the directory key. Building its document reports the error.
-fn doc_skip_key_for_content(source_dir: &str, source_system: Option<&str>, content: &str) -> String {
-    let has_page_id = extract_frontmatter(content)
+/// Whether a file's frontmatter carries a page ID. A file whose frontmatter does not parse has none. Building its
+/// document reports the error.
+fn content_has_page_id(content: &str) -> bool {
+    extract_frontmatter(content)
         .and_then(|(frontmatter, _)| resolve_frontmatter_identity(&frontmatter))
         .map(|identity| identity.source_page_id.is_some())
-        .unwrap_or(false);
+        .unwrap_or(false)
+}
+
+/// The page ID of a file that has one and a corpus to key it under, as `(source system, page ID)`.
+fn content_page_id(content: &str, source_system: Option<&str>) -> Option<(String, String)> {
+    let system = source_system?;
+    let identity = extract_frontmatter(content)
+        .and_then(|(frontmatter, _)| resolve_frontmatter_identity(&frontmatter))
+        .ok()?;
+    Some((system.to_string(), identity.source_page_id?))
+}
+
+/// The skip key for a file that has not been parsed into a document yet.
+fn doc_skip_key_for_content(keying: &DocKeying, source_system: Option<&str>, content: &str) -> String {
     match source_system {
-        Some(system) => doc_skip_key(source_dir, system, has_page_id),
-        None => source_dir.to_string(),
+        Some(system) => doc_skip_key(&keying.first_segment, system, content_has_page_id(content)),
+        None => keying.first_segment.clone(),
     }
 }
 
-/// The skip keys a run may write under, for the pre-flight query.
-fn doc_skip_keys(source_dir: &str, source_system: Option<&str>) -> Vec<String> {
-    let mut keys = vec![source_dir.to_string()];
-    if let Some(system) = source_system {
-        if system != source_dir {
-            keys.push(system.to_string());
-        }
+/// The page a file's own chunks are written under, and the legacy page of the same file.
+///
+/// A page-ID file's own page is `(source system, page ID)`. Any other file's is `(first segment, path)`.
+fn migrated_file(keying: &DocKeying, path: &Path, source_system: Option<&str>, content: &str) -> MigratedFile {
+    let own = match content_page_id(content, source_system) {
+        Some((namespace, name)) => DocPageKey { namespace, name },
+        None => DocPageKey {
+            namespace: keying.first_segment.clone(),
+            name: keying.relative_path(path).display().to_string(),
+        },
+    };
+    MigratedFile {
+        own,
+        legacy: keying.legacy_page(path),
     }
-    keys
 }
 
-/// Filter files to only those whose content hash differs from what the run already holds.
+/// The files a run reads, split into the ones it writes and the whole listing.
+struct Scan {
+    /// `(path, content, hash)` for each file whose hash differs from what the run already holds.
+    changed: Vec<(PathBuf, String, String)>,
+    /// Every file the run read, changed or not, with its own and legacy page. Empty for a run that mints the legacy
+    /// form, which has no other page to retire.
+    listing: Vec<MigratedFile>,
+}
+
+/// Filter files to only those whose content hash differs from what the run already holds, and list them all.
 ///
 /// With `head` set, a file's content is its committed content, and a file that is not in it is skipped.
 fn filter_changed(
     files: &[PathBuf],
-    directory: &Path,
+    keying: &DocKeying,
     skip: &SkipSet,
-    source_dir: &str,
     source_system: Option<&str>,
     head: Option<&BTreeMap<PathBuf, String>>,
-) -> Vec<(PathBuf, String, String)> {
-    // Returns (path, content, hash) for changed files.
-    let mut changed = Vec::new();
+) -> Scan {
+    let mut scan = Scan {
+        changed: Vec::new(),
+        listing: Vec::new(),
+    };
     for path in files {
         let content = match head {
             Some(contents) => contents.get(path).cloned(),
@@ -1051,13 +1265,16 @@ fn filter_changed(
             continue;
         };
         let hash = hash_content(&content);
-        let rel = path.strip_prefix(directory).unwrap_or(path).display().to_string();
-        let key = doc_skip_key_for_content(source_dir, source_system, &content);
+        let rel = keying.relative_path(path).display().to_string();
+        let key = doc_skip_key_for_content(keying, source_system, &content);
+        if keying.mints_new_form() {
+            scan.listing.push(migrated_file(keying, path, source_system, &content));
+        }
         if skip.hash_of(&key, &rel) != Some(hash.as_str()) {
-            changed.push((path.clone(), content, hash));
+            scan.changed.push((path.clone(), content, hash));
         }
     }
-    changed
+    scan
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1430,7 @@ pub(crate) fn run(
     dry_run: bool,
     instance_override: Option<&str>,
     source_system_override: Option<&str>,
+    repo_name: Option<&str>,
     route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     infer: bool,
@@ -1221,6 +1439,8 @@ pub(crate) fn run(
     let directory = directory.canonicalize().map_err(|e| CliError::IngestDocs {
         reason: format!("invalid directory `{}`: {e}", directory.display()),
     })?;
+    // The directory basename. It keys the legacy doc IDs and the client state file, and it names every file's legacy
+    // page when a run mints a repo-scoped form.
     let source_dir = derive_source_dir(&directory)?;
 
     // Detect the branch and find the one `.elastane.toml` that supplies the selectors, instance, `source_system`,
@@ -1274,10 +1494,27 @@ pub(crate) fn run(
             .join(remote_doc_state_filename(&source_dir)),
     };
 
-    // The target layer's registration holds the skip entries of the keys this run may write under.
+    // The repo identity names a git repo in its doc IDs, from `--repo-name` or the `origin` remote. A directory outside
+    // git has none, and `--repo-name` has nothing to name there.
+    let repo_identity = match setup.toplevel.as_deref() {
+        Some(toplevel) => lookup_repo_identity(toplevel, repo_name)?,
+        None if repo_name.is_some() => {
+            return Err(CliError::IngestDocs {
+                reason: format!(
+                    "--repo-name names a git repo, and `{}` is outside git. Use `--source-system <name>` to name a \
+                     directory outside git",
+                    directory.display()
+                ),
+            });
+        }
+        None => RepoIdentity::Unknown("the directory is outside git".to_string()),
+    };
+
+    // The target layer's registration holds the skip entries of the keys this run may write under. The query goes out
+    // before the route resolves, so it names the keys of every form the run might mint.
     let catch_up_query = CatchUpQuery {
         repo: None,
-        doc_keys: doc_skip_keys(&source_dir, resolved_source_system.as_deref()),
+        doc_keys: doc_skip_keys(&source_dir, &setup, &repo_identity, resolved_source_system.as_deref()),
     };
 
     match target {
@@ -1287,21 +1524,32 @@ pub(crate) fn run(
             let target = route.as_ref().map(|route| &route.target);
             ingest_route::announce_target(target, json);
             let routed_layer = route.as_ref().and_then(|route| route.routed_layer.as_ref());
+            let identity_target = routed_layer.is_none();
 
             // No route means no rules, so the run writes to the principal's own layer.
-            let head = open_head_docs(&setup, &directory, routed_layer.is_none())?;
+            let head = open_head_docs(&setup, &directory, identity_target)?;
             if let Some(head) = &head {
                 ingestion_run.source_repo_revision = Some(head.sha.clone());
             }
             announce_head_read(head.as_ref(), json);
             let uncommitted: &[UncommittedFile] = head.as_ref().map_or(&[], |head| &head.uncommitted);
 
+            // A local run reads the repo-scoped forms and retires their legacy pages itself, so it always mints them.
+            let keying = choose_keying(
+                &setup,
+                &directory,
+                &source_dir,
+                &repo_identity,
+                resolved_source_system.as_deref(),
+                true,
+                shared_tier(identity_target, target),
+            )?;
+
             // A resolved local route keeps its skip entries in the local registry.
             let held = route.as_ref().map(|route| &route.catch_up);
             let skip = skip_set(mode, held, &state_path);
             let inputs = DocInputs {
-                directory: &directory,
-                source_dir: &source_dir,
+                keying: &keying,
                 source_system: resolved_source_system.as_deref(),
                 skip: &skip,
                 head: head.as_ref(),
@@ -1310,10 +1558,26 @@ pub(crate) fn run(
             };
             let ready = match select_documents(&inputs)? {
                 DocSelection::Ready(ready) => ready,
-                empty => return report_empty_selection(&empty, &directory, mode, target, uncommitted, json),
+                empty => {
+                    // Files the run skips as unchanged still have legacy pages to retire.
+                    let listing = empty.listing();
+                    let migration = migrate_local_standalone(&db_dir, routed_layer, listing, dry_run)?;
+                    let extras = Extras {
+                        target,
+                        uncommitted,
+                        migration: migration.as_ref(),
+                    };
+                    return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
+                }
             };
             if dry_run {
-                report_dry_run(&ready, target, uncommitted, json)?;
+                let migration = migrate_local_standalone(&db_dir, routed_layer, &ready.listing, true)?;
+                let extras = Extras {
+                    target,
+                    uncommitted,
+                    migration: migration.as_ref(),
+                };
+                report_dry_run(&ready, extras, json)?;
                 // Preview the layer the real run would write to or create. A routed layer already exists.
                 if !json && routed_layer.is_none() {
                     let mut manager = transport::open_existing(&db_dir)?;
@@ -1335,6 +1599,7 @@ pub(crate) fn run(
             run_local(
                 &db_dir,
                 &ready.prepared,
+                &ready.listing,
                 &ingestion_run,
                 ready.files_skipped,
                 uncommitted,
@@ -1371,6 +1636,18 @@ pub(crate) fn run(
                 announce_head_read(head.as_ref(), json);
                 let uncommitted: &[UncommittedFile] = head.as_ref().map_or(&[], |head| &head.uncommitted);
 
+                // The repo-scoped forms are minted only against a server that says it understands them and retires
+                // the legacy pages. A server that predates routing keeps the legacy form it already knows.
+                let keying = choose_keying(
+                    &setup,
+                    &directory,
+                    &source_dir,
+                    &repo_identity,
+                    resolved_source_system.as_deref(),
+                    route.repo_scoped_doc_ids && route.server_holds_state(),
+                    shared_tier(route.identity_target, route.target.as_ref()),
+                )?;
+
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
                 // the run keeps its client file and never touches the server's records.
                 let held = route
@@ -1378,8 +1655,7 @@ pub(crate) fn run(
                     .then(|| route.catch_up.clone().unwrap_or_default());
                 let skip = skip_set(mode, held.as_ref(), &state_path);
                 let inputs = DocInputs {
-                    directory: &directory,
-                    source_dir: &source_dir,
+                    keying: &keying,
                     source_system: resolved_source_system.as_deref(),
                     skip: &skip,
                     head: head.as_ref(),
@@ -1389,24 +1665,45 @@ pub(crate) fn run(
                 let mut ready = match select_documents(&inputs)? {
                     DocSelection::Ready(ready) => ready,
                     empty => {
-                        return report_empty_selection(
-                            &empty,
-                            &directory,
-                            mode,
-                            route.target.as_ref(),
+                        // Files the run skips as unchanged still have legacy pages to retire.
+                        let migration = runtime.block_on(send_form_migration(
+                            &transport,
+                            session_id.as_deref(),
+                            &ingestion_run,
+                            &route,
+                            empty.listing(),
+                            dry_run,
+                        ))?;
+                        let extras = Extras {
+                            target: route.target.as_ref(),
                             uncommitted,
-                            json,
-                        );
+                            migration: migration.as_ref(),
+                        };
+                        return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
                     }
                 };
                 if dry_run {
-                    return report_dry_run(&ready, route.target.as_ref(), uncommitted, json);
+                    let migration = runtime.block_on(send_form_migration(
+                        &transport,
+                        session_id.as_deref(),
+                        &ingestion_run,
+                        &route,
+                        &ready.listing,
+                        true,
+                    ))?;
+                    let extras = Extras {
+                        target: route.target.as_ref(),
+                        uncommitted,
+                        migration: migration.as_ref(),
+                    };
+                    return report_dry_run(&ready, extras, json);
                 }
                 runtime.block_on(run_remote(
                     &transport,
                     session_id.as_deref(),
                     &base_url,
                     &ready.prepared,
+                    &ready.listing,
                     &ingestion_run,
                     &route,
                     &mut ready.client_state,
@@ -1441,8 +1738,7 @@ fn skip_set(mode: IngestMode, held: Option<&elastane_protocol::CatchUpState>, st
 /// What a run needs to choose its documents.
 #[derive(Clone, Copy)]
 struct DocInputs<'a> {
-    directory: &'a Path,
-    source_dir: &'a str,
+    keying: &'a DocKeying,
     source_system: Option<&'a str>,
     skip: &'a SkipSet,
     /// The committed documents to read in place of the working tree.
@@ -1458,8 +1754,21 @@ enum DocSelection {
     /// Every file is up to date.
     NothingChanged {
         files_skipped: usize,
+        /// Every file the run read, for the form migration. Empty for a run that mints the legacy form.
+        listing: Vec<MigratedFile>,
     },
     Ready(ReadyDocs),
+}
+
+impl DocSelection {
+    /// The files the form migration covers, whatever the selection.
+    fn listing(&self) -> &[MigratedFile] {
+        match self {
+            Self::NoFiles => &[],
+            Self::NothingChanged { listing, .. } => listing,
+            Self::Ready(ready) => &ready.listing,
+        }
+    }
 }
 
 struct ReadyDocs {
@@ -1469,13 +1778,14 @@ struct ReadyDocs {
     client_state: Option<DocState>,
     files_skipped: usize,
     total_chunks: usize,
+    /// Every file the run read, changed or skipped, for the form migration.
+    listing: Vec<MigratedFile>,
 }
 
 /// Discovers the documents, applies the catch-up skip set, and builds the source documents.
 fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     let DocInputs {
-        directory,
-        source_dir,
+        keying,
         source_system,
         skip,
         head,
@@ -1486,7 +1796,7 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     let head_contents = head.map(|head| &head.contents);
     let mut all_files = match head_contents {
         Some(contents) => contents.keys().cloned().collect(),
-        None => discover_documents(directory, "**/*.md")?,
+        None => discover_documents(&keying.directory, "**/*.md")?,
     };
     if all_files.is_empty() {
         return Ok(DocSelection::NoFiles);
@@ -1499,13 +1809,16 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
         SkipSet::Held(_) => None,
     };
 
-    let to_process = filter_changed(&all_files, directory, skip, source_dir, source_system, head_contents);
+    let Scan {
+        changed: to_process,
+        listing,
+    } = filter_changed(&all_files, keying, skip, source_system, head_contents);
 
     let files_skipped = all_files.len() - to_process.len();
     let total = to_process.len();
 
     if to_process.is_empty() {
-        return Ok(DocSelection::NothingChanged { files_skipped });
+        return Ok(DocSelection::NothingChanged { files_skipped, listing });
     }
 
     let mut prepared: Vec<SourceDocument> = Vec::new();
@@ -1513,10 +1826,9 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
 
     for (path, content, hash) in &to_process {
         let (frontmatter, body) = extract_frontmatter(content)?;
-        let relative_path = path.strip_prefix(directory).unwrap_or(path);
         let doc = build_source_document(
-            relative_path,
-            source_dir,
+            keying.relative_path(path),
+            keying,
             source_system,
             &frontmatter,
             body,
@@ -1544,7 +1856,43 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
         client_state,
         files_skipped,
         total_chunks,
+        listing,
     }))
+}
+
+/// What a run prints besides its counts: the target, the files it left out, and the form migration.
+#[derive(Clone, Copy, Default)]
+struct Extras<'a> {
+    target: Option<&'a TargetReport>,
+    uncommitted: &'a [UncommittedFile],
+    migration: Option<&'a FormMigrationReport>,
+}
+
+/// The shared tier a run writes, when its target is not the principal's own layer.
+fn shared_tier(identity_target: bool, target: Option<&TargetReport>) -> Option<&str> {
+    (!identity_target).then(|| target.map_or("shared", |target| target.tier.as_str()))
+}
+
+/// Tells the user what the form migration found or did, in text mode.
+fn announce_migration(migration: Option<&FormMigrationReport>, dry_run: bool, json: bool) {
+    let Some(report) = migration else {
+        return;
+    };
+    if json || (report.targets == 0 && report.own_not_live == 0) {
+        return;
+    }
+    if dry_run {
+        println!(
+            "Form migration: {} legacy page(s) would be retired. {} file(s) have no live page of their own yet.",
+            report.targets, report.own_not_live
+        );
+    } else {
+        println!(
+            "Form migration: retired {} legacy page(s) ({} section(s), {} link(s) to their successors). {} file(s) kept \
+             their legacy page because their own page is not live.",
+            report.targets, report.retired_nodes, report.edges, report.own_not_live
+        );
+    }
 }
 
 /// Reports a selection that holds nothing to ingest.
@@ -1552,21 +1900,21 @@ fn report_empty_selection(
     selection: &DocSelection,
     directory: &Path,
     mode: IngestMode,
-    target: Option<&TargetReport>,
-    uncommitted: &[UncommittedFile],
+    extras: Extras<'_>,
+    dry_run: bool,
     json: bool,
 ) -> CliResult<()> {
     match selection {
         DocSelection::NoFiles => {
             if json {
-                emit_run_json_local(0, 0, 0, 0, &[], target, uncommitted)?;
+                emit_run_json_local(0, 0, 0, 0, &[], extras)?;
             } else {
                 println!("No markdown files found in {}.", directory.display());
             }
         }
-        DocSelection::NothingChanged { files_skipped } => {
+        DocSelection::NothingChanged { files_skipped, .. } => {
             if json {
-                emit_run_json_local(0, 0, 0, *files_skipped, &[], target, uncommitted)?;
+                emit_run_json_local(0, 0, 0, *files_skipped, &[], extras)?;
             } else {
                 println!(
                     "No {}files to ingest ({} already up-to-date).",
@@ -1577,6 +1925,7 @@ fn report_empty_selection(
                     },
                     files_skipped
                 );
+                announce_migration(extras.migration, dry_run, json);
             }
         }
         DocSelection::Ready(_) => {}
@@ -1584,28 +1933,16 @@ fn report_empty_selection(
     Ok(())
 }
 
-fn report_dry_run(
-    ready: &ReadyDocs,
-    target: Option<&TargetReport>,
-    uncommitted: &[UncommittedFile],
-    json: bool,
-) -> CliResult<()> {
+fn report_dry_run(ready: &ReadyDocs, extras: Extras<'_>, json: bool) -> CliResult<()> {
     let total = ready.prepared.len();
     if json {
-        emit_run_json_local(
-            total,
-            ready.total_chunks,
-            0,
-            ready.files_skipped,
-            &[],
-            target,
-            uncommitted,
-        )?;
+        emit_run_json_local(total, ready.total_chunks, 0, ready.files_skipped, &[], extras)?;
     } else {
         println!(
             "\nDry run: {} files, {} chunks would be ingested, {} skipped",
             total, ready.total_chunks, ready.files_skipped
         );
+        announce_migration(extras.migration, true, json);
     }
     Ok(())
 }
@@ -1620,6 +1957,8 @@ struct IngestDocsOutput<'a> {
     target: Option<&'a TargetReport>,
     #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
     uncommitted_not_ingested: &'a [UncommittedFile],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form_migration: Option<&'a FormMigrationReport>,
     errors: &'a [String],
 }
 
@@ -1634,6 +1973,8 @@ struct IngestDocsRemoteOutput<'a> {
     target: Option<&'a TargetReport>,
     #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
     uncommitted_not_ingested: &'a [UncommittedFile],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form_migration: Option<&'a FormMigrationReport>,
     errors: &'a [String],
 }
 
@@ -1659,10 +2000,11 @@ struct IngestDocsEnrichedOutput<'a> {
     target: Option<&'a TargetReport>,
     #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
     uncommitted_not_ingested: &'a [UncommittedFile],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    form_migration: Option<&'a FormMigrationReport>,
     errors: &'a [String],
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_run_json_local_enriched(
     processed: usize,
     chunks: usize,
@@ -1670,8 +2012,7 @@ fn emit_run_json_local_enriched(
     skipped: usize,
     enrich: Option<&crate::enrich_docs_cmd::LayerCounts>,
     errors: &[String],
-    target: Option<&TargetReport>,
-    uncommitted: &[UncommittedFile],
+    extras: Extras<'_>,
 ) -> CliResult<()> {
     let output = IngestDocsEnrichedOutput {
         processed,
@@ -1684,8 +2025,9 @@ fn emit_run_json_local_enriched(
             facts_new: c.facts_new,
             derived_from_created: c.derived_from_created,
         }),
-        target,
-        uncommitted_not_ingested: uncommitted,
+        target: extras.target,
+        uncommitted_not_ingested: extras.uncommitted,
+        form_migration: extras.migration,
         errors,
     };
     println!(
@@ -1703,16 +2045,16 @@ fn emit_run_json_local(
     already_ingested: usize,
     skipped: usize,
     errors: &[String],
-    target: Option<&TargetReport>,
-    uncommitted: &[UncommittedFile],
+    extras: Extras<'_>,
 ) -> CliResult<()> {
     let output = IngestDocsOutput {
         processed,
         chunks,
         already_ingested,
         skipped,
-        target,
-        uncommitted_not_ingested: uncommitted,
+        target: extras.target,
+        uncommitted_not_ingested: extras.uncommitted,
+        form_migration: extras.migration,
         errors,
     };
     println!(
@@ -1724,7 +2066,6 @@ fn emit_run_json_local(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_run_json_remote(
     processed: usize,
     chunks: usize,
@@ -1732,8 +2073,7 @@ fn emit_run_json_remote(
     skipped: usize,
     sub_batches_sent: usize,
     errors: &[String],
-    target: Option<&TargetReport>,
-    uncommitted: &[UncommittedFile],
+    extras: Extras<'_>,
 ) -> CliResult<()> {
     let output = IngestDocsRemoteOutput {
         processed,
@@ -1741,8 +2081,9 @@ fn emit_run_json_remote(
         already_ingested,
         skipped,
         sub_batches_sent,
-        target,
-        uncommitted_not_ingested: uncommitted,
+        target: extras.target,
+        uncommitted_not_ingested: extras.uncommitted,
+        form_migration: extras.migration,
         errors,
     };
     println!(
@@ -1926,6 +2267,7 @@ pub(crate) fn persist_documents_local(
 fn run_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
+    listing: &[MigratedFile],
     ingestion_run: &IngestionRunMeta,
     files_skipped: usize,
     uncommitted: &[UncommittedFile],
@@ -1955,6 +2297,28 @@ fn run_local(
     })?;
     crate::ingest_state::record(registry, &layer_id, None, &files, &results)
         .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
+
+    // Retire the legacy page of every file in the run's listing, changed or skipped, once its own page is live.
+    let migration = if listing.is_empty() {
+        None
+    } else {
+        Some(
+            crate::ingest_state::migrate_forms(
+                &stack,
+                &layer_id,
+                &FormMigrationRequest {
+                    files: listing.to_vec(),
+                },
+                false,
+            )
+            .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?,
+        )
+    };
+    let extras = Extras {
+        target,
+        uncommitted,
+        migration: migration.as_ref(),
+    };
 
     // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
     // runs, scoped to just the chunks this invocation wrote. The open stack,
@@ -1996,14 +2360,14 @@ fn run_local(
             files_skipped,
             enrich.as_ref(),
             &[],
-            target,
-            uncommitted,
+            extras,
         )?;
     } else {
         println!(
             "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped",
             processed, chunk_count, already_ingested, files_skipped
         );
+        announce_migration(extras.migration, false, json);
         if let Some(counts) = &enrich {
             println!(
                 "Enriched {} chunk(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s).",
@@ -2016,6 +2380,46 @@ fn run_local(
     }
 
     Ok(())
+}
+
+/// Runs the form migration of a local run that wrote nothing: every file was up to date, or it is a dry run.
+///
+/// It opens the database and builds the layer stack the way a write does. Nothing in the layer's registration changes,
+/// so a database with no registry, or a target layer that does not exist yet, has nothing to retire and gives `None`.
+fn migrate_local_standalone(
+    db_dir: &Path,
+    routed_layer: Option<&LayerId>,
+    listing: &[MigratedFile],
+    dry_run: bool,
+) -> CliResult<Option<FormMigrationReport>> {
+    let fail = |reason: String| CliError::IngestDocs { reason };
+    if listing.is_empty() || !elastane_engine::registry_present(db_dir) {
+        return Ok(None);
+    }
+    let mut manager = transport::open_existing(db_dir)?;
+    let layer_id = match routed_layer {
+        Some(layer_id) => layer_id.clone(),
+        None => match ensure_target_layer(&mut manager, false)? {
+            EnsuredLayer::WouldCreate { .. } => return Ok(None),
+            ensured => ensured.layer_id().clone(),
+        },
+    };
+    let mut stack = manager
+        .build_layer_stack()
+        .map_err(|e| fail(format!("failed to build layer stack: {e}")))?;
+    if !dry_run {
+        let timeline_db = manager
+            .open_timeline()
+            .map_err(|e| fail(format!("failed to open timeline: {e}")))?;
+        let timeline = Timeline::from_db(timeline_db).map_err(|e| fail(format!("failed to load timeline: {e}")))?;
+        stack.set_timeline(Arc::new(timeline));
+    }
+    let request = FormMigrationRequest {
+        files: listing.to_vec(),
+    };
+    crate::ingest_state::migrate_forms(&stack, &layer_id, &request, dry_run)
+        .map(Some)
+        .map_err(|e| fail(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2216,6 +2620,7 @@ pub(crate) async fn persist_documents_remote(
             routing: route.routing.clone(),
             tip: None,
             doc_files: batch.files.clone(),
+            form_migration: None,
         };
         let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
@@ -2248,12 +2653,60 @@ pub(crate) async fn persist_documents_remote(
     })
 }
 
+/// Asks the server to retire the legacy page of every file in the run's listing, or to report what it would retire.
+///
+/// The request rides on the run's last batch, which carries no items. The server retires a file's legacy page only
+/// when the file's own page is live in the layer, so this runs after the run's content has landed, and it covers the
+/// files the run skipped as unchanged. A long listing goes in several requests. A server that predates routing, and a
+/// run that mints the legacy form, have nothing to migrate and get `None`.
+async fn send_form_migration(
+    transport: &Transport,
+    session_id: Option<&str>,
+    ingestion_run: &IngestionRunMeta,
+    route: &RemoteRoute,
+    listing: &[MigratedFile],
+    dry_run: bool,
+) -> CliResult<Option<FormMigrationReport>> {
+    if listing.is_empty() || !route.repo_scoped_doc_ids || !route.server_holds_state() {
+        return Ok(None);
+    }
+    let mut total = FormMigrationReport::default();
+    for files in listing.chunks(crate::ingest_state::MAX_MIGRATION_FILES) {
+        let request = MemoryAddBatchRequest {
+            items: Vec::new(),
+            ingestion_run: Some(ingestion_run.clone()),
+            dry_run,
+            write_revision: None,
+            routing: route.routing.clone(),
+            tip: None,
+            doc_files: Vec::new(),
+            form_migration: Some(FormMigrationRequest { files: files.to_vec() }),
+        };
+        let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
+            .await
+            .map_err(|m| CliError::Server { reason: m })?;
+        let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+            reason: format!("failed to parse /memory/add-batch response: {e}"),
+        })?;
+        let report = response.form_migration.ok_or_else(|| CliError::Server {
+            reason: "the server answered a form-migration request without a form-migration report".to_string(),
+        })?;
+        total.files += report.files;
+        total.targets += report.targets;
+        total.own_not_live += report.own_not_live;
+        total.retired_nodes += report.retired_nodes;
+        total.edges += report.edges;
+    }
+    Ok(Some(total))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_remote(
     transport: &Transport,
     session_id: Option<&str>,
     base_url: &str,
     prepared: &[SourceDocument],
+    listing: &[MigratedFile],
     ingestion_run: &IngestionRunMeta,
     route: &RemoteRoute,
     client_state: &mut Option<DocState>,
@@ -2293,6 +2746,14 @@ async fn run_remote(
         save_doc_state(state_path, state)?;
     }
 
+    // Every file's content has landed, so the server can retire the legacy pages whose replacements are live.
+    let migration = send_form_migration(transport, session_id, ingestion_run, route, listing, false).await?;
+    let extras = Extras {
+        target: route.target.as_ref(),
+        uncommitted,
+        migration: migration.as_ref(),
+    };
+
     if json {
         emit_run_json_remote(
             total_files,
@@ -2301,14 +2762,14 @@ async fn run_remote(
             files_skipped,
             sub_batches_sent,
             &[],
-            route.target.as_ref(),
-            uncommitted,
+            extras,
         )?;
     } else {
         println!(
             "\nDone: {} files, {} chunks ingested, {} already ingested, {} skipped ({} sub-batches)",
             total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
         );
+        announce_migration(extras.migration, false, json);
     }
 
     Ok(())
@@ -2321,6 +2782,34 @@ async fn run_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The legacy keying of a run over `dir`, whose basename is taken as `docs`.
+    fn legacy_keying(dir: &Path) -> DocKeying {
+        DocKeying::legacy("docs", dir)
+    }
+
+    /// Builds a document keyed under `source_dir` as a first segment, in the legacy form.
+    ///
+    /// Shadows [`super::build_source_document`] so the tests that predate the repo-scoped forms read as they did.
+    fn build_source_document(
+        relative_path: &Path,
+        source_dir: &str,
+        source_system: Option<&str>,
+        frontmatter: &Frontmatter,
+        body: &str,
+        content_hash: &str,
+        max_tokens: usize,
+    ) -> CliResult<SourceDocument> {
+        super::build_source_document(
+            relative_path,
+            &DocKeying::legacy(source_dir, Path::new("/")),
+            source_system,
+            frontmatter,
+            body,
+            content_hash,
+            max_tokens,
+        )
+    }
 
     /// Build a [`Frontmatter`] from inline YAML key/value lines.
     fn fm_from(lines: &str) -> Frontmatter {
@@ -2572,9 +3061,10 @@ mod tests {
         // b.md is not in state (new file).
 
         let files = vec![file_a.clone(), file_b.clone()];
-        let changed = filter_changed(&files, dir.path(), &SkipSet::Client(state), "docs", None, None);
-        assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].0, file_b);
+        let scan = filter_changed(&files, &legacy_keying(dir.path()), &SkipSet::Client(state), None, None);
+        assert_eq!(scan.changed.len(), 1);
+        assert_eq!(scan.changed[0].0, file_b);
+        assert!(scan.listing.is_empty(), "the legacy form has no other page to retire");
     }
 
     #[test]
@@ -2587,15 +3077,14 @@ mod tests {
         let mut state = DocState::default();
         state.files.insert("a.md".to_string(), hash_content("old content"));
 
-        let changed = filter_changed(
+        let scan = filter_changed(
             std::slice::from_ref(&file),
-            dir.path(),
+            &legacy_keying(dir.path()),
             &SkipSet::Client(state),
-            "docs",
             None,
             None,
         );
-        assert_eq!(changed.len(), 1);
+        assert_eq!(scan.changed.len(), 1);
     }
 
     fn held(entries: &[(&str, &str, &str)]) -> SkipSet {
@@ -2624,16 +3113,15 @@ mod tests {
             ("elsewhere", "c.md", &hash_content("content c")),
         ]);
 
-        let changed = filter_changed(
+        let scan = filter_changed(
             &[unchanged, edited.clone(), other_key.clone()],
-            dir.path(),
+            &legacy_keying(dir.path()),
             &skip,
-            "docs",
             None,
             None,
         );
 
-        let paths: Vec<_> = changed.iter().map(|(path, _, _)| path.clone()).collect();
+        let paths: Vec<_> = scan.changed.iter().map(|(path, _, _)| path.clone()).collect();
         assert_eq!(paths, vec![edited, other_key]);
     }
 
@@ -2647,28 +3135,17 @@ mod tests {
 
         // The corpus key holds the entry, so the file is skipped. The directory key holds none.
         let under_corpus = held(&[("wiki", "page.md", &hash)]);
+        let keying = legacy_keying(dir.path());
         assert!(
-            filter_changed(
-                std::slice::from_ref(&page),
-                dir.path(),
-                &under_corpus,
-                "docs",
-                Some("wiki"),
-                None
-            )
-            .is_empty()
+            filter_changed(std::slice::from_ref(&page), &keying, &under_corpus, Some("wiki"), None)
+                .changed
+                .is_empty()
         );
         let under_dir = held(&[("docs", "page.md", &hash)]);
         assert_eq!(
-            filter_changed(
-                std::slice::from_ref(&page),
-                dir.path(),
-                &under_dir,
-                "docs",
-                Some("wiki"),
-                None
-            )
-            .len(),
+            filter_changed(std::slice::from_ref(&page), &keying, &under_dir, Some("wiki"), None)
+                .changed
+                .len(),
             1
         );
     }
@@ -2709,9 +3186,10 @@ mod tests {
                 .unwrap();
             assert_eq!(key, first_segment, "{id}");
         }
-        assert_eq!(doc_skip_key_for_content("docs", Some("wiki"), content), "docs");
+        let keying = DocKeying::legacy("docs", Path::new("/"));
+        assert_eq!(doc_skip_key_for_content(&keying, Some("wiki"), content), "docs");
         assert_eq!(
-            doc_skip_key_for_content("docs", Some("wiki"), "---\npage_id: P-1\n---\nbody"),
+            doc_skip_key_for_content(&keying, Some("wiki"), "---\npage_id: P-1\n---\nbody"),
             "wiki"
         );
     }
@@ -2896,27 +3374,27 @@ mod tests {
         let mut state = DocState::default();
         state.files.insert("a.md".to_string(), hash_content("committed"));
 
+        let keying = legacy_keying(dir.path());
         let none = filter_changed(
             &[committed.clone(), absent.clone()],
-            dir.path(),
+            &keying,
             &SkipSet::Client(state),
-            "docs",
             None,
             Some(&contents),
         );
         assert!(
-            none.is_empty(),
+            none.changed.is_empty(),
             "the committed hash matches, and the other file is not committed"
         );
 
         let all = filter_changed(
             &[committed.clone()],
-            dir.path(),
+            &keying,
             &SkipSet::Client(DocState::default()),
-            "docs",
             None,
             Some(&contents),
-        );
+        )
+        .changed;
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].1, "committed");
         assert_eq!(all[0].2, hash_content("committed"));
@@ -3428,6 +3906,434 @@ mod tests {
         assert!(
             manager.registry().unwrap().list_layers().unwrap().is_empty(),
             "dry-run must create no layer"
+        );
+    }
+
+    // ── repo-scoped doc ID forms ────────────────────────────────────
+
+    const GUIDE: &str = "# Guide\n\nbody\n";
+
+    fn repo_keying(identity: &str, toplevel: &str, directory: &str) -> DocKeying {
+        DocKeying::repo(identity, "docs", Path::new(toplevel), Path::new(directory))
+    }
+
+    fn first_id(doc: &SourceDocument) -> &str {
+        &doc.sections[0].chunks[0].canonical_id
+    }
+
+    fn doc_in(keying: &DocKeying, path: &str, content: &str) -> SourceDocument {
+        let (frontmatter, body) = extract_frontmatter(content).unwrap();
+        super::build_source_document(
+            keying.relative_path(Path::new(path)),
+            keying,
+            Some("wiki"),
+            &frontmatter,
+            body,
+            &hash_content(content),
+            DEFAULT_CHUNK_MAX_TOKENS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_repo_form_id_carries_the_repo_and_the_toplevel_relative_path() {
+        let keying = repo_keying("github.com/o/web", "/work/web", "/work/web/docs");
+        let doc = doc_in(&keying, "/work/web/docs/guide.md", GUIDE);
+
+        assert_eq!(first_id(&doc), "ingest:doc:@repo/github.com/o/web:docs/guide.md:guide");
+        assert_eq!(doc.relative_path, "docs/guide.md");
+        assert_eq!(doc.source_dir, "@repo/github.com/o/web");
+        assert_eq!(doc.source_collection, "docs", "the collection stays the directory name");
+        assert!(
+            doc.sections[0].chunks[0].body.contains("[Document: docs/guide.md]"),
+            "the chunk body names the toplevel-relative path"
+        );
+    }
+
+    #[test]
+    fn the_id_does_not_depend_on_which_directory_was_passed() {
+        let from_docs = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        let from_root = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        assert_eq!(first_id(&from_docs), first_id(&from_root));
+    }
+
+    #[test]
+    fn two_repos_with_the_same_path_stay_apart_in_a_shared_layer() {
+        let web = doc_in(
+            &repo_keying("github.com/o/web", "/a/web", "/a/web/docs"),
+            "/a/web/docs/README.md",
+            GUIDE,
+        );
+        let api = doc_in(
+            &repo_keying("github.com/o/api", "/b/api", "/b/api/docs"),
+            "/b/api/docs/README.md",
+            GUIDE,
+        );
+        assert_ne!(first_id(&web), first_id(&api));
+
+        // The legacy form has no repo in it, so the same two files collide.
+        let legacy = |top: &str| {
+            let keying = DocKeying::legacy("docs", Path::new(top));
+            doc_in(&keying, &format!("{top}/README.md"), GUIDE)
+        };
+        assert_eq!(first_id(&legacy("/a/web/docs")), first_id(&legacy("/b/api/docs")));
+    }
+
+    #[test]
+    fn two_directories_of_one_repo_stay_apart() {
+        let keying = repo_keying("github.com/o/web", "/work/web", "/work/web");
+        let a = doc_in(&keying, "/work/web/docs/README.md", GUIDE);
+        let b = doc_in(&keying, "/work/web/guides/README.md", GUIDE);
+        assert_ne!(first_id(&a), first_id(&b));
+    }
+
+    #[test]
+    fn a_corpus_form_id_carries_the_corpus_name_and_the_directory_relative_path() {
+        let keying = DocKeying::corpus("wiki", "notes", Path::new("/notes"));
+        let doc = doc_in(&keying, "/notes/sub/a.md", GUIDE);
+        assert_eq!(first_id(&doc), "ingest:doc:@corpus/wiki:sub/a.md:guide");
+        assert_eq!(doc.source_dir, "@corpus/wiki");
+    }
+
+    #[test]
+    fn a_page_id_file_keeps_its_page_id_form_in_every_keying() {
+        let content = "---\npage_id: P-1\n---\n# Guide\n\nbody\n";
+        for keying in [
+            DocKeying::legacy("docs", Path::new("/work/web/docs")),
+            repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            DocKeying::corpus("wiki", "docs", Path::new("/work/web/docs")),
+        ] {
+            let doc = doc_in(&keying, "/work/web/docs/guide.md", content);
+            assert_eq!(first_id(&doc), "ingest:doc:wiki:P-1:guide");
+            // The path coordinates still carry the run's path form, so a relative link reaches the page.
+            assert_eq!(doc.source_dir, keying.first_segment);
+        }
+    }
+
+    #[test]
+    fn the_skip_key_matches_the_id_in_the_new_forms() {
+        for keying in [
+            repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            DocKeying::corpus("wiki", "docs", Path::new("/work/web/docs")),
+        ] {
+            let doc = doc_in(&keying, "/work/web/docs/guide.md", GUIDE);
+            let key = doc_skip_key(&doc.source_dir, &doc.source_system, doc.source_page_id.is_some());
+            let first_segment = first_id(&doc)
+                .strip_prefix(DOC_CANONICAL_ID_PREFIX)
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap();
+            assert_eq!(key, first_segment);
+            assert_eq!(doc_skip_key_for_content(&keying, Some("wiki"), GUIDE), first_segment);
+        }
+    }
+
+    fn setup_for(toplevel: Option<&str>) -> RunSetup {
+        RunSetup {
+            source: elastane_protocol::RouteSourceDto::NotAGitSource,
+            toplevel: toplevel.map(PathBuf::from),
+            config_path: PathBuf::from("/nowhere/.elastane.toml"),
+            instance_config: PathBuf::from("/nowhere/.elastane.toml"),
+            default_branch: None,
+            write_target: BTreeMap::new(),
+            directory: PathBuf::from("/work/web/docs"),
+        }
+    }
+
+    fn known(identity: &str) -> RepoIdentity {
+        RepoIdentity::Known(identity.to_string())
+    }
+
+    fn unknown() -> RepoIdentity {
+        RepoIdentity::Unknown("it has no `origin` remote".to_string())
+    }
+
+    fn keying_for(
+        toplevel: Option<&str>,
+        identity: &RepoIdentity,
+        corpus: Option<&str>,
+        new_forms: bool,
+        shared: Option<&str>,
+    ) -> CliResult<DocKeying> {
+        choose_keying(
+            &setup_for(toplevel),
+            Path::new("/work/web/docs"),
+            "docs",
+            identity,
+            corpus,
+            new_forms,
+            shared,
+        )
+    }
+
+    #[test]
+    fn a_run_against_a_server_without_the_new_forms_keeps_the_legacy_form() {
+        for (toplevel, corpus) in [(Some("/work/web"), None), (None, Some("wiki"))] {
+            let keying = keying_for(toplevel, &known("github.com/o/web"), corpus, false, None).unwrap();
+            assert_eq!(keying.form, DocIdForm::Legacy);
+            assert_eq!(keying.first_segment, "docs");
+        }
+    }
+
+    #[test]
+    fn a_git_source_with_an_identity_mints_the_repo_form_in_every_tier() {
+        for shared in [None, Some("project")] {
+            let keying = keying_for(
+                Some("/work/web"),
+                &known("github.com/o/web"),
+                Some("wiki"),
+                true,
+                shared,
+            )
+            .unwrap();
+            assert_eq!(keying.form, DocIdForm::Repo);
+            assert_eq!(keying.first_segment, "@repo/github.com/o/web");
+            assert_eq!(keying.path_root, PathBuf::from("/work/web"));
+        }
+    }
+
+    #[test]
+    fn a_repo_with_no_identity_keeps_the_legacy_form_for_its_own_layer_only() {
+        let own = keying_for(Some("/work/web"), &unknown(), None, true, None).unwrap();
+        assert_eq!(own.form, DocIdForm::Legacy);
+
+        let err = keying_for(Some("/work/web"), &unknown(), None, true, Some("project")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("--repo-name"), "{message}");
+        assert!(message.contains("`project`"), "{message}");
+        assert!(message.contains("--target-tier"), "{message}");
+    }
+
+    #[test]
+    fn a_non_git_source_with_a_corpus_name_mints_the_corpus_form() {
+        let keying = keying_for(None, &unknown(), Some("wiki"), true, None).unwrap();
+        assert_eq!(keying.form, DocIdForm::Corpus);
+        assert_eq!(keying.first_segment, "@corpus/wiki");
+        assert_eq!(keying.path_root, PathBuf::from("/work/web/docs"));
+    }
+
+    #[test]
+    fn a_non_git_shared_tier_run_needs_a_corpus_name() {
+        let own = keying_for(None, &unknown(), None, true, None).unwrap();
+        assert_eq!(
+            own.form,
+            DocIdForm::Legacy,
+            "an identity-tier run keeps the basename form"
+        );
+
+        let err = keying_for(None, &unknown(), None, true, Some("project")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("corpus name"), "{message}");
+        assert!(message.contains("source_system"), "{message}");
+        assert!(message.contains("`project`"), "{message}");
+    }
+
+    #[test]
+    fn a_colon_in_a_repo_identity_or_corpus_name_is_refused_where_it_lands_in_an_id() {
+        let err = keying_for(Some("/work/web"), &known("team:web"), None, true, None).unwrap_err();
+        assert!(err.to_string().contains("colon-free"), "{err}");
+        let err = keying_for(None, &unknown(), Some("wi:ki"), true, None).unwrap_err();
+        assert!(err.to_string().contains("colon-free"), "{err}");
+        // The same name is fine for a run that keeps the legacy form, which has no `--repo-name` in its IDs.
+        assert!(keying_for(Some("/work/web"), &known("team:web"), None, false, None).is_ok());
+    }
+
+    #[test]
+    fn a_marker_in_a_source_system_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join(".elastane.toml");
+        for bad in ["@corpus/wiki", "@repo/x"] {
+            let err = resolve_source_system(Some(bad), &missing).unwrap_err();
+            assert!(err.to_string().contains("source_system"), "{err}");
+        }
+        assert_eq!(
+            resolve_source_system(Some("@acme/wiki"), &missing).unwrap().as_deref(),
+            Some("@acme/wiki")
+        );
+
+        std::fs::write(&missing, "[ingest]\nsource_system = \"@corpus/wiki\"\n").unwrap();
+        assert!(
+            resolve_source_system(None, &missing).is_err(),
+            "the config value is checked too"
+        );
+    }
+
+    #[test]
+    fn the_pre_flight_query_names_the_legacy_key_the_new_key_and_the_page_id_system() {
+        let git = setup_for(Some("/work/web"));
+        let keys = doc_skip_keys("docs", &git, &known("github.com/o/web"), Some("wiki"));
+        assert_eq!(keys, vec!["@repo/github.com/o/web", "docs", "wiki"]);
+
+        let no_identity = doc_skip_keys("docs", &git, &unknown(), None);
+        assert_eq!(no_identity, vec!["docs"]);
+
+        let corpus = doc_skip_keys("docs", &setup_for(None), &unknown(), Some("wiki"));
+        assert_eq!(corpus, vec!["@corpus/wiki", "docs", "wiki"]);
+        assert!(corpus.len() <= 64);
+    }
+
+    #[test]
+    fn the_listing_covers_changed_and_skipped_files_with_their_own_and_legacy_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let changed = docs.join("changed.md");
+        let skipped = docs.join("skipped.md");
+        let paged = docs.join("paged.md");
+        let paged_content = "---\npage_id: P-1\n---\n# Page\n";
+        fs::write(&changed, "# Changed\n\nnew\n").unwrap();
+        fs::write(&skipped, GUIDE).unwrap();
+        fs::write(&paged, paged_content).unwrap();
+
+        let keying = DocKeying::repo("github.com/o/web", "docs", dir.path(), &docs);
+        let skip = held(&[
+            ("@repo/github.com/o/web", "docs/skipped.md", &hash_content(GUIDE)),
+            ("wiki", "docs/paged.md", &hash_content(paged_content)),
+        ]);
+        let scan = filter_changed(
+            &[changed.clone(), skipped.clone(), paged.clone()],
+            &keying,
+            &skip,
+            Some("wiki"),
+            None,
+        );
+
+        assert_eq!(scan.changed.len(), 1, "only the edited file is written");
+        assert_eq!(scan.changed[0].0, changed);
+        let page = |namespace: &str, name: &str| DocPageKey {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        };
+        assert_eq!(
+            scan.listing,
+            vec![
+                MigratedFile {
+                    own: page("@repo/github.com/o/web", "docs/changed.md"),
+                    legacy: page("docs", "changed.md"),
+                },
+                MigratedFile {
+                    own: page("@repo/github.com/o/web", "docs/skipped.md"),
+                    legacy: page("docs", "skipped.md"),
+                },
+                MigratedFile {
+                    own: page("wiki", "P-1"),
+                    legacy: page("docs", "paged.md"),
+                },
+            ],
+            "a skipped file is listed too, and a page-ID file's own page is its page ID"
+        );
+    }
+
+    #[test]
+    fn the_listing_follows_the_corpus_form_and_stays_empty_in_the_legacy_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.md");
+        fs::write(&file, GUIDE).unwrap();
+
+        let corpus = DocKeying::corpus("wiki", "notes", dir.path());
+        let scan = filter_changed(
+            std::slice::from_ref(&file),
+            &corpus,
+            &SkipSet::Client(DocState::default()),
+            Some("wiki"),
+            None,
+        );
+        assert_eq!(scan.listing[0].own.namespace, "@corpus/wiki");
+        assert_eq!(scan.listing[0].legacy.namespace, "notes");
+
+        let legacy = DocKeying::legacy("notes", dir.path());
+        let scan = filter_changed(
+            std::slice::from_ref(&file),
+            &legacy,
+            &SkipSet::Client(DocState::default()),
+            Some("wiki"),
+            None,
+        );
+        assert!(scan.listing.is_empty());
+    }
+
+    #[test]
+    fn a_committed_file_in_a_subdirectory_gets_a_toplevel_relative_page() {
+        // The committed read keys files by `directory.join(path)`, so the toplevel-relative path is a strip away.
+        let keying = DocKeying::repo(
+            "github.com/o/web",
+            "docs",
+            Path::new("/work/web"),
+            Path::new("/work/web/docs"),
+        );
+        let contents: BTreeMap<PathBuf, String> =
+            [(PathBuf::from("/work/web/docs/deep/a.md"), GUIDE.to_string())].into();
+        let scan = filter_changed(
+            &[PathBuf::from("/work/web/docs/deep/a.md")],
+            &keying,
+            &SkipSet::Client(DocState::default()),
+            None,
+            Some(&contents),
+        );
+        assert_eq!(scan.listing[0].own.name, "docs/deep/a.md");
+        assert_eq!(scan.listing[0].legacy.name, "deep/a.md");
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn the_repo_identity_comes_from_the_flag_then_the_origin_and_a_bad_origin_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        git_in(dir.path(), &["init", "--quiet"]);
+
+        assert!(matches!(
+            lookup_repo_identity(dir.path(), None).unwrap(),
+            RepoIdentity::Unknown(_)
+        ));
+        assert_eq!(
+            lookup_repo_identity(dir.path(), Some("custom")).unwrap(),
+            known("custom")
+        );
+
+        git_in(dir.path(), &["remote", "add", "origin", "https://github.com/o/web.git"]);
+        assert_eq!(
+            lookup_repo_identity(dir.path(), None).unwrap(),
+            known("github.com/o/web")
+        );
+        assert_eq!(
+            lookup_repo_identity(dir.path(), Some("custom")).unwrap(),
+            known("custom"),
+            "the flag wins over the origin"
+        );
+
+        // A local-path origin has no stable identity. The run fails and names the remedy, whatever the tier.
+        git_in(dir.path(), &["remote", "set-url", "origin", "/srv/repos/web.git"]);
+        let err = lookup_repo_identity(dir.path(), None).unwrap_err();
+        assert!(err.to_string().contains("--repo-name"), "{err}");
+        // So does an origin over the byte cap.
+        let long = format!("https://github.com/o/{}.git", "x".repeat(600));
+        git_in(dir.path(), &["remote", "set-url", "origin", &long]);
+        let err = lookup_repo_identity(dir.path(), None).unwrap_err();
+        assert!(err.to_string().contains("--repo-name"), "{err}");
+        // The flag still rescues either.
+        assert_eq!(
+            lookup_repo_identity(dir.path(), Some("custom")).unwrap(),
+            known("custom")
         );
     }
 }

@@ -1745,6 +1745,7 @@ async fn cmd_add_batch(
         routing: None,
         tip: None,
         doc_files: Vec::new(),
+        form_migration: None,
     };
     let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
         .await

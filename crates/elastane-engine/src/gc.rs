@@ -292,6 +292,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_repo_and_corpus_form_namespace_keys() {
+        // The markers contain `/` and never `:`, so the first segment still ends at the first colon.
+        let repo = parse_namespace_key("@repo/github.com/org/web:docs/guide.md:setup#a1b2c3d4").unwrap();
+        assert_eq!(
+            repo,
+            ("@repo/github.com/org/web".to_owned(), "docs/guide.md".to_owned())
+        );
+        let corpus = parse_namespace_key("@corpus/wiki:sub/a.md:intro").unwrap();
+        assert_eq!(corpus, ("@corpus/wiki".to_owned(), "sub/a.md".to_owned()));
+    }
+
+    #[test]
     fn parses_namespace_key_with_hash_suffix() {
         let key = parse_namespace_key("docs:guide/intro.md:setup#a1b2c3d4").unwrap();
         assert_eq!(key, ("docs".to_owned(), "guide/intro.md".to_owned()));

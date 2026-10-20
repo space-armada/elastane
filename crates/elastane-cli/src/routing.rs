@@ -226,6 +226,9 @@ pub(crate) struct RouteFacts<'a> {
     pub active_layer_ids: &'a [LayerId],
     /// The selectors the repo asked for, before the server merged identity-derived values in.
     pub requested_selectors: &'a BTreeMap<String, BTreeSet<String>>,
+    /// The repo's `[ingest.target]` selectors, one value per key. Empty when the repo names none. They pick the layer
+    /// inside a shared tier in place of the requested selectors.
+    pub write_target: &'a BTreeMap<String, String>,
     /// The principal's own layer, the identity-tier target.
     pub own_layer: &'a LayerId,
     /// The authenticated principal. `None` means nothing restricts writes.
@@ -256,6 +259,8 @@ impl ResolvedRoute {
                 grant_id: self.verdict.grant().map(|g| g.grant_id.clone()),
             },
             identity_target: self.identity_target,
+            // Every server that resolves a route also reads the repo-scoped doc ID forms and runs the form migration.
+            repo_scoped_doc_ids: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }
@@ -315,6 +320,11 @@ pub(crate) enum RouteRefusal {
     DefaultBranchMissing { rule: RoutingRule, branch: String },
     /// A detached run cannot be routed while a rule targets a non-identity tier.
     DetachedNeedsBranch { rule: RoutingRule },
+    /// The repo's `[ingest.target]` is not usable: it names a key that never counts, or a value the repo does not
+    /// request.
+    WriteTargetInvalid { reason: String },
+    /// The repo requests several values for a key and names no `[ingest.target]`, so no one layer can be chosen.
+    WriteTargetNeeded { key: String, values: BTreeSet<String> },
     /// `--target-tier` names a tier the database does not have.
     UnknownTier { tier: TierName, known: Vec<String> },
     /// The target tier holds no layer that matches.
@@ -354,6 +364,14 @@ impl RouteRefusal {
             Self::DetachedNeedsBranch { rule } => format!(
                 "this run has a detached HEAD, and {rule} targets a non-identity tier, so the branch is unknown. \
                  Pass `--branch <name>` to declare the branch, or `--target-tier <tier>` to skip the rules."
+            ),
+            Self::WriteTargetInvalid { reason } => format!("the repo's `[ingest.target]` cannot be used: {reason}"),
+            Self::WriteTargetNeeded { key, values } => format!(
+                "the repo requests several values for the selector `{key}` ({}), so one layer cannot be chosen from \
+                 them. Add an `[ingest.target]` table to the repo's `.elastane.toml` that names one value for `{key}`, \
+                 such as `{key} = \"{}\"`.",
+                values.iter().cloned().collect::<Vec<_>>().join(", "),
+                values.iter().next().map(String::as_str).unwrap_or("value"),
             ),
             Self::UnknownTier { tier, known } => {
                 format!("tier `{tier}` is not in the hierarchy (tiers: {})", known.join(", "))
@@ -477,6 +495,9 @@ pub(crate) fn resolve_route(
     let identity_tier = facts.hierarchy.identity_tier();
     let default_branch = default_branch.map(str::trim).filter(|value| !value.is_empty());
 
+    // A write target that the repo does not request is a config error whatever tier the run reaches.
+    check_write_target(facts.write_target, facts.requested_selectors)?;
+
     // The identity target is written as the principal's own layer. A registered layer in another tier would send an
     // identity-target run to a shared layer, so refuse it. A layer that does not exist yet is created by the
     // get-or-create seam in the identity tier.
@@ -563,16 +584,72 @@ fn match_branch<'a>(
     Ok(None)
 }
 
-/// The one layer in `tier` that is active and whose selectors the requested ones satisfy.
+/// Checks the repo's `[ingest.target]` against the selectors the repo requested.
+///
+/// The target must name only keys that count for routing, and only values the repo requests. A target outside the
+/// requested set would pick a layer the session was never activated for.
+fn check_write_target(
+    write_target: &BTreeMap<String, String>,
+    requested: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), RouteRefusal> {
+    for (key, value) in write_target {
+        if ROUTING_EXCLUDED_SELECTOR_KEYS.contains(&key.as_str()) {
+            return Err(RouteRefusal::WriteTargetInvalid {
+                reason: format!(
+                    "`{key}` never counts for routing. Remove it. Keys that never count: {}",
+                    ROUTING_EXCLUDED_SELECTOR_KEYS.join(", ")
+                ),
+            });
+        }
+        if !requested.get(key).is_some_and(|values| values.contains(value)) {
+            let requested_values = requested
+                .get(key)
+                .map(|values| values.iter().cloned().collect::<Vec<_>>().join(", "))
+                .unwrap_or_else(|| "none".to_string());
+            return Err(RouteRefusal::WriteTargetInvalid {
+                reason: format!(
+                    "`{key} = \"{value}\"` is not among the values the repo requests under `[project.selectors]` \
+                     (requested: {requested_values})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The selectors that choose a layer in a shared tier.
+///
+/// The repo's `[ingest.target]` when it has one. Otherwise the requested selectors, when every one that counts has a
+/// single value. A key with several values has no one layer to pick, so the run fails and names it.
+fn selectors_for_layer(facts: &RouteFacts<'_>) -> Result<BTreeMap<String, BTreeSet<String>>, RouteRefusal> {
+    if !facts.write_target.is_empty() {
+        return Ok(facts
+            .write_target
+            .iter()
+            .map(|(key, value)| (key.clone(), BTreeSet::from([value.clone()])))
+            .collect());
+    }
+    let mut tried = BTreeMap::new();
+    for (key, values) in facts.requested_selectors {
+        if ROUTING_EXCLUDED_SELECTOR_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        if values.len() != 1 {
+            return Err(RouteRefusal::WriteTargetNeeded {
+                key: key.clone(),
+                values: values.clone(),
+            });
+        }
+        tried.insert(key.clone(), values.clone());
+    }
+    Ok(tried)
+}
+
+/// The one layer in `tier` that is active and whose selectors the chosen ones satisfy.
 ///
 /// The `user` and `language` keys do not count. A layer that requires either can never match.
 fn pick_layer(facts: &RouteFacts<'_>, tier: &TierName, ctx: &RouteContext) -> Result<LayerId, RouteRefusal> {
-    let tried: BTreeMap<String, BTreeSet<String>> = facts
-        .requested_selectors
-        .iter()
-        .filter(|(key, _)| !ROUTING_EXCLUDED_SELECTOR_KEYS.contains(&key.as_str()))
-        .map(|(key, values)| (key.clone(), values.clone()))
-        .collect();
+    let tried = selectors_for_layer(facts)?;
 
     let in_tier = || facts.layers.iter().filter(|layer| layer.tier == *tier);
     let candidates: Vec<CandidateLayer> = in_tier()
@@ -649,6 +726,7 @@ fn authorize(
 pub(crate) fn resolve_local_route(
     manager: &elastane_engine::DatabaseManager,
     requested_selectors: &BTreeMap<String, BTreeSet<String>>,
+    write_target: &BTreeMap<String, String>,
     own_layer: &LayerId,
     source: &RouteSource,
     default_branch: Option<&str>,
@@ -681,6 +759,7 @@ pub(crate) fn resolve_local_route(
             layers: &layers,
             active_layer_ids: &active_layer_ids,
             requested_selectors,
+            write_target,
             own_layer,
             principal: None,
             policy: &policy,
@@ -772,6 +851,7 @@ mod tests {
         layers: Vec<LayerRegistration>,
         active: Vec<LayerId>,
         requested: BTreeMap<String, BTreeSet<String>>,
+        write_target: BTreeMap<String, String>,
         own: LayerId,
         principal: Option<AuthenticatedUser>,
         policy: FakePolicy,
@@ -792,6 +872,7 @@ mod tests {
                 layers,
                 active,
                 requested: requested(&[("project", &["web"]), ("user", &["alice"])]),
+                write_target: BTreeMap::new(),
                 own: layer_id("alice"),
                 principal: None,
                 policy: FakePolicy::default(),
@@ -806,6 +887,7 @@ mod tests {
                     layers: &self.layers,
                     active_layer_ids: &self.active,
                     requested_selectors: &self.requested,
+                    write_target: &self.write_target,
                     own_layer: &self.own,
                     principal: self.principal.as_ref(),
                     policy: &self.policy,
@@ -1008,14 +1090,95 @@ mod tests {
 
     #[test]
     fn several_matching_layers_are_ambiguous() {
+        // A layer with no selectors beside `project=web` matches the same request. The registry refuses to create
+        // such a pair, so this is a database that predates that check.
         let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
-        fx.requested = requested(&[("project", &["web", "api"])]);
+        fx.layers.push(registration("@shared/project/", "project", &[]));
+        fx.active = fx.layers.iter().map(|l| l.layer_id.clone()).collect();
         let err = fx.branch("main", None).unwrap_err();
         let message = err.message();
         assert!(matches!(err, RouteRefusal::Ambiguous { .. }));
         assert!(message.contains("2 layers"), "{message}");
         assert!(message.contains("project=web"), "{message}");
-        assert!(message.contains("project=api"), "{message}");
+    }
+
+    #[test]
+    fn several_requested_values_need_a_write_target_and_the_error_names_the_key() {
+        let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
+        fx.requested = requested(&[("project", &["web", "api"])]);
+        let err = fx.branch("main", None).unwrap_err();
+        let message = err.message();
+        assert!(matches!(err, RouteRefusal::WriteTargetNeeded { .. }));
+        assert!(message.contains("`project`"), "{message}");
+        assert!(message.contains("[ingest.target]"), "{message}");
+        assert!(message.contains("api, web"), "{message}");
+    }
+
+    #[test]
+    fn a_write_target_lets_a_repo_that_requests_several_values_route() {
+        let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
+        fx.requested = requested(&[("project", &["web", "api"])]);
+        fx.write_target = BTreeMap::from([("project".to_string(), "api".to_string())]);
+        let route = fx.branch("main", None).unwrap();
+        assert_eq!(route.layer_id, layer_id("@shared/project/project=api"));
+    }
+
+    #[test]
+    fn a_write_target_that_the_repo_does_not_request_is_refused_whatever_the_tier() {
+        let mut fx = Fixture::new(vec![]);
+        fx.requested = requested(&[("project", &["web"])]);
+        fx.write_target = BTreeMap::from([("project".to_string(), "api".to_string())]);
+        // An identity-tier run is refused too: the committed config is wrong either way.
+        let err = fx.branch("main", None).unwrap_err();
+        assert!(
+            matches!(err, RouteRefusal::WriteTargetInvalid { .. }),
+            "{}",
+            err.message()
+        );
+        assert!(err.message().contains("project = \"api\""), "{}", err.message());
+        assert!(err.message().contains("requested: web"), "{}", err.message());
+    }
+
+    #[test]
+    fn a_write_target_never_names_the_user_or_language_keys() {
+        let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
+        for key in ["user", "language"] {
+            fx.requested = requested(&[("project", &["web"]), (key, &["x"])]);
+            fx.write_target = BTreeMap::from([(key.to_string(), "x".to_string())]);
+            let err = fx.branch("main", None).unwrap_err();
+            assert!(matches!(err, RouteRefusal::WriteTargetInvalid { .. }));
+            assert!(err.message().contains(key), "{}", err.message());
+        }
+    }
+
+    #[test]
+    fn a_write_target_replaces_the_requested_set_when_it_picks_the_layer() {
+        let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
+        fx.layers = vec![
+            registration("alice", "user", &[("user", "alice")]),
+            registration("web-ui", "project", &[("project", "web"), ("team", "ui")]),
+            registration("web", "project", &[("project", "web")]),
+        ];
+        fx.active = fx.layers.iter().map(|l| l.layer_id.clone()).collect();
+        fx.requested = requested(&[("project", &["web"]), ("team", &["ui"])]);
+        // With no target, both layers match the requested set.
+        assert!(matches!(
+            fx.branch("main", None).unwrap_err(),
+            RouteRefusal::Ambiguous { .. }
+        ));
+        // The target names only `project`, so the layer that also needs `team` no longer matches.
+        fx.write_target = BTreeMap::from([("project".to_string(), "web".to_string())]);
+        assert_eq!(fx.branch("main", None).unwrap().layer_id, layer_id("web"));
+    }
+
+    #[test]
+    fn a_multi_valued_language_key_does_not_need_a_write_target() {
+        let mut fx = Fixture::new(vec![branch_rule(1, "main", "project")]);
+        fx.requested = requested(&[("project", &["web"]), ("language", &["rust", "go"])]);
+        assert_eq!(
+            fx.branch("main", None).unwrap().layer_id,
+            layer_id("@shared/project/project=web")
+        );
     }
 
     #[test]
@@ -1155,16 +1318,34 @@ mod tests {
 
         let own = layer_id("alice");
         let source = RouteSource::Branch("main".to_string());
-        let route = |pairs: &[(&str, &[&str])]| resolve_local_route(&manager, &requested(pairs), &own, &source, None);
+        let no_target = BTreeMap::new();
+        let route = |pairs: &[(&str, &[&str])]| {
+            resolve_local_route(&manager, &requested(pairs), &no_target, &own, &source, None)
+        };
 
         let web = route(&[("project", &["web"])]).unwrap();
         assert_eq!(web.layer_id, layer_id("web"));
         assert!(matches!(web.verdict, WriteVerdict::Unrestricted));
         assert_eq!(route(&[("project", &["api"])]).unwrap().layer_id, layer_id("api"));
 
-        // Both layers match a request for both projects.
+        // A request for both projects names no one layer, so it needs a write target.
         let both = route(&[("project", &["web", "api"])]).unwrap_err();
-        assert!(matches!(both, RouteRefusal::Ambiguous { .. }), "{}", both.message());
+        assert!(
+            matches!(both, RouteRefusal::WriteTargetNeeded { .. }),
+            "{}",
+            both.message()
+        );
+        let target = BTreeMap::from([("project".to_string(), "api".to_string())]);
+        let chosen = resolve_local_route(
+            &manager,
+            &requested(&[("project", &["web", "api"])]),
+            &target,
+            &own,
+            &source,
+            None,
+        )
+        .unwrap();
+        assert_eq!(chosen.layer_id, layer_id("api"));
 
         // With no selectors, neither project layer is in the active set.
         let none = route(&[]).unwrap_err();

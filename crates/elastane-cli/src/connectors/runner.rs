@@ -351,7 +351,7 @@ pub(crate) fn ingest_documents(
     let target = transport::resolve_instance_target(&instance_str)?;
 
     // A connector has no git checkout, so it sends `not-a-git-source` unless it names `--target-tier`.
-    let setup = ingest_route::plan_connector_run(config_path, route_flags);
+    let setup = ingest_route::plan_connector_run(config_path, route_flags)?;
 
     // One run UUID per invocation; connectors have no source repository revision.
     let ingestion_run = IngestionRunMeta {
@@ -1030,7 +1030,8 @@ mod tests {
         let (base, recorded) = recording_server(&rt);
         let docs = fetched_docs(&rt);
         let transport = Transport::remote_static(base.clone(), None);
-        let setup = ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default());
+        let setup =
+            ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default()).unwrap();
 
         persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
 
@@ -1061,7 +1062,7 @@ mod tests {
             branch: None,
             target_tier: Some("project".to_string()),
         };
-        let setup = ingest_route::plan_connector_run(&config, &flags);
+        let setup = ingest_route::plan_connector_run(&config, &flags).unwrap();
 
         persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
 

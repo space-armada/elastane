@@ -92,6 +92,26 @@ pub trait Layer: Send + Sync {
     /// no node with the given canonical ID exists.
     fn remove_node(&self, canonical_id: &str) -> Result<bool>;
 
+    /// Soft-deletes only the live copy of a node, leaving every retired copy's own `retired_at` alone.
+    ///
+    /// [`Self::remove_node`] stamps every copy with the ID. An upsert that changes content leaves the old copy
+    /// retired beside the new one, so stamping them all overwrites the earlier retire times. Returns `Ok(true)` if a
+    /// live copy was found and retired, `Ok(false)` if none exists.
+    fn retire_live_node(&self, canonical_id: &str) -> Result<bool>;
+
+    /// Inserts a directed edge between the live copies of two nodes, matched by canonical ID.
+    ///
+    /// [`Self::insert_edge`] matches every copy of each end, so a node with retired copies gains one edge per pair.
+    /// This pins both ends to the live copy. Returns `Ok(true)` if both ends have a live copy and the edge was
+    /// written, `Ok(false)` if either end has none.
+    fn insert_edge_between_live(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+    ) -> Result<bool>;
+
     /// Inverse of [`Self::remove_node`]: clears the `retired_at` property on a
     /// soft-deleted node so it becomes visible to default queries again.
     ///

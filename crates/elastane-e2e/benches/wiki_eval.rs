@@ -44,8 +44,8 @@ use elastane_engine::{AggregateDirection, DatabaseManager, LayerStack};
 use elastane_inference::{EmbedKind, EmbeddingProvider, FakeEmbeddingProvider};
 
 use elastane_e2e::wiki_eval::{
-    GraphQueryCase, Label, QueryCase, Relevance, Section, load_wiki_query_set, reference_node_slug, resolve_section,
-    wiki_corpus_dir,
+    GraphQueryCase, Label, QueryCase, Relevance, Section, copy_wiki_corpus, load_wiki_query_set, reference_node_slug,
+    resolve_section,
 };
 use elastane_e2e::{Project, tempdir};
 
@@ -255,7 +255,7 @@ fn main() {
         ],
     );
 
-    let corpus = wiki_corpus_dir();
+    let corpus = copy_wiki_corpus(tmp.path());
     let instance = format!("local://{}", project.slug());
     let ingest_out = run_cli(
         &project,

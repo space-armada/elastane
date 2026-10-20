@@ -106,6 +106,10 @@ pub const EDGE_PROP_DETECTED_AT: &str = "detected_at";
 /// constants regardless of which pass emitted the edge.
 pub const METHOD_EMBEDDING: &str = "embedding";
 
+/// Method string recorded on edges the ingest form-migration step writes, from a new-form section to the legacy
+/// section it replaces. See [`crate::form_migration`].
+pub const METHOD_FORM_MIGRATION: &str = "form-migration";
+
 /// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
 /// the heuristic lineage pass produces on each successor node. Operators
 /// wanting "show me lineage edges added by the heuristic pass" join the
@@ -515,7 +519,7 @@ pub fn revert_lineage_edges(
 /// NULL` filter (which would hide every lineage edge by construction, since
 /// every SUPERSEDES target is a soft-marked orphan) by issuing a direct GQL
 /// query.
-fn read_existing_supersedes_targets(layer: &dyn Layer, canonical_id: &str) -> Result<HashSet<String>> {
+pub(crate) fn read_existing_supersedes_targets(layer: &dyn Layer, canonical_id: &str) -> Result<HashSet<String>> {
     let mut params = HashMap::new();
     params.insert("cid".to_owned(), Value::String(canonical_id.into()));
     let result = layer.execute_query_with_params(
@@ -884,6 +888,19 @@ mod tests {
         assert_eq!(parts.0, "docs");
         assert_eq!(parts.1, "guide/intro.md");
         assert_eq!(parts.2, "setup");
+    }
+
+    #[test]
+    fn parse_namespace_and_anchor_reads_repo_and_corpus_form_ids() {
+        let repo = parse_namespace_and_anchor("@repo/github.com/org/web:docs/guide.md:setup/db").unwrap();
+        assert_eq!(repo.0, "@repo/github.com/org/web");
+        assert_eq!(repo.1, "docs/guide.md");
+        assert_eq!(repo.2, "setup/db");
+        let corpus = parse_namespace_and_anchor("@corpus/wiki:a.md:intro").unwrap();
+        assert_eq!(
+            corpus,
+            ("@corpus/wiki".to_owned(), "a.md".to_owned(), "intro".to_owned())
+        );
     }
 
     #[test]

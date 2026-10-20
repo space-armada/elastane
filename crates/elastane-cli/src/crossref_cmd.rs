@@ -154,6 +154,10 @@ impl PageIndex {
 /// (parsed numerically so `"2"` precedes `"10"`), and the canonical ID breaks
 /// ties deterministically, so even a page of ordinal-less chunks resolves
 /// stably.
+///
+/// `source_dir` is the first segment of the path-form doc ID, marker included.
+/// That is a repo or corpus key, or the directory basename for legacy IDs. Two
+/// repos that hold the same path index two pages.
 fn build_page_index(chunks: &[DocChunk]) -> PageIndex {
     // Gather chunks per path key, preserving everything needed for the rep pick
     // and anchor map.
@@ -1230,6 +1234,59 @@ mod tests {
         assert_eq!(
             resolve(&bad_frag, &citing, &index),
             Resolution::Page("ingest:doc:docs:other.md:_root".into())
+        );
+    }
+
+    #[test]
+    fn pages_of_two_repos_with_one_path_stay_apart_and_links_stay_in_the_repo() {
+        // `source_directory` is the first segment of the path-form ID, marker included. Two repos that both hold
+        // `docs/other.md` therefore index two pages, and a relative link resolves inside the citing repo.
+        let web = "@repo/github.com/o/web";
+        let api = "@repo/github.com/o/api";
+        let chunks = vec![
+            doc_chunk(
+                &format!("ingest:doc:{web}:docs/other.md:_root"),
+                web,
+                "docs/other.md",
+                "_root",
+                Some(0),
+            ),
+            doc_chunk(
+                &format!("ingest:doc:{api}:docs/other.md:_root"),
+                api,
+                "docs/other.md",
+                "_root",
+                Some(0),
+            ),
+        ];
+        let index = build_page_index(&chunks);
+        assert_eq!(index.pages.len(), 2, "one page per repo");
+
+        let link = Link::Markdown {
+            dest: "other.md".into(),
+            fragment: None,
+        };
+        let from_web = doc_chunk(
+            &format!("ingest:doc:{web}:docs/guide.md:_root"),
+            web,
+            "docs/guide.md",
+            "_root",
+            Some(0),
+        );
+        assert_eq!(
+            resolve(&link, &from_web, &index),
+            Resolution::Page(format!("ingest:doc:{web}:docs/other.md:_root"))
+        );
+        let from_api = doc_chunk(
+            &format!("ingest:doc:{api}:docs/guide.md:_root"),
+            api,
+            "docs/guide.md",
+            "_root",
+            Some(0),
+        );
+        assert_eq!(
+            resolve(&link, &from_api, &index),
+            Resolution::Page(format!("ingest:doc:{api}:docs/other.md:_root"))
         );
     }
 

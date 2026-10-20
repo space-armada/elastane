@@ -1361,6 +1361,7 @@ dependencies = [
  "elastane-engine",
  "elastane-inference",
  "escargot",
+ "grafeo",
  "insta",
  "libc",
  "predicates",

@@ -278,6 +278,59 @@ pub fn git_repo(path: &Path) {
     run_git(path, ["config", "tag.gpgsign", "false"]);
 }
 
+/// Adds the `origin` remote to a fixture repo. The URL is never contacted. Ingestion reads it for the repo identity.
+pub fn git_add_origin(repo: &Path, url: &str) {
+    run_git(repo, ["remote", "add", "origin", url]);
+}
+
+/// Removes the `origin` remote from a fixture repo.
+pub fn git_remove_origin(repo: &Path) {
+    run_git(repo, ["remote", "remove", "origin"]);
+}
+
+/// The canonical IDs of the live ingested-doc nodes in one layer, sorted.
+///
+/// Opens the database with [`DatabaseManager::open_existing`], which takes the advisory lock. Call it only when the
+/// database is quiescent, with no running `serve` child.
+pub fn live_doc_ids(db_dir: &Path, layer_id: &str) -> Vec<String> {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let stack = manager.build_layer_stack().expect("build layer stack");
+    let layer = stack
+        .get_layer(layer_id)
+        .unwrap_or_else(|| panic!("no layer `{layer_id}`"));
+    let mut ids: Vec<String> = layer
+        .list_canonical_ids()
+        .expect("list canonical ids")
+        .into_iter()
+        .filter(|id| id.starts_with("ingest:doc:"))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Every `SUPERSEDES` edge in one layer as `(from, to)` canonical IDs, sorted. Retired targets are included, since
+/// that is where such an edge points.
+///
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn supersedes_edges(db_dir: &Path, layer_id: &str) -> Vec<(String, String)> {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let stack = manager.build_layer_stack().expect("build layer stack");
+    let layer = stack
+        .get_layer(layer_id)
+        .unwrap_or_else(|| panic!("no layer `{layer_id}`"));
+    let result = layer
+        .execute_query("MATCH (a)-[:SUPERSEDES]->(b) RETURN a.canonical_id, b.canonical_id")
+        .expect("query SUPERSEDES edges");
+    let text = |value: &grafeo::Value| match value {
+        grafeo::Value::String(s) => s.to_string(),
+        other => panic!("canonical_id is not a string: {other:?}"),
+    };
+    let mut edges: Vec<(String, String)> = result.rows().iter().map(|row| (text(&row[0]), text(&row[1]))).collect();
+    edges.sort();
+    edges.dedup();
+    edges
+}
+
 /// Writes `contents` to `<repo>/<name>`, stages it, and creates a commit
 /// with `message`. Pins author/committer identity and timestamps via the
 /// `GIT_AUTHOR_*` / `GIT_COMMITTER_*` env vars so user-global config and

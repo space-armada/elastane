@@ -13,6 +13,7 @@ pub mod fact_reinforcement;
 pub mod fact_review;
 pub mod fact_semantic;
 pub mod fact_verify;
+pub mod form_migration;
 pub mod gc;
 pub mod graph_traversal;
 mod layer_stack;

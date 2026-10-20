@@ -3,7 +3,8 @@
 //! A frontmatter page id (`id`/`page_id`/`page-id`) plus a corpus
 //! `--source-system` selects the id-form canonical ID
 //! (`ingest:doc:{source_system}:{page_id}:{anchor}`); its absence keeps the
-//! path-form fallback (`ingest:doc:{source_dir}:{relative_path}:{anchor}`). The
+//! path-form fallback, which for a directory outside git that names a corpus is
+//! `ingest:doc:@corpus/{source_system}:{relative_path}:{anchor}`. The
 //! id form is what lets a page survive a source-side rename or move without
 //! churning a new node.
 //!
@@ -195,8 +196,8 @@ fn frontmatter_page_id_selects_id_form_and_absence_falls_back_to_path() {
         "id-form identity must not embed the file path; got `{keyed_id}`",
     );
 
-    // The un-keyed page keeps the path-form fallback: source_dir + relative_path,
-    // untouched by the page-id machinery or the --source-system flag.
+    // The un-keyed page keeps a path form. The directory is outside git and the run names a corpus, so the corpus
+    // name takes the place of the directory basename, behind its marker.
     let plain_hits = search_hits(&project, "pangolin teardown checklist");
     let plain = plain_hits
         .iter()
@@ -204,8 +205,8 @@ fn frontmatter_page_id_selects_id_form_and_absence_falls_back_to_path() {
         .unwrap_or_else(|| panic!("no hit resolved to the plain page; got {plain_hits:?}"));
     let plain_id = plain["canonical_id"].as_str().expect("canonical_id is a string");
     assert!(
-        plain_id.starts_with("ingest:doc:docs:plain.md:"),
-        "un-keyed page must take the path form; got `{plain_id}`",
+        plain_id.starts_with("ingest:doc:@corpus/confluence:plain.md:"),
+        "un-keyed page must take the corpus path form; got `{plain_id}`",
     );
     assert!(
         !plain_id.contains("12345"),

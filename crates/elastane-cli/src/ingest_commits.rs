@@ -18,6 +18,7 @@ use elastane_timeline::Timeline;
 use crate::git_tree::run_git;
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
+use crate::repo_identity::{REPO_NAME_BYTE_CAP, find_repo_identity};
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -37,14 +38,8 @@ const SKIP_PATTERNS: &[&str] = &[r"(?i)^fix typo", r"(?i)^wip\b", r"(?i)^formatt
 const IGNORE_GLOBS: &[&str] = &["*.lock", ".gitignore"];
 
 // ---------------------------------------------------------------------------
-// Repository identity caps
+// Commit canonical ID caps
 // ---------------------------------------------------------------------------
-
-/// Maximum byte length accepted for `--repo-name`.
-pub(crate) const REPO_NAME_BYTE_CAP: usize = 256;
-
-/// Maximum byte length accepted for an auto-derived normalized origin.
-const NORMALIZED_ORIGIN_BYTE_CAP: usize = 512;
 
 /// Static prefix shared by every commit canonical ID.
 const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
@@ -468,189 +463,12 @@ fn ensure_target_layer(manager: &mut DatabaseManager) -> CliResult<EnsuredLayer>
 // Repository identity (origin extraction + --repo-name override)
 // ---------------------------------------------------------------------------
 
-/// Clap value parser for `--repo-name`. Enforces the 256-byte cap and rejects empty values.
-pub(crate) fn parse_repo_name(s: &str) -> Result<String, String> {
-    if s.is_empty() {
-        return Err("--repo-name must not be empty".to_string());
-    }
-    if s.len() > REPO_NAME_BYTE_CAP {
-        return Err(format!(
-            "--repo-name is {} bytes, exceeds {}-byte cap",
-            s.len(),
-            REPO_NAME_BYTE_CAP
-        ));
-    }
-    Ok(s.to_string())
-}
-
-/// Normalize a git origin URL to `host/owner/repo` form.
-///
-/// Accepts ssh (scp-style and `ssh://`), git, http(s) URLs. Strips userinfo, port,
-/// query, fragment, trailing slash, and a `.git` suffix on the final path segment.
-/// Lowercases the host; preserves the case of owner/repo segments. Rejects local
-/// filesystem paths (including `file://`) — operators must use `--repo-name` instead.
-fn normalize_origin_url(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Err("empty origin URL".to_string());
-    }
-
-    let (host, raw_path) = if let Some(scheme_end) = s.find("://") {
-        let scheme = s[..scheme_end].to_ascii_lowercase();
-        match scheme.as_str() {
-            "ssh" | "git" | "https" | "http" => {}
-            "file" => {
-                return Err(format!(
-                    "origin appears to be a local filesystem path (`{raw}`); local paths do not provide stable cross-machine identity. Pass --repo-name <value> to set an explicit identity"
-                ));
-            }
-            other => return Err(format!("unsupported origin URL scheme `{other}`")),
-        }
-        let rest = &s[scheme_end + 3..];
-        let (authority, path) = match rest.find('/') {
-            Some(slash) => (&rest[..slash], &rest[slash + 1..]),
-            None => (rest, ""),
-        };
-        let authority = match authority.rsplit_once('@') {
-            Some((_, host_part)) => host_part,
-            None => authority,
-        };
-        let host = match authority.rsplit_once(':') {
-            Some((host_part, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host_part,
-            _ => authority,
-        };
-        if host.is_empty() {
-            return Err("origin URL missing host".to_string());
-        }
-        (host.to_string(), path.to_string())
-    } else if is_scp_form(s) {
-        let colon_pos = s.find(':').expect("scp form has a colon");
-        let authority = &s[..colon_pos];
-        let path = &s[colon_pos + 1..];
-        let host = match authority.rsplit_once('@') {
-            Some((_, h)) => h,
-            None => authority,
-        };
-        if host.is_empty() {
-            return Err("origin URL missing host".to_string());
-        }
-        (host.to_string(), path.to_string())
-    } else {
-        return Err(format!(
-            "origin appears to be a local filesystem path (`{raw}`); local paths do not provide stable cross-machine identity. Pass --repo-name <value> to set an explicit identity"
-        ));
-    };
-
-    let path_no_qf = raw_path.split(['?', '#']).next().unwrap_or("");
-    let path_trimmed = path_no_qf.trim_end_matches('/').trim_start_matches('/');
-    if path_trimmed.is_empty() {
-        return Err("origin URL has no path component".to_string());
-    }
-
-    let mut segments: Vec<&str> = path_trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
-    if segments.is_empty() {
-        return Err("origin URL has no path component".to_string());
-    }
-
-    let last = segments.pop().expect("segments non-empty");
-    let last = last.strip_suffix(".git").unwrap_or(last);
-    if last.is_empty() {
-        return Err("origin URL has empty repo segment".to_string());
-    }
-    segments.push(last);
-
-    if segments.len() < 2 {
-        return Err(format!(
-            "origin URL path must have at least owner/repo, got `{}`",
-            segments.join("/")
-        ));
-    }
-
-    let host_lower = host.to_ascii_lowercase();
-    Ok(format!("{host_lower}/{}", segments.join("/")))
-}
-
-/// Detect scp-style URLs (`user@host:path`). The pattern is: an `@`, then a host
-/// segment with no `/`, then a `:`, then a non-empty path.
-fn is_scp_form(s: &str) -> bool {
-    if s.contains("://") {
-        return false;
-    }
-    let Some(at_pos) = s.find('@') else {
-        return false;
-    };
-    let after_at = &s[at_pos + 1..];
-    let Some(colon_offset) = after_at.find(':') else {
-        return false;
-    };
-    if after_at[..colon_offset].contains('/') {
-        return false;
-    }
-    !after_at[colon_offset + 1..].is_empty()
-}
-
-/// Read and normalize the `origin` remote URL for the given repo.
-///
-/// Returns `Ok(None)` when no `origin` remote is configured (recoverable via
-/// `--repo-name`). Returns `Err` for any other git failure, for an unparseable
-/// origin URL, or when the normalized form exceeds the 512-byte cap.
-fn extract_normalized_origin(repo_path: &Path) -> CliResult<Option<String>> {
-    let output = std::process::Command::new("git")
-        .args(["remote", "get-url", "origin"])
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| CliError::GitCommand {
-            reason: format!("failed to run git: {e}"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.to_lowercase().contains("no such remote") {
-            return Ok(None);
-        }
-        return Err(CliError::GitCommand {
-            reason: format!(
-                "git remote get-url origin failed (exit {}): {}",
-                output.status.code().unwrap_or(-1),
-                stderr.trim()
-            ),
-        });
-    }
-
-    let raw_stdout = String::from_utf8(output.stdout).map_err(|e| CliError::GitCommand {
-        reason: format!("non-UTF-8 git output: {e}"),
-    })?;
-    let raw = raw_stdout.trim();
-
-    let normalized = normalize_origin_url(raw).map_err(|reason| CliError::IngestCommits {
-        reason: format!("failed to normalize origin URL `{raw}`: {reason}. Pass --repo-name <value> to override"),
-    })?;
-
-    if normalized.len() > NORMALIZED_ORIGIN_BYTE_CAP {
-        return Err(CliError::IngestCommits {
-            reason: format!(
-                "normalized origin `{normalized}` is {} bytes, exceeds {}-byte cap. \
-This indicates an unusual origin URL — investigate `git remote get-url origin` rather than working around it. \
-If the value is intentional, pass --repo-name <value> (max {} bytes) to override",
-                normalized.len(),
-                NORMALIZED_ORIGIN_BYTE_CAP,
-                REPO_NAME_BYTE_CAP
-            ),
-        });
-    }
-
-    Ok(Some(normalized))
-}
-
 /// Resolve the repository identity used for deterministic canonical IDs.
 ///
 /// Precedence: explicit `--repo-name` overrides origin. When neither is
 /// available, fail loudly with both remediations in the error message.
 fn resolve_repo_identity(repo_path: &Path, repo_name_override: Option<&str>) -> CliResult<String> {
-    if let Some(name) = repo_name_override {
-        return Ok(name.to_string());
-    }
-    match extract_normalized_origin(repo_path)? {
+    match find_repo_identity(RunKind::Commits, repo_path, repo_name_override)? {
         Some(identity) => Ok(identity),
         None => Err(CliError::IngestCommits {
             reason: "no `origin` remote configured and no --repo-name provided. Either:\n  \
@@ -1372,6 +1190,7 @@ async fn run_remote(
             routing: route.routing.clone(),
             tip: None,
             doc_files: Vec::new(),
+            form_migration: None,
         };
         let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
@@ -1416,6 +1235,7 @@ async fn run_remote(
                     resolved_shas,
                 }),
                 doc_files: Vec::new(),
+                form_migration: None,
             };
             post_json(transport, "/memory/add-batch", &request, session_id)
                 .await
@@ -2172,166 +1992,6 @@ mod tests {
         assert!(shallow_boundary(dir.path()).unwrap().is_empty());
     }
 
-    // ── normalize_origin_url ─────────────────────────────────────────
-
-    #[test]
-    fn normalize_ssh_scp_form() {
-        assert_eq!(
-            normalize_origin_url("git@github.com:foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_ssh_explicit() {
-        assert_eq!(
-            normalize_origin_url("ssh://git@github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_https_with_git_suffix() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_https_no_suffix() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_https_trailing_slash() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar/").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_multilevel_path() {
-        assert_eq!(
-            normalize_origin_url("https://gitlab.com/group/subgroup/project.git").unwrap(),
-            "gitlab.com/group/subgroup/project"
-        );
-    }
-
-    #[test]
-    fn normalize_strips_userinfo() {
-        assert_eq!(
-            normalize_origin_url("https://user:token@github.com/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_strips_port() {
-        assert_eq!(
-            normalize_origin_url("https://github.com:443/foo/bar.git").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_lowercases_host_preserves_path_case() {
-        assert_eq!(
-            normalize_origin_url("https://GitHub.COM/foo/Bar.git").unwrap(),
-            "github.com/foo/Bar"
-        );
-    }
-
-    #[test]
-    fn normalize_ssh_and_https_collapse() {
-        let ssh = normalize_origin_url("git@github.com:foo/bar.git").unwrap();
-        let https = normalize_origin_url("https://github.com/foo/bar.git").unwrap();
-        assert_eq!(ssh, https);
-    }
-
-    #[test]
-    fn normalize_strips_query_and_fragment() {
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git?ref=main").unwrap(),
-            "github.com/foo/bar"
-        );
-        assert_eq!(
-            normalize_origin_url("https://github.com/foo/bar.git#frag").unwrap(),
-            "github.com/foo/bar"
-        );
-    }
-
-    #[test]
-    fn normalize_rejects_empty() {
-        assert!(normalize_origin_url("").is_err());
-        assert!(normalize_origin_url("   ").is_err());
-    }
-
-    #[test]
-    fn normalize_rejects_no_path() {
-        let err = normalize_origin_url("https://github.com").unwrap_err();
-        assert!(err.contains("no path") || err.contains("owner/repo"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_single_segment() {
-        let err = normalize_origin_url("https://github.com/foo").unwrap_err();
-        assert!(err.contains("owner/repo"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_unsupported_scheme() {
-        let err = normalize_origin_url("ftp://example.com/foo/bar").unwrap_err();
-        assert!(err.contains("scheme"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_local_path() {
-        let err = normalize_origin_url("/srv/repos/bar.git").unwrap_err();
-        assert!(err.contains("local") && err.contains("--repo-name"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_file_url() {
-        let err = normalize_origin_url("file:///srv/repos/bar.git").unwrap_err();
-        assert!(err.contains("local") && err.contains("--repo-name"), "got: {err}");
-    }
-
-    #[test]
-    fn normalize_rejects_dot_git_only_segment() {
-        let err = normalize_origin_url("https://github.com/foo/.git").unwrap_err();
-        assert!(err.contains("empty repo segment"), "got: {err}");
-    }
-
-    // ── parse_repo_name ──────────────────────────────────────────────
-
-    #[test]
-    fn repo_name_accepts_simple() {
-        assert_eq!(parse_repo_name("my-repo").unwrap(), "my-repo");
-    }
-
-    #[test]
-    fn repo_name_rejects_empty() {
-        assert!(parse_repo_name("").is_err());
-    }
-
-    #[test]
-    fn repo_name_accepts_exactly_256_bytes() {
-        let s = "a".repeat(REPO_NAME_BYTE_CAP);
-        assert_eq!(parse_repo_name(&s).unwrap().len(), REPO_NAME_BYTE_CAP);
-    }
-
-    #[test]
-    fn repo_name_rejects_over_cap() {
-        let s = "a".repeat(REPO_NAME_BYTE_CAP + 1);
-        let err = parse_repo_name(&s).unwrap_err();
-        assert!(err.contains("256"), "got: {err}");
-    }
-
     // ── build_commit_canonical_id ───────────────────────────────────
 
     #[test]
@@ -2379,23 +2039,14 @@ mod tests {
     #[test]
     fn canonical_id_ssh_and_https_collapse() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let ssh_norm = normalize_origin_url("git@github.com:foo/bar.git").unwrap();
-        let https_norm = normalize_origin_url("https://github.com/foo/bar.git").unwrap();
+        let ssh_norm = crate::repo_identity::normalize_origin_url("git@github.com:foo/bar.git").unwrap();
+        let https_norm = crate::repo_identity::normalize_origin_url("https://github.com/foo/bar.git").unwrap();
         let ssh_id = build_commit_canonical_id(&ssh_norm, sha).unwrap();
         let https_id = build_commit_canonical_id(&https_norm, sha).unwrap();
         assert_eq!(ssh_id, https_id);
     }
 
-    #[test]
-    fn repo_name_byte_cap_uses_bytes_not_chars() {
-        // 200 chars of 3-byte UTF-8 = 600 bytes — over the 256-byte cap.
-        let s = "日".repeat(200);
-        assert_eq!(s.chars().count(), 200);
-        assert!(s.len() > REPO_NAME_BYTE_CAP);
-        assert!(parse_repo_name(&s).is_err());
-    }
-
-    // ── integration: extract_normalized_origin and resolve_repo_identity ──
+    // ── integration: resolve_repo_identity ──
 
     fn init_test_repo(repo: &Path) {
         std::process::Command::new("git")
@@ -2421,52 +2072,6 @@ mod tests {
             .current_dir(repo)
             .output()
             .unwrap();
-    }
-
-    #[test]
-    fn extract_origin_from_real_repo_https() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        add_origin(repo, "https://github.com/foo/bar.git");
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert_eq!(result, Some("github.com/foo/bar".to_string()));
-    }
-
-    #[test]
-    fn extract_origin_from_real_repo_ssh() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        add_origin(repo, "git@github.com:foo/bar.git");
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert_eq!(result, Some("github.com/foo/bar".to_string()));
-    }
-
-    #[test]
-    fn extract_origin_missing_returns_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-
-        let result = extract_normalized_origin(repo).unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn extract_origin_rejects_unparseable() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        init_test_repo(repo);
-        // A URL that parses as URL-style but has only one path segment.
-        add_origin(repo, "https://github.com/foo");
-
-        let err = extract_normalized_origin(repo).unwrap_err();
-        let reason = format!("{err}");
-        assert!(reason.contains("owner/repo"), "got: {reason}");
-        assert!(reason.contains("--repo-name"), "got: {reason}");
     }
 
     #[test]

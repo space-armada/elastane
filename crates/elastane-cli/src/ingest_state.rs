@@ -10,16 +10,21 @@
 use elastane_core::{LayerId, LayerRegistry};
 use elastane_engine::LayerStack;
 use elastane_protocol::{
-    CatchUpQuery, CatchUpState, DocFileDone, IngestTipDto, IngestionRunMeta, MemoryAddRequest, MemoryAddResponse,
-    TipAdd,
+    CatchUpQuery, CatchUpState, DocFileDone, FormMigrationReport, FormMigrationRequest, IngestTipDto, IngestionRunMeta,
+    MemoryAddRequest, MemoryAddResponse, TipAdd,
 };
 
 use crate::memory_ingest::IngestError;
 
 /// Most doc files one batch may name.
 const MAX_DOC_FILES: usize = 1000;
+/// Most files one form-migration step may name. A longer listing goes in several requests.
+pub(crate) const MAX_MIGRATION_FILES: usize = 1000;
 /// Longest doc key or relative path, in bytes. A doc ID is capped at 2048.
 const MAX_FIELD_BYTES: usize = 1024;
+/// Longest relative path or page name, in bytes. Doc ID derivation caps the whole ID at 2048 and nothing narrower on
+/// the path, so a path any shorter would let a file ingest and then refuse its own skip entry or migration.
+const MAX_PATH_BYTES: usize = 2048;
 /// Longest content hash, in bytes.
 const MAX_HASH_BYTES: usize = 128;
 
@@ -77,17 +82,21 @@ pub(crate) fn load_catch_up(
 pub(crate) fn check_request(
     tip: Option<&TipAdd>,
     doc_files: &[DocFileDone],
+    form_migration: Option<&FormMigrationRequest>,
     item_count: usize,
     has_routing: bool,
     ingestion_run: Option<&IngestionRunMeta>,
 ) -> Result<(), IngestError> {
-    if tip.is_none() && doc_files.is_empty() {
+    if tip.is_none() && doc_files.is_empty() && form_migration.is_none() {
         return Ok(());
     }
     if !has_routing {
         return Err(IngestError::Invalid(
-            "a batch that records catch-up state must carry its routing input".to_string(),
+            "a batch that records catch-up state or migrates doc forms must carry its routing input".to_string(),
         ));
+    }
+    if let Some(migration) = form_migration {
+        check_form_migration(migration)?;
     }
     if let Some(tip) = tip {
         if tip.repo.len() > MAX_FIELD_BYTES {
@@ -119,12 +128,12 @@ pub(crate) fn check_request(
             ));
         }
         if file.key.len() > MAX_FIELD_BYTES
-            || file.relative_path.len() > MAX_FIELD_BYTES
+            || file.relative_path.len() > MAX_PATH_BYTES
             || file.content_hash.len() > MAX_HASH_BYTES
         {
             return Err(IngestError::Invalid(format!(
-                "doc file `{}` has a key, path, or hash over the limits ({MAX_FIELD_BYTES} bytes for a key or path, \
-                 {MAX_HASH_BYTES} for a hash)",
+                "doc file `{}` has a key, path, or hash over the limits ({MAX_FIELD_BYTES} bytes for a key, \
+                 {MAX_PATH_BYTES} for a path, {MAX_HASH_BYTES} for a hash)",
                 file.relative_path.chars().take(64).collect::<String>()
             )));
         }
@@ -149,6 +158,41 @@ pub(crate) fn check_request(
     ranges.sort_unstable();
     if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
         return Err(IngestError::Invalid("doc files name overlapping items".to_string()));
+    }
+    Ok(())
+}
+
+/// Refuses a form-migration step over the limits, before any page is read.
+///
+/// A page key becomes a prefix of doc IDs, which are split on `:`. A key that holds one could name another page.
+fn check_form_migration(migration: &FormMigrationRequest) -> Result<(), IngestError> {
+    if migration.files.len() > MAX_MIGRATION_FILES {
+        return Err(IngestError::Invalid(format!(
+            "{} files exceed the form-migration limit of {MAX_MIGRATION_FILES} per request",
+            migration.files.len()
+        )));
+    }
+    for file in &migration.files {
+        for key in [&file.own, &file.legacy] {
+            if key.namespace.is_empty() || key.name.is_empty() {
+                return Err(IngestError::Invalid(
+                    "a form-migration page needs a namespace and a name".to_string(),
+                ));
+            }
+            if key.namespace.len() > MAX_FIELD_BYTES || key.name.len() > MAX_PATH_BYTES {
+                return Err(IngestError::Invalid(format!(
+                    "a form-migration page is over the limits ({MAX_FIELD_BYTES} bytes for a namespace, \
+                     {MAX_PATH_BYTES} for a name): `{}`",
+                    key.name.chars().take(64).collect::<String>()
+                )));
+            }
+            if key.namespace.contains(':') || key.name.contains(':') {
+                return Err(IngestError::Invalid(format!(
+                    "a form-migration page must be colon-free, since `:` separates doc ID segments: `{}`",
+                    key.name.chars().take(64).collect::<String>()
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -239,6 +283,29 @@ pub(crate) fn check_run_revision(
     Ok(())
 }
 
+/// Runs a request's form-migration step against the batch's layer.
+///
+/// The server's add-batch handler and a local run both call it, so neither disagrees about what is retired. The caller
+/// has authorized the write to `layer_id`. With `dry_run` it reports the targets and writes nothing.
+pub(crate) fn migrate_forms(
+    stack: &LayerStack,
+    layer_id: &LayerId,
+    migration: &FormMigrationRequest,
+    dry_run: bool,
+) -> Result<FormMigrationReport, IngestError> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64;
+    Ok(elastane_engine::form_migration::migrate_forms(
+        stack,
+        layer_id.as_str(),
+        &migration.files,
+        dry_run,
+        now_ms,
+    )?)
+}
+
 /// What a batch recorded.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Recorded {
@@ -292,7 +359,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use elastane_core::{TierConfigMap, TierHierarchy, TierName};
-    use elastane_protocol::MemoryAddRejection;
+    use elastane_protocol::{DocPageKey, MemoryAddRejection, MigratedFile};
 
     use super::*;
 
@@ -384,7 +451,7 @@ mod tests {
         // The request check refuses it. The CLI never names such a file, since re-sending it costs nothing.
         let empty = [done("docs", "empty.md", 0, 0)];
         assert!(matches!(
-            check_request(None, &empty, 0, true, None),
+            check_request(None, &empty, None, 0, true, None),
             Err(IngestError::Invalid(_))
         ));
         let (registry, layer) = registry_with_layer();
@@ -395,22 +462,22 @@ mod tests {
     fn overlapping_and_oversized_doc_files_are_refused() {
         let overlap = [done("docs", "a.md", 0, 2), done("docs", "b.md", 1, 2)];
         assert!(matches!(
-            check_request(None, &overlap, 3, true, None),
+            check_request(None, &overlap, None, 3, true, None),
             Err(IngestError::Invalid(_))
         ));
         let touching = [done("docs", "a.md", 0, 2), done("docs", "b.md", 2, 1)];
-        assert!(check_request(None, &touching, 3, true, None).is_ok());
+        assert!(check_request(None, &touching, None, 3, true, None).is_ok());
 
         let long = done(&"k".repeat(MAX_FIELD_BYTES + 1), "a.md", 0, 1);
         assert!(matches!(
-            check_request(None, &[long], 1, true, None),
+            check_request(None, &[long], None, 1, true, None),
             Err(IngestError::Invalid(_))
         ));
         let many: Vec<DocFileDone> = (0..=MAX_DOC_FILES)
             .map(|n| done("docs", &format!("{n}.md"), n, 1))
             .collect();
         assert!(matches!(
-            check_request(None, &many, many.len(), true, None),
+            check_request(None, &many, None, many.len(), true, None),
             Err(IngestError::Invalid(_))
         ));
     }
@@ -437,7 +504,7 @@ mod tests {
             resolved_shas: Vec::new(),
         };
         assert!(matches!(
-            check_request(Some(&tip), &[], 0, true, Some(&run)),
+            check_request(Some(&tip), &[], None, 0, true, Some(&run)),
             Err(IngestError::Invalid(_))
         ));
     }
@@ -518,37 +585,120 @@ mod tests {
 
     #[test]
     fn the_request_check_refuses_a_tip_that_is_not_the_runs_revision() {
-        let ok = check_request(Some(&tip('a')), &[], 0, true, Some(&run(Some(&sha('a')))));
+        let ok = check_request(Some(&tip('a')), &[], None, 0, true, Some(&run(Some(&sha('a')))));
         assert!(ok.is_ok());
 
-        let wrong = check_request(Some(&tip('a')), &[], 0, true, Some(&run(Some(&sha('b')))));
+        let wrong = check_request(Some(&tip('a')), &[], None, 0, true, Some(&run(Some(&sha('b')))));
         assert!(matches!(wrong, Err(IngestError::Invalid(_))));
-        let none = check_request(Some(&tip('a')), &[], 0, true, Some(&run(None)));
+        let none = check_request(Some(&tip('a')), &[], None, 0, true, Some(&run(None)));
         assert!(matches!(none, Err(IngestError::Invalid(_))));
-        let no_run = check_request(Some(&tip('a')), &[], 0, true, None);
+        let no_run = check_request(Some(&tip('a')), &[], None, 0, true, None);
         assert!(matches!(no_run, Err(IngestError::Invalid(_))));
     }
 
     #[test]
     fn the_request_check_needs_routing_and_in_range_files() {
         let files = [done("docs", "a.md", 0, 2)];
-        assert!(check_request(None, &files, 2, true, None).is_ok());
+        assert!(check_request(None, &files, None, 2, true, None).is_ok());
         assert!(matches!(
-            check_request(None, &files, 2, false, None),
+            check_request(None, &files, None, 2, false, None),
             Err(IngestError::Invalid(_))
         ));
         assert!(matches!(
-            check_request(None, &files, 1, true, None),
+            check_request(None, &files, None, 1, true, None),
             Err(IngestError::Invalid(_))
         ));
         let huge = [done("docs", "a.md", usize::MAX, 2)];
         assert!(matches!(
-            check_request(None, &huge, 2, true, None),
+            check_request(None, &huge, None, 2, true, None),
             Err(IngestError::Invalid(_))
         ));
         assert!(
-            check_request(None, &[], 0, false, None).is_ok(),
+            check_request(None, &[], None, 0, false, None).is_ok(),
             "no record, no routing needed"
         );
+    }
+
+    fn page(namespace: &str, name: &str) -> DocPageKey {
+        DocPageKey {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    fn migration(files: Vec<(DocPageKey, DocPageKey)>) -> FormMigrationRequest {
+        FormMigrationRequest {
+            files: files
+                .into_iter()
+                .map(|(own, legacy)| MigratedFile { own, legacy })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_form_migration_needs_routing_and_stays_within_the_limits() {
+        let ok = migration(vec![(page("@repo/github.com/o/r", "docs/a.md"), page("docs", "a.md"))]);
+        assert!(check_request(None, &[], Some(&ok), 0, true, None).is_ok());
+        assert!(
+            matches!(
+                check_request(None, &[], Some(&ok), 0, false, None),
+                Err(IngestError::Invalid(_))
+            ),
+            "a migration without routing is refused"
+        );
+
+        let many = migration(
+            (0..=MAX_MIGRATION_FILES)
+                .map(|n| (page("@repo/r", &format!("{n}.md")), page("docs", &format!("{n}.md"))))
+                .collect(),
+        );
+        assert!(matches!(
+            check_request(None, &[], Some(&many), 0, true, None),
+            Err(IngestError::Invalid(_))
+        ));
+        let limit = migration(
+            (0..MAX_MIGRATION_FILES)
+                .map(|n| (page("@repo/r", &format!("{n}.md")), page("docs", &format!("{n}.md"))))
+                .collect(),
+        );
+        assert!(check_request(None, &[], Some(&limit), 0, true, None).is_ok());
+    }
+
+    #[test]
+    fn a_path_the_id_derivation_accepts_is_accepted_by_the_migration_and_the_skip_entry() {
+        // Doc IDs cap at 2048 bytes and nothing narrower on the path, so a 1500-byte path is a valid file.
+        let long = "d/".repeat(750);
+        let ok = migration(vec![(page("@repo/r", &long), page("docs", &long))]);
+        assert!(check_request(None, &[], Some(&ok), 0, true, None).is_ok());
+        let file = DocFileDone {
+            content_hash: "h".to_string(),
+            ..done("docs", &long, 0, 1)
+        };
+        assert!(check_request(None, &[file], None, 1, true, None).is_ok());
+    }
+
+    #[test]
+    fn a_form_migration_page_must_be_colon_free_and_within_the_byte_cap() {
+        for bad in [
+            migration(vec![(page("", "a.md"), page("docs", "a.md"))]),
+            migration(vec![(page("@repo/r", "a:b.md"), page("docs", "a.md"))]),
+            migration(vec![(page("@repo/r", "a.md"), page("do:cs", "a.md"))]),
+            migration(vec![(
+                page("@repo/r", "a.md"),
+                page("docs", &"x".repeat(MAX_PATH_BYTES + 1)),
+            )]),
+            migration(vec![(
+                page(&"n".repeat(MAX_FIELD_BYTES + 1), "a.md"),
+                page("docs", "a.md"),
+            )]),
+        ] {
+            assert!(
+                matches!(
+                    check_request(None, &[], Some(&bad), 0, true, None),
+                    Err(IngestError::Invalid(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 }

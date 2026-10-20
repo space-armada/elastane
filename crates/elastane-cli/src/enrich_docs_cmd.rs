@@ -1130,6 +1130,15 @@ mod tests {
             page_key("ingest:doc:docs:guide.md:big#deadbeef"),
             "ingest:doc:docs:guide.md"
         );
+        // A repo-form or corpus-form first segment holds `/` and no colon, so the page key keeps its shape.
+        assert_eq!(
+            page_key("ingest:doc:@repo/github.com/org/web:docs/guide.md:setup/db:x"),
+            "ingest:doc:@repo/github.com/org/web:docs/guide.md"
+        );
+        assert_eq!(
+            page_key("ingest:doc:@corpus/wiki:a.md:intro#deadbeef"),
+            "ingest:doc:@corpus/wiki:a.md"
+        );
     }
 
     #[test]

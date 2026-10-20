@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use elastane_e2e::{Project, ServeChild, commit_file, free_tcp_port, git_repo, layer_ids, tempdir};
+use elastane_e2e::{Project, ServeChild, commit_file, free_tcp_port, git_add_origin, git_repo, layer_ids, tempdir};
 
 /// The ID `shared-layer create project --selector project=web` derives.
 const SHARED_LAYER: &str = "@shared/project/project=web";
@@ -34,9 +34,13 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 /// A repo on `main` with a root `.elastane.toml`, a doc under `docs/`, and one source commit.
+///
+/// It has an `origin` remote, since a doc run into a shared tier names the repo in its doc IDs. The commit runs pass
+/// `--repo-name` and do not read it.
 fn routed_repo(root: &Path) -> PathBuf {
     let repo = root.join("repo");
     git_repo(&repo);
+    git_add_origin(&repo, "https://github.com/fixture/web.git");
     commit_file(&repo, ".elastane.toml", CONFIG, "chore: add config");
     commit_file(
         &repo,
