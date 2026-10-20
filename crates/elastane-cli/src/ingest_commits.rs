@@ -14,8 +14,9 @@ use elastane_protocol::{
 };
 use elastane_timeline::Timeline;
 
+use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
-use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
+use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -650,6 +651,7 @@ pub(crate) fn run(
     dry_run: bool,
     repo_name_override: Option<&str>,
     instance_override: Option<&str>,
+    route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     json: bool,
 ) -> CliResult<()> {
@@ -659,12 +661,14 @@ pub(crate) fn run(
     let repo_identity = resolve_repo_identity(&repo_path, repo_name_override)?;
     let repo_name = repo_name(&repo_path);
 
+    // Detect the branch and find the one `.elastane.toml` that supplies the selectors, instance, and default branch.
+    let setup = ingest_route::plan_run(RunKind::Commits, &repo_path, route_flags)?;
+
     // Resolve the target instance (--instance flag > ELASTANE_INSTANCE >
     // .elastane.toml > local://default).
-    let config_path = repo_path.join(".elastane.toml");
     let instance_str = match instance_override {
         Some(inst) => inst.to_string(),
-        None => transport::resolve_instance(Some(&config_path))?,
+        None => transport::resolve_instance(Some(&setup.instance_config))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
 
@@ -691,10 +695,102 @@ pub(crate) fn run(
             .join(remote_commit_state_filename(&repo_name)),
     };
 
-    let revision_range = match mode {
+    let selection = SelectionInputs {
+        repo_path: &repo_path,
+        mode,
+        no_filter,
+        state_path: &state_path,
+    };
+
+    match target {
+        ResolvedInstance::Local { db_dir } => {
+            let route = ingest_route::resolve_local(RunKind::Commits, &db_dir, &setup)?;
+            let target = route.as_ref().map(|route| &route.target);
+            ingest_route::announce_target(target, json);
+
+            let Some(selected) = select_commits(&selection)? else {
+                return report_no_commits(target, json);
+            };
+            if dry_run {
+                return report_dry_run(&selected, target, json);
+            }
+            run_local(
+                &db_dir,
+                &repo_name,
+                &repo_identity,
+                &selected,
+                &state_path,
+                route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                target,
+                json,
+            )
+        }
+        ResolvedInstance::Remote { base_url } => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to create tokio runtime: {e}"),
+            })?;
+            let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+
+            let outcome = (|| {
+                let route = runtime.block_on(ingest_route::resolve_remote(
+                    RunKind::Commits,
+                    &transport,
+                    session_id.as_deref(),
+                    &setup,
+                ))?;
+                ingest_route::announce_target(route.target.as_ref(), json);
+
+                let Some(selected) = select_commits(&selection)? else {
+                    return report_no_commits(route.target.as_ref(), json);
+                };
+                if dry_run {
+                    return report_dry_run(&selected, route.target.as_ref(), json);
+                }
+                runtime.block_on(run_remote(
+                    &transport,
+                    session_id.as_deref(),
+                    &base_url,
+                    &repo_name,
+                    &repo_identity,
+                    &selected,
+                    &ingestion_run,
+                    &route,
+                    &state_path,
+                    json,
+                ))
+            })();
+
+            if let Some(sid) = session_id.as_deref() {
+                runtime.block_on(destroy_session(&transport, sid));
+            }
+            outcome
+        }
+    }
+}
+
+/// What a run needs to choose its commits.
+struct SelectionInputs<'a> {
+    repo_path: &'a Path,
+    mode: IngestMode,
+    no_filter: bool,
+    state_path: &'a Path,
+}
+
+/// The commits a run ingests.
+struct SelectedCommits {
+    filtered: Vec<Commit>,
+    skipped: usize,
+    latest_sha: String,
+}
+
+/// Chooses the revision range, reads the commits in it, and filters out the trivial ones.
+///
+/// `None` means the range holds no commits.
+fn select_commits(inputs: &SelectionInputs<'_>) -> CliResult<Option<SelectedCommits>> {
+    let revision_range = match inputs.mode {
         IngestMode::Bulk => None,
-        IngestMode::CatchUp => match load_commit_state(&state_path) {
-            Some(sha) if sha_exists(&repo_path, &sha) => Some(format!("{sha}..HEAD")),
+        IngestMode::CatchUp => match load_commit_state(inputs.state_path) {
+            Some(sha) if sha_exists(inputs.repo_path, &sha) => Some(format!("{sha}..HEAD")),
             Some(sha) => {
                 warn!(
                     sha_short = &sha[..sha.len().min(7)],
@@ -706,65 +802,41 @@ pub(crate) fn run(
         },
     };
 
-    // Read commits.
-    let all_commits = read_commits(&repo_path, revision_range.as_deref())?;
-    if all_commits.is_empty() {
-        if json {
-            emit_run_json_local(0, 0, 0, &[])?;
-        } else {
-            println!("No commits to ingest.");
-        }
-        return Ok(());
+    let all_commits = read_commits(inputs.repo_path, revision_range.as_deref())?;
+    let Some(latest) = all_commits.last() else {
+        return Ok(None);
+    };
+    let latest_sha = latest.sha.clone();
+
+    let (filtered, skipped) = filter_commits(all_commits, inputs.no_filter);
+    Ok(Some(SelectedCommits {
+        filtered,
+        skipped,
+        latest_sha,
+    }))
+}
+
+fn report_no_commits(target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+    if json {
+        emit_run_json_local(0, 0, 0, &[], target)?;
+    } else {
+        println!("No commits to ingest.");
     }
+    Ok(())
+}
 
-    let latest_sha = all_commits.last().unwrap().sha.clone();
-
-    // Filter.
-    let (filtered, skipped) = filter_commits(all_commits, no_filter);
-    let total = filtered.len();
-
-    if dry_run {
-        if json {
-            emit_run_json_local(total, 0, skipped, &[])?;
-        } else {
-            for (idx, commit) in filtered.iter().enumerate() {
-                println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
-            }
-            println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
+fn report_dry_run(selected: &SelectedCommits, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+    let total = selected.filtered.len();
+    let skipped = selected.skipped;
+    if json {
+        emit_run_json_local(total, 0, skipped, &[], target)?;
+    } else {
+        for (idx, commit) in selected.filtered.iter().enumerate() {
+            println!("[{}/{}] {} {}", idx + 1, total, &commit.sha[..7], commit.subject);
         }
-        return Ok(());
+        println!("\nDry run: {total} commits would be ingested, {skipped} skipped");
     }
-
-    match target {
-        ResolvedInstance::Local { db_dir } => run_local(
-            &db_dir,
-            &repo_name,
-            &repo_identity,
-            &filtered,
-            &latest_sha,
-            &state_path,
-            skipped,
-            json,
-        ),
-        ResolvedInstance::Remote { base_url } => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestCommits {
-                reason: format!("failed to create tokio runtime: {e}"),
-            })?;
-            runtime.block_on(run_remote(
-                &instance_str,
-                &base_url,
-                &config_path,
-                &repo_name,
-                &repo_identity,
-                &filtered,
-                &ingestion_run,
-                &state_path,
-                &latest_sha,
-                skipped,
-                json,
-            ))
-        }
-    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -772,6 +844,8 @@ struct IngestCommitsOutput<'a> {
     processed: usize,
     already_ingested: usize,
     skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
@@ -781,14 +855,23 @@ struct IngestCommitsRemoteOutput<'a> {
     already_ingested: usize,
     skipped: usize,
     sub_batches_sent: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
-fn emit_run_json_local(processed: usize, already_ingested: usize, skipped: usize, errors: &[String]) -> CliResult<()> {
+fn emit_run_json_local(
+    processed: usize,
+    already_ingested: usize,
+    skipped: usize,
+    errors: &[String],
+    target: Option<&TargetReport>,
+) -> CliResult<()> {
     let output = IngestCommitsOutput {
         processed,
         already_ingested,
         skipped,
+        target,
         errors,
     };
     println!(
@@ -806,12 +889,14 @@ fn emit_run_json_remote(
     skipped: usize,
     sub_batches_sent: usize,
     errors: &[String],
+    target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestCommitsRemoteOutput {
         processed,
         already_ingested,
         skipped,
         sub_batches_sent,
+        target,
         errors,
     };
     println!(
@@ -832,12 +917,15 @@ fn run_local(
     db_dir: &Path,
     repo_name: &str,
     repo_identity: &str,
-    filtered: &[Commit],
-    latest_sha: &str,
+    selected: &SelectedCommits,
     state_path: &Path,
-    skipped: usize,
+    routed_layer: Option<&LayerId>,
+    target: Option<&TargetReport>,
     json: bool,
 ) -> CliResult<()> {
+    let filtered = selected.filtered.as_slice();
+    let latest_sha = selected.latest_sha.as_str();
+    let skipped = selected.skipped;
     if !json {
         println!(
             "Note: local-mode ingestion does not generate embeddings. \
@@ -846,17 +934,24 @@ fn run_local(
     }
 
     let mut manager = transport::open_existing(db_dir)?;
-    let ensured = ensure_target_layer(&mut manager)?;
-    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
-        if !json {
-            println!(
-                "Created writable layer `{}` in tier `{}`.",
-                layer_id.as_str(),
-                tier.as_str()
-            );
+    // A routed shared layer already exists and is never created here. Only the principal's own layer is
+    // get-or-create.
+    let layer_id = match routed_layer {
+        Some(layer_id) => layer_id.clone(),
+        None => {
+            let ensured = ensure_target_layer(&mut manager)?;
+            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+                if !json {
+                    println!(
+                        "Created writable layer `{}` in tier `{}`.",
+                        layer_id.as_str(),
+                        tier.as_str()
+                    );
+                }
+            }
+            ensured.layer_id().clone()
         }
-    }
-    let layer_id = ensured.layer_id().clone();
+    };
 
     let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to open timeline: {e}"),
@@ -868,6 +963,9 @@ fn run_local(
         reason: format!("failed to build layer stack: {e}"),
     })?;
     stack.set_timeline(Arc::new(timeline));
+    if routed_layer.is_some() {
+        ingest_route::declare_routed_layer_indexes(&stack, &layer_id);
+    }
 
     let embedding_config_id = manager
         .registry()
@@ -941,7 +1039,7 @@ fn run_local(
     save_commit_state(state_path, latest_sha)?;
 
     if json {
-        emit_run_json_local(processed, already_ingested, skipped, &errors)?;
+        emit_run_json_local(processed, already_ingested, skipped, &errors, target)?;
     } else {
         println!("\nDone: {processed} commits ingested, {already_ingested} already ingested, {skipped} skipped");
         if !errors.is_empty() {
@@ -961,21 +1059,20 @@ fn run_local(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_remote(
-    instance_str: &str,
+    transport: &Transport,
+    session_id: Option<&str>,
     base_url: &str,
-    config_path: &Path,
     repo_name: &str,
     repo_identity: &str,
-    filtered: &[Commit],
+    selected: &SelectedCommits,
     ingestion_run: &IngestionRunMeta,
+    route: &RemoteRoute,
     state_path: &Path,
-    latest_sha: &str,
-    skipped: usize,
     json: bool,
 ) -> CliResult<()> {
-    let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
-    let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
-
+    let filtered = selected.filtered.as_slice();
+    let latest_sha = selected.latest_sha.as_str();
+    let skipped = selected.skipped;
     let total = filtered.len();
 
     let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total);
@@ -1031,9 +1128,9 @@ async fn run_remote(
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
-            routing: None,
+            routing: route.routing.clone(),
         };
-        let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
+        let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
             .map_err(|m| CliError::Server { reason: m })?;
         let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
@@ -1050,16 +1147,19 @@ async fn run_remote(
         sub_batches_sent += 1;
     }
 
-    if let Some(sid) = session_id.as_deref() {
-        destroy_session(&transport, sid).await;
-    }
-
     // All sub-batches succeeded (any HTTP error would have early-returned via
     // `?`), so persisting `latest_sha` reflects the actual server state.
     save_commit_state(state_path, latest_sha)?;
 
     if json {
-        emit_run_json_remote(chunk_count, already_ingested, skipped, sub_batches_sent, &[])?;
+        emit_run_json_remote(
+            chunk_count,
+            already_ingested,
+            skipped,
+            sub_batches_sent,
+            &[],
+            route.target.as_ref(),
+        )?;
     } else {
         println!(
             "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"

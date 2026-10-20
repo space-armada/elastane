@@ -22,6 +22,7 @@ mod identity_cmd;
 mod idp_cmd;
 mod ingest_commits;
 mod ingest_docs;
+mod ingest_route;
 mod ingest_run_cmd;
 mod init;
 mod instance;
@@ -289,6 +290,16 @@ enum Command {
         #[arg(long)]
         source_system: Option<String>,
 
+        /// Route as if the checkout were on this branch. Use it where CI checks
+        /// out a detached commit. Takes a short name, not `origin/main`.
+        #[arg(long, value_parser = ingest_route::parse_branch_flag, conflicts_with = "target_tier")]
+        branch: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
+
         /// After ingesting, extract facts, entities, and relations from the
         /// chunks just written (local instances only). Equivalent to running
         /// `db enrich-docs` over the new chunks.
@@ -332,6 +343,16 @@ enum Command {
         #[arg(long)]
         instance: Option<String>,
 
+        /// Route as if the checkout were on this branch. Use it where CI checks
+        /// out a detached commit. Takes a short name, not `origin/main`.
+        #[arg(long, value_parser = ingest_route::parse_branch_flag, conflicts_with = "target_tier")]
+        branch: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
+
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
@@ -360,6 +381,11 @@ enum Command {
         /// (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules, for the
+        /// `--from-json` hatch. Name your own tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -576,6 +602,11 @@ enum WikiConnector {
         #[arg(long)]
         instance: Option<String>,
 
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
+
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
         #[arg(long)]
@@ -633,6 +664,11 @@ enum WikiConnector {
         /// Instance URI override (e.g. local://slug, https://host:port).
         #[arg(long)]
         instance: Option<String>,
+
+        /// Write to this tier's layer and skip the routing rules. Name your own
+        /// tier to write your own layer.
+        #[arg(long, value_parser = ingest_route::parse_target_tier_flag)]
+        target_tier: Option<String>,
 
         /// Emit structured JSON instead of the default text output.
         /// The JSON shape is unstable and may change between releases.
@@ -1542,6 +1578,8 @@ fn run(cli: Cli) -> CliResult<()> {
             dry_run,
             instance,
             source_system,
+            branch,
+            target_tier,
             infer,
             json,
         } => {
@@ -1550,6 +1588,7 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 ingest_docs::IngestMode::Bulk
             };
+            let route_flags = ingest_route::RouteFlags { branch, target_tier };
             let mut argv: Vec<String> = Vec::new();
             argv.push("--directory".to_string());
             argv.push(directory.display().to_string());
@@ -1564,6 +1603,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--source-system".to_string());
                 argv.push(system.clone());
             }
+            argv.extend(route_flags.argv());
             if infer {
                 argv.push("--infer".to_string());
             }
@@ -1573,6 +1613,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 instance.as_deref(),
                 source_system.as_deref(),
+                &route_flags,
                 argv,
                 infer,
                 json,
@@ -1586,6 +1627,8 @@ fn run(cli: Cli) -> CliResult<()> {
             no_filter,
             dry_run,
             instance,
+            branch,
+            target_tier,
             json,
         } => {
             let mode = if catch_up {
@@ -1593,6 +1636,7 @@ fn run(cli: Cli) -> CliResult<()> {
             } else {
                 ingest_commits::IngestMode::Bulk
             };
+            let route_flags = ingest_route::RouteFlags { branch, target_tier };
             let mut argv: Vec<String> = Vec::new();
             if catch_up {
                 argv.push("--catch-up".to_string());
@@ -1601,6 +1645,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 argv.push("--instance".to_string());
                 argv.push(inst.clone());
             }
+            argv.extend(route_flags.argv());
             ingest_commits::run(
                 &repo,
                 mode,
@@ -1608,6 +1653,7 @@ fn run(cli: Cli) -> CliResult<()> {
                 dry_run,
                 repo_name.as_deref(),
                 instance.as_deref(),
+                &route_flags,
                 argv,
                 json,
             )
@@ -1617,12 +1663,14 @@ fn run(cli: Cli) -> CliResult<()> {
             connector,
             from_json,
             instance,
+            target_tier,
             json,
         } => cmd_ingest_wiki(
             #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
             connector,
             from_json,
             instance,
+            target_tier,
             json,
         ),
         Command::Db { action } => match action {
@@ -4026,6 +4074,7 @@ fn cmd_ingest_wiki(
     #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))] connector: Option<WikiConnector>,
     from_json: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 ) -> CliResult<()> {
     #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
@@ -4048,6 +4097,7 @@ fn cmd_ingest_wiki(
                 source_collection,
                 credential_env,
                 instance,
+                target_tier,
                 json,
             } => cmd_ingest_wiki_mediawiki(MediawikiRun {
                 catch_up,
@@ -4057,6 +4107,7 @@ fn cmd_ingest_wiki(
                 source_collection,
                 credential_env,
                 instance,
+                target_tier,
                 json,
             }),
             #[cfg(feature = "connector-confluence")]
@@ -4070,6 +4121,7 @@ fn cmd_ingest_wiki(
                 credential_env,
                 email,
                 instance,
+                target_tier,
                 json,
             } => cmd_ingest_wiki_confluence(ConfluenceRun {
                 catch_up,
@@ -4080,6 +4132,7 @@ fn cmd_ingest_wiki(
                 credential_env,
                 email,
                 instance,
+                target_tier,
                 json,
             }),
         };
@@ -4088,7 +4141,7 @@ fn cmd_ingest_wiki(
     let from_json = from_json.ok_or_else(|| CliError::IngestWiki {
         reason: "provide a connector subcommand (e.g. `mediawiki`) or --from-json".to_string(),
     })?;
-    cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), json)
+    cmd_ingest_wiki_from_json(&from_json, instance.as_deref(), target_tier, json)
 }
 
 /// Resolved arguments for one MediaWiki connector run.
@@ -4101,6 +4154,7 @@ struct MediawikiRun {
     source_collection: Option<String>,
     credential_env: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 }
 
@@ -4212,7 +4266,18 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         "mediawiki".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
-    connectors::runner::ingest_documents(&docs, Some(&instance_str), config_path, argv_subset, run.json)?;
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
+    connectors::runner::ingest_documents(
+        &docs,
+        Some(&instance_str),
+        config_path,
+        &route_flags,
+        argv_subset,
+        run.json,
+    )?;
 
     // Persist sync state only after the ingest succeeded.
     connectors::state::save_connector_state(&state_path, &next_state)
@@ -4229,6 +4294,7 @@ struct ConfluenceRun {
     credential_env: Option<String>,
     email: Option<String>,
     instance: Option<String>,
+    target_tier: Option<String>,
     json: bool,
 }
 
@@ -4359,10 +4425,15 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         "confluence".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
     connectors::runner::ingest_documents(
         &report.documents,
         Some(&instance_str),
         config_path,
+        &route_flags,
         argv_subset,
         run.json,
     )?;
@@ -4449,7 +4520,12 @@ fn print_json_report(report: &serde_json::Value) -> CliResult<()> {
 /// handed to the connector runner, which resolves the target instance and
 /// persists them — inheriting secret scanning, layer resolution, and the upsert
 /// semantics that make a repeat run idempotent.
-fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool) -> CliResult<()> {
+fn cmd_ingest_wiki_from_json(
+    from_json: &str,
+    instance: Option<&str>,
+    target_tier: Option<String>,
+    json: bool,
+) -> CliResult<()> {
     let raw = if from_json == "-" {
         let mut buf = String::new();
         std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| CliError::IngestWiki {
@@ -4472,7 +4548,11 @@ fn cmd_ingest_wiki_from_json(from_json: &str, instance: Option<&str>, json: bool
         "--from-json".to_string(),
         from_json.to_string(),
     ];
-    connectors::runner::ingest_documents(&docs, instance, config_path, argv_subset, json)
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier,
+    };
+    connectors::runner::ingest_documents(&docs, instance, config_path, &route_flags, argv_subset, json)
 }
 
 #[allow(clippy::too_many_arguments)]

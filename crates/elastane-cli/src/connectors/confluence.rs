@@ -2418,7 +2418,7 @@ mod tests {
         };
 
         // First run writes one Memory per ingested page.
-        let first = ingest_docs::persist_documents_local(tmp.path(), &report.documents, &run, true).unwrap();
+        let first = ingest_docs::persist_documents_local(tmp.path(), &report.documents, &run, None, true).unwrap();
         assert_eq!(first.processed, 2);
         let layer_id = first.layer_id.clone();
         // Release the open manager (and its lock) before the second run.
@@ -2436,7 +2436,7 @@ mod tests {
             })
             .unwrap();
         drop(rt);
-        let second = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, true).unwrap();
+        let second = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, None, true).unwrap();
         assert_eq!(second.processed, 2);
         drop(second);
 

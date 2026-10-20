@@ -22,8 +22,9 @@ use elastane_protocol::IngestionRunMeta;
 use super::state::ConnectorState;
 use super::{Connector, Cursor, PageSummary};
 use crate::ingest_docs::{self, LocalPersistResult, RemotePersistResult};
+use crate::ingest_route::{self, RouteFlags, RunKind, TargetReport};
 use crate::source_document::SourceDocument;
-use crate::transport::{self, ResolvedInstance};
+use crate::transport::{self, ResolvedInstance, Transport, destroy_session};
 use crate::{CliError, CliResult};
 
 /// Whether a connector run re-fetches every page or only those changed since the
@@ -339,6 +340,7 @@ pub(crate) fn ingest_documents(
     docs: &[SourceDocument],
     instance_override: Option<&str>,
     config_path: &Path,
+    route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     json: bool,
 ) -> CliResult<()> {
@@ -348,47 +350,105 @@ pub(crate) fn ingest_documents(
     };
     let target = transport::resolve_instance_target(&instance_str)?;
 
+    // A connector has no git checkout, so it sends `not-a-git-source` unless it names `--target-tier`.
+    let setup = ingest_route::plan_connector_run(config_path, route_flags);
+
     // One run UUID per invocation; connectors have no source repository revision.
     let ingestion_run = IngestionRunMeta {
         run_uuid: uuid::Uuid::new_v4().to_string(),
         source_repo_revision: None,
-        argv: argv_subset,
+        argv: audited_argv(argv_subset, route_flags),
     };
 
     match target {
         ResolvedInstance::Local { db_dir } => {
+            let route = ingest_route::resolve_local(RunKind::Wiki, &db_dir, &setup)?;
+            let target = route.as_ref().map(|route| &route.target);
+            ingest_route::announce_target(target, json);
             // `persist_documents_local` spins up its own runtime for the async scan
             // step, so it is called from this synchronous context — never from
             // inside a `block_on`, which would panic on a nested runtime.
-            let result = ingest_docs::persist_documents_local(&db_dir, docs, &ingestion_run, json)?;
-            report_local(&result, json)
+            let result = ingest_docs::persist_documents_local(
+                &db_dir,
+                docs,
+                &ingestion_run,
+                route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                json,
+            )?;
+            report_local(&result, target, json)
         }
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| crate::CliError::IngestWiki {
                 reason: format!("failed to create tokio runtime: {e}"),
             })?;
-            let result = runtime.block_on(ingest_docs::persist_documents_remote(
-                &instance_str,
+            let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+
+            let outcome = persist_remote(
+                &runtime,
+                &transport,
+                session_id.as_deref(),
                 &base_url,
-                config_path,
+                &setup,
                 docs,
                 &ingestion_run,
                 json,
-            ))?;
-            report_remote(&result, json)
+            );
+
+            if let Some(sid) = session_id.as_deref() {
+                runtime.block_on(destroy_session(&transport, sid));
+            }
+            outcome
         }
     }
 }
 
+/// The run's audit argv: the caller's arguments, then the routing override the run named.
+fn audited_argv(mut argv: Vec<String>, route_flags: &RouteFlags) -> Vec<String> {
+    argv.extend(route_flags.argv());
+    argv
+}
+
+/// Resolves the route over an open session, then posts the documents with the routing input it produced.
+#[allow(clippy::too_many_arguments)]
+fn persist_remote(
+    runtime: &tokio::runtime::Runtime,
+    transport: &Transport,
+    session_id: Option<&str>,
+    base_url: &str,
+    setup: &ingest_route::RunSetup,
+    docs: &[SourceDocument],
+    ingestion_run: &IngestionRunMeta,
+    json: bool,
+) -> CliResult<()> {
+    let route = runtime.block_on(ingest_route::resolve_remote(
+        RunKind::Wiki,
+        transport,
+        session_id,
+        setup,
+    ))?;
+    ingest_route::announce_target(route.target.as_ref(), json);
+    let result = runtime.block_on(ingest_docs::persist_documents_remote(
+        transport,
+        session_id,
+        base_url,
+        docs,
+        ingestion_run,
+        &route,
+        json,
+    ))?;
+    report_remote(&result, route.target.as_ref(), json)
+}
+
 /// Report a completed local connector ingest.
-fn report_local(result: &LocalPersistResult, json: bool) -> CliResult<()> {
+fn report_local(result: &LocalPersistResult, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
     if json {
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "persisted": true,
             "documents": result.processed,
             "chunks": result.chunk_count,
             "already_ingested": result.already_ingested,
         });
+        add_target(&mut report, target);
         print_json(&report)
     } else {
         println!(
@@ -399,16 +459,26 @@ fn report_local(result: &LocalPersistResult, json: bool) -> CliResult<()> {
     }
 }
 
+/// Names the resolved target in a JSON report. A run against a server that predates routing has none.
+fn add_target(report: &mut serde_json::Value, target: Option<&TargetReport>) {
+    if let (Some(target), Some(map)) = (target, report.as_object_mut()) {
+        if let Ok(value) = serde_json::to_value(target) {
+            map.insert("target".to_string(), value);
+        }
+    }
+}
+
 /// Report a completed remote connector ingest.
-fn report_remote(result: &RemotePersistResult, json: bool) -> CliResult<()> {
+fn report_remote(result: &RemotePersistResult, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
     if json {
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "persisted": true,
             "documents": result.processed,
             "chunks": result.chunk_count,
             "already_ingested": result.already_ingested,
             "sub_batches_sent": result.sub_batches,
         });
+        add_target(&mut report, target);
         print_json(&report)
     } else {
         println!(
@@ -889,6 +959,137 @@ mod tests {
         report_run_summary(&report, true).unwrap();
     }
 
+    type Recorded = std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+    /// A loopback server that records each POST's path and JSON body. It answers the resolve call with a shared layer
+    /// and every other call with an empty batch result.
+    fn recording_server(rt: &tokio::runtime::Runtime) -> (String, Recorded) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let recorded: Recorded = Default::default();
+        let sink = std::sync::Arc::clone(&recorded);
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        rt.spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_len, body_len) = loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text[..end]
+                            .lines()
+                            .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(str::to_owned))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= end + 4 + length || n == 0 {
+                            break (end + 4, length);
+                        }
+                    } else if n == 0 {
+                        break (raw.len(), 0);
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_len]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = serde_json::from_slice(&raw[head_len..(head_len + body_len).min(raw.len())])
+                    .unwrap_or(serde_json::Value::Null);
+                sink.lock().unwrap().push((path.clone(), body));
+                let reply = if path == "/route/resolve" {
+                    r#"{"layer_id":"@shared/project/project=web","tier":"project","authorization":{"basis":"service-only"}}"#
+                } else {
+                    r#"{"results":[]}"#
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), recorded)
+    }
+
+    fn fetched_docs(rt: &tokio::runtime::Runtime) -> Vec<SourceDocument> {
+        let connector = FakeConnector::unversioned(2, &["1"]);
+        rt.block_on(async {
+            let summaries = list_all_summaries(&connector).await?;
+            fetch_planned(&connector, &summaries).await
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_connector_run_sends_the_routing_input_it_resolved() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server(&rt);
+        let docs = fetched_docs(&rt);
+        let transport = Transport::remote_static(base.clone(), None);
+        let setup = ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default());
+
+        persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+
+        let calls = recorded.lock().unwrap();
+        let resolve = calls
+            .iter()
+            .find(|(path, _)| path == "/route/resolve")
+            .expect("resolve call");
+        assert_eq!(resolve.1["source"]["kind"], "not-a-git-source");
+        let batch = calls
+            .iter()
+            .find(|(path, _)| path == "/memory/add-batch")
+            .expect("batch call");
+        assert_eq!(batch.1["routing"]["source"]["kind"], "not-a-git-source");
+        assert_eq!(batch.1["routing"]["target_layer_id"], "@shared/project/project=web");
+    }
+
+    #[test]
+    fn a_connector_target_tier_reaches_the_resolve_call_and_every_batch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server(&rt);
+        let docs = fetched_docs(&rt);
+        let transport = Transport::remote_static(base.clone(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".elastane.toml");
+        std::fs::write(&config, "[project.selectors]\nproject = \"web\"\n").unwrap();
+        let flags = RouteFlags {
+            branch: None,
+            target_tier: Some("project".to_string()),
+        };
+        let setup = ingest_route::plan_connector_run(&config, &flags);
+
+        persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+
+        let calls = recorded.lock().unwrap();
+        let resolve = calls
+            .iter()
+            .find(|(path, _)| path == "/route/resolve")
+            .expect("resolve call");
+        assert_eq!(resolve.1["source"]["kind"], "target-tier");
+        assert_eq!(resolve.1["source"]["tier"], "project");
+        let batch = calls
+            .iter()
+            .find(|(path, _)| path == "/memory/add-batch")
+            .expect("batch call");
+        assert_eq!(batch.1["routing"]["source"]["tier"], "project");
+    }
+
+    #[test]
+    fn a_connector_run_records_its_target_tier_in_the_audit_argv() {
+        let flags = RouteFlags {
+            branch: None,
+            target_tier: Some("project".to_string()),
+        };
+        let argv = audited_argv(vec!["ingest-wiki".to_string(), "--bulk".to_string()], &flags);
+        assert_eq!(argv, ["ingest-wiki", "--bulk", "--target-tier", "project"]);
+        assert_eq!(
+            audited_argv(vec!["ingest-wiki".to_string()], &RouteFlags::default()),
+            ["ingest-wiki"]
+        );
+    }
+
     #[test]
     fn persisting_a_connector_run_is_idempotent() {
         // A plain (non-tokio) test: the persistence core spins up its own runtime
@@ -912,7 +1113,7 @@ mod tests {
         let run = run_meta();
 
         // First run writes one Memory per page.
-        let first = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, true).unwrap();
+        let first = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, None, true).unwrap();
         assert_eq!(first.processed, 3);
         assert_eq!(first.chunk_count, 3);
         let layer_id = first.layer_id.clone();
@@ -922,7 +1123,7 @@ mod tests {
 
         // A repeat run re-derives the same deterministic IDs, so the service
         // upserts each page in place rather than inserting a duplicate.
-        let second = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, true).unwrap();
+        let second = ingest_docs::persist_documents_local(tmp.path(), &docs, &run, None, true).unwrap();
         assert_eq!(second.processed, 3);
         drop(second);
 

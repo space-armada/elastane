@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -29,6 +29,7 @@ struct DefaultsSection {
 #[derive(Debug, Default, Deserialize)]
 struct IngestSection {
     source_system: Option<String>,
+    default_branch: Option<String>,
 }
 
 /// The `[connector]` section: how a connector run reaches its source system. All
@@ -154,6 +155,42 @@ pub(crate) fn load_ingest_source_system(path: &Path) -> CliResult<Option<String>
     Ok(raw.ingest.source_system)
 }
 
+/// Load the `[ingest].default_branch` value from `.elastane.toml`, if present.
+///
+/// An ingest run sends it with its routing input. The default-branch routing token matches a branch named like it. An
+/// empty value counts as absent, so the run fails loudly when it reaches that token.
+pub(crate) fn load_ingest_default_branch(path: &Path) -> CliResult<Option<String>> {
+    let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let raw: ProjectConfigFile = toml::from_str(&text).map_err(|e| CliError::ConfigParse {
+        path: path.display().to_string(),
+        reason: e.to_string(),
+    })?;
+
+    Ok(raw.ingest.default_branch.filter(|value| !value.trim().is_empty()))
+}
+
+/// Find the nearest `.elastane.toml` at or above `start`.
+///
+/// The walk stops at `ceiling` when one is given. A git source passes its toplevel, so a file above the repo never
+/// applies. With no ceiling the walk reaches the filesystem root. A `start` outside the ceiling checks only itself.
+pub(crate) fn find_nearest_config(start: &Path, ceiling: Option<&Path>) -> Option<PathBuf> {
+    for dir in start.ancestors() {
+        let candidate = dir.join(".elastane.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let at_limit = ceiling.is_some_and(|ceiling| dir == ceiling || !start.starts_with(ceiling));
+        if at_limit {
+            break;
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 pub(crate) fn load_project_activation_config(path: &Path) -> CliResult<ProjectActivationConfig> {
     let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
@@ -269,6 +306,68 @@ pub(crate) fn load_full_project_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn touch_config(dir: &Path, body: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(".elastane.toml");
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn nearest_config_prefers_the_ingested_directory_over_an_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        touch_config(root.path(), "");
+        let nested = touch_config(&root.path().join("docs"), "");
+        let found = find_nearest_config(&root.path().join("docs"), Some(root.path()));
+        assert_eq!(found, Some(nested));
+    }
+
+    #[test]
+    fn nearest_config_inherits_the_ancestor_file_inside_the_ceiling() {
+        let root = tempfile::tempdir().unwrap();
+        let top = touch_config(root.path(), "");
+        fs::create_dir_all(root.path().join("docs/deep")).unwrap();
+        let found = find_nearest_config(&root.path().join("docs/deep"), Some(root.path()));
+        assert_eq!(found, Some(top));
+    }
+
+    #[test]
+    fn nearest_config_stops_at_the_ceiling() {
+        let outer = tempfile::tempdir().unwrap();
+        touch_config(outer.path(), "");
+        let repo = outer.path().join("repo");
+        fs::create_dir_all(repo.join("docs")).unwrap();
+        assert_eq!(find_nearest_config(&repo.join("docs"), Some(&repo)), None);
+        // With no ceiling the same walk reaches the file above.
+        assert!(find_nearest_config(&repo.join("docs"), None).is_some());
+    }
+
+    #[test]
+    fn nearest_config_checks_only_the_start_when_it_is_outside_the_ceiling() {
+        let outer = tempfile::tempdir().unwrap();
+        touch_config(outer.path(), "");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let start = elsewhere.path().join("sub");
+        fs::create_dir_all(&start).unwrap();
+        assert_eq!(find_nearest_config(&start, Some(outer.path())), None);
+    }
+
+    #[test]
+    fn a_nested_file_carries_its_own_default_branch() {
+        let root = tempfile::tempdir().unwrap();
+        let top = touch_config(root.path(), "[ingest]\ndefault_branch = \"main\"\n");
+        let nested = touch_config(&root.path().join("docs"), "[ingest]\nsource_system = \"wiki\"\n");
+        assert_eq!(load_ingest_default_branch(&top).unwrap().as_deref(), Some("main"));
+        assert_eq!(load_ingest_default_branch(&nested).unwrap(), None);
+    }
+
+    #[test]
+    fn an_empty_default_branch_counts_as_absent() {
+        let root = tempfile::tempdir().unwrap();
+        let path = touch_config(root.path(), "[ingest]\ndefault_branch = \"  \"\n");
+        assert_eq!(load_ingest_default_branch(&path).unwrap(), None);
+    }
 
     #[test]
     fn parses_single_language_context() {

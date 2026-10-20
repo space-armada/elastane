@@ -19,13 +19,14 @@ use elastane_protocol::{
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
+use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
 use crate::project_config;
 use crate::source_document::{
     SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata, frontmatter_passthrough,
     resolve_frontmatter_identity,
 };
-use crate::transport::{self, ResolvedInstance, connect_transport_with_instance, destroy_session, post_json};
+use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -1042,6 +1043,7 @@ pub(crate) fn run(
     dry_run: bool,
     instance_override: Option<&str>,
     source_system_override: Option<&str>,
+    route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     infer: bool,
     json: bool,
@@ -1051,12 +1053,16 @@ pub(crate) fn run(
     })?;
     let source_dir = derive_source_dir(&directory)?;
 
+    // Detect the branch and find the one `.elastane.toml` that supplies the selectors, instance, `source_system`,
+    // and default branch. A git source takes the nearest file inside the repo. Outside git, the instance and
+    // `source_system` come from the ingested directory's own file only.
+    let setup = ingest_route::plan_run(RunKind::Docs, &directory, route_flags)?;
+
     // Resolve the target instance (--instance flag > ELASTANE_INSTANCE >
     // .elastane.toml > local://default).
-    let config_path = directory.join(".elastane.toml");
     let instance_str = match instance_override {
         Some(inst) => inst.to_string(),
-        None => transport::resolve_instance(Some(&config_path))?,
+        None => transport::resolve_instance(Some(&setup.instance_config))?,
     };
     let target = transport::resolve_instance_target(&instance_str)?;
 
@@ -1072,7 +1078,7 @@ pub(crate) fn run(
 
     // Resolve the corpus origin tag once (--source-system flag >
     // .elastane.toml > none); it is uniform per corpus, never per file.
-    let resolved_source_system = resolve_source_system(source_system_override, &config_path)?;
+    let resolved_source_system = resolve_source_system(source_system_override, &setup.instance_config)?;
 
     // Mint a single run UUID per invocation; the same UUID rides on every
     // sub-batch so the server's idempotent IngestionRun creation kicks in.
@@ -1083,19 +1089,6 @@ pub(crate) fn run(
         source_repo_revision,
         argv: argv_subset,
     };
-
-    // Discover documents.
-    let mut all_files = discover_documents(&directory, "**/*.md")?;
-    if all_files.is_empty() {
-        if json {
-            emit_run_json_local(0, 0, 0, 0, &[])?;
-        } else {
-            println!("No markdown files found in {}.", directory.display());
-        }
-        return Ok(());
-    }
-
-    sort_by_date(&mut all_files);
 
     // Resolve the catch-up state file path once, target-agnostic. Local mode
     // keeps state in the per-database directory; remote mode keeps it in
@@ -1110,13 +1103,163 @@ pub(crate) fn run(
             .join(remote_doc_state_filename(&source_dir)),
     };
 
-    let mut doc_state = match mode {
-        IngestMode::CatchUp => load_doc_state(&state_path),
+    let inputs = DocInputs {
+        directory: &directory,
+        source_dir: &source_dir,
+        mode,
+        source_system: resolved_source_system.as_deref(),
+        state_path: &state_path,
+        dry_run,
+        json,
+    };
+
+    match target {
+        ResolvedInstance::Local { db_dir } => {
+            // Resolve the route before the skip set and the dry-run output, so every part of the run knows its target.
+            let route = ingest_route::resolve_local(RunKind::Docs, &db_dir, &setup)?;
+            let target = route.as_ref().map(|route| &route.target);
+            ingest_route::announce_target(target, json);
+            let routed_layer = route.as_ref().and_then(|route| route.routed_layer.as_ref());
+
+            let mut ready = match select_documents(&inputs)? {
+                DocSelection::Ready(ready) => ready,
+                empty => return report_empty_selection(&empty, &directory, mode, target, json),
+            };
+            if dry_run {
+                report_dry_run(&ready, target, json)?;
+                // Preview the layer the real run would write to or create. A routed layer already exists.
+                if !json && routed_layer.is_none() {
+                    let mut manager = transport::open_existing(&db_dir)?;
+                    match ensure_target_layer(&mut manager, false)? {
+                        EnsuredLayer::WouldCreate { layer_id, tier } => {
+                            println!(
+                                "Would create writable layer `{}` in tier `{}`.",
+                                layer_id.as_str(),
+                                tier.as_str()
+                            );
+                        }
+                        ensured => {
+                            println!("Would write to layer `{}`.", ensured.layer_id().as_str());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            run_local(
+                &db_dir,
+                &ready.prepared,
+                &ingestion_run,
+                &mut ready.doc_state,
+                &state_path,
+                ready.files_skipped,
+                routed_layer,
+                target,
+                infer,
+                json,
+            )
+        }
+        ResolvedInstance::Remote { base_url } => {
+            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
+                reason: format!("failed to create tokio runtime: {e}"),
+            })?;
+            let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+
+            let outcome = (|| {
+                // Resolve the route before the skip set and the dry-run output, so every part of the run knows its
+                // target.
+                let route = runtime.block_on(ingest_route::resolve_remote(
+                    RunKind::Docs,
+                    &transport,
+                    session_id.as_deref(),
+                    &setup,
+                ))?;
+                ingest_route::announce_target(route.target.as_ref(), json);
+
+                let mut ready = match select_documents(&inputs)? {
+                    DocSelection::Ready(ready) => ready,
+                    empty => return report_empty_selection(&empty, &directory, mode, route.target.as_ref(), json),
+                };
+                if dry_run {
+                    return report_dry_run(&ready, route.target.as_ref(), json);
+                }
+                runtime.block_on(run_remote(
+                    &transport,
+                    session_id.as_deref(),
+                    &base_url,
+                    &ready.prepared,
+                    &ingestion_run,
+                    &route,
+                    &mut ready.doc_state,
+                    &state_path,
+                    ready.files_skipped,
+                    json,
+                ))
+            })();
+
+            if let Some(sid) = session_id.as_deref() {
+                runtime.block_on(destroy_session(&transport, sid));
+            }
+            outcome
+        }
+    }
+}
+
+/// What a run needs to choose its documents.
+#[derive(Clone, Copy)]
+struct DocInputs<'a> {
+    directory: &'a Path,
+    source_dir: &'a str,
+    mode: IngestMode,
+    source_system: Option<&'a str>,
+    state_path: &'a Path,
+    dry_run: bool,
+    json: bool,
+}
+
+/// The documents a run ingests, or why it ingests none.
+enum DocSelection {
+    /// The directory holds no markdown files.
+    NoFiles,
+    /// Every file is up to date.
+    NothingChanged {
+        files_skipped: usize,
+    },
+    Ready(ReadyDocs),
+}
+
+struct ReadyDocs {
+    prepared: Vec<SourceDocument>,
+    doc_state: DocState,
+    files_skipped: usize,
+    total_chunks: usize,
+}
+
+/// Discovers the documents, applies the catch-up skip set, and builds the source documents.
+fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
+    let DocInputs {
+        directory,
+        source_dir,
+        mode,
+        source_system,
+        state_path,
+        dry_run,
+        json,
+    } = *inputs;
+
+    let mut all_files = discover_documents(directory, "**/*.md")?;
+    if all_files.is_empty() {
+        return Ok(DocSelection::NoFiles);
+    }
+
+    sort_by_date(&mut all_files);
+
+    let doc_state = match mode {
+        IngestMode::CatchUp => load_doc_state(state_path),
         IngestMode::Bulk => DocState::default(),
     };
 
     let to_process: Vec<(PathBuf, String, String)> = match mode {
-        IngestMode::CatchUp => filter_changed(&all_files, &directory, &doc_state),
+        IngestMode::CatchUp => filter_changed(&all_files, directory, &doc_state),
         IngestMode::Bulk => all_files
             .iter()
             .filter_map(|p| {
@@ -1131,20 +1274,7 @@ pub(crate) fn run(
     let total = to_process.len();
 
     if to_process.is_empty() {
-        if json {
-            emit_run_json_local(0, 0, 0, files_skipped, &[])?;
-        } else {
-            println!(
-                "No {}files to ingest ({} already up-to-date).",
-                if matches!(mode, IngestMode::CatchUp) {
-                    "changed "
-                } else {
-                    ""
-                },
-                files_skipped
-            );
-        }
-        return Ok(());
+        return Ok(DocSelection::NothingChanged { files_skipped });
     }
 
     let mut prepared: Vec<SourceDocument> = Vec::new();
@@ -1152,11 +1282,11 @@ pub(crate) fn run(
 
     for (path, content, hash) in &to_process {
         let (frontmatter, body) = extract_frontmatter(content)?;
-        let relative_path = path.strip_prefix(&directory).unwrap_or(path);
+        let relative_path = path.strip_prefix(directory).unwrap_or(path);
         let doc = build_source_document(
             relative_path,
-            &source_dir,
-            resolved_source_system.as_deref(),
+            source_dir,
+            source_system,
             &frontmatter,
             body,
             hash,
@@ -1178,64 +1308,61 @@ pub(crate) fn run(
         prepared.push(doc);
     }
 
-    if dry_run {
-        if json {
-            emit_run_json_local(total, total_chunks, 0, files_skipped, &[])?;
-        } else {
-            println!(
-                "\nDry run: {} files, {} chunks would be ingested, {} skipped",
-                total, total_chunks, files_skipped
-            );
-            // For local targets, resolve the writable layer (without creating it)
-            // so the preview reports the layer the real run would write to or
-            // create. Remote targets resolve server-side.
-            if let ResolvedInstance::Local { db_dir } = &target {
-                let mut manager = transport::open_existing(db_dir)?;
-                match ensure_target_layer(&mut manager, false)? {
-                    EnsuredLayer::WouldCreate { layer_id, tier } => {
-                        println!(
-                            "Would create writable layer `{}` in tier `{}`.",
-                            layer_id.as_str(),
-                            tier.as_str()
-                        );
-                    }
-                    ensured => {
-                        println!("Would write to layer `{}`.", ensured.layer_id().as_str());
-                    }
-                }
+    Ok(DocSelection::Ready(ReadyDocs {
+        prepared,
+        doc_state,
+        files_skipped,
+        total_chunks,
+    }))
+}
+
+/// Reports a selection that holds nothing to ingest.
+fn report_empty_selection(
+    selection: &DocSelection,
+    directory: &Path,
+    mode: IngestMode,
+    target: Option<&TargetReport>,
+    json: bool,
+) -> CliResult<()> {
+    match selection {
+        DocSelection::NoFiles => {
+            if json {
+                emit_run_json_local(0, 0, 0, 0, &[], target)?;
+            } else {
+                println!("No markdown files found in {}.", directory.display());
             }
         }
-        return Ok(());
-    }
-
-    match target {
-        ResolvedInstance::Local { db_dir } => run_local(
-            &db_dir,
-            &prepared,
-            &ingestion_run,
-            &mut doc_state,
-            &state_path,
-            files_skipped,
-            infer,
-            json,
-        ),
-        ResolvedInstance::Remote { base_url } => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestDocs {
-                reason: format!("failed to create tokio runtime: {e}"),
-            })?;
-            runtime.block_on(run_remote(
-                &instance_str,
-                &base_url,
-                &config_path,
-                &prepared,
-                &ingestion_run,
-                &mut doc_state,
-                &state_path,
-                files_skipped,
-                json,
-            ))
+        DocSelection::NothingChanged { files_skipped } => {
+            if json {
+                emit_run_json_local(0, 0, 0, *files_skipped, &[], target)?;
+            } else {
+                println!(
+                    "No {}files to ingest ({} already up-to-date).",
+                    if matches!(mode, IngestMode::CatchUp) {
+                        "changed "
+                    } else {
+                        ""
+                    },
+                    files_skipped
+                );
+            }
         }
+        DocSelection::Ready(_) => {}
     }
+    Ok(())
+}
+
+fn report_dry_run(ready: &ReadyDocs, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+    let total = ready.prepared.len();
+    if json {
+        emit_run_json_local(total, ready.total_chunks, 0, ready.files_skipped, &[], target)?;
+    } else {
+        println!(
+            "\nDry run: {} files, {} chunks would be ingested, {} skipped",
+            total, ready.total_chunks, ready.files_skipped
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1244,6 +1371,8 @@ struct IngestDocsOutput<'a> {
     chunks: usize,
     already_ingested: usize,
     skipped: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
@@ -1254,6 +1383,8 @@ struct IngestDocsRemoteOutput<'a> {
     already_ingested: usize,
     skipped: usize,
     sub_batches_sent: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
@@ -1275,6 +1406,8 @@ struct IngestDocsEnrichedOutput<'a> {
     skipped: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     enrichment: Option<IngestDocsEnrichment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a TargetReport>,
     errors: &'a [String],
 }
 
@@ -1285,6 +1418,7 @@ fn emit_run_json_local_enriched(
     skipped: usize,
     enrich: Option<&crate::enrich_docs_cmd::LayerCounts>,
     errors: &[String],
+    target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestDocsEnrichedOutput {
         processed,
@@ -1297,6 +1431,7 @@ fn emit_run_json_local_enriched(
             facts_new: c.facts_new,
             derived_from_created: c.derived_from_created,
         }),
+        target,
         errors,
     };
     println!(
@@ -1314,12 +1449,14 @@ fn emit_run_json_local(
     already_ingested: usize,
     skipped: usize,
     errors: &[String],
+    target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestDocsOutput {
         processed,
         chunks,
         already_ingested,
         skipped,
+        target,
         errors,
     };
     println!(
@@ -1338,6 +1475,7 @@ fn emit_run_json_remote(
     skipped: usize,
     sub_batches_sent: usize,
     errors: &[String],
+    target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestDocsRemoteOutput {
         processed,
@@ -1345,6 +1483,7 @@ fn emit_run_json_remote(
         already_ingested,
         skipped,
         sub_batches_sent,
+        target,
         errors,
     };
     println!(
@@ -1385,10 +1524,14 @@ pub(crate) struct LocalPersistResult {
 /// connector runner both build on, so neither re-implements layer resolution,
 /// secret scanning, or persistence. Sync-state bookkeeping (which files/pages
 /// have been seen) is the caller's concern — this core only writes memories.
+///
+/// A `routed_layer` is a shared layer the run's route chose. It already exists, is never created here, and gets its
+/// `Memory` text index declared. With none, the principal's own layer is get-or-create.
 pub(crate) fn persist_documents_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
+    routed_layer: Option<&LayerId>,
     json: bool,
 ) -> CliResult<LocalPersistResult> {
     if !json {
@@ -1399,17 +1542,22 @@ pub(crate) fn persist_documents_local(
     }
 
     let mut manager = transport::open_existing(db_dir)?;
-    let ensured = ensure_target_layer(&mut manager, true)?;
-    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
-        if !json {
-            println!(
-                "Created writable layer `{}` in tier `{}`.",
-                layer_id.as_str(),
-                tier.as_str()
-            );
+    let layer_id = match routed_layer {
+        Some(layer_id) => layer_id.clone(),
+        None => {
+            let ensured = ensure_target_layer(&mut manager, true)?;
+            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
+                if !json {
+                    println!(
+                        "Created writable layer `{}` in tier `{}`.",
+                        layer_id.as_str(),
+                        tier.as_str()
+                    );
+                }
+            }
+            ensured.layer_id().clone()
         }
-    }
-    let layer_id = ensured.layer_id().clone();
+    };
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1446,6 +1594,9 @@ pub(crate) fn persist_documents_local(
         reason: format!("failed to build layer stack: {e}"),
     })?;
     stack.set_timeline(Arc::new(timeline));
+    if routed_layer.is_some() {
+        ingest_route::declare_routed_layer_indexes(&stack, &layer_id);
+    }
 
     // Local ingestion has no authenticated principal, so the operator recorded as
     // ingest-run provenance is the OS user/hostname — what the server records for
@@ -1518,6 +1669,8 @@ fn run_local(
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
+    routed_layer: Option<&LayerId>,
+    target: Option<&TargetReport>,
     infer: bool,
     json: bool,
 ) -> CliResult<()> {
@@ -1530,7 +1683,7 @@ fn run_local(
         processed,
         chunk_count,
         already_ingested,
-    } = persist_documents_local(db_dir, prepared, ingestion_run, json)?;
+    } = persist_documents_local(db_dir, prepared, ingestion_run, routed_layer, json)?;
 
     // The batch is all-or-nothing — any persist error early-returns above — so on
     // reaching here every document landed. Record each source hash so a later
@@ -1582,6 +1735,7 @@ fn run_local(
             files_skipped,
             enrich.as_ref(),
             &[],
+            target,
         )?;
     } else {
         println!(
@@ -1621,17 +1775,18 @@ pub(crate) struct RemotePersistResult {
 /// The remote sibling of [`persist_documents_local`]: the shared persistence core
 /// the Markdown ingest path and the wiki connector runner both build on. Sync
 /// state is the caller's concern; this core only posts chunks.
+///
+/// The caller owns the connection and the pre-flight route. Every batch carries the route's routing input, or none
+/// against a server that predates routing.
 pub(crate) async fn persist_documents_remote(
-    instance_str: &str,
+    transport: &Transport,
+    session_id: Option<&str>,
     base_url: &str,
-    config_path: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
+    route: &RemoteRoute,
     json: bool,
 ) -> CliResult<RemotePersistResult> {
-    let cfg_path_opt = if config_path.exists() { Some(config_path) } else { None };
-    let (transport, session_id) = connect_transport_with_instance(cfg_path_opt, Some(instance_str)).await?;
-
     let total_files = prepared.len();
     let total_chunks: usize = prepared
         .iter()
@@ -1661,9 +1816,9 @@ pub(crate) async fn persist_documents_remote(
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
-            routing: None,
+            routing: route.routing.clone(),
         };
-        let bytes = post_json(&transport, "/memory/add-batch", &request, session_id.as_deref())
+        let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
             .map_err(|m| CliError::Server { reason: m })?;
         let response: MemoryAddBatchResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
@@ -1680,10 +1835,6 @@ pub(crate) async fn persist_documents_remote(
         sub_batches_sent += 1;
     }
 
-    if let Some(sid) = session_id.as_deref() {
-        destroy_session(&transport, sid).await;
-    }
-
     Ok(RemotePersistResult {
         processed: total_files,
         chunk_count,
@@ -1694,11 +1845,12 @@ pub(crate) async fn persist_documents_remote(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_remote(
-    instance_str: &str,
+    transport: &Transport,
+    session_id: Option<&str>,
     base_url: &str,
-    config_path: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
+    route: &RemoteRoute,
     doc_state: &mut DocState,
     state_path: &Path,
     files_skipped: usize,
@@ -1709,7 +1861,7 @@ async fn run_remote(
         chunk_count,
         already_ingested,
         sub_batches: sub_batches_sent,
-    } = persist_documents_remote(instance_str, base_url, config_path, prepared, ingestion_run, json).await?;
+    } = persist_documents_remote(transport, session_id, base_url, prepared, ingestion_run, route, json).await?;
 
     // All sub-batches succeeded (any HTTP error would have early-returned via
     // `?`), so persisting per-doc hashes reflects the actual server state.
@@ -1732,6 +1884,7 @@ async fn run_remote(
             files_skipped,
             sub_batches_sent,
             &[],
+            route.target.as_ref(),
         )?;
     } else {
         println!(
@@ -2454,6 +2607,49 @@ mod tests {
             ],
         };
         meta.validate().expect("freshly minted IngestionRunMeta must validate");
+    }
+
+    // ── routed local write ──────────────────────────────────────────
+
+    #[test]
+    fn a_local_write_to_a_shared_layer_is_searchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        transport::ensure_database_exists(tmp.path()).unwrap();
+        // Create the layer the way `shared-layer create` does. It has no `Memory` indexes until something declares
+        // them, and nothing starts a server here.
+        let layer_id = {
+            let mut manager = transport::open_existing(tmp.path()).unwrap();
+            let selectors = BTreeMap::from([("project".to_string(), "web".to_string())]);
+            let (plan, _) = manager
+                .create_shared_layer(&TierName::new("project").unwrap(), &selectors, None, true)
+                .unwrap();
+            plan.layer_id
+        };
+
+        let fm = Frontmatter::default();
+        let doc = build_source_document(
+            Path::new("guide.md"),
+            "docs",
+            None,
+            &fm,
+            "# Guide\n\nThe quokka configuration lives here.\n",
+            "h",
+            800,
+        )
+        .unwrap();
+        let run = IngestionRunMeta {
+            run_uuid: uuid::Uuid::new_v4().to_string(),
+            source_repo_revision: None,
+            argv: vec!["--branch".to_string(), "main".to_string()],
+        };
+        let result = persist_documents_local(tmp.path(), &[doc], &run, Some(&layer_id), true).unwrap();
+        assert_eq!(result.layer_id, layer_id, "the routed layer is the one written");
+
+        let hits = result.stack.text_search("Memory", "body", "quokka", 5).unwrap();
+        assert!(
+            !hits.is_empty(),
+            "a routed local write must be reachable by text search"
+        );
     }
 
     // ── ensure_target_layer (writable-layer seam) ───────────────────

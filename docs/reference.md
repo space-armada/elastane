@@ -77,6 +77,25 @@ name is config; the token is not). It defaults to `ELASTANE_CONNECTOR_TOKEN`.
 Each field has a matching CLI flag that overrides it for a single run. See
 [operations/wiki-connector-setup.md](operations/wiki-connector-setup.md).
 
+#### Ingest settings
+
+The `[ingest]` section holds settings that `ingest-docs` and `ingest-commits` read:
+
+```toml
+[ingest]
+source_system = "wiki"
+default_branch = "main"
+```
+
+`default_branch` names the repo's default branch. It is what a routing rule written with
+`route add --default-branch` matches. A run that reaches such a rule in a repo with no
+`default_branch` fails and names the field. An empty value counts as absent.
+
+For a git source, the ingest commands read the nearest `.elastane.toml` at or above the
+ingested directory, stopping at the repo root. That one file supplies the selectors, the
+instance, `source_system`, and `default_branch`. A nested file does not inherit anything
+from the root file. A run outside git reads the file in the ingested directory only.
+
 ### Instance resolution
 
 The instance URI is resolved in this order:
@@ -216,7 +235,7 @@ can mint the first token (see [architecture/admin-api.md](architecture/admin-api
 Ingest markdown documents into the knowledge base.
 
 ```
-elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dry-run]
+elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--branch NAME | --target-tier TIER] [--dry-run]
 ```
 
 | Flag | Description |
@@ -226,6 +245,8 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--dr
 | `--directory` | Root directory to scan (default: `.`) |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--source-system` | Origin system tag for the corpus (overrides `[ingest].source_system` in `.elastane.toml`); required when a document's frontmatter supplies a page id |
+| `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
 | `--infer` | After ingesting, extract facts, entities, and relations from the chunks just written (local instances only); equivalent to running `db enrich-docs` over them. See [workflows/semantic-enrichment.md](workflows/semantic-enrichment.md) |
 | `--dry-run` | Process documents without storing |
 
@@ -251,7 +272,7 @@ triage flow.
 Ingest git commit history.
 
 ```
-elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--instance URI] [--no-filter] [--dry-run]
+elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--instance URI] [--branch NAME | --target-tier TIER] [--no-filter] [--dry-run]
 ```
 
 | Flag | Description |
@@ -261,12 +282,19 @@ elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--in
 | `--repo` | Git repository path (default: `.`) |
 | `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
 | `--no-filter` | Disable trivial commit filtering |
 | `--dry-run` | Process commits without storing |
 
 The repo identity (origin URL or `--repo-name` override) is the namespace
 segment of every commit's deterministic canonical ID; keep it stable across
 machines so re-ingestion deduplicates correctly.
+
+Both ingest commands resolve the run's target layer before they read anything or write
+anything, and the run summary names that layer and its tier. The `--dry-run` of a remote
+run does this too. See [`elastane route add`](#elastane-route-add) for the rules. Both flags are
+recorded in the run's `argv`.
 
 ### elastane ingest-wiki
 
@@ -276,8 +304,8 @@ the normalized ingest contract for out-of-tree connectors. Supply exactly one
 of the two.
 
 ```
-elastane ingest-wiki mediawiki --bulk|--catch-up [--dry-run] [--source-base-url URL] [--source-collection NAME] [--credential-env ENV_VAR] [--instance URI] [--json]
-elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
+elastane ingest-wiki mediawiki --bulk|--catch-up [--dry-run] [--source-base-url URL] [--source-collection NAME] [--credential-env ENV_VAR] [--instance URI] [--target-tier TIER] [--json]
+elastane ingest-wiki --from-json PATH|- [--instance URI] [--target-tier TIER] [--json]
 ```
 
 | Flag | Description |
@@ -291,6 +319,7 @@ elastane ingest-wiki --from-json PATH|- [--instance URI] [--json]
 | `--credential-env` | Name of the environment variable holding the source token (overrides `[connector].credential_env`, default `ELASTANE_CONNECTOR_TOKEN`). The name is config; the secret lives in the environment or OS keychain |
 | `--from-json` | Read a normalized ingest envelope from a file, or `-` for stdin; the out-of-tree escape hatch. Do not combine with a connector |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
+| `--target-tier` | Write the layer of this tier and skip the routing rules. A connector has no branch, so without this flag its run goes to your own layer. It reads the selectors that choose a shared tier's layer from `.elastane.toml` in the working directory |
 | `--json` | Emit a structured (unstable) JSON result instead of text |
 
 Connector run settings (source URL, collection, target instance, credential

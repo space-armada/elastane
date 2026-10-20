@@ -294,12 +294,49 @@ pub(crate) async fn wait_for_server(sock_path: &Path) -> CliResult<()> {
 // HTTP request helpers
 // ---------------------------------------------------------------------------
 
+/// Posts JSON and returns the response body, or the failure as text.
+///
+/// Callers that must tell one HTTP status from another use [`post_json_status`].
 pub(crate) async fn post_json(
     transport: &Transport,
     path: &str,
     body: &impl Serialize,
     session_id: Option<&str>,
 ) -> Result<Bytes, String> {
+    post_json_status(transport, path, body, session_id)
+        .await
+        .map_err(|failure| failure.message)
+}
+
+/// A failed POST. `status` is set when the server answered, and is `None` for any other failure.
+#[derive(Debug)]
+pub(crate) struct PostFailure {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl PostFailure {
+    fn http(status: http::StatusCode, body: &[u8]) -> Self {
+        Self {
+            status: Some(status.as_u16()),
+            message: format!("server returned {status}: {}", String::from_utf8_lossy(body)),
+        }
+    }
+}
+
+impl From<String> for PostFailure {
+    fn from(message: String) -> Self {
+        Self { status: None, message }
+    }
+}
+
+/// Like [`post_json`], but a failure carries the HTTP status. A caller can then act on a 404 without matching text.
+pub(crate) async fn post_json_status(
+    transport: &Transport,
+    path: &str,
+    body: &impl Serialize,
+    session_id: Option<&str>,
+) -> Result<Bytes, PostFailure> {
     match transport {
         Transport::Unix { client } => {
             let body_bytes = serde_json::to_vec(body).map_err(|e| format!("serialize request: {e}"))?;
@@ -331,8 +368,7 @@ pub(crate) async fn post_json(
                 .to_bytes();
 
             if !status.is_success() {
-                let text = String::from_utf8_lossy(&body);
-                return Err(format!("server returned {status}: {text}"));
+                return Err(PostFailure::http(status, &body));
             }
 
             Ok(body)
@@ -378,8 +414,7 @@ pub(crate) async fn post_json(
                     let retry_status = retry.status();
                     let retry_body = retry.bytes().await.map_err(|e| format!("read response body: {e}"))?;
                     if !retry_status.is_success() {
-                        let text = String::from_utf8_lossy(&retry_body);
-                        return Err(format!("server returned {retry_status}: {text}"));
+                        return Err(PostFailure::http(retry_status, &retry_body));
                     }
                     return Ok(retry_body);
                 }
@@ -387,8 +422,7 @@ pub(crate) async fn post_json(
 
             let body = response.bytes().await.map_err(|e| format!("read response body: {e}"))?;
             if !status.is_success() {
-                let text = String::from_utf8_lossy(&body);
-                return Err(format!("server returned {status}: {text}"));
+                return Err(PostFailure::http(status, &body));
             }
 
             Ok(body)
@@ -485,6 +519,18 @@ pub(crate) async fn connect_transport(project_config_path: Option<&Path>) -> Cli
 pub(crate) async fn connect_transport_with_instance(
     project_config_path: Option<&Path>,
     instance_override: Option<&str>,
+) -> CliResult<(Transport, Option<String>)> {
+    connect_transport_with_selectors(project_config_path, instance_override, project_config_path).await
+}
+
+/// Like [`connect_transport_with_instance`], but the session's selectors come from `selectors_config_path`.
+///
+/// `project_config_path` still supplies the instance and the credential command. An ingest run uses the split when
+/// the file that names the routing selectors is not the one that may name the instance.
+pub(crate) async fn connect_transport_with_selectors(
+    project_config_path: Option<&Path>,
+    instance_override: Option<&str>,
+    selectors_config_path: Option<&Path>,
 ) -> CliResult<(Transport, Option<String>)> {
     let instance_str = match instance_override {
         Some(inst) => inst.to_string(),
@@ -588,7 +634,7 @@ pub(crate) async fn connect_transport_with_instance(
         }
     };
 
-    let session_id = create_session(&transport, project_config_path).await?;
+    let session_id = create_session(&transport, selectors_config_path).await?;
     Ok((transport, session_id))
 }
 

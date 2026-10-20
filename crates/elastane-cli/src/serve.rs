@@ -4972,9 +4972,14 @@ fn resolve_session(
                     .max_by_key(|(_, p)| p.value())
                     .map(|(id, _)| id)
             } else {
+                // Only an identity-tier layer can be the writable target. Taking the least-authoritative active
+                // layer of any tier would make a shared layer the writable one when the identity layer does not
+                // exist yet. With none, the convention layer is provisioned below.
+                let identity_tier = hierarchy.tiers().last().cloned();
                 resolved
                     .active_layers
                     .iter()
+                    .filter(|reg| identity_tier.as_ref() == Some(&reg.tier))
                     .filter_map(|reg| hierarchy.priority_of(&reg.tier).map(|p| (reg.layer_id.clone(), p)))
                     .max_by_key(|(_, p)| p.value())
                     .map(|(id, _)| id)
@@ -7090,7 +7095,16 @@ fn resolve_session_route(
             format!("session not found: {session_id}. Create a new session and retry"),
         )
     })?;
-    let own_layer = match &session.writable_layer_id {
+    // The identity target is the principal's own layer. An authenticated session picks it from the identity-derived
+    // selectors, which can differ from the convention ID. The session's layer counts only when it sits in the
+    // identity tier. Otherwise the target is the convention layer, so a session that activated a shared layer can
+    // never turn it into the identity target.
+    let session_layer = session.writable_layer_id.as_ref().filter(|id| {
+        layers
+            .iter()
+            .any(|layer| layer.layer_id == **id && layer.tier == *hierarchy.identity_tier())
+    });
+    let own_layer = match session_layer {
         Some(id) => id.clone(),
         None => {
             request_writable_layer_target(manager, auth_user)

@@ -474,6 +474,18 @@ pub(crate) fn resolve_route(
     let identity_tier = facts.hierarchy.identity_tier();
     let default_branch = default_branch.map(str::trim).filter(|value| !value.is_empty());
 
+    // The identity target is written as the principal's own layer. A registered layer in another tier would send an
+    // identity-target run to a shared layer, so refuse it. A layer that does not exist yet is created by the
+    // get-or-create seam in the identity tier.
+    if let Some(own) = facts.layers.iter().find(|layer| layer.layer_id == *facts.own_layer) {
+        if own.tier != *identity_tier {
+            return Err(RouteRefusal::Internal(format!(
+                "the principal's own layer `{}` is in tier `{}`, not the identity tier `{identity_tier}`",
+                own.layer_id, own.tier
+            )));
+        }
+    }
+
     let (tier, rule) = match source {
         RouteSource::TargetTier(tier) => {
             if !facts.hierarchy.contains(tier) {
@@ -631,7 +643,6 @@ fn authorize(
 ///
 /// Local mode trusts the OS user, as local writes do. The active set comes from the requested selectors through the
 /// same activation code a session uses.
-#[allow(dead_code)] // The local ingest commands call this next to the server path.
 pub(crate) fn resolve_local_route(
     manager: &elastane_engine::DatabaseManager,
     requested_selectors: &BTreeMap<String, BTreeSet<String>>,
@@ -804,6 +815,15 @@ mod tests {
         fn branch(&self, name: &str, default_branch: Option<&str>) -> Result<ResolvedRoute, RouteRefusal> {
             self.resolve(RouteSource::Branch(name.to_string()), default_branch)
         }
+    }
+
+    #[test]
+    fn an_own_layer_outside_the_identity_tier_fails_loudly() {
+        let mut fx = Fixture::new(vec![]);
+        fx.own = layer_id("@shared/project/project=web");
+        let err = fx.branch("main", None).unwrap_err();
+        assert!(matches!(err, RouteRefusal::Internal(_)));
+        assert!(err.message().contains("identity tier"), "{}", err.message());
     }
 
     #[test]
