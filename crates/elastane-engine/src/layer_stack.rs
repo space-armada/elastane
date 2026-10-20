@@ -3152,7 +3152,10 @@ struct ConsensusGroup {
 /// `canonical_id`; `incoming` is the caller-supplied property map, which
 /// carries it. Stripping it on both sides keeps the helper symmetric and the
 /// caller's `non_diffable` semantics straightforward.
-fn diff_properties_match(
+///
+/// An upsert uses it to tell `Unchanged` from `Updated`. A caller that reads the live node itself, for example to skip
+/// an embedding for a write that will change nothing, uses it to reach the same answer.
+pub fn diff_properties_match(
     existing: &HashMap<String, Value>,
     incoming: &HashMap<String, Value>,
     non_diffable: &[&str],

@@ -78,6 +78,47 @@ pub(crate) struct PreparedBatch {
     pub plans: Vec<BatchItemPlan>,
     pub metadata_hits: Vec<Vec<PersistedScanHit>>,
     pub embeddings_by_index: HashMap<usize, Vec<f32>>,
+    /// Positions of items whose live node already holds this content, so they cost no embedding.
+    /// [`persist_batch`] checks each again before it writes.
+    pub unchanged: HashSet<usize>,
+}
+
+/// Reads the live nodes a batch is about to overwrite.
+///
+/// [`prepare_batch`] runs without the database lock, and it embeds only the items that would change a node. The
+/// implementation takes whatever lock it needs for the read and releases it before returning.
+pub(crate) trait LiveNodes: Sync {
+    /// The properties of the live node for each `(layer, canonical ID)`, in the order asked. `None` means the layer
+    /// holds no live node under that ID.
+    fn live_properties(
+        &self,
+        wanted: &[(LayerId, String)],
+    ) -> Result<Vec<Option<HashMap<String, grafeo::Value>>>, IngestError>;
+}
+
+/// Reads live nodes from a layer stack.
+pub(crate) fn read_live_nodes(
+    stack: &LayerStack,
+    wanted: &[(LayerId, String)],
+) -> Result<Vec<Option<HashMap<String, grafeo::Value>>>, IngestError> {
+    wanted
+        .iter()
+        .map(|(layer_id, canonical_id)| {
+            // A layer the stack lacks holds no node. The write that follows reports the missing layer.
+            let Some(layer) = stack.get_layer(layer_id.as_str()) else {
+                return Ok(None);
+            };
+            if layer.node_by_canonical_id(canonical_id)?.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(layer.export_subgraph(canonical_id)?.properties))
+        })
+        .collect()
+}
+
+/// The keys a re-ingest of the same content leaves alone: the ingestion stamp, and the vector.
+fn non_diffable_keys() -> Vec<&'static str> {
+    INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect()
 }
 
 /// Step one (no database lock): validate every item, scan each against the
@@ -90,6 +131,11 @@ pub(crate) struct PreparedBatch {
 /// rejected items never cross the provider trust boundary. Embedding is skipped
 /// in dry-run (the prediction is independent of embedding values) and when no
 /// provider is supplied (local mode).
+///
+/// With a provider and a [`LiveNodes`] reader, an item whose live node already holds the same content is not embedded.
+/// A re-sent unchanged commit or document then costs no embedding call. The read is a snapshot. [`persist_batch`]
+/// checks again under the lock, and fails loudly when a node changed in between.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn prepare_batch(
     items: Vec<MemoryAddRequest>,
     allowlist_records: &[AllowlistRecord],
@@ -97,6 +143,8 @@ pub(crate) async fn prepare_batch(
     context_chars: usize,
     default_layer_id: &LayerId,
     embedding_provider: Option<&Arc<dyn EmbeddingProvider>>,
+    embedding_config_id: Option<i64>,
+    live_nodes: Option<&dyn LiveNodes>,
     dry_run: bool,
 ) -> Result<PreparedBatch, IngestError> {
     let mut plans: Vec<BatchItemPlan> = Vec::with_capacity(items.len());
@@ -155,22 +203,62 @@ pub(crate) async fn prepare_batch(
         }
     }
 
+    // Find the items that would change nothing, so they are not embedded. Only a real run with a provider pays for
+    // embeddings, so only that run reads the live nodes.
+    let mut unchanged: HashSet<usize> = HashSet::new();
+    if let (Some(live_nodes), Some(_), false) = (live_nodes, embedding_provider, dry_run) {
+        let candidates: Vec<usize> = (0..request_items.len())
+            .filter(|&i| !matches!(item_outcomes[i], DocumentScanOutcome::Reject { .. }))
+            .collect();
+        let wanted: Vec<(LayerId, String)> = candidates
+            .iter()
+            .map(|&i| {
+                let layer = request_items[i]
+                    .layer_id
+                    .clone()
+                    .unwrap_or_else(|| default_layer_id.clone());
+                (layer, plans[i].canonical_id.clone())
+            })
+            .collect();
+        let live = live_nodes.live_properties(&wanted)?;
+        let non_diffable = non_diffable_keys();
+        for (&i, existing) in candidates.iter().zip(live) {
+            let Some(existing) = existing else { continue };
+            let properties = item_properties(
+                &request_items[i],
+                &item_outcomes[i],
+                &plans[i],
+                &metadata_hits[i],
+                policy,
+                embedding_config_id,
+                None,
+                None,
+                Some(&existing),
+            );
+            if elastane_engine::diff_properties_match(&existing, &properties, &non_diffable) {
+                unchanged.insert(i);
+            }
+        }
+    }
+
     // Pre-embed only the non-rejected items. The embedding provider sees the
     // post-redaction content, and rejected items never cross the provider trust
     // boundary at all. Skipped in dry-run because the prediction is independent
     // of embedding values (they're in non_diffable), so a provider call would
-    // burn quota and produce no signal the caller can observe.
+    // burn quota and produce no signal the caller can observe. An item whose
+    // live node already holds the same content is skipped too.
     let embed_targets: Vec<(usize, &str)> = request_items
         .iter()
         .enumerate()
         .zip(item_outcomes.iter())
         .filter_map(|((i, item), outcome)| match outcome {
             DocumentScanOutcome::Reject { .. } => None,
+            _ if unchanged.contains(&i) => None,
             _ => Some((i, item.content.as_str())),
         })
         .collect();
     let embed_inputs: Vec<&str> = embed_targets.iter().map(|(_, t)| *t).collect();
-    let embedded: Vec<Vec<f32>> = if dry_run {
+    let embedded: Vec<Vec<f32>> = if dry_run || embed_inputs.is_empty() {
         Vec::new()
     } else if let Some(provider) = embedding_provider {
         provider
@@ -193,7 +281,46 @@ pub(crate) async fn prepare_batch(
         plans,
         metadata_hits,
         embeddings_by_index,
+        unchanged,
     })
+}
+
+/// The property map a write stores for one item, before the server-written keys the live node carries forward.
+///
+/// [`prepare_batch`] uses it to ask whether a write would change anything, and [`persist_batch`] uses it to write. They
+/// must agree, so both build it here. `plan.canonical_id` and `plan.caller_keys` are copied, not taken. `now_ms`
+/// stamps `created_at` for a new node and `last_ingested_at`. The prepare step passes `None`, since a live node keeps
+/// its `created_at` and the stamp is not diffed.
+#[allow(clippy::too_many_arguments)]
+fn item_properties(
+    item: &MemoryAddRequest,
+    outcome: &DocumentScanOutcome,
+    plan: &BatchItemPlan,
+    metadata_hits: &[PersistedScanHit],
+    policy: SecretScanPolicy,
+    embedding_config_id: Option<i64>,
+    embedding: Option<Vec<f32>>,
+    now_ms: Option<i64>,
+    existing: Option<&HashMap<String, grafeo::Value>>,
+) -> HashMap<String, grafeo::Value> {
+    let mut hits = crate::secret_scan::document_outcome_hits(outcome);
+    hits.extend(metadata_hits.iter().cloned());
+    compose_properties(
+        MemoryDraft {
+            canonical_id: plan.canonical_id.clone(),
+            body: item.content.clone(),
+            memory_type: item.memory_type.clone(),
+            caller_keys: plan.caller_keys.clone(),
+            embedding,
+            embedding_config_id,
+            scan: crate::secret_scan::persisted_scan_properties(&hits, policy),
+            decree_strength: None,
+            extraction_group: None,
+            created_at: now_ms,
+            last_ingested_at: now_ms,
+        },
+        existing,
+    )
 }
 
 /// Step two (database lock held by caller, `stack` already built with its
@@ -231,6 +358,7 @@ pub(crate) fn persist_batch(
         plans,
         metadata_hits,
         embeddings_by_index,
+        unchanged,
     } = prepared;
 
     let mut results = Vec::with_capacity(request_items.len());
@@ -295,19 +423,9 @@ pub(crate) fn persist_batch(
             continue;
         }
 
-        // Build the persistable scan-property pair for this item from the body's
-        // hits and the metadata's hits together. Empty when no hits or under
-        // reject (handled above).
-        let mut persisted_hits = crate::secret_scan::document_outcome_hits(&outcome);
-        persisted_hits.extend(item_metadata_hits);
-        let scan_property_pair = crate::secret_scan::persisted_scan_properties(&persisted_hits, policy);
-
         // The ID was decided once in `prepare_batch`. It is never read back from
         // the properties.
-        let BatchItemPlan {
-            canonical_id,
-            caller_keys,
-        } = plan;
+        let canonical_id = plan.canonical_id.clone();
 
         // Dry-run against a would-be-created layer: the layer has no contents
         // yet, so every item is a new insert. Predict without touching the stack
@@ -340,23 +458,30 @@ pub(crate) fn persist_batch(
         // The upsert diff skips the ingestion stamp and the vector. A change to
         // `embedding_config_id` or the scan keys still counts as an update, on
         // purpose.
-        let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
-        let properties = compose_properties(
-            MemoryDraft {
-                canonical_id: canonical_id.clone(),
-                body: item.content,
-                memory_type: item.memory_type,
-                caller_keys,
-                embedding: embeddings_by_index.get(&i).cloned(),
-                embedding_config_id,
-                scan: scan_property_pair,
-                decree_strength: None,
-                extraction_group: None,
-                created_at: Some(now_ms),
-                last_ingested_at: Some(now_ms),
-            },
+        let non_diffable = non_diffable_keys();
+        // The scan pair combines the body's hits and the metadata's hits. It is empty when there are none.
+        let properties = item_properties(
+            &item,
+            &outcome,
+            &plan,
+            &item_metadata_hits,
+            policy,
+            embedding_config_id,
+            embeddings_by_index.get(&i).cloned(),
+            Some(now_ms),
             existing.as_ref(),
         );
+
+        // This item was found unchanged, so it was not embedded. A node that changed since then would be written
+        // with no vector. Fail loudly and let the run be sent again.
+        if unchanged.contains(&i) && !dry_run {
+            let (_, now_outcome) = stack.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable)?;
+            if !matches!(now_outcome, UpsertOutcome::Unchanged) {
+                return Err(IngestError::Message(format!(
+                    "`{canonical_id}` changed after it was found unchanged and left unembedded. Run the ingest again"
+                )));
+            }
+        }
 
         if dry_run {
             let (returned_cid, outcome) =
@@ -491,7 +616,7 @@ pub(crate) fn persist_batch(
 ///
 /// Mirrors the `ingest:doc:` / `ingest:commit:` prefix scheme so the run nodes
 /// sit alongside the rest of the ingestion-derived graph.
-fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
+pub(crate) fn ingestion_run_canonical_id(run_uuid: &str, layer_id: &LayerId) -> String {
     format!("ingest:run:{}:{}", run_uuid, layer_id.as_str())
 }
 
@@ -630,6 +755,8 @@ mod tests {
             SecretScanPolicy::default(),
             64,
             layer,
+            None,
+            None,
             None,
             false,
         ))
@@ -953,6 +1080,21 @@ mod tests {
     /// An embedding provider that counts its calls.
     struct CountingProvider {
         calls: std::sync::atomic::AtomicUsize,
+        /// How many texts the calls embedded in all.
+        texts: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                texts: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn texts(&self) -> usize {
+            self.texts.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
@@ -964,6 +1106,7 @@ mod tests {
             _progress: Option<&elastane_inference::ProgressCallback>,
         ) -> elastane_inference::Result<Vec<Vec<f32>>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.texts.fetch_add(texts.len(), std::sync::atomic::Ordering::SeqCst);
             Ok(texts.iter().map(|_| vec![0.5_f32, 0.5, 0.5]).collect())
         }
 
@@ -990,7 +1133,7 @@ mod tests {
         policy: SecretScanPolicy,
     ) -> Result<PreparedBatch, IngestError> {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(prepare_batch(items, &[], policy, 64, layer, None, false))
+        rt.block_on(prepare_batch(items, &[], policy, 64, layer, None, None, None, false))
     }
 
     fn persist_prepared(
@@ -1028,9 +1171,7 @@ mod tests {
     #[test]
     fn a_refused_item_stops_the_batch_before_the_embedding_provider() {
         let layer = LayerId::new(LAYER).unwrap();
-        let provider = Arc::new(CountingProvider {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let provider = CountingProvider::new();
         let dyn_provider: Arc<dyn EmbeddingProvider> = provider.clone();
         let items = vec![
             doc_item("ingest:doc:ok", "fine"),
@@ -1048,6 +1189,8 @@ mod tests {
             64,
             &layer,
             Some(&dyn_provider),
+            None,
+            None,
             false,
         )) {
             Ok(_) => panic!("expected the batch to be refused"),
@@ -1308,5 +1451,129 @@ mod tests {
         let props = exported(dir.path(), "ingest:doc:redacted");
         assert!(!format!("{:?}", props["tags"]).contains(SYNTHETIC_AKIA_KEY));
         assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
+    }
+
+    // ── unchanged items are not embedded ─────────────────────────────
+
+    /// Reads live nodes from the database in `dir`, as the server does under its lock.
+    struct DirNodes {
+        dir: std::path::PathBuf,
+    }
+
+    impl LiveNodes for DirNodes {
+        fn live_properties(
+            &self,
+            wanted: &[(LayerId, String)],
+        ) -> Result<Vec<Option<HashMap<String, grafeo::Value>>>, IngestError> {
+            let manager = open_manager(&self.dir);
+            let stack = manager.build_layer_stack().unwrap();
+            read_live_nodes(&stack, wanted)
+        }
+    }
+
+    fn prepare_embedding(
+        dir: &Path,
+        layer: &LayerId,
+        items: Vec<MemoryAddRequest>,
+        provider: &Arc<CountingProvider>,
+    ) -> PreparedBatch {
+        let dyn_provider: Arc<dyn EmbeddingProvider> = provider.clone();
+        let nodes = DirNodes { dir: dir.to_path_buf() };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(prepare_batch(
+            items,
+            &[],
+            SecretScanPolicy::default(),
+            64,
+            layer,
+            Some(&dyn_provider),
+            None,
+            Some(&nodes),
+            false,
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_resent_unchanged_item_costs_no_embedding() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        let items = || {
+            vec![
+                doc_item("ingest:doc:a", "alpha body"),
+                doc_item("ingest:doc:b", "beta body"),
+            ]
+        };
+
+        // The first send writes two new nodes and embeds both.
+        let first = prepare_embedding(dir.path(), &layer, items(), &provider);
+        assert!(first.unchanged.is_empty());
+        assert_eq!(provider.texts(), 2);
+        persist_prepared(dir.path(), &layer, first, SecretScanPolicy::default(), 1_000);
+
+        // Sent again, nothing changed, so the provider is not called at all.
+        let again = prepare_embedding(dir.path(), &layer, items(), &provider);
+        assert_eq!(again.unchanged.len(), 2);
+        assert!(again.embeddings_by_index.is_empty());
+        assert_eq!(provider.texts(), 2, "an unchanged re-send embeds nothing");
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        persist_prepared(dir.path(), &layer, again, SecretScanPolicy::default(), 2_000);
+
+        // One changed item is the only one embedded.
+        let changed = vec![
+            doc_item("ingest:doc:a", "alpha body"),
+            doc_item("ingest:doc:b", "beta body, edited"),
+            doc_item("ingest:doc:c", "gamma body"),
+        ];
+        let third = prepare_embedding(dir.path(), &layer, changed, &provider);
+        assert_eq!(third.unchanged, HashSet::from([0]));
+        assert_eq!(provider.texts(), 4, "the edit and the new item are embedded");
+        persist_prepared(dir.path(), &layer, third, SecretScanPolicy::default(), 3_000);
+        assert!(matches!(
+            exported(dir.path(), "ingest:doc:b")["embedding"],
+            grafeo::Value::Vector(_)
+        ));
+    }
+
+    #[test]
+    fn a_node_that_changed_after_the_check_fails_the_write_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        let seeded = prepare_embedding(dir.path(), &layer, vec![doc_item("ingest:doc:a", "alpha")], &provider);
+        persist_prepared(dir.path(), &layer, seeded, SecretScanPolicy::default(), 1_000);
+
+        let checked = prepare_embedding(dir.path(), &layer, vec![doc_item("ingest:doc:a", "alpha")], &provider);
+        assert_eq!(checked.unchanged.len(), 1);
+        // Another writer edits the node between the check and the write.
+        persist(
+            dir.path(),
+            &layer,
+            vec![doc_item("ingest:doc:a", "alpha, edited elsewhere")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            2_000,
+        );
+
+        let mut manager = open_manager(dir.path());
+        let mut stack = build_stack(&mut manager);
+        let operator = local_operator();
+        let err = persist_batch(
+            &mut stack,
+            checked,
+            &layer,
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            None,
+            SecretScanPolicy::default(),
+            false,
+            3_000,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Run the ingest again"), "{err}");
     }
 }

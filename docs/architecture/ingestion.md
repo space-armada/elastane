@@ -360,29 +360,32 @@ just those nodes.
 
 ## Catch-up state
 
-`--catch-up` mode uses a state file to remember where the previous run
-stopped. The file lives at:
+`--catch-up` mode remembers what the target layer already holds. The records
+belong to the layer's registration, in the database's registry:
+
+- `ingest-commits` records the commit tips it has ingested for each repo.
+  A walk covers `HEAD` minus every recorded tip the clone has. A commit that
+  a secret scan rejected stays on its tip's known-missing list and is sent
+  again on every later run.
+- `ingest-docs` records the content hash of each file whose chunks all
+  landed, so the next catch-up walk skips unchanged files.
+
+Local runs read and write the local registry. Remote runs ask the server,
+which writes the records after the batch lands. Deleting the layer deletes
+its records. A feature-branch run and a default-branch run target different
+layers, so neither moves the other's state.
+
+A server that predates routing holds no such records. Against one, the CLI
+keeps per-source cursor files under:
 
 ```
 $XDG_CACHE_HOME/elastane/state/{instance-key}/...
 ```
 
 `{instance-key}` is a stable hash of the canonical instance URL, so two
-instances (e.g. a local-only `local://my-project` and a remote
-`https://elastane.example.com`) keep separate catch-up cursors. This is
-load-bearing for users who alternate between modes: a remote-mode catch-up
-run does not advance the local-mode cursor and vice versa.
-
-The state files themselves carry per-source cursors:
-
-- `ingest-docs` records modification timestamps and content hashes per file
-  so the next catch-up walk can skip unchanged files.
-- `ingest-commits` records the last SHA that was ingested per branch.
-
-Local mode populates and reads its state directly. Remote-mode catch-up
-relies on the server's deterministic-ID upsert dedup as the primary
-correctness guarantee — the local catch-up file is an optimization that
-avoids re-sending unchanged items on every run.
+instances keep separate cursors. In every mode the server's deterministic-ID
+upsert dedup stays the correctness guarantee. The records only avoid
+re-sending, and re-embedding, unchanged items on every run.
 
 ## Stale and deleted source pages
 

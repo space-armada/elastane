@@ -16,8 +16,8 @@ use elastane_core::auth::resolve_local_layer_actor;
 use elastane_core::{LayerId, validate_branch_name};
 use elastane_engine::LayerStack;
 use elastane_protocol::{
-    ListTiersRequest, ListTiersResponse, RouteResolveRequest, RouteResolveResponse, RouteSourceDto, RoutingInput,
-    RoutingRuleDto,
+    CatchUpQuery, CatchUpState, ListTiersRequest, ListTiersResponse, RouteResolveRequest, RouteResolveResponse,
+    RouteSourceDto, RoutingInput, RoutingRuleDto,
 };
 
 use crate::routing::{RouteSource, resolve_local_route};
@@ -434,6 +434,9 @@ pub(crate) struct RemoteRoute {
     pub routing: Option<RoutingInput>,
     /// The resolved target. `None` against a server that predates routing.
     pub target: Option<TargetReport>,
+    /// The target's catch-up records the run asked for. `None` when it asked for none, and against a server that
+    /// predates routing. That server holds none, so the run keeps its client state files.
+    pub catch_up: Option<CatchUpState>,
 }
 
 impl RemoteRoute {
@@ -442,7 +445,13 @@ impl RemoteRoute {
         Self {
             routing: None,
             target: None,
+            catch_up: None,
         }
+    }
+
+    /// Whether the server holds this run's catch-up records. Only a server that resolved the route does.
+    pub(crate) fn server_holds_state(&self) -> bool {
+        self.routing.is_some()
     }
 }
 
@@ -451,11 +460,14 @@ impl RemoteRoute {
 /// A 404 means a server that predates routing. The run then falls back to today's behavior after one notice on
 /// stderr, unless it named `--target-tier`, which that server cannot honor. Any other failure ends the run with the
 /// server's text.
+///
+/// A `catch_up` query asks the server for the target's tips and doc skip entries in the same answer.
 pub(crate) async fn resolve_remote(
     kind: RunKind,
     transport: &Transport,
     session_id: Option<&str>,
     setup: &RunSetup,
+    catch_up: Option<&CatchUpQuery>,
 ) -> CliResult<RemoteRoute> {
     if let Some(tier) = unconfigured_target_tier(setup) {
         if !is_identity_tier_remote(transport, session_id, tier).await {
@@ -466,6 +478,7 @@ pub(crate) async fn resolve_remote(
     let request = RouteResolveRequest {
         source: setup.source.clone(),
         default_branch: setup.default_branch.clone(),
+        catch_up: catch_up.cloned(),
     };
     match post_json_status(transport, "/route/resolve", &request, session_id).await {
         Ok(bytes) => {
@@ -482,6 +495,7 @@ pub(crate) async fn resolve_remote(
                     tier: response.tier,
                     rule: response.rule,
                 }),
+                catch_up: response.catch_up,
             })
         }
         Err(failure) if failure.status == Some(404) => {
@@ -523,13 +537,22 @@ pub(crate) struct LocalRoute {
     /// The routed layer, when it is not the principal's own. A write to it never goes through get-or-create.
     pub routed_layer: Option<LayerId>,
     pub target: TargetReport,
+    /// The target's catch-up records the run asked for. Empty when it asked for none.
+    pub catch_up: CatchUpState,
 }
 
 /// Resolves a run's route against the local registry.
 ///
 /// A dry run on a database that does not exist yet has no rules to apply and resolves nothing. A `--target-tier` run
 /// still opens the database, so it fails with the usual error.
-pub(crate) fn resolve_local(kind: RunKind, db_dir: &Path, setup: &RunSetup) -> CliResult<Option<LocalRoute>> {
+///
+/// A `catch_up` query reads the target's tips and doc skip entries from the same registry.
+pub(crate) fn resolve_local(
+    kind: RunKind,
+    db_dir: &Path,
+    setup: &RunSetup,
+    catch_up: Option<&CatchUpQuery>,
+) -> CliResult<Option<LocalRoute>> {
     let names_tier = matches!(setup.source, RouteSourceDto::TargetTier { .. });
     if !names_tier && !elastane_engine::registry_present(db_dir) {
         return Ok(None);
@@ -562,6 +585,12 @@ pub(crate) fn resolve_local(kind: RunKind, db_dir: &Path, setup: &RunSetup) -> C
     )
     .map_err(|r| kind.error(format!("routing refused the run before any write: {}", r.message())))?;
 
+    let catch_up = match (catch_up, manager.registry()) {
+        (Some(query), Some(registry)) => crate::ingest_state::load_catch_up(registry, &route.layer_id, query)
+            .map_err(|e| kind.error(format!("failed to read the catch-up state: {e}")))?,
+        _ => CatchUpState::default(),
+    };
+
     let routed_layer = (!route.identity_target).then(|| route.layer_id.clone());
     let response = route.to_response();
     Ok(Some(LocalRoute {
@@ -571,6 +600,7 @@ pub(crate) fn resolve_local(kind: RunKind, db_dir: &Path, setup: &RunSetup) -> C
             tier: response.tier,
             rule: response.rule,
         },
+        catch_up,
     }))
 }
 
@@ -912,11 +942,12 @@ mod tests {
     async fn a_404_means_a_server_without_routing_and_the_run_goes_on_unrouted() {
         let base = canned_server("404 Not Found", "").await;
         let transport = Transport::remote_static(base, None);
-        let route = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup())
+        let route = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup(), None)
             .await
             .unwrap();
         assert!(route.routing.is_none());
         assert!(route.target.is_none());
+        assert!(!route.server_holds_state(), "a server without routing holds no state");
     }
 
     #[tokio::test]
@@ -928,7 +959,7 @@ mod tests {
             tier: "user".to_string(),
         };
         setup.toplevel = Some(PathBuf::from("/nowhere"));
-        let err = resolve_remote(RunKind::Docs, &transport, Some("s"), &setup)
+        let err = resolve_remote(RunKind::Docs, &transport, Some("s"), &setup, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("predates"), "{err}");
@@ -938,7 +969,7 @@ mod tests {
     async fn any_other_status_fails_the_run_with_the_servers_text() {
         let base = canned_server("409 Conflict", "detached head needs a name").await;
         let transport = Transport::remote_static(base, None);
-        let err = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup())
+        let err = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup(), None)
             .await
             .unwrap_err();
         let text = err.to_string();
@@ -951,14 +982,38 @@ mod tests {
         const BODY: &str = r#"{"layer_id":"@shared/project/project=web","tier":"project","rule":{"position":1,"kind":"default-branch","target_tier":"project"},"authorization":{"basis":"service-only"}}"#;
         let base = canned_server("200 OK", BODY).await;
         let transport = Transport::remote_static(base, None);
-        let route = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup())
+        let route = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup(), None)
             .await
             .unwrap();
+        assert!(route.server_holds_state());
         let routing = route.routing.unwrap();
         assert_eq!(routing.target_layer_id.as_str(), "@shared/project/project=web");
         assert_eq!(routing.default_branch.as_deref(), Some("main"));
         let target = route.target.unwrap();
         assert_eq!(target.tier, "project");
         assert_eq!(target.rule.unwrap().position, 1);
+    }
+
+    #[tokio::test]
+    async fn the_servers_catch_up_records_ride_with_the_route() {
+        let sha = "a".repeat(40);
+        let body = format!(
+            r#"{{"layer_id":"alice","tier":"user","authorization":{{"basis":"own-layer"}},"catch_up":{{"tips":[{{"sha":"{sha}","known_missing":["{sha}"]}}],"doc_skip":{{"docs":{{"a.md":"h1"}}}}}}}}"#
+        );
+        let base = canned_server("200 OK", &body).await;
+        let transport = Transport::remote_static(base, None);
+        let query = CatchUpQuery {
+            repo: Some("github.com/o/r".to_string()),
+            doc_keys: vec!["docs".to_string()],
+        };
+
+        let route = resolve_remote(RunKind::Commits, &transport, Some("s"), &branch_setup(), Some(&query))
+            .await
+            .unwrap();
+
+        let state = route.catch_up.expect("the answer carries the records");
+        assert_eq!(state.tips[0].sha, sha);
+        assert_eq!(state.tips[0].known_missing, vec![sha]);
+        assert_eq!(state.doc_skip["docs"]["a.md"], "h1");
     }
 }

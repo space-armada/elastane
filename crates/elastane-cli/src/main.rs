@@ -24,6 +24,7 @@ mod ingest_commits;
 mod ingest_docs;
 mod ingest_route;
 mod ingest_run_cmd;
+mod ingest_state;
 mod init;
 mod instance;
 mod llm_metrics;

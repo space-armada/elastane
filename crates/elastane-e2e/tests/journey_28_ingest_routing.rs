@@ -367,6 +367,230 @@ fn a_database_with_no_rules_behaves_as_before() {
     assert!(doc_nodes_in(&project, "e2e") > 0);
 }
 
+fn commits_catch_up(project: &Project, repo: &Path, instance: &str, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec![
+        "ingest-commits",
+        "--catch-up",
+        "--repo",
+        str_path(repo),
+        "--repo-name",
+        "fixture/repo",
+        "--instance",
+        instance,
+    ];
+    args.extend_from_slice(extra);
+    json_run(project, &args)
+}
+
+fn docs_catch_up(project: &Project, repo: &Path, instance: &str, extra: &[&str]) -> serde_json::Value {
+    let docs = repo.join("docs");
+    let mut args = vec![
+        "ingest-docs",
+        "--catch-up",
+        "--directory",
+        str_path(&docs),
+        "--instance",
+        instance,
+    ];
+    args.extend_from_slice(extra);
+    json_run(project, &args)
+}
+
+fn count(report: &serde_json::Value, field: &str) -> u64 {
+    report[field]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no `{field}` in {report}"))
+}
+
+#[test]
+fn merged_feature_commits_reach_the_shared_layer_on_the_next_default_branch_run() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    // `main` catches up first, so the shared layer's tip is the commit before the feature work.
+    let first = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(target_of(&first), ("project", SHARED_LAYER), "got {first}");
+    assert_eq!(count(&first, "processed"), 3, "got {first}");
+
+    // A feature branch runs on its own target. Its tip belongs to the developer's identity layer.
+    git(&repo, &["checkout", "--quiet", "-b", "feature/x"]);
+    commit_file(&repo, "src/feature.txt", "feature\n", "feat: feature work");
+    let feature = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(target_of(&feature), ("user", "e2e"), "got {feature}");
+    assert_eq!(
+        count(&feature, "processed"),
+        4,
+        "the identity target has no tips yet: {feature}"
+    );
+
+    // A true merge puts the feature commit on `main`.
+    git(&repo, &["checkout", "--quiet", "main"]);
+    commit_file(&repo, "src/main.txt", "main\n", "feat: main work");
+    git(
+        &repo,
+        &["merge", "--quiet", "--no-ff", "-m", "merge feature/x", "feature/x"],
+    );
+
+    // One cursor shared across targets would be at the feature tip, and the walk `feature..main` would skip the
+    // feature commit. The shared layer's own tip is older, so the feature commit and the main commit both arrive.
+    let merged = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(target_of(&merged), ("project", SHARED_LAYER), "got {merged}");
+    assert_eq!(count(&merged, "processed"), 2, "feature work and main work: {merged}");
+    assert_eq!(count(&merged, "skipped"), 1, "the merge commit is trivial: {merged}");
+
+    // The merged tip is recorded, so the next run has nothing to do.
+    let again = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&again, "processed"), 0, "got {again}");
+}
+
+#[test]
+fn a_rejected_commit_is_sent_again_on_every_later_run() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    let first = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&first, "processed"), 3, "got {first}");
+    assert!(first.get("rejected").is_none(), "got {first}");
+
+    // A commit whose message holds a secret fails alone. The run still succeeds and records its tip.
+    commit_file(
+        &repo,
+        "src/leak.txt",
+        "leak\n",
+        "feat: config aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"",
+    );
+    let leaky = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(
+        leaky["rejected"].as_array().expect("rejected list").len(),
+        1,
+        "got {leaky}"
+    );
+    assert_eq!(count(&leaky, "processed"), 0, "got {leaky}");
+
+    // The next commit is walked, and the rejected one is sent again along with it.
+    commit_file(&repo, "src/next.txt", "next\n", "feat: next");
+    let next = commits_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&next, "processed"), 1, "got {next}");
+    assert_eq!(
+        next["rejected"].as_array().expect("rejected list").len(),
+        1,
+        "got {next}"
+    );
+}
+
+#[test]
+fn doc_skip_entries_live_on_the_server_and_follow_the_content() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    let first = docs_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&first, "processed"), 1, "got {first}");
+
+    // The server holds the entry, so an unchanged file is skipped.
+    let again = docs_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&again, "processed"), 0, "got {again}");
+    assert_eq!(count(&again, "skipped"), 1, "got {again}");
+
+    // An edited file is sent again, and then skipped again.
+    commit_file(
+        &repo,
+        "docs/guide.md",
+        "# Guide\n\nHow the web app works, edited.\n",
+        "docs: edit",
+    );
+    let edited = docs_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&edited, "processed"), 1, "got {edited}");
+    let settled = docs_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(count(&settled, "processed"), 0, "got {settled}");
+
+    // The identity target keeps its own entries, so a feature branch sends the file once for itself.
+    git(&repo, &["checkout", "--quiet", "-b", "feature/x"]);
+    let feature = docs_catch_up(&project, &repo, &url, &[]);
+    assert_eq!(target_of(&feature), ("user", "e2e"), "got {feature}");
+    assert_eq!(count(&feature, "processed"), 1, "got {feature}");
+}
+
+#[test]
+fn a_local_catch_up_records_its_tip_and_skip_entries_in_the_registry() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+    let instance = format!("local://{}", project.slug());
+
+    let first = commits_catch_up(&project, &repo, &instance, &[]);
+    assert_eq!(target_of(&first), ("project", SHARED_LAYER), "got {first}");
+    assert_eq!(count(&first, "processed"), 3, "got {first}");
+    let again = commits_catch_up(&project, &repo, &instance, &[]);
+    assert_eq!(count(&again, "processed"), 0, "got {again}");
+
+    commit_file(&repo, "src/more.txt", "more\n", "feat: more");
+    let next = commits_catch_up(&project, &repo, &instance, &[]);
+    assert_eq!(count(&next, "processed"), 1, "got {next}");
+
+    let docs = docs_catch_up(&project, &repo, &instance, &[]);
+    assert_eq!(count(&docs, "processed"), 1, "got {docs}");
+    let docs_again = docs_catch_up(&project, &repo, &instance, &[]);
+    assert_eq!(count(&docs_again, "processed"), 0, "got {docs_again}");
+    assert_eq!(count(&docs_again, "skipped"), 1, "got {docs_again}");
+}
+
+#[test]
+fn a_shallow_clone_fails_loudly_instead_of_leaving_a_hole() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let source = routed_repo(tmp.path());
+    let clone = tmp.path().join("clone");
+    let url = format!("file://{}", source.display());
+    let output = Command::new("git")
+        .args(["clone", "--quiet", "--depth", "1", &url])
+        .arg(&clone)
+        .output()
+        .expect("spawn git");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let instance = format!("local://{}", project.slug());
+
+    let failure = project
+        .cmd()
+        .args([
+            "ingest-commits",
+            "--catch-up",
+            "--repo-name",
+            "fixture/repo",
+            "--instance",
+            &instance,
+            "--repo",
+        ])
+        .arg(&clone)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failure.get_output().stderr).to_string();
+    assert!(stderr.contains("fetch-depth: 0"), "got: {stderr}");
+    assert!(stderr.contains("git fetch --unshallow"), "got: {stderr}");
+}
+
 #[test]
 fn a_local_run_routes_the_same_way() {
     let tmp = tempdir();

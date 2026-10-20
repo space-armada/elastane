@@ -278,7 +278,7 @@ elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--in
 | Flag | Description |
 |------|-------------|
 | `--bulk` | Full history from the beginning |
-| `--catch-up` | Only commits since last ingestion |
+| `--catch-up` | Only commits the target layer has not ingested yet. See below |
 | `--repo` | Git repository path (default: `.`) |
 | `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
@@ -295,6 +295,19 @@ Both ingest commands resolve the run's target layer before they read anything or
 anything, and the run summary names that layer and its tier. The `--dry-run` of a remote
 run does this too. See [`elastane route add`](#elastane-route-add) for the rules. Both flags are
 recorded in the run's `argv`.
+
+Catch-up state belongs to the target layer, not to the checkout. The layer's registration holds the
+commit tips it has ingested for each repo, and the content hash of each document file it holds. A
+feature-branch run therefore cannot move a default-branch run past commits the shared layer never
+received. With `--catch-up`, `ingest-commits` walks `HEAD` minus every recorded tip that the clone
+has. A tip the clone lacks is ignored, so the walk only grows. A commit that a secret scan rejected
+is listed in the run's `rejected` output and is sent again on every later run. The records are
+deleted with the layer. A server that predates routing keeps no records, and the CLI falls back to
+its own cache files for those runs.
+
+A walk that reaches the boundary of a shallow clone fails and names the fix: set `fetch-depth: 0`
+on the CI checkout, or run `git fetch --unshallow`. This applies to `--bulk` runs too. A local run that hit a write error records
+nothing, so the next run sends the same commits again.
 
 ### elastane ingest-wiki
 

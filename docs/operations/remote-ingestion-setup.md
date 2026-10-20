@@ -140,11 +140,13 @@ The wire payload's `argv` field contains only whitelisted flags
 - **`--instance` precedence.** `--instance` flag > `ELASTANE_INSTANCE`
   env var > `.elastane.toml` `[defaults] instance` > `local://default`.
   Setting two of these is fine; the higher-precedence value wins.
-- **Remote-mode catch-up state.** The cache file that backs catch-up
-  state in remote mode is shipped as a follow-up. Until then,
-  `--catch-up` against a remote instance sends every commit (or every
-  doc) and relies on server-side upsert dedup, which is correct under
-  deterministic IDs but slower for large repos on the first run.
+- **Remote-mode catch-up state.** The server holds it, per target layer:
+  the commit tips ingested for each repo and the hash of each doc file
+  that landed. A run needs no cache file, so a fresh CI runner catches up
+  from where the layer stopped. A CI checkout must be deep enough to
+  contain the layer's last tip. A shallow clone that cannot fails with
+  `fetch-depth: 0` and `git fetch --unshallow` as the fix. Only a server
+  that predates routing leaves state in the client's cache file.
 - **`secret detected: …` errors.** The server runs the secret scanner
   before the pre-embed batch call; under the default `reject` policy,
   hits fail per-item and the rest of the batch proceeds. Triage the hit

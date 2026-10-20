@@ -685,6 +685,41 @@ pub struct RouteResolveRequest {
     /// The repo's `default_branch` value, when its `.elastane.toml` has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
+    /// The catch-up state the run wants with the answer. Omitted by a caller that only wants the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CatchUpQuery>,
+}
+
+/// Which catch-up records of the target layer a route resolution returns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatchUpQuery {
+    /// The repo identity commit IDs use. Selects the repo's ingested tips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The first segments of the doc IDs the run may write, marker included. Each selects a set of skip entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_keys: Vec<String>,
+}
+
+/// An ingested commit tip and the commits behind it that never landed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestTipDto {
+    pub sha: String,
+    /// Commits a secret scan rejected. Every later run sends them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_missing: Vec<String>,
+}
+
+/// The catch-up records of a target layer that a run asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatchUpState {
+    /// The repo's tips, oldest first.
+    #[serde(default)]
+    pub tips: Vec<IngestTipDto>,
+    /// For each requested doc key, the content hash of every file whose chunks all landed, by relative path.
+    #[serde(default)]
+    pub doc_skip: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
@@ -696,6 +731,40 @@ pub struct RouteResolveResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<RoutingRuleDto>,
     pub authorization: RouteAuthorizationDto,
+    /// The catch-up records the request asked for. Absent when it asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catch_up: Option<CatchUpState>,
+}
+
+/// A finished run's tip, which the server adds to the target layer's tip set.
+///
+/// It rides on the run's last batch. The server records the tip only when `sha` is the revision the batch's
+/// `ingestion_run` names. It needs the batch's routing input, since the tip set belongs to the routed layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TipAdd {
+    pub repo: String,
+    pub sha: String,
+    /// Commits a secret scan rejected during the run. They become the tip's known-missing list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_shas: Vec<String>,
+    /// Known-missing commits the run sent again and the server accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_shas: Vec<String>,
+}
+
+/// A document file whose chunks are all in the batch, at `first_item .. first_item + item_count`.
+///
+/// After the batch the server records `content_hash` as the file's skip entry, unless any of the chunks was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocFileDone {
+    /// The first segment of the file's doc IDs, marker included.
+    pub key: String,
+    pub relative_path: String,
+    pub content_hash: String,
+    pub first_item: usize,
+    pub item_count: usize,
 }
 
 /// Why the write to the routed layer is allowed.
@@ -743,6 +812,13 @@ pub struct MemoryAddBatchRequest {
     /// routing to declare, so a server that predates routing never sees the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing: Option<RoutingInput>,
+    /// The run's tip, set on its last batch. Omitted, never null, so a server that predates catch-up state never sees
+    /// it. The server refuses it without `routing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tip: Option<TipAdd>,
+    /// Files whose chunks all sit in this batch. Omitted when empty, and refused without `routing`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub doc_files: Vec<DocFileDone>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3086,9 +3162,13 @@ mod tests {
             dry_run: false,
             write_revision: None,
             routing: None,
+            tip: None,
+            doc_files: vec![],
         };
         let json = serde_json::to_value(&request).unwrap();
         assert!(json.get("routing").is_none(), "{json}");
+        assert!(json.get("tip").is_none(), "{json}");
+        assert!(json.get("doc_files").is_none(), "{json}");
 
         request.routing = Some(RoutingInput {
             source: RouteSourceDto::Branch {
@@ -3138,6 +3218,47 @@ mod tests {
         let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
         assert_eq!(parsed.authorization.basis, "service-only");
         assert!(parsed.rule.is_none());
+    }
+
+    #[test]
+    fn catch_up_records_round_trip_and_the_request_forms_reject_unknown_fields() {
+        let query = CatchUpQuery {
+            repo: Some("github.com/o/r".to_owned()),
+            doc_keys: vec!["docs".to_owned()],
+        };
+        let request = RouteResolveRequest {
+            source: RouteSourceDto::Detached,
+            default_branch: None,
+            catch_up: Some(query),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(serde_json::from_value::<RouteResolveRequest>(json).unwrap(), request);
+        // A caller that wants no records sends no field.
+        let bare = serde_json::to_value(RouteResolveRequest {
+            catch_up: None,
+            ..request.clone()
+        })
+        .unwrap();
+        assert!(bare.get("catch_up").is_none(), "{bare}");
+
+        assert!(serde_json::from_value::<CatchUpQuery>(serde_json::json!({ "repo": "r", "extra": 1 })).is_err());
+        assert!(serde_json::from_value::<TipAdd>(serde_json::json!({ "repo": "r", "sha": "s", "extra": 1 })).is_err());
+        let file = serde_json::json!({
+            "key": "k", "relative_path": "p", "content_hash": "h", "first_item": 0, "item_count": 1, "extra": 1
+        });
+        assert!(serde_json::from_value::<DocFileDone>(file).is_err());
+
+        // The response is read leniently. An empty known-missing list is not sent, and a missing one reads as empty.
+        let state: CatchUpState = serde_json::from_value(serde_json::json!({
+            "tips": [{ "sha": "abc", "future": 1 }],
+            "doc_skip": { "docs": { "a.md": "h" } },
+            "later": true
+        }))
+        .unwrap();
+        assert!(state.tips[0].known_missing.is_empty());
+        assert_eq!(state.doc_skip["docs"]["a.md"], "h");
+        let tip = serde_json::to_value(&state.tips[0]).unwrap();
+        assert!(tip.get("known_missing").is_none(), "{tip}");
     }
 
     #[test]

@@ -1743,6 +1743,8 @@ async fn cmd_add_batch(
         dry_run: false,
         write_revision: None,
         routing: None,
+        tip: None,
+        doc_files: Vec::new(),
     };
     let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
         .await

@@ -39,9 +39,9 @@ pub use policy::{
 };
 pub use registry::{
     AllowlistRecord, AllowlistScope, AttributeMapping, EmbeddingConfig, EmbeddingConfigEntry, ExtractionConfig,
-    GrantCapability, GranteeKind, IdentityMapping, LayerGrant, LayerRegistry, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, RoutingRuleAdded, allowlist_scope_applies,
-    compile_in_scope_allowlist,
+    GrantCapability, GranteeKind, IdentityMapping, IngestTip, LayerGrant, LayerRegistry, MAX_INGEST_TIPS,
+    MAX_KNOWN_MISSING, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    OidcPrincipalTypeRuleRecord, RoutingRuleAdded, allowlist_scope_applies, compile_in_scope_allowlist,
 };
 pub use routing::{
     ROUTING_EXCLUDED_SELECTOR_KEYS, RoutePattern, RoutingRule, SHARED_LAYER_ID_PREFIX,

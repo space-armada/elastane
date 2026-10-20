@@ -362,6 +362,22 @@ pub struct RoutingRuleAdded {
     pub warnings: Vec<String>,
 }
 
+/// Most ingested tips kept per (layer registration, repo identity). The oldest are evicted first.
+pub const MAX_INGEST_TIPS: usize = 128;
+
+/// Most known-missing commits one tip add may name.
+pub const MAX_KNOWN_MISSING: usize = 1000;
+
+/// An ingested commit tip and the commits behind it that never landed.
+///
+/// A secret-rejected commit fails alone inside a successful run. Its tip is still recorded, so the rejected SHAs ride
+/// along as `known_missing` and every later run sends them again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestTip {
+    pub sha: String,
+    pub known_missing: Vec<String>,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -924,10 +940,17 @@ impl LayerRegistry {
     }
 
     /// Deletes a layer registration and returns the removed metadata.
+    ///
+    /// The layer's catch-up records go first, here and not in each caller. A layer created again under the same
+    /// derived ID then cannot inherit tips or skip entries that describe content the old layer held. A crash between
+    /// the two deletes leaves a layer with no records, which only costs one full walk. The reverse order could leave
+    /// records behind with no layer.
     pub fn delete_layer_registration(&self, layer_id: &LayerId) -> Result<LayerRegistration> {
         let existing = self.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotFound {
             id: layer_id.as_str().to_string(),
         })?;
+
+        self.delete_ingest_state(layer_id)?;
 
         let session = self.db.session();
         let mut params = HashMap::new();
@@ -1868,6 +1891,273 @@ impl LayerRegistry {
         Ok(())
     }
 
+    // ── Catch-up state operations ────────────────────────────────
+
+    /// Lists the ingested tips of one repo in one layer, oldest first.
+    pub fn list_ingest_tips(&self, layer_id: &LayerId, repo: &str) -> Result<Vec<IngestTip>> {
+        Ok(self
+            .load_tip_rows(layer_id, repo)?
+            .into_iter()
+            .map(|row| IngestTip {
+                sha: row.sha,
+                known_missing: row.missing,
+            })
+            .collect())
+    }
+
+    /// Adds `sha` to the repo's tip set in a layer and returns the size of the set.
+    ///
+    /// The add is a union, so concurrent runs cannot lose each other's tips and a repeated add changes nothing but the
+    /// tip's age. `rejected` joins the tip's known-missing list. `resolved` leaves every tip's list, since the run
+    /// sent those commits again and they landed. When the set grows past [`MAX_INGEST_TIPS`], the oldest tips go
+    /// first. The newest tip never goes. An evicted tip hands its known-missing commits to the oldest survivor, so
+    /// they are still sent.
+    ///
+    /// The layer must be registered. The caller has already authorized the write.
+    pub fn add_ingest_tip(
+        &self,
+        layer_id: &LayerId,
+        repo: &str,
+        sha: &str,
+        rejected: &[String],
+        resolved: &[String],
+    ) -> Result<usize> {
+        if repo.is_empty() {
+            return Err(Error::InvalidIngestState {
+                reason: "the repo identity is empty".to_string(),
+            });
+        }
+        check_commit_sha(sha)?;
+        for list in [rejected, resolved] {
+            if list.len() > MAX_KNOWN_MISSING {
+                return Err(Error::InvalidIngestState {
+                    reason: format!(
+                        "{} commit SHAs exceed the limit of {MAX_KNOWN_MISSING} per tip",
+                        list.len()
+                    ),
+                });
+            }
+            list.iter().try_for_each(|s| check_commit_sha(s))?;
+        }
+        self.require_registered(layer_id)?;
+
+        let mut rows = self.load_tip_rows(layer_id, repo)?;
+        let next_seq = rows.iter().map(|row| row.seq).max().unwrap_or(0) + 1;
+
+        for row in &mut rows {
+            let before = row.missing.len();
+            row.missing.retain(|missing| !resolved.contains(missing));
+            row.dirty |= row.missing.len() != before;
+            if row.sha == sha {
+                for missing in rejected {
+                    if !row.missing.contains(missing) {
+                        row.missing.push(missing.clone());
+                    }
+                }
+                row.seq = next_seq;
+                row.dirty = true;
+            }
+        }
+        if !rows.iter().any(|row| row.sha == sha) {
+            rows.push(TipRow {
+                sha: sha.to_string(),
+                seq: next_seq,
+                missing: rejected.to_vec(),
+                stored: false,
+                dirty: true,
+            });
+        }
+
+        rows.sort_by_key(|row| row.seq);
+        let mut evicted_shas = Vec::new();
+        while rows.len() > MAX_INGEST_TIPS {
+            let evicted = rows.remove(0);
+            let heir = &mut rows[0];
+            for missing in evicted.missing {
+                if !heir.missing.contains(&missing) {
+                    heir.missing.push(missing);
+                }
+            }
+            heir.dirty = true;
+            evicted_shas.push(evicted.sha);
+        }
+
+        // The heir is written before the evicted tips go, so a failure between the two loses no known-missing commit.
+        for row in rows.iter().filter(|row| row.dirty) {
+            self.write_tip_row(layer_id, repo, row)?;
+        }
+        for sha in &evicted_shas {
+            self.delete_tip_row(layer_id, repo, sha)?;
+        }
+        Ok(rows.len())
+    }
+
+    fn load_tip_rows(&self, layer_id: &LayerId, repo: &str) -> Result<Vec<TipRow>> {
+        let session = self.db.session();
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        let result = session.execute_with_params(
+            "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1) \
+             RETURN n.sha, n.seq, n.missing_json ORDER BY n.seq",
+            params,
+        )?;
+        result
+            .rows()
+            .iter()
+            .map(|row| {
+                let seq = match &row[1] {
+                    Value::Int64(n) => *n,
+                    other => {
+                        return Err(Error::InvalidIngestState {
+                            reason: format!("stored tip has an invalid sequence {other:?}"),
+                        });
+                    }
+                };
+                let missing: Vec<String> =
+                    serde_json::from_str(value_as_str(&row[2]).unwrap_or("[]")).map_err(|e| {
+                        Error::InvalidIngestState {
+                            reason: format!("stored tip has a corrupt known-missing list: {e}"),
+                        }
+                    })?;
+                Ok(TipRow {
+                    sha: value_as_str(&row[0]).unwrap_or_default().to_string(),
+                    seq,
+                    missing,
+                    stored: true,
+                    dirty: false,
+                })
+            })
+            .collect()
+    }
+
+    fn delete_tip_row(&self, layer_id: &LayerId, repo: &str, sha: &str) -> Result<()> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        params.insert("p2".to_owned(), Value::String(sha.into()));
+        self.db.session().execute_with_params(
+            "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1 AND n.sha = $p2) DELETE n",
+            params,
+        )?;
+        Ok(())
+    }
+
+    /// Inserts a tip row, or updates it in place when the row is stored and changed.
+    fn write_tip_row(&self, layer_id: &LayerId, repo: &str, row: &TipRow) -> Result<()> {
+        let missing_json = serde_json::to_string(&row.missing).expect("Vec<String> serialization cannot fail");
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(repo.into()));
+        params.insert("p2".to_owned(), Value::String(row.sha.as_str().into()));
+        params.insert("p3".to_owned(), Value::Int64(row.seq));
+        params.insert("p4".to_owned(), Value::String(missing_json.into()));
+        let session = self.db.session();
+        if row.stored {
+            session.execute_with_params(
+                "MATCH (n:_IngestTip WHERE n.layer_id = $p0 AND n.repo = $p1 AND n.sha = $p2) \
+                 SET n.seq = $p3, n.missing_json = $p4",
+                params,
+            )?;
+        } else {
+            session.execute_with_params(
+                "INSERT (:_IngestTip {layer_id: $p0, repo: $p1, sha: $p2, seq: $p3, missing_json: $p4})",
+                params,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Returns the doc skip entries of one key in a layer, as `relative path -> content hash`.
+    ///
+    /// The key is the first segment of a doc ID, marker included.
+    pub fn load_doc_skip(&self, layer_id: &LayerId, key: &str) -> Result<BTreeMap<String, String>> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        params.insert("p1".to_owned(), Value::String(key.into()));
+        let result = self.db.session().execute_with_params(
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) RETURN n.relpath, n.hash",
+            params,
+        )?;
+        Ok(result
+            .rows()
+            .iter()
+            .map(|row| {
+                (
+                    value_as_str(&row[0]).unwrap_or_default().to_string(),
+                    value_as_str(&row[1]).unwrap_or_default().to_string(),
+                )
+            })
+            .collect())
+    }
+
+    /// Records the content hash of files whose chunks all landed, and returns how many entries it wrote.
+    ///
+    /// Each entry is `(key, relative path, hash)`. An entry replaces the earlier one for the same key and path. The
+    /// layer must be registered. The caller has already authorized the write.
+    pub fn store_doc_skip(&self, layer_id: &LayerId, entries: &[(String, String, String)]) -> Result<usize> {
+        self.require_registered(layer_id)?;
+        for (key, relpath, hash) in entries {
+            if key.is_empty() || relpath.is_empty() || hash.is_empty() {
+                return Err(Error::InvalidIngestState {
+                    reason: "a doc skip entry needs a key, a path, and a hash".to_string(),
+                });
+            }
+        }
+        // The registry has no property index, so every MATCH scans the label. Read each key's entries once, then
+        // delete only the rows whose hash changes. A first run over N files deletes nothing, and a repeat run deletes
+        // only the files that changed.
+        let mut held: HashMap<&str, BTreeMap<String, String>> = HashMap::new();
+        let session = self.db.session();
+        for (key, relpath, hash) in entries {
+            if !held.contains_key(key.as_str()) {
+                held.insert(key.as_str(), self.load_doc_skip(layer_id, key)?);
+            }
+            let existing = held.get_mut(key.as_str()).expect("loaded above");
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            params.insert("p1".to_owned(), Value::String(key.as_str().into()));
+            params.insert("p2".to_owned(), Value::String(relpath.as_str().into()));
+            match existing.get(relpath) {
+                Some(stored) if stored == hash => continue,
+                Some(_) => {
+                    session.execute_with_params(
+                        "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
+                        params.clone(),
+                    )?;
+                }
+                None => {}
+            }
+            existing.insert(relpath.clone(), hash.clone());
+            params.insert("p3".to_owned(), Value::String(hash.as_str().into()));
+            session.execute_with_params(
+                "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3})",
+                params,
+            )?;
+        }
+        Ok(entries.len())
+    }
+
+    /// Removes every tip and doc skip entry of a layer.
+    fn delete_ingest_state(&self, layer_id: &LayerId) -> Result<()> {
+        let session = self.db.session();
+        for label in ["_IngestTip", "_DocSkip"] {
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            session.execute_with_params(&format!("MATCH (n:{label} WHERE n.layer_id = $p0) DELETE n"), params)?;
+        }
+        Ok(())
+    }
+
+    fn require_registered(&self, layer_id: &LayerId) -> Result<()> {
+        match self.get_layer(layer_id)? {
+            Some(_) => Ok(()),
+            None => Err(Error::InvalidIngestState {
+                reason: format!("layer `{layer_id}` is not registered"),
+            }),
+        }
+    }
+
     // ── Identity mapping operations ──────────────────────────────
 
     /// Stores an identity-to-selector override mapping. Upserts: if an entry
@@ -2571,6 +2861,30 @@ const ALLOWLIST_RETURN_COLUMNS: &str =
 /// Sentinel `expires_at` value meaning "no expiry"; lets the cypher filter
 /// stay in pure-Int64 territory (no NULLs in WHERE clauses).
 const NO_EXPIRY_SENTINEL: i64 = -1;
+
+/// A tip as stored, with its age and whether it needs writing.
+struct TipRow {
+    sha: String,
+    /// Orders tips by age. Higher is newer.
+    seq: i64,
+    missing: Vec<String>,
+    /// True when the row exists in the registry.
+    stored: bool,
+    /// True when the row differs from what is stored.
+    dirty: bool,
+}
+
+/// Refuses a commit SHA that is not 40 or 64 lowercase hex digits.
+fn check_commit_sha(sha: &str) -> Result<()> {
+    let hex = sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if (sha.len() == 40 || sha.len() == 64) && hex {
+        Ok(())
+    } else {
+        Err(Error::InvalidIngestState {
+            reason: format!("`{sha}` is not a full lowercase commit SHA"),
+        })
+    }
+}
 
 /// Computes the MD5-hashed filename for a layer ID.
 fn md5_filename(layer_id: &str) -> String {
@@ -4005,6 +4319,219 @@ mod tests {
         let deleted = reg.delete_layer_registration(&alice).unwrap();
         assert_eq!(deleted.layer_id, alice);
         assert!(reg.get_layer(&layer_id("alice")).unwrap().is_none());
+    }
+
+    // ── Catch-up state tests ───────────────────────────────────────
+
+    /// A full SHA built from one digit, so tests can name commits at a glance.
+    fn sha(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    fn sha_n(n: usize) -> String {
+        format!("{n:040x}")
+    }
+
+    fn registry_with_layer(name: &str) -> (LayerRegistry, LayerId) {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let id = layer_id(name);
+        reg.register_layer(&id, name, &tier("user"), None, &sel(&[("user", name)]))
+            .unwrap();
+        (reg, id)
+    }
+
+    #[test]
+    fn tips_are_a_union_that_keeps_every_tip() {
+        let (reg, layer) = registry_with_layer("alice");
+        assert!(reg.list_ingest_tips(&layer, "github.com/o/r").unwrap().is_empty());
+
+        reg.add_ingest_tip(&layer, "github.com/o/r", &sha('a'), &[], &[])
+            .unwrap();
+        reg.add_ingest_tip(&layer, "github.com/o/r", &sha('b'), &[], &[])
+            .unwrap();
+        // The same tip twice changes nothing.
+        let size = reg
+            .add_ingest_tip(&layer, "github.com/o/r", &sha('a'), &[], &[])
+            .unwrap();
+        assert_eq!(size, 2);
+
+        let shas: Vec<String> = reg
+            .list_ingest_tips(&layer, "github.com/o/r")
+            .unwrap()
+            .into_iter()
+            .map(|tip| tip.sha)
+            .collect();
+        // Re-adding `a` made it the youngest.
+        assert_eq!(shas, vec![sha('b'), sha('a')]);
+    }
+
+    #[test]
+    fn tips_are_keyed_by_repo_and_by_layer() {
+        let (reg, alice) = registry_with_layer("alice");
+        let bob = layer_id("bob");
+        reg.register_layer(&bob, "bob", &tier("user"), None, &sel(&[("user", "bob")]))
+            .unwrap();
+        reg.add_ingest_tip(&alice, "repo-one", &sha('a'), &[], &[]).unwrap();
+
+        assert!(reg.list_ingest_tips(&alice, "repo-two").unwrap().is_empty());
+        assert!(reg.list_ingest_tips(&bob, "repo-one").unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_missing_commits_round_trip_and_clear_when_resolved() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[sha('1'), sha('2')], &[])
+            .unwrap();
+        reg.add_ingest_tip(&layer, "r", &sha('b'), &[sha('3')], &[]).unwrap();
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips[0].known_missing, vec![sha('1'), sha('2')]);
+        assert_eq!(tips[1].known_missing, vec![sha('3')]);
+
+        // A later run sent `1` and `3` again and they landed. `2` was rejected again.
+        reg.add_ingest_tip(&layer, "r", &sha('c'), &[], &[sha('1'), sha('3')])
+            .unwrap();
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips[0].known_missing, vec![sha('2')]);
+        assert!(tips[1].known_missing.is_empty());
+        assert!(tips[2].known_missing.is_empty());
+    }
+
+    #[test]
+    fn the_cap_evicts_oldest_first_and_never_the_newest() {
+        let (reg, layer) = registry_with_layer("alice");
+        for n in 0..MAX_INGEST_TIPS + 5 {
+            reg.add_ingest_tip(&layer, "r", &sha_n(n + 1), &[], &[]).unwrap();
+        }
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips.len(), MAX_INGEST_TIPS);
+        assert_eq!(tips.first().unwrap().sha, sha_n(6), "the five oldest are gone");
+        assert_eq!(
+            tips.last().unwrap().sha,
+            sha_n(MAX_INGEST_TIPS + 5),
+            "the newest tip stays"
+        );
+    }
+
+    #[test]
+    fn an_evicted_tip_hands_its_known_missing_commits_to_the_oldest_survivor() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha_n(1), &[sha('9')], &[]).unwrap();
+        for n in 1..=MAX_INGEST_TIPS {
+            reg.add_ingest_tip(&layer, "r", &sha_n(n + 1), &[], &[]).unwrap();
+        }
+
+        let tips = reg.list_ingest_tips(&layer, "r").unwrap();
+        assert_eq!(tips.len(), MAX_INGEST_TIPS);
+        assert_eq!(tips[0].sha, sha_n(2));
+        assert_eq!(tips[0].known_missing, vec![sha('9')]);
+    }
+
+    #[test]
+    fn a_tip_add_refuses_bad_input_and_unregistered_layers() {
+        let (reg, layer) = registry_with_layer("alice");
+        for bad in ["abc", &"A".repeat(40), &"g".repeat(40)] {
+            let err = reg.add_ingest_tip(&layer, "r", bad, &[], &[]).unwrap_err();
+            assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+        }
+        let err = reg.add_ingest_tip(&layer, "", &sha('a'), &[], &[]).unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+        let err = reg
+            .add_ingest_tip(&layer_id("nobody"), "r", &sha('a'), &[], &[])
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+
+        let too_many: Vec<String> = (0..=MAX_KNOWN_MISSING).map(sha_n).collect();
+        let err = reg.add_ingest_tip(&layer, "r", &sha('a'), &too_many, &[]).unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn doc_skip_entries_replace_by_key_and_path() {
+        let (reg, layer) = registry_with_layer("alice");
+        let entry = |key: &str, path: &str, hash: &str| (key.to_string(), path.to_string(), hash.to_string());
+        reg.store_doc_skip(
+            &layer,
+            &[
+                entry("docs", "a.md", "h1"),
+                entry("docs", "b.md", "h2"),
+                entry("other", "a.md", "h9"),
+            ],
+        )
+        .unwrap();
+        reg.store_doc_skip(&layer, &[entry("docs", "a.md", "h3")]).unwrap();
+
+        let docs = reg.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(docs.get("a.md").map(String::as_str), Some("h3"));
+        assert_eq!(docs.get("b.md").map(String::as_str), Some("h2"));
+        assert_eq!(reg.load_doc_skip(&layer, "other").unwrap().len(), 1);
+        assert!(reg.load_doc_skip(&layer, "missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_doc_skip_write_refuses_an_unregistered_layer() {
+        let (reg, _) = registry_with_layer("alice");
+        let err = reg
+            .store_doc_skip(
+                &layer_id("nobody"),
+                &[("docs".to_string(), "a.md".to_string(), "h".to_string())],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn deleting_a_layer_deletes_its_catch_up_records() {
+        let (reg, alice) = registry_with_layer("alice");
+        let bob = layer_id("bob");
+        reg.register_layer(&bob, "bob", &tier("user"), None, &sel(&[("user", "bob")]))
+            .unwrap();
+        for layer in [&alice, &bob] {
+            reg.add_ingest_tip(layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
+            reg.store_doc_skip(layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+                .unwrap();
+        }
+
+        reg.delete_layer_registration(&alice).unwrap();
+
+        assert!(reg.list_ingest_tips(&alice, "r").unwrap().is_empty());
+        assert!(reg.load_doc_skip(&alice, "docs").unwrap().is_empty());
+        assert_eq!(
+            reg.list_ingest_tips(&bob, "r").unwrap().len(),
+            1,
+            "other layers keep theirs"
+        );
+        assert_eq!(reg.load_doc_skip(&bob, "docs").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_layer_created_again_under_the_same_id_inherits_nothing() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
+        reg.store_doc_skip(&layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+            .unwrap();
+
+        reg.delete_layer_registration(&layer).unwrap();
+        // Same ID, same second: `created_at` cannot tell the two registrations apart.
+        reg.register_layer(&layer, "alice", &tier("user"), None, &sel(&[("user", "alice")]))
+            .unwrap();
+
+        assert!(reg.list_ingest_tips(&layer, "r").unwrap().is_empty());
+        assert!(reg.load_doc_skip(&layer, "docs").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_tier_move_keeps_the_catch_up_records() {
+        let reg = registry_with_hierarchy(&["project", "user"]);
+        let layer = layer_id("docs");
+        reg.register_layer(&layer, "docs", &tier("user"), None, &BTreeMap::new())
+            .unwrap();
+        reg.add_ingest_tip(&layer, "r", &sha('a'), &[], &[]).unwrap();
+
+        reg.update_layer_registration(&layer, &tier("project"), None).unwrap();
+
+        assert_eq!(reg.list_ingest_tips(&layer, "r").unwrap().len(), 1);
     }
 
     // ── Embedding config tests ──────────────���─────────────────────

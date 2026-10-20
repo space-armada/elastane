@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,8 @@ use elastane_core::LayerId;
 use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, UpsertOutcome,
+    CatchUpQuery, DocFileDone, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    MemoryAddResponse, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
@@ -900,7 +901,7 @@ fn sort_by_date(files: &mut [PathBuf]) {
 // ---------------------------------------------------------------------------
 
 /// Persisted state tracking which files have been ingested.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DocState {
     files: BTreeMap<String, String>, // relative path -> SHA-256 hex
 }
@@ -954,8 +955,71 @@ pub(crate) fn hash_content(content: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Filter files to only those whose content hash differs from state.
-fn filter_changed(files: &[PathBuf], directory: &Path, state: &DocState) -> Vec<(PathBuf, String, String)> {
+/// What a catch-up run already holds, as the files it may skip.
+#[derive(Debug)]
+enum SkipSet {
+    /// The run's client state file, which is already scoped to one source directory.
+    Client(DocState),
+    /// The target layer's skip entries: doc key, then relative path, then content hash.
+    Held(BTreeMap<String, BTreeMap<String, String>>),
+}
+
+impl SkipSet {
+    /// The hash recorded for a file, when the run may skip it if the content still matches.
+    fn hash_of(&self, key: &str, relative_path: &str) -> Option<&str> {
+        match self {
+            Self::Client(state) => state.files.get(relative_path).map(String::as_str),
+            Self::Held(entries) => entries.get(key)?.get(relative_path).map(String::as_str),
+        }
+    }
+}
+
+/// The key of a file's skip entries: the first segment of its doc IDs.
+///
+/// A file with a frontmatter page ID takes the corpus `source_system`, and any other file takes the source directory's
+/// basename. The key is resolved per file, so one directory that mixes the two writes under both. A change to the doc
+/// ID form changes only this function, and the entries follow the IDs without a migration.
+fn doc_skip_key(source_dir: &str, source_system: &str, has_page_id: bool) -> String {
+    if has_page_id {
+        source_system.to_string()
+    } else {
+        source_dir.to_string()
+    }
+}
+
+/// The skip key for a file that has not been parsed into a document yet.
+///
+/// A file whose frontmatter does not parse takes the directory key. Building its document reports the error.
+fn doc_skip_key_for_content(source_dir: &str, source_system: Option<&str>, content: &str) -> String {
+    let has_page_id = extract_frontmatter(content)
+        .and_then(|(frontmatter, _)| resolve_frontmatter_identity(&frontmatter))
+        .map(|identity| identity.source_page_id.is_some())
+        .unwrap_or(false);
+    match source_system {
+        Some(system) => doc_skip_key(source_dir, system, has_page_id),
+        None => source_dir.to_string(),
+    }
+}
+
+/// The skip keys a run may write under, for the pre-flight query.
+fn doc_skip_keys(source_dir: &str, source_system: Option<&str>) -> Vec<String> {
+    let mut keys = vec![source_dir.to_string()];
+    if let Some(system) = source_system {
+        if system != source_dir {
+            keys.push(system.to_string());
+        }
+    }
+    keys
+}
+
+/// Filter files to only those whose content hash differs from what the run already holds.
+fn filter_changed(
+    files: &[PathBuf],
+    directory: &Path,
+    skip: &SkipSet,
+    source_dir: &str,
+    source_system: Option<&str>,
+) -> Vec<(PathBuf, String, String)> {
     // Returns (path, content, hash) for changed files.
     let mut changed = Vec::new();
     for path in files {
@@ -964,7 +1028,8 @@ fn filter_changed(files: &[PathBuf], directory: &Path, state: &DocState) -> Vec<
         };
         let hash = hash_content(&content);
         let rel = path.strip_prefix(directory).unwrap_or(path).display().to_string();
-        if state.files.get(&rel).map(|h| h.as_str()) != Some(hash.as_str()) {
+        let key = doc_skip_key_for_content(source_dir, source_system, &content);
+        if skip.hash_of(&key, &rel) != Some(hash.as_str()) {
             changed.push((path.clone(), content, hash));
         }
     }
@@ -1103,24 +1168,31 @@ pub(crate) fn run(
             .join(remote_doc_state_filename(&source_dir)),
     };
 
-    let inputs = DocInputs {
-        directory: &directory,
-        source_dir: &source_dir,
-        mode,
-        source_system: resolved_source_system.as_deref(),
-        state_path: &state_path,
-        dry_run,
-        json,
+    // The target layer's registration holds the skip entries of the keys this run may write under.
+    let catch_up_query = CatchUpQuery {
+        repo: None,
+        doc_keys: doc_skip_keys(&source_dir, resolved_source_system.as_deref()),
     };
 
     match target {
         ResolvedInstance::Local { db_dir } => {
             // Resolve the route before the skip set and the dry-run output, so every part of the run knows its target.
-            let route = ingest_route::resolve_local(RunKind::Docs, &db_dir, &setup)?;
+            let route = ingest_route::resolve_local(RunKind::Docs, &db_dir, &setup, Some(&catch_up_query))?;
             let target = route.as_ref().map(|route| &route.target);
             ingest_route::announce_target(target, json);
             let routed_layer = route.as_ref().and_then(|route| route.routed_layer.as_ref());
 
+            // A resolved local route keeps its skip entries in the local registry.
+            let held = route.as_ref().map(|route| &route.catch_up);
+            let skip = skip_set(mode, held, &state_path);
+            let inputs = DocInputs {
+                directory: &directory,
+                source_dir: &source_dir,
+                source_system: resolved_source_system.as_deref(),
+                skip: &skip,
+                dry_run,
+                json,
+            };
             let mut ready = match select_documents(&inputs)? {
                 DocSelection::Ready(ready) => ready,
                 empty => return report_empty_selection(&empty, &directory, mode, target, json),
@@ -1149,8 +1221,9 @@ pub(crate) fn run(
                 &db_dir,
                 &ready.prepared,
                 &ingestion_run,
-                &mut ready.doc_state,
+                &mut ready.client_state,
                 &state_path,
+                route.is_some(),
                 ready.files_skipped,
                 routed_layer,
                 target,
@@ -1172,9 +1245,24 @@ pub(crate) fn run(
                     &transport,
                     session_id.as_deref(),
                     &setup,
+                    Some(&catch_up_query),
                 ))?;
                 ingest_route::announce_target(route.target.as_ref(), json);
 
+                // A server that resolved the route holds the skip entries. One that predates routing holds none, so
+                // the run keeps its client file and never touches the server's records.
+                let held = route
+                    .server_holds_state()
+                    .then(|| route.catch_up.clone().unwrap_or_default());
+                let skip = skip_set(mode, held.as_ref(), &state_path);
+                let inputs = DocInputs {
+                    directory: &directory,
+                    source_dir: &source_dir,
+                    source_system: resolved_source_system.as_deref(),
+                    skip: &skip,
+                    dry_run,
+                    json,
+                };
                 let mut ready = match select_documents(&inputs)? {
                     DocSelection::Ready(ready) => ready,
                     empty => return report_empty_selection(&empty, &directory, mode, route.target.as_ref(), json),
@@ -1189,7 +1277,7 @@ pub(crate) fn run(
                     &ready.prepared,
                     &ingestion_run,
                     &route,
-                    &mut ready.doc_state,
+                    &mut ready.client_state,
                     &state_path,
                     ready.files_skipped,
                     json,
@@ -1204,14 +1292,26 @@ pub(crate) fn run(
     }
 }
 
+/// The files a run may skip.
+///
+/// A bulk run skips nothing. A catch-up run skips what the target holds, which is the server's or the local registry's
+/// skip entries once the route resolved. Against a server that predates routing it is the client file.
+fn skip_set(mode: IngestMode, held: Option<&elastane_protocol::CatchUpState>, state_path: &Path) -> SkipSet {
+    match (mode, held) {
+        (IngestMode::Bulk, Some(_)) => SkipSet::Held(BTreeMap::new()),
+        (IngestMode::Bulk, None) => SkipSet::Client(DocState::default()),
+        (IngestMode::CatchUp, Some(state)) => SkipSet::Held(state.doc_skip.clone()),
+        (IngestMode::CatchUp, None) => SkipSet::Client(load_doc_state(state_path)),
+    }
+}
+
 /// What a run needs to choose its documents.
 #[derive(Clone, Copy)]
 struct DocInputs<'a> {
     directory: &'a Path,
     source_dir: &'a str,
-    mode: IngestMode,
     source_system: Option<&'a str>,
-    state_path: &'a Path,
+    skip: &'a SkipSet,
     dry_run: bool,
     json: bool,
 }
@@ -1229,7 +1329,9 @@ enum DocSelection {
 
 struct ReadyDocs {
     prepared: Vec<SourceDocument>,
-    doc_state: DocState,
+    /// The client state file's content, when the run keeps its state there. A run against a target that holds its own
+    /// skip entries has none.
+    client_state: Option<DocState>,
     files_skipped: usize,
     total_chunks: usize,
 }
@@ -1239,9 +1341,8 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     let DocInputs {
         directory,
         source_dir,
-        mode,
         source_system,
-        state_path,
+        skip,
         dry_run,
         json,
     } = *inputs;
@@ -1253,22 +1354,12 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
 
     sort_by_date(&mut all_files);
 
-    let doc_state = match mode {
-        IngestMode::CatchUp => load_doc_state(state_path),
-        IngestMode::Bulk => DocState::default(),
+    let client_state = match skip {
+        SkipSet::Client(state) => Some(state.clone()),
+        SkipSet::Held(_) => None,
     };
 
-    let to_process: Vec<(PathBuf, String, String)> = match mode {
-        IngestMode::CatchUp => filter_changed(&all_files, directory, &doc_state),
-        IngestMode::Bulk => all_files
-            .iter()
-            .filter_map(|p| {
-                let content = fs::read_to_string(p).ok()?;
-                let hash = hash_content(&content);
-                Some((p.clone(), content, hash))
-            })
-            .collect(),
-    };
+    let to_process = filter_changed(&all_files, directory, skip, source_dir, source_system);
 
     let files_skipped = all_files.len() - to_process.len();
     let total = to_process.len();
@@ -1310,7 +1401,7 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
 
     Ok(DocSelection::Ready(ReadyDocs {
         prepared,
-        doc_state,
+        client_state,
         files_skipped,
         total_chunks,
     }))
@@ -1618,6 +1709,8 @@ pub(crate) fn persist_documents_local(
             context_chars,
             &layer_id,
             None,
+            embedding_config_id,
+            None,
             false,
         ))
         .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
@@ -1666,8 +1759,9 @@ fn run_local(
     db_dir: &Path,
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
-    doc_state: &mut DocState,
+    client_state: &mut Option<DocState>,
     state_path: &Path,
+    registry_state: bool,
     files_skipped: usize,
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
@@ -1685,15 +1779,26 @@ fn run_local(
         already_ingested,
     } = persist_documents_local(db_dir, prepared, ingestion_run, routed_layer, json)?;
 
-    // The batch is all-or-nothing — any persist error early-returns above — so on
-    // reaching here every document landed. Record each source hash so a later
-    // catch-up run skips unchanged files.
-    for doc in prepared {
-        doc_state
-            .files
-            .insert(doc.relative_path.clone(), doc.content_hash.clone());
+    // The batch is all-or-nothing — any persist error early-returns above — so on reaching here every document was
+    // written, except the chunks a secret scan rejected. Record each file's hash so a later catch-up run skips it, and
+    // leave out a file with a rejected chunk, which did not land whole.
+    let files = doc_file_entries(&prepared.iter().collect::<Vec<_>>());
+    if registry_state {
+        let registry = manager.registry().ok_or_else(|| CliError::IngestDocs {
+            reason: "registry unavailable after opening database".to_string(),
+        })?;
+        crate::ingest_state::record(registry, &layer_id, None, &files, &results)
+            .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?;
+    } else if let Some(state) = client_state.as_mut() {
+        let rejected = rejected_paths(&files, &results);
+        for doc in prepared
+            .iter()
+            .filter(|doc| !rejected.contains(doc.relative_path.as_str()))
+        {
+            state.files.insert(doc.relative_path.clone(), doc.content_hash.clone());
+        }
+        save_doc_state(state_path, state)?;
     }
-    save_doc_state(state_path, doc_state)?;
 
     // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
     // runs, scoped to just the chunks this invocation wrote. The open stack,
@@ -1766,18 +1871,102 @@ pub(crate) struct RemotePersistResult {
     pub chunk_count: usize,
     pub already_ingested: usize,
     pub sub_batches: usize,
+    /// The relative paths of files that had a chunk rejected by the secret scan. Such a file did not land whole.
+    pub rejected_files: Vec<String>,
+}
+
+/// The number of chunks a document holds, which is the number of items it becomes.
+fn chunk_total(doc: &SourceDocument) -> usize {
+    doc.sections.iter().map(|section| section.chunks.len()).sum()
+}
+
+/// Describes each document as a file of consecutive items, starting at item 0.
+///
+/// The items are the documents' chunks in order, as [`source_documents_to_items`] flattens them. The key is the first
+/// segment of the file's doc IDs, which is what the server files its skip entry under.
+fn doc_file_entries(docs: &[&SourceDocument]) -> Vec<DocFileDone> {
+    let mut first_item = 0usize;
+    let mut entries = Vec::new();
+    for doc in docs {
+        let item_count = chunk_total(doc);
+        // A file with no chunks gets no entry. The server refuses one, and sending the file again costs nothing.
+        if item_count > 0 {
+            entries.push(DocFileDone {
+                key: doc_skip_key(&doc.source_dir, &doc.source_system, doc.source_page_id.is_some()),
+                relative_path: doc.relative_path.clone(),
+                content_hash: doc.content_hash.clone(),
+                first_item,
+                item_count,
+            });
+        }
+        first_item += item_count;
+    }
+    entries
+}
+
+/// The paths of the files that have a rejected chunk among their items in `results`.
+fn rejected_paths<'a>(files: &'a [DocFileDone], results: &[MemoryAddResponse]) -> HashSet<&'a str> {
+    files
+        .iter()
+        .filter(|file| {
+            results
+                .get(file.first_item..file.first_item + file.item_count)
+                .is_some_and(|chunks| chunks.iter().any(|result| result.rejection.is_some()))
+        })
+        .map(|file| file.relative_path.as_str())
+        .collect()
+}
+
+/// One request's worth of whole files.
+struct DocBatch {
+    items: Vec<MemoryAddRequest>,
+    files: Vec<DocFileDone>,
+}
+
+/// Groups documents into requests that split only between files.
+///
+/// A request holds up to `batch_size` items, except that a file with more chunks than that goes alone in a request of
+/// its own. A file is never cut across two requests, since the server writes its skip entry only when it sees the
+/// file's last chunk land in the same request.
+fn plan_doc_batches(prepared: &[SourceDocument], batch_size: usize) -> Vec<DocBatch> {
+    let mut batches = Vec::new();
+    let mut docs: Vec<&SourceDocument> = Vec::new();
+    let mut items: Vec<MemoryAddRequest> = Vec::new();
+    for doc in prepared {
+        let doc_items = source_documents_to_items(std::slice::from_ref(doc));
+        if !items.is_empty() && items.len() + doc_items.len() > batch_size {
+            batches.push(DocBatch {
+                files: doc_file_entries(&docs),
+                items: std::mem::take(&mut items),
+            });
+            docs.clear();
+        }
+        docs.push(doc);
+        items.extend(doc_items);
+    }
+    if !items.is_empty() {
+        batches.push(DocBatch {
+            files: doc_file_entries(&docs),
+            items,
+        });
+    }
+    batches
 }
 
 /// Persist prepared documents through the server's `/memory/add-batch` endpoint,
-/// flattening chunks across documents and posting them in bounded sub-batches
-/// under one ingestion run.
+/// posting them in bounded sub-batches under one ingestion run.
 ///
 /// The remote sibling of [`persist_documents_local`]: the shared persistence core
 /// the Markdown ingest path and the wiki connector runner both build on. Sync
 /// state is the caller's concern; this core only posts chunks.
 ///
+/// Sub-batches split between files, so a file never spans two requests. With `record_files`, and a server that
+/// resolved the route, each request also names its files, and the server records a skip entry for each file whose
+/// chunks all landed. A connector keeps its own sync state and passes `false`.
+///
 /// The caller owns the connection and the pre-flight route. Every batch carries the route's routing input, or none
 /// against a server that predates routing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_documents_remote(
     transport: &Transport,
     session_id: Option<&str>,
@@ -1785,20 +1974,16 @@ pub(crate) async fn persist_documents_remote(
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     route: &RemoteRoute,
+    record_files: bool,
     json: bool,
 ) -> CliResult<RemotePersistResult> {
     let total_files = prepared.len();
-    let total_chunks: usize = prepared
-        .iter()
-        .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
-        .sum();
-
-    // Flatten chunks across documents so sub-batching can split cleanly.
-    let items = source_documents_to_items(prepared);
+    let total_chunks: usize = prepared.iter().map(chunk_total).sum();
 
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
     let mut sub_batches_sent = 0usize;
+    let mut rejected_files: Vec<String> = Vec::new();
 
     if !json {
         info!(
@@ -1810,13 +1995,19 @@ pub(crate) async fn persist_documents_remote(
         );
     }
 
-    for batch in items.chunks(REMOTE_BATCH_SIZE) {
+    for batch in plan_doc_batches(prepared, REMOTE_BATCH_SIZE) {
         let request = MemoryAddBatchRequest {
-            items: batch.to_vec(),
+            items: batch.items,
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
             routing: route.routing.clone(),
+            tip: None,
+            doc_files: if record_files && route.server_holds_state() {
+                batch.files.clone()
+            } else {
+                Vec::new()
+            },
         };
         let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
@@ -1831,6 +2022,11 @@ pub(crate) async fn persist_documents_remote(
                 _ => chunk_count += 1,
             }
         }
+        rejected_files.extend(
+            rejected_paths(&batch.files, &response.results)
+                .into_iter()
+                .map(str::to_string),
+        );
 
         sub_batches_sent += 1;
     }
@@ -1840,6 +2036,7 @@ pub(crate) async fn persist_documents_remote(
         chunk_count,
         already_ingested,
         sub_batches: sub_batches_sent,
+        rejected_files,
     })
 }
 
@@ -1851,7 +2048,7 @@ async fn run_remote(
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     route: &RemoteRoute,
-    doc_state: &mut DocState,
+    client_state: &mut Option<DocState>,
     state_path: &Path,
     files_skipped: usize,
     json: bool,
@@ -1861,20 +2058,31 @@ async fn run_remote(
         chunk_count,
         already_ingested,
         sub_batches: sub_batches_sent,
-    } = persist_documents_remote(transport, session_id, base_url, prepared, ingestion_run, route, json).await?;
+        rejected_files,
+    } = persist_documents_remote(
+        transport,
+        session_id,
+        base_url,
+        prepared,
+        ingestion_run,
+        route,
+        true,
+        json,
+    )
+    .await?;
 
-    // All sub-batches succeeded (any HTTP error would have early-returned via
-    // `?`), so persisting per-doc hashes reflects the actual server state.
-    // The protocol surfaces item-level errors only as batch-level failures
-    // (server returns non-success status), so we don't need per-doc gating
-    // here — local mode's per-doc gate guards against `insert_node`'s
-    // partial-success cases that have no analogue on the wire.
-    for doc in prepared {
-        doc_state
-            .files
-            .insert(doc.relative_path.clone(), doc.content_hash.clone());
+    // All sub-batches succeeded (any HTTP error would have early-returned via `?`). A server that resolved the route
+    // wrote the skip entries itself, file by file. Against one that predates routing, the client file records the
+    // hash of every file whose chunks were all accepted.
+    if let Some(state) = client_state.as_mut() {
+        for doc in prepared
+            .iter()
+            .filter(|doc| !rejected_files.contains(&doc.relative_path))
+        {
+            state.files.insert(doc.relative_path.clone(), doc.content_hash.clone());
+        }
+        save_doc_state(state_path, state)?;
     }
-    save_doc_state(state_path, doc_state)?;
 
     if json {
         emit_run_json_remote(
@@ -2154,7 +2362,7 @@ mod tests {
         // b.md is not in state (new file).
 
         let files = vec![file_a.clone(), file_b.clone()];
-        let changed = filter_changed(&files, dir.path(), &state);
+        let changed = filter_changed(&files, dir.path(), &SkipSet::Client(state), "docs", None);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].0, file_b);
     }
@@ -2169,8 +2377,223 @@ mod tests {
         let mut state = DocState::default();
         state.files.insert("a.md".to_string(), hash_content("old content"));
 
-        let changed = filter_changed(std::slice::from_ref(&file), dir.path(), &state);
+        let changed = filter_changed(
+            std::slice::from_ref(&file),
+            dir.path(),
+            &SkipSet::Client(state),
+            "docs",
+            None,
+        );
         assert_eq!(changed.len(), 1);
+    }
+
+    fn held(entries: &[(&str, &str, &str)]) -> SkipSet {
+        let mut map: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (key, path, hash) in entries {
+            map.entry(key.to_string())
+                .or_default()
+                .insert(path.to_string(), hash.to_string());
+        }
+        SkipSet::Held(map)
+    }
+
+    #[test]
+    fn held_skip_entries_are_looked_up_by_key_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let unchanged = dir.path().join("a.md");
+        let edited = dir.path().join("b.md");
+        let other_key = dir.path().join("c.md");
+        fs::write(&unchanged, "content a").unwrap();
+        fs::write(&edited, "content b, edited").unwrap();
+        fs::write(&other_key, "content c").unwrap();
+        // `c.md` has an entry, but under a key this run does not write.
+        let skip = held(&[
+            ("docs", "a.md", &hash_content("content a")),
+            ("docs", "b.md", &hash_content("content b")),
+            ("elsewhere", "c.md", &hash_content("content c")),
+        ]);
+
+        let changed = filter_changed(
+            &[unchanged, edited.clone(), other_key.clone()],
+            dir.path(),
+            &skip,
+            "docs",
+            None,
+        );
+
+        let paths: Vec<_> = changed.iter().map(|(path, _, _)| path.clone()).collect();
+        assert_eq!(paths, vec![edited, other_key]);
+    }
+
+    #[test]
+    fn a_page_id_file_is_looked_up_under_the_corpus_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("page.md");
+        let content = "---\npage_id: P-1\n---\n# Page\n";
+        fs::write(&page, content).unwrap();
+        let hash = hash_content(content);
+
+        // The corpus key holds the entry, so the file is skipped. The directory key holds none.
+        let under_corpus = held(&[("wiki", "page.md", &hash)]);
+        assert!(
+            filter_changed(
+                std::slice::from_ref(&page),
+                dir.path(),
+                &under_corpus,
+                "docs",
+                Some("wiki")
+            )
+            .is_empty()
+        );
+        let under_dir = held(&[("docs", "page.md", &hash)]);
+        assert_eq!(
+            filter_changed(
+                std::slice::from_ref(&page),
+                dir.path(),
+                &under_dir,
+                "docs",
+                Some("wiki")
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_skip_key_is_the_first_segment_of_the_files_doc_ids() {
+        let content = "# Guide\n\nbody\n";
+        let path_form = build_source_document(
+            Path::new("guide.md"),
+            "docs",
+            Some("wiki"),
+            &Frontmatter::default(),
+            content,
+            &hash_content(content),
+            DEFAULT_CHUNK_MAX_TOKENS,
+        )
+        .unwrap();
+        let fm = fm_from("page_id: P-1");
+        let page_form = build_source_document(
+            Path::new("guide.md"),
+            "docs",
+            Some("wiki"),
+            &fm,
+            content,
+            &hash_content(content),
+            DEFAULT_CHUNK_MAX_TOKENS,
+        )
+        .unwrap();
+
+        for doc in [&path_form, &page_form] {
+            let key = doc_skip_key(&doc.source_dir, &doc.source_system, doc.source_page_id.is_some());
+            let id = &doc.sections[0].chunks[0].canonical_id;
+            let first_segment = id
+                .strip_prefix(DOC_CANONICAL_ID_PREFIX)
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap();
+            assert_eq!(key, first_segment, "{id}");
+        }
+        assert_eq!(doc_skip_key_for_content("docs", Some("wiki"), content), "docs");
+        assert_eq!(
+            doc_skip_key_for_content("docs", Some("wiki"), "---\npage_id: P-1\n---\nbody"),
+            "wiki"
+        );
+    }
+
+    // ── file-boundary batching ──────────────────────────────────────
+
+    /// A document of `chunks` single-chunk sections.
+    fn doc_of(name: &str, chunks: usize) -> SourceDocument {
+        let body: String = (0..chunks).map(|n| format!("# Section {n}\n\ntext {n}\n\n")).collect();
+        build_source_document(
+            Path::new(name),
+            "docs",
+            None,
+            &Frontmatter::default(),
+            &body,
+            &hash_content(&body),
+            DEFAULT_CHUNK_MAX_TOKENS,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn batches_split_between_files_and_never_inside_one() {
+        let docs = vec![doc_of("a.md", 4), doc_of("b.md", 4), doc_of("c.md", 4)];
+
+        let batches = plan_doc_batches(&docs, 10);
+
+        // 4 + 4 fits in 10. The third file would make 12, so it starts a new request.
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].items.len(), 8);
+        assert_eq!(batches[1].items.len(), 4);
+        let paths = |batch: &DocBatch| batch.files.iter().map(|f| f.relative_path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&batches[0]), vec!["a.md", "b.md"]);
+        assert_eq!(paths(&batches[1]), vec!["c.md"]);
+    }
+
+    #[test]
+    fn a_file_larger_than_the_batch_goes_alone_and_whole() {
+        let docs = vec![doc_of("small.md", 2), doc_of("big.md", 7), doc_of("tail.md", 2)];
+
+        let batches = plan_doc_batches(&docs, 5);
+
+        assert_eq!(batches.len(), 3);
+        assert_eq!(
+            batches[1].items.len(),
+            7,
+            "the oversized file is kept whole in one request"
+        );
+        assert_eq!(batches[1].files.len(), 1);
+        assert_eq!(batches[1].files[0].relative_path, "big.md");
+        assert_eq!(batches[0].items.len() + batches[2].items.len(), 4);
+    }
+
+    #[test]
+    fn file_entries_name_consecutive_item_ranges_within_their_batch() {
+        let docs = vec![doc_of("a.md", 3), doc_of("b.md", 2)];
+
+        let batches = plan_doc_batches(&docs, 100);
+
+        assert_eq!(batches.len(), 1);
+        let files = &batches[0].files;
+        assert_eq!((files[0].first_item, files[0].item_count), (0, 3));
+        assert_eq!((files[1].first_item, files[1].item_count), (3, 2));
+        assert_eq!(files[0].key, "docs");
+        assert_eq!(files[1].content_hash, docs[1].content_hash);
+        let item_cids: Vec<String> = batches[0]
+            .items
+            .iter()
+            .map(|item| {
+                item.metadata.as_ref().unwrap()["source_file"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(&item_cids[..3], &["a.md", "a.md", "a.md"]);
+        assert_eq!(&item_cids[3..], &["b.md", "b.md"]);
+    }
+
+    #[test]
+    fn a_file_with_no_chunks_is_not_sent_and_gets_no_entry() {
+        let empty = build_source_document(
+            Path::new("empty.md"),
+            "docs",
+            None,
+            &Frontmatter::default(),
+            "",
+            &hash_content(""),
+            DEFAULT_CHUNK_MAX_TOKENS,
+        )
+        .unwrap();
+
+        assert!(doc_file_entries(&[&empty]).is_empty());
+        let batches = plan_doc_batches(&[empty], 100);
+
+        assert!(batches.is_empty(), "an empty request would only cost a round trip");
     }
 
     // ── discover_documents ──────────────────────────────────────────

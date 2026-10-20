@@ -7162,7 +7162,37 @@ async fn route_resolve(
         &request.source,
         request.default_branch.as_deref(),
     )?;
-    Ok(Json(route.to_response()))
+    let mut response = route.to_response();
+    // The write was authorized to resolve the route, so the principal may read the target's catch-up records.
+    if let Some(query) = request.catch_up.as_ref() {
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        // A registry failure here is internal. `map_core_error` can answer 404, which a client reads as a server that
+        // predates routing.
+        response.catch_up = Some(
+            crate::ingest_state::load_catch_up(registry, &route.layer_id, query)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+        );
+    }
+    Ok(Json(response))
+}
+
+/// Reads live nodes for the embedding check, taking the manager lock only for the read.
+struct ManagerLiveNodes<'a> {
+    state: &'a AppState,
+}
+
+impl crate::memory_ingest::LiveNodes for ManagerLiveNodes<'_> {
+    fn live_properties(
+        &self,
+        wanted: &[(LayerId, String)],
+    ) -> Result<Vec<Option<HashMap<String, grafeo::Value>>>, crate::memory_ingest::IngestError> {
+        let manager =
+            lock_manager(self.state).map_err(|(_, message)| crate::memory_ingest::IngestError::Message(message))?;
+        let stack = manager.build_layer_stack()?;
+        crate::memory_ingest::read_live_nodes(&stack, wanted)
+    }
 }
 
 #[tracing::instrument(level = "info", skip_all, name = "memory_add_batch", fields(item_count = request.items.len(), dry_run = request.dry_run, feature = "ingestion"))]
@@ -7183,6 +7213,17 @@ async fn memory_add_batch(
     if let Some(ref meta) = request.ingestion_run {
         meta.validate().map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
+
+    // A tip or a skip entry belongs to the routed layer and must name items of this batch. Refuse a malformed one
+    // before anything is written.
+    crate::ingest_state::check_request(
+        request.tip.as_ref(),
+        &request.doc_files,
+        request.items.len(),
+        request.routing.is_some(),
+        request.ingestion_run.as_ref(),
+    )
+    .map_err(map_ingest_error)?;
 
     // An ingesting client that sends no routing input would write to the identity layer, whatever the rules say.
     // Once a rule targets a non-identity tier, refuse it. Batches that are not ingestion runs are unaffected.
@@ -7239,6 +7280,10 @@ async fn memory_add_batch(
         )?,
     };
 
+    // A skip entry may name only that file's own chunks, written to the layer the skip entries belong to.
+    crate::ingest_state::check_doc_file_items(&request.doc_files, &request.items, &default_layer_id)
+        .map_err(map_ingest_error)?;
+
     // Scan, redact, and pre-embed every item with no database lock held; the
     // provider call must not span a lock. Embeddings stay server-only — the
     // provider comes from app state.
@@ -7249,6 +7294,8 @@ async fn memory_add_batch(
         context_chars,
         &default_layer_id,
         state.embedding_provider.as_ref(),
+        state.embedding_config_id,
+        Some(&ManagerLiveNodes { state: &state }),
         dry_run,
     )
     .await
@@ -7310,6 +7357,17 @@ async fn memory_add_batch(
     stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
+    // The tip must be the revision the run's node records. Check before anything is written, so a refused tip leaves
+    // no half-written batch behind.
+    if let (false, Some(_), Some(tip), Some(run)) = (
+        dry_run,
+        routed.as_ref(),
+        request.tip.as_ref(),
+        request.ingestion_run.as_ref(),
+    ) {
+        crate::ingest_state::check_run_revision(&stack, &default_layer_id, run, tip).map_err(map_ingest_error)?;
+    }
+
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
@@ -7340,6 +7398,23 @@ async fn memory_add_batch(
         &mut on_committed_write,
     )
     .map_err(map_ingest_error)?;
+
+    // Record the run's tip and its landed files in the routed layer's registration. The batch was authorized above,
+    // and these records are writes to that same layer. A dry run records nothing. A failure here is an error for the
+    // run, so the client keeps no state and sends the batch again. Both records are idempotent.
+    if let (false, Some(_)) = (dry_run, routed.as_ref()) {
+        let registry = manager
+            .registry()
+            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+        crate::ingest_state::record(
+            registry,
+            &default_layer_id,
+            request.tip.as_ref(),
+            &request.doc_files,
+            &results,
+        )
+        .map_err(map_ingest_error)?;
+    }
 
     Ok(Json(MemoryAddBatchResponse { results }))
 }
@@ -8083,6 +8158,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         | elastane_engine::Error::NotAnIdentityLayer { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::Core(
             elastane_core::Error::InvalidRoutingRule { .. }
+            | elastane_core::Error::InvalidIngestState { .. }
             | elastane_core::Error::InvalidLayerId { .. }
             | elastane_core::Error::TierNotInHierarchy { .. }
             | elastane_core::Error::ParentLayerNotFound { .. },
@@ -20803,6 +20879,354 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
         let body: serde_json::Value = resp.json().unwrap();
         assert_eq!(body["results"][0]["layer_id"], "alice");
+    }
+
+    // ── Catch-up state ───────────────────────────────────────────────
+
+    fn sha(digit: char) -> String {
+        digit.to_string().repeat(40)
+    }
+
+    fn run_at(revision: &str) -> serde_json::Value {
+        serde_json::json!({
+            "run_uuid": "11111111-2222-3333-4444-555555555555",
+            "source_repo_revision": revision,
+            "argv": []
+        })
+    }
+
+    fn routed_to_shared() -> serde_json::Value {
+        serde_json::json!({
+            "source": { "kind": "branch", "name": "main" },
+            "target_layer_id": "infra-policy"
+        })
+    }
+
+    /// A batch of file chunks, each named `ingest:doc:docs:<file>:<n>`. A bad chunk carries a secret.
+    fn doc_chunk(file: &str, n: usize, bad: bool) -> serde_json::Value {
+        let content = if bad {
+            "config: aws_access_key_id = \"AKIAIOSFODNN7EXAMPLE\"".to_string()
+        } else {
+            format!("{file} chunk {n}")
+        };
+        serde_json::json!({
+            "content": content,
+            "actor": "alice",
+            "metadata": { "canonical_id": format!("ingest:doc:docs:{file}:s{n}"), "source_file": file }
+        })
+    }
+
+    fn catch_up_of(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        session_id: &str,
+    ) -> serde_json::Value {
+        let resp = resolve_route_call(
+            server,
+            client,
+            token,
+            Some(session_id),
+            serde_json::json!({
+                "source": { "kind": "branch", "name": "main" },
+                "catch_up": { "repo": "github.com/o/r", "doc_keys": ["docs", "other"] }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = resp.json().unwrap();
+        body["catch_up"].clone()
+    }
+
+    fn granted_shared_server() -> (tempfile::TempDir, TestServer, reqwest::blocking::Client, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &token, "alice@test.com");
+        (dir, server, client, token, session_id)
+    }
+
+    #[test]
+    fn a_tip_add_lands_in_the_routed_layer_and_comes_back_with_its_known_missing_commits() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+
+        // Nothing is held before the run.
+        let before = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(before["tips"], serde_json::json!([]));
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [],
+                "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(),
+                "tip": {
+                    "repo": "github.com/o/r",
+                    "sha": sha('a'),
+                    "rejected_shas": [sha('1')]
+                }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        let after = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(after["tips"][0]["sha"], sha('a'));
+        assert_eq!(after["tips"][0]["known_missing"][0], sha('1'));
+
+        // A second run resolves the known-missing commit. The tip set is a union, so the first tip stays.
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [],
+                "ingestion_run": run_at(&sha('b')),
+                "routing": routed_to_shared(),
+                "tip": { "repo": "github.com/o/r", "sha": sha('b'), "resolved_shas": [sha('1')] }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let after = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(after["tips"].as_array().unwrap().len(), 2);
+        assert!(after["tips"][0].get("known_missing").is_none(), "{after}");
+    }
+
+    #[test]
+    fn a_tip_add_is_refused_for_a_principal_who_may_not_write_the_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let alice = open_session(&server, &client, &alice_token, "alice@test.com");
+        let bob = open_session(&server, &client, &bob_token, "bob@test.com");
+
+        // Bob posts upstream HEAD as a tip to suppress its history.
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &bob_token,
+            &bob,
+            serde_json::json!({
+                "items": [],
+                "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(),
+                "tip": { "repo": "github.com/o/r", "sha": sha('a') }
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 403);
+
+        let held = catch_up_of(&server, &client, &alice_token, &alice);
+        assert_eq!(held["tips"], serde_json::json!([]), "a refused add records nothing");
+    }
+
+    #[test]
+    fn a_tip_must_be_the_revision_the_run_recorded() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+        let tip = |digit: char| serde_json::json!({ "repo": "github.com/o/r", "sha": sha(digit) });
+
+        // The batch's own block names a different revision.
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [], "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(), "tip": tip('b')
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 400, "{}", resp.text().unwrap());
+
+        // The run's node was written with revision `a`. A later batch of the same run cannot re-label it.
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [doc_chunk("a.md", 0, false)], "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared()
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [], "ingestion_run": run_at(&sha('b')),
+                "routing": routed_to_shared(), "tip": tip('b')
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 400, "{}", resp.text().unwrap());
+        assert_eq!(
+            catch_up_of(&server, &client, &token, &session_id)["tips"],
+            serde_json::json!([])
+        );
+
+        // The matching revision records.
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [], "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(), "tip": tip('a')
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+    }
+
+    #[test]
+    fn catch_up_state_needs_the_routing_input_and_files_that_exist() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+        let call = |body: serde_json::Value| add_batch_call(&server, &client, &token, &session_id, body);
+
+        let resp = call(serde_json::json!({
+            "items": [], "ingestion_run": run_at(&sha('a')),
+            "tip": { "repo": "r", "sha": sha('a') }
+        }));
+        assert_eq!(resp.status().as_u16(), 400);
+
+        let resp = call(serde_json::json!({
+            "items": [doc_chunk("a.md", 0, false)], "ingestion_run": run_at(&sha('a')),
+            "routing": routed_to_shared(),
+            "doc_files": [{ "key": "docs", "relative_path": "a.md", "content_hash": "h",
+                            "first_item": 0, "item_count": 2 }]
+        }));
+        assert_eq!(resp.status().as_u16(), 400, "a range past the batch is refused");
+    }
+
+    #[test]
+    fn forged_skip_ranges_are_refused_before_anything_is_written() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+        let file = |path: &str, first: usize, count: usize| {
+            serde_json::json!({ "key": "docs", "relative_path": path, "content_hash": "h",
+                                "first_item": first, "item_count": count })
+        };
+        let mut override_item = doc_chunk("a.md", 0, false);
+        override_item["layer_id"] = serde_json::json!("alice");
+        let cases = [
+            // A range that points at another file's items.
+            (
+                "another file",
+                vec![doc_chunk("b.md", 0, false)],
+                vec![file("a.md", 0, 1)],
+            ),
+            // A path the items do not carry.
+            (
+                "forged path",
+                vec![doc_chunk("a.md", 0, false)],
+                vec![file("forged.md", 0, 1)],
+            ),
+            // Ranges that overlap.
+            (
+                "overlap",
+                vec![doc_chunk("a.md", 0, false), doc_chunk("a.md", 1, false)],
+                vec![file("a.md", 0, 2), file("a.md", 1, 1)],
+            ),
+            // A file with no items.
+            (
+                "zero count",
+                vec![doc_chunk("a.md", 0, false)],
+                vec![file("a.md", 0, 0)],
+            ),
+            // An item that lands on another layer.
+            ("layer override", vec![override_item], vec![file("a.md", 0, 1)]),
+        ];
+        for (name, items, doc_files) in cases {
+            let resp = add_batch_call(
+                &server,
+                &client,
+                &token,
+                &session_id,
+                serde_json::json!({
+                    "items": items, "ingestion_run": run_at(&sha('a')),
+                    "routing": routed_to_shared(), "doc_files": doc_files
+                }),
+            );
+            assert_eq!(resp.status().as_u16(), 400, "{name}: {}", resp.text().unwrap());
+        }
+        let held = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(held["doc_skip"]["docs"], serde_json::json!({}), "nothing was recorded");
+    }
+
+    #[test]
+    fn a_skip_entry_is_written_only_for_a_file_whose_chunks_all_landed() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [
+                    doc_chunk("a.md", 0, false), doc_chunk("a.md", 1, false),
+                    doc_chunk("b.md", 0, false), doc_chunk("b.md", 1, true)
+                ],
+                "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(),
+                "doc_files": [
+                    { "key": "docs", "relative_path": "a.md", "content_hash": "hash-a",
+                      "first_item": 0, "item_count": 2 },
+                    { "key": "docs", "relative_path": "b.md", "content_hash": "hash-b",
+                      "first_item": 2, "item_count": 2 }
+                ]
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let body: serde_json::Value = resp.json().unwrap();
+        assert!(
+            body["results"][3]["rejection"].is_object(),
+            "the secret chunk is rejected: {body}"
+        );
+
+        let held = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(held["doc_skip"]["docs"]["a.md"], "hash-a");
+        assert!(
+            held["doc_skip"]["docs"].get("b.md").is_none(),
+            "a file with a rejected chunk gets no entry: {held}"
+        );
+        // A key the run did not write is empty, and a key nobody asked for is absent.
+        assert_eq!(held["doc_skip"]["other"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_dry_run_records_no_catch_up_state() {
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+
+        let resp = add_batch_call(
+            &server,
+            &client,
+            &token,
+            &session_id,
+            serde_json::json!({
+                "items": [doc_chunk("a.md", 0, false)],
+                "ingestion_run": run_at(&sha('a')),
+                "dry_run": true,
+                "routing": routed_to_shared(),
+                "tip": { "repo": "github.com/o/r", "sha": sha('a') },
+                "doc_files": [{ "key": "docs", "relative_path": "a.md", "content_hash": "h",
+                                "first_item": 0, "item_count": 1 }]
+            }),
+        );
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        let held = catch_up_of(&server, &client, &token, &session_id);
+        assert_eq!(held["tips"], serde_json::json!([]));
+        assert_eq!(held["doc_skip"]["docs"], serde_json::json!({}));
     }
 
     #[test]

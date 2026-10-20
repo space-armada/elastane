@@ -84,6 +84,10 @@ pub enum Error {
     #[error("no routing rule at position {position}")]
     RoutingRuleNotFound { position: usize },
 
+    /// A catch-up record (an ingested tip or a doc skip entry) is malformed or names an unregistered layer.
+    #[error("invalid catch-up state: {reason}")]
+    InvalidIngestState { reason: String },
+
     /// The project activation configuration is invalid.
     #[error("invalid project activation config: {reason}")]
     InvalidProjectActivationConfig { reason: String },

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,7 +10,8 @@ use elastane_core::LayerId;
 use elastane_core::auth::resolve_local_layer_actor;
 use elastane_engine::{DatabaseManager, EnsuredLayer};
 use elastane_protocol::{
-    IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, UpsertOutcome,
+    CatchUpQuery, IngestTipDto, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
+    TipAdd, UpsertOutcome,
 };
 use elastane_timeline::Timeline;
 
@@ -114,9 +115,98 @@ fn run_git(repo_path: &Path, args: &[&str]) -> CliResult<String> {
     })
 }
 
-/// Check whether a SHA exists in the repository.
-fn sha_exists(repo_path: &Path, sha: &str) -> bool {
-    run_git(repo_path, &["cat-file", "-t", sha]).is_ok()
+/// Whether `sha` is a full lowercase object name. Anything else is not sent to git as an object name, since git would
+/// read `HEAD` or a branch name as one.
+fn is_full_sha(sha: &str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The members of `shas` that are commit objects in the clone, from one `git cat-file --batch-check` call.
+///
+/// A blob or a tree is not a commit, and a SHA the clone lacks is not present. Both are left out. A name that is not a
+/// full SHA is left out without asking git.
+fn commits_present(repo_path: &Path, shas: &[String]) -> CliResult<HashSet<String>> {
+    let wanted: Vec<&String> = shas.iter().filter(|sha| is_full_sha(sha)).collect();
+    if wanted.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let git_error = |reason: String| CliError::GitCommand { reason };
+    let mut child = std::process::Command::new("git")
+        .args(["cat-file", "--batch-check"])
+        .current_dir(repo_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| git_error(format!("failed to run git: {e}")))?;
+    let mut stdin = child.stdin.take().expect("stdin was piped");
+    let input: String = wanted.iter().map(|sha| format!("{sha}\n")).collect();
+    // A writer thread keeps a long list from filling git's output pipe while this side still writes.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        stdin.write_all(input.as_bytes())
+    });
+    let output = child
+        .wait_with_output()
+        .map_err(|e| git_error(format!("git cat-file --batch-check failed: {e}")))?;
+    writer
+        .join()
+        .map_err(|_| git_error("git cat-file input thread panicked".to_string()))?
+        .map_err(|e| git_error(format!("failed to write to git cat-file: {e}")))?;
+    if !output.status.success() {
+        return Err(git_error(format!(
+            "git cat-file --batch-check failed (exit {}): {}",
+            output.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (name, kind) = (fields.next()?, fields.next()?);
+            (kind == "commit").then(|| name.to_string())
+        })
+        .collect())
+}
+
+/// The commits listed in the clone's shallow file, which are the boundary where its history is cut.
+fn shallow_boundary(repo_path: &Path) -> CliResult<HashSet<String>> {
+    let path = run_git(repo_path, &["rev-parse", "--git-path", "shallow"])?;
+    let path = PathBuf::from(path.trim());
+    let path = if path.is_absolute() { path } else { repo_path.join(path) };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text
+            .lines()
+            .map(|line| line.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
+        Err(e) => Err(CliError::GitCommand {
+            reason: format!("failed to read `{}`: {e}", path.display()),
+        }),
+    }
+}
+
+/// Fails when a walk includes a commit at the clone's shallow boundary.
+///
+/// Such a walk stops where the clone's history stops. The commits before it were never read, so catching up from it
+/// would leave a hole and still record the tip. Fetching the full history fixes it.
+fn check_shallow_boundary(repo_path: &Path, commits: &[Commit]) -> CliResult<()> {
+    let boundary = shallow_boundary(repo_path)?;
+    if boundary.is_empty() {
+        return Ok(());
+    }
+    match commits.iter().find(|commit| boundary.contains(&commit.sha)) {
+        None => Ok(()),
+        Some(commit) => Err(CliError::IngestCommits {
+            reason: format!(
+                "the walk reached the shallow-clone boundary at {}, so the commits before it are missing. Fetch the \
+                 full history and run again: set `fetch-depth: 0` on the CI checkout, or run `git fetch --unshallow`",
+                &commit.sha[..7]
+            ),
+        }),
+    }
 }
 
 /// Fetch diffstat for a single commit.
@@ -131,18 +221,18 @@ fn get_diffstat(repo_path: &Path, commit: &Commit) -> CliResult<String> {
 }
 
 /// Parse git log output into Commit structs, fetching diffstat for each.
-fn read_commits(repo_path: &Path, revision_range: Option<&str>) -> CliResult<Vec<Commit>> {
+///
+/// `revision_args` is what follows `git log`'s own flags: a range such as `abc..HEAD`, or `HEAD ^abc`, or
+/// `--no-walk` and the commits to show. Empty means everything reachable from `HEAD`.
+fn read_commits(repo_path: &Path, revision_args: &[String]) -> CliResult<Vec<Commit>> {
     // Use git's %x00 / %x01 hex escapes to embed NUL and SOH bytes in the
     // format string, since std::process::Command rejects literal NUL in args.
     let format_flag = format!(
         "--format={}",
         ["%H", "%an", "%aI", "%P", "%s", "%b"].join("%x00") + "%x01"
     );
-    let mut log_args = vec!["log", "--reverse"];
-    log_args.push(&format_flag);
-    if let Some(range) = revision_range {
-        log_args.push(range);
-    }
+    let mut log_args = vec!["log", "--reverse", format_flag.as_str()];
+    log_args.extend(revision_args.iter().map(String::as_str));
 
     let raw = run_git(repo_path, &log_args)?;
     if raw.trim().is_empty() {
@@ -695,19 +785,30 @@ pub(crate) fn run(
             .join(remote_commit_state_filename(&repo_name)),
     };
 
-    let selection = SelectionInputs {
-        repo_path: &repo_path,
-        mode,
-        no_filter,
-        state_path: &state_path,
+    // The target layer's registration holds the tips this repo has ingested into it.
+    let catch_up_query = CatchUpQuery {
+        repo: Some(repo_identity.clone()),
+        doc_keys: Vec::new(),
     };
 
     match target {
         ResolvedInstance::Local { db_dir } => {
-            let route = ingest_route::resolve_local(RunKind::Commits, &db_dir, &setup)?;
+            let route = ingest_route::resolve_local(RunKind::Commits, &db_dir, &setup, Some(&catch_up_query))?;
             let target = route.as_ref().map(|route| &route.target);
             ingest_route::announce_target(target, json);
 
+            // A resolved local route keeps its tips in the local registry. Only a run that resolved no route, which
+            // cannot write, would fall back to the client file.
+            let source = match &route {
+                Some(route) => CatchUpSource::Held(&route.catch_up.tips),
+                None => CatchUpSource::ClientFile(&state_path),
+            };
+            let selection = SelectionInputs {
+                repo_path: &repo_path,
+                mode,
+                no_filter,
+                source,
+            };
             let Some(selected) = select_commits(&selection)? else {
                 return report_no_commits(target, json);
             };
@@ -719,7 +820,9 @@ pub(crate) fn run(
                 &repo_name,
                 &repo_identity,
                 &selected,
+                ingestion_run.source_repo_revision.as_deref().unwrap_or_default(),
                 &state_path,
+                route.is_some(),
                 route.as_ref().and_then(|route| route.routed_layer.as_ref()),
                 target,
                 json,
@@ -737,9 +840,28 @@ pub(crate) fn run(
                     &transport,
                     session_id.as_deref(),
                     &setup,
+                    Some(&catch_up_query),
                 ))?;
                 ingest_route::announce_target(route.target.as_ref(), json);
 
+                // A server that resolved the route holds the tips. One that predates routing holds none, so the run
+                // keeps its client file and never touches the server's records.
+                let held = route
+                    .catch_up
+                    .as_ref()
+                    .map(|state| state.tips.as_slice())
+                    .unwrap_or(&[]);
+                let source = if route.server_holds_state() {
+                    CatchUpSource::Held(held)
+                } else {
+                    CatchUpSource::ClientFile(&state_path)
+                };
+                let selection = SelectionInputs {
+                    repo_path: &repo_path,
+                    mode,
+                    no_filter,
+                    source,
+                };
                 let Some(selected) = select_commits(&selection)? else {
                     return report_no_commits(route.target.as_ref(), json);
                 };
@@ -768,52 +890,183 @@ pub(crate) fn run(
     }
 }
 
+/// Known-missing commits named on one `git log --no-walk` command line. At 41 bytes each this stays far below the
+/// operating system's argument limit.
+const RESEND_PIECE: usize = 500;
+
+/// Where a catch-up run finds what it already ingested.
+enum CatchUpSource<'a> {
+    /// The run's client state file. A server that predates routing holds no state, so such a run keeps the file.
+    ClientFile(&'a Path),
+    /// The tips that the target layer's registration holds for this repo.
+    Held(&'a [IngestTipDto]),
+}
+
 /// What a run needs to choose its commits.
 struct SelectionInputs<'a> {
     repo_path: &'a Path,
     mode: IngestMode,
     no_filter: bool,
-    state_path: &'a Path,
+    source: CatchUpSource<'a>,
 }
 
 /// The commits a run ingests.
 struct SelectedCommits {
     filtered: Vec<Commit>,
     skipped: usize,
+    /// The newest commit in the revision range. The client file records it.
     latest_sha: String,
+    /// Known-missing commits the walk read again. Each is sent unless the filter drops it.
+    resent: HashSet<String>,
+}
+
+/// The revision arguments that walk everything a clone holds and the target does not, and the commits to send again.
+struct Walk {
+    /// Arguments for `git log`. Empty walks everything reachable from `HEAD`.
+    revision_args: Vec<String>,
+    /// Known-missing commits the clone has.
+    resend: Vec<String>,
+}
+
+/// Plans the walk as `HEAD --not <tips the clone has>`, plus the known-missing commits the clone has.
+///
+/// Presence means a commit object, checked for every tip and every known-missing commit in one git call. A tip the
+/// clone lacks, such as a developer's unpushed commit, is left out. That only makes the walk larger.
+fn plan_walk(repo_path: &Path, tips: &[IngestTipDto]) -> CliResult<Walk> {
+    let mut names: Vec<String> = Vec::new();
+    for tip in tips {
+        names.push(tip.sha.clone());
+        names.extend(tip.known_missing.iter().cloned());
+    }
+    names.sort();
+    names.dedup();
+    let present = commits_present(repo_path, &names)?;
+
+    let mut revision_args = Vec::new();
+    let present_tips: Vec<&str> = tips
+        .iter()
+        .map(|tip| tip.sha.as_str())
+        .filter(|sha| present.contains(*sha))
+        .collect();
+    if !present_tips.is_empty() {
+        revision_args.push("HEAD".to_string());
+        revision_args.extend(present_tips.iter().map(|sha| format!("^{sha}")));
+    }
+    let mut resend: Vec<String> = tips
+        .iter()
+        .flat_map(|tip| tip.known_missing.iter().cloned())
+        .filter(|sha| present.contains(sha))
+        .collect();
+    resend.sort();
+    resend.dedup();
+    Ok(Walk { revision_args, resend })
 }
 
 /// Chooses the revision range, reads the commits in it, and filters out the trivial ones.
 ///
-/// `None` means the range holds no commits.
+/// A bulk run walks everything. A catch-up run walks what the target lacks: from held tips, the commits not reachable
+/// from any tip the clone has, and the known-missing commits again. From a client file, the range after its SHA.
+/// A walk that includes a commit at the clone's shallow boundary fails.
+///
+/// `None` means there is nothing to walk.
 fn select_commits(inputs: &SelectionInputs<'_>) -> CliResult<Option<SelectedCommits>> {
-    let revision_range = match inputs.mode {
-        IngestMode::Bulk => None,
-        IngestMode::CatchUp => match load_commit_state(inputs.state_path) {
-            Some(sha) if sha_exists(inputs.repo_path, &sha) => Some(format!("{sha}..HEAD")),
+    let (revision_args, resend) = match (inputs.mode, &inputs.source) {
+        (IngestMode::Bulk, _) => (Vec::new(), Vec::new()),
+        (IngestMode::CatchUp, CatchUpSource::Held(tips)) => {
+            let walk = plan_walk(inputs.repo_path, tips)?;
+            (walk.revision_args, walk.resend)
+        }
+        (IngestMode::CatchUp, CatchUpSource::ClientFile(state_path)) => match load_commit_state(state_path) {
+            Some(sha) if commits_present(inputs.repo_path, std::slice::from_ref(&sha))?.contains(&sha) => {
+                (vec![format!("{sha}..HEAD")], Vec::new())
+            }
             Some(sha) => {
                 warn!(
                     sha_short = &sha[..sha.len().min(7)],
                     "stored SHA not found (rebase?); falling back to bulk",
                 );
-                None
+                (Vec::new(), Vec::new())
             }
-            None => None,
+            None => (Vec::new(), Vec::new()),
         },
     };
 
-    let all_commits = read_commits(inputs.repo_path, revision_range.as_deref())?;
-    let Some(latest) = all_commits.last() else {
+    let in_range = read_commits(inputs.repo_path, &revision_args)?;
+    let latest_sha = in_range.last().map(|commit| commit.sha.clone());
+    // A long list goes to git in pieces, so the command line stays under the OS argument limit.
+    let mut all_commits = Vec::new();
+    for piece in resend.chunks(RESEND_PIECE) {
+        let mut args = vec!["--no-walk".to_string()];
+        args.extend(piece.iter().cloned());
+        all_commits.extend(read_commits(inputs.repo_path, &args)?);
+    }
+    // The known-missing commits are older, so they go first. One that the range holds too is sent once.
+    let resent: HashSet<String> = all_commits.iter().map(|commit| commit.sha.clone()).collect();
+    all_commits.extend(in_range.into_iter().filter(|commit| !resent.contains(&commit.sha)));
+
+    check_shallow_boundary(inputs.repo_path, &all_commits)?;
+
+    let Some(latest_sha) = latest_sha.or_else(|| all_commits.last().map(|commit| commit.sha.clone())) else {
         return Ok(None);
     };
-    let latest_sha = latest.sha.clone();
-
     let (filtered, skipped) = filter_commits(all_commits, inputs.no_filter);
     Ok(Some(SelectedCommits {
         filtered,
         skipped,
         latest_sha,
+        resent,
     }))
+}
+
+/// The known-missing commits a run read again that are no longer missing.
+///
+/// A commit leaves the lists when it was read and not rejected again. That includes one the trivial-commit filter
+/// dropped, which the run will never send, so it must not stay known-missing forever. The client names them, and the
+/// server only removes what it is told.
+fn resolved_shas(resent: &HashSet<String>, rejected: &[String]) -> Vec<String> {
+    let mut resolved: Vec<String> = resent.iter().filter(|sha| !rejected.contains(sha)).cloned().collect();
+    resolved.sort();
+    resolved
+}
+
+/// Splits a tip's lists into adds that each fit the server's per-add cap.
+///
+/// Every add names the same tip, and the server unions them, so the pieces together equal one add. There is always
+/// at least one add, since the tip itself must be recorded.
+fn split_tip_lists(rejected: &[String], resolved: &[String]) -> Vec<(Vec<String>, Vec<String>)> {
+    let cap = elastane_core::MAX_KNOWN_MISSING;
+    let pieces = rejected.len().div_ceil(cap).max(resolved.len().div_ceil(cap)).max(1);
+    (0..pieces)
+        .map(|n| {
+            let piece = |list: &[String]| list.iter().skip(n * cap).take(cap).cloned().collect::<Vec<String>>();
+            (piece(rejected), piece(resolved))
+        })
+        .collect()
+}
+
+/// Records a finished local run in the registry, unless the run had write errors.
+///
+/// A commit that failed to write sits behind the tip otherwise, and no later run would send it. Without a record the
+/// next run walks the same commits again. Returns whether a tip was recorded.
+fn record_local_run(
+    registry: &elastane_core::LayerRegistry,
+    layer_id: &LayerId,
+    repo_identity: &str,
+    head_sha: &str,
+    resolved: &[String],
+    errors: &[String],
+) -> CliResult<bool> {
+    if !errors.is_empty() {
+        return Ok(false);
+    }
+    for (rejected_shas, resolved_shas) in split_tip_lists(&[], resolved) {
+        registry
+            .add_ingest_tip(layer_id, repo_identity, head_sha, &rejected_shas, &resolved_shas)
+            .map_err(|e| CliError::IngestCommits {
+                reason: format!("failed to record the ingested tip: {e}"),
+            })?;
+    }
+    Ok(true)
 }
 
 fn report_no_commits(target: Option<&TargetReport>, json: bool) -> CliResult<()> {
@@ -858,6 +1111,9 @@ struct IngestCommitsRemoteOutput<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a TargetReport>,
     errors: &'a [String],
+    /// Commits a secret scan rejected. They are sent again on every run.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    rejected: &'a [String],
 }
 
 fn emit_run_json_local(
@@ -889,6 +1145,7 @@ fn emit_run_json_remote(
     skipped: usize,
     sub_batches_sent: usize,
     errors: &[String],
+    rejected: &[String],
     target: Option<&TargetReport>,
 ) -> CliResult<()> {
     let output = IngestCommitsRemoteOutput {
@@ -898,6 +1155,7 @@ fn emit_run_json_remote(
         sub_batches_sent,
         target,
         errors,
+        rejected,
     };
     println!(
         "{}",
@@ -918,7 +1176,9 @@ fn run_local(
     repo_name: &str,
     repo_identity: &str,
     selected: &SelectedCommits,
+    head_sha: &str,
     state_path: &Path,
+    registry_state: bool,
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
     json: bool,
@@ -1035,8 +1295,23 @@ fn run_local(
         }
     }
 
-    // Save commit state (both bulk and catch-up).
-    save_commit_state(state_path, latest_sha)?;
+    // Record the run only when every commit landed. A commit that failed to write is behind the tip otherwise, and no
+    // later run would send it. Without a record, the next run walks the same commits again.
+    if registry_state {
+        let registry = manager.registry().ok_or_else(|| CliError::IngestCommits {
+            reason: "registry unavailable after opening database".to_string(),
+        })?;
+        record_local_run(
+            registry,
+            &layer_id,
+            repo_identity,
+            head_sha,
+            &resolved_shas(&selected.resent, &[]),
+            &errors,
+        )?;
+    } else if errors.is_empty() {
+        save_commit_state(state_path, latest_sha)?;
+    }
 
     if json {
         emit_run_json_local(processed, already_ingested, skipped, &errors, target)?;
@@ -1047,6 +1322,7 @@ fn run_local(
             for err in &errors {
                 eprintln!("  {err}");
             }
+            eprintln!("The run was not recorded, so the next run sends these commits again.");
         }
     }
 
@@ -1112,6 +1388,8 @@ async fn run_remote(
     let mut chunk_count = 0usize;
     let mut already_ingested = 0usize;
     let mut sub_batches_sent = 0usize;
+    // Commits a secret scan rejected. The rejection fails the one commit and not the batch, so the run goes on.
+    let mut rejected: Vec<String> = Vec::new();
 
     if !json {
         info!(
@@ -1122,13 +1400,15 @@ async fn run_remote(
         );
     }
 
-    for batch in items.chunks(REMOTE_BATCH_SIZE) {
+    for (batch_index, batch) in items.chunks(REMOTE_BATCH_SIZE).enumerate() {
         let request = MemoryAddBatchRequest {
             items: batch.to_vec(),
             ingestion_run: Some(ingestion_run.clone()),
             dry_run: false,
             write_revision: None,
             routing: route.routing.clone(),
+            tip: None,
+            doc_files: Vec::new(),
         };
         let bytes = post_json(transport, "/memory/add-batch", &request, session_id)
             .await
@@ -1137,7 +1417,13 @@ async fn run_remote(
             reason: format!("failed to parse /memory/add-batch response: {e}"),
         })?;
 
-        for result in &response.results {
+        for (position, result) in response.results.iter().enumerate() {
+            if result.rejection.is_some() {
+                if let Some(commit) = filtered.get(batch_index * REMOTE_BATCH_SIZE + position) {
+                    rejected.push(commit.sha.clone());
+                }
+                continue;
+            }
             match result.upsert_outcome {
                 Some(UpsertOutcome::Unchanged) => already_ingested += 1,
                 _ => chunk_count += 1,
@@ -1147,9 +1433,35 @@ async fn run_remote(
         sub_batches_sent += 1;
     }
 
-    // All sub-batches succeeded (any HTTP error would have early-returned via
-    // `?`), so persisting `latest_sha` reflects the actual server state.
-    save_commit_state(state_path, latest_sha)?;
+    // All sub-batches succeeded (any HTTP error would have early-returned via `?`), so the run can be recorded.
+    if route.server_holds_state() {
+        // The tip goes last, in a batch of its own. Only then does the client know every rejected commit, and a
+        // rejected commit left out of the list would never be sent again.
+        let resolved = resolved_shas(&selected.resent, &rejected);
+        // The server caps one add's lists. A long list goes in several adds of the same tip, and each add is a union.
+        for (rejected_shas, resolved_shas) in split_tip_lists(&rejected, &resolved) {
+            let request = MemoryAddBatchRequest {
+                items: Vec::new(),
+                ingestion_run: Some(ingestion_run.clone()),
+                dry_run: false,
+                write_revision: None,
+                routing: route.routing.clone(),
+                tip: Some(TipAdd {
+                    repo: repo_identity.to_string(),
+                    sha: ingestion_run.source_repo_revision.clone().unwrap_or_default(),
+                    rejected_shas,
+                    resolved_shas,
+                }),
+                doc_files: Vec::new(),
+            };
+            post_json(transport, "/memory/add-batch", &request, session_id)
+                .await
+                .map_err(|m| CliError::Server { reason: m })?;
+        }
+    } else {
+        // A server that predates routing holds no state, so the run keeps its client file.
+        save_commit_state(state_path, latest_sha)?;
+    }
 
     if json {
         emit_run_json_remote(
@@ -1158,12 +1470,20 @@ async fn run_remote(
             skipped,
             sub_batches_sent,
             &[],
+            &rejected,
             route.target.as_ref(),
         )?;
     } else {
         println!(
             "\nDone: {chunk_count} commits ingested, {already_ingested} already ingested, {skipped} skipped ({sub_batches_sent} sub-batches)"
         );
+        if !rejected.is_empty() {
+            eprintln!(
+                "{} commit(s) were rejected by the secret scan and not ingested: {}. They are sent again on every run.",
+                rejected.len(),
+                rejected.iter().map(|sha| &sha[..7]).collect::<Vec<_>>().join(", ")
+            );
+        }
     }
 
     Ok(())
@@ -1457,7 +1777,7 @@ mod tests {
             .output()
             .unwrap();
 
-        let commits = read_commits(repo, None).unwrap();
+        let commits = read_commits(repo, &[]).unwrap();
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].subject, "First commit");
         assert_eq!(commits[1].subject, "Second commit");
@@ -1515,7 +1835,7 @@ mod tests {
         assert_eq!(shas.len(), 3);
 
         let range = format!("{}..HEAD", shas[1]);
-        let commits = read_commits(repo, Some(&range)).unwrap();
+        let commits = read_commits(repo, &[range]).unwrap();
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].subject, "Commit 3");
     }
@@ -1560,8 +1880,333 @@ mod tests {
             .unwrap();
         let sha = String::from_utf8(output.stdout).unwrap().trim().to_string();
 
-        assert!(sha_exists(repo, &sha));
-        assert!(!sha_exists(repo, "0000000000000000000000000000000000000000"));
+        let present = commits_present(repo, &[sha.clone(), "0".repeat(40)]).unwrap();
+        assert!(present.contains(&sha));
+        assert_eq!(present.len(), 1, "an absent SHA is not present");
+    }
+
+    // ── the walk: HEAD --not <tips> ─────────────────────────────────
+
+    fn git_out(repo: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Writes a file, commits it, and returns the new commit's SHA.
+    fn commit_file(repo: &Path, name: &str) -> String {
+        std::fs::write(repo.join(name), name).unwrap();
+        git_out(repo, &["add", name]);
+        git_out(repo, &["commit", "--quiet", "-m", &format!("add {name}")]);
+        git_out(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn tip(sha: &str, missing: &[&str]) -> IngestTipDto {
+        IngestTipDto {
+            sha: sha.to_string(),
+            known_missing: missing.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn catch_up(repo: &Path, tips: &[IngestTipDto]) -> CliResult<Option<SelectedCommits>> {
+        select_commits(&SelectionInputs {
+            repo_path: repo,
+            mode: IngestMode::CatchUp,
+            no_filter: true,
+            source: CatchUpSource::Held(tips),
+        })
+    }
+
+    fn subjects(selected: &SelectedCommits) -> Vec<&str> {
+        selected.filtered.iter().map(|c| c.subject.as_str()).collect()
+    }
+
+    #[test]
+    fn a_blob_is_not_a_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let commit = commit_file(dir.path(), "a.txt");
+        let blob = git_out(dir.path(), &["rev-parse", "HEAD:a.txt"]);
+        let tree = git_out(dir.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        let present = commits_present(dir.path(), &[commit.clone(), blob, tree, "HEAD".to_string()]).unwrap();
+
+        assert_eq!(present, HashSet::from([commit]));
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_tips_the_clone_has() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        let selected = catch_up(dir.path(), &[tip(&two, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add three"]);
+    }
+
+    #[test]
+    fn a_tip_the_clone_lacks_only_widens_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        commit_file(dir.path(), "two");
+        let unpushed = "a".repeat(40);
+
+        let selected = catch_up(dir.path(), &[tip(&unpushed, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add one", "add two"]);
+    }
+
+    #[test]
+    fn several_tips_each_cut_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        commit_file(dir.path(), "two");
+        let three = commit_file(dir.path(), "three");
+        commit_file(dir.path(), "four");
+
+        let selected = catch_up(dir.path(), &[tip(&one, &[]), tip(&three, &[])])
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add four"]);
+    }
+
+    #[test]
+    fn known_missing_commits_are_sent_again_before_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        // `one` was rejected on an earlier run whose tip was `two`. It is behind the tip, so only the known-missing
+        // list brings it back.
+        let selected = catch_up(dir.path(), &[tip(&two, &[&one])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add one", "add three"]);
+        assert_eq!(selected.resent, HashSet::from([one]));
+    }
+
+    #[test]
+    fn a_known_missing_commit_the_clone_lacks_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let one = commit_file(dir.path(), "one");
+        let gone = "b".repeat(40);
+
+        let selected = catch_up(dir.path(), &[tip(&one, &[&gone])]).unwrap();
+
+        assert!(selected.is_none(), "nothing to walk and nothing to send again");
+    }
+
+    #[test]
+    fn a_head_that_is_already_a_tip_has_nothing_to_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        let head = commit_file(dir.path(), "one");
+
+        assert!(catch_up(dir.path(), &[tip(&head, &[])]).unwrap().is_none());
+    }
+
+    #[test]
+    fn merged_feature_commits_reach_a_target_whose_tips_lack_them() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        git_out(dir.path(), &["checkout", "--quiet", "-b", "main"]);
+        let base = commit_file(dir.path(), "base");
+        git_out(dir.path(), &["checkout", "--quiet", "-b", "feature"]);
+        commit_file(dir.path(), "feature-work");
+        git_out(dir.path(), &["checkout", "--quiet", "main"]);
+        commit_file(dir.path(), "main-work");
+        git_out(
+            dir.path(),
+            &["merge", "--quiet", "--no-ff", "-m", "merge feature", "feature"],
+        );
+
+        // The main target's only tip is the commit before the feature work. The feature run's tip belongs to a
+        // different target, so it cannot hide the feature commit from this walk.
+        let selected = catch_up(dir.path(), &[tip(&base, &[])]).unwrap().unwrap();
+
+        assert!(
+            subjects(&selected).contains(&"add feature-work"),
+            "{:?}",
+            subjects(&selected)
+        );
+        assert!(subjects(&selected).contains(&"add main-work"));
+    }
+
+    #[test]
+    fn a_known_missing_commit_the_filter_drops_is_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+        // A commit with a trivial subject. It was rejected once, so it is known-missing, and the filter now drops it.
+        std::fs::write(dir.path().join("w.txt"), "w").unwrap();
+        git_out(dir.path(), &["add", "w.txt"]);
+        git_out(dir.path(), &["commit", "--quiet", "-m", "wip"]);
+        let wip = git_out(dir.path(), &["rev-parse", "HEAD"]);
+        let two = commit_file(dir.path(), "two");
+        commit_file(dir.path(), "three");
+
+        let selected = select_commits(&SelectionInputs {
+            repo_path: dir.path(),
+            mode: IngestMode::CatchUp,
+            no_filter: false,
+            source: CatchUpSource::Held(&[tip(&two, &[&wip])]),
+        })
+        .unwrap()
+        .unwrap();
+
+        assert!(selected.resent.contains(&wip));
+        assert!(!selected.filtered.iter().any(|c| c.sha == wip), "the filter drops it");
+        assert_eq!(resolved_shas(&selected.resent, &[]), vec![wip.clone()]);
+        // One rejected again stays out of the resolved list.
+        assert!(resolved_shas(&selected.resent, &[wip]).is_empty());
+    }
+
+    #[test]
+    fn long_tip_lists_split_into_adds_the_server_accepts() {
+        let cap = elastane_core::MAX_KNOWN_MISSING;
+        let list = |n: usize| (0..n).map(|i| format!("{i:040x}")).collect::<Vec<_>>();
+
+        let one = split_tip_lists(&[], &[]);
+        assert_eq!(one.len(), 1, "the tip itself is always recorded");
+
+        let pieces = split_tip_lists(&list(cap + 5), &list(2 * cap + 1));
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|(r, z)| r.len() <= cap && z.len() <= cap));
+        assert_eq!(pieces.iter().map(|(r, _)| r.len()).sum::<usize>(), cap + 5);
+        assert_eq!(pieces.iter().map(|(_, z)| z.len()).sum::<usize>(), 2 * cap + 1);
+    }
+
+    fn registry_with_layer() -> (elastane_core::LayerRegistry, LayerId) {
+        use elastane_core::{TierConfigMap, TierHierarchy, TierName};
+        let registry = elastane_core::LayerRegistry::in_memory().unwrap();
+        let tier = TierName::new("user").unwrap();
+        registry
+            .store_hierarchy(&TierHierarchy::new(vec![tier.clone()]).unwrap(), &TierConfigMap::new())
+            .unwrap();
+        let layer = LayerId::new("alice").unwrap();
+        registry
+            .register_layer(&layer, "alice", &tier, None, &BTreeMap::new())
+            .unwrap();
+        (registry, layer)
+    }
+
+    #[test]
+    fn a_local_run_with_write_errors_records_no_tip() {
+        let (registry, layer) = registry_with_layer();
+        let head = "a".repeat(40);
+        let errors = vec!["abc1234: write failed".to_string()];
+
+        let recorded = record_local_run(&registry, &layer, "fixture/repo", &head, &[], &errors).unwrap();
+
+        assert!(!recorded);
+        assert!(registry.list_ingest_tips(&layer, "fixture/repo").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clean_local_run_records_its_tip_however_many_commits_it_resolved() {
+        let (registry, layer) = registry_with_layer();
+        let head = "a".repeat(40);
+        // More resolved commits than one add may carry. The run must still record, and not wedge on the cap.
+        let resolved: Vec<String> = (0..elastane_core::MAX_KNOWN_MISSING + 10)
+            .map(|i| format!("{i:040x}"))
+            .collect();
+
+        assert!(record_local_run(&registry, &layer, "fixture/repo", &head, &resolved, &[]).unwrap());
+
+        let tips = registry.list_ingest_tips(&layer, "fixture/repo").unwrap();
+        assert_eq!(tips.len(), 1);
+        assert_eq!(tips[0].sha, head);
+    }
+
+    // ── the shallow boundary ────────────────────────────────────────
+
+    fn shallow_clone(source: &Path, depth: u32) -> tempfile::TempDir {
+        let clone = tempfile::tempdir().unwrap();
+        let url = format!("file://{}", source.display());
+        git_out(
+            clone.path(),
+            &["clone", "--quiet", "--depth", &depth.to_string(), &url, "."],
+        );
+        git_out(clone.path(), &["config", "user.email", "test@test.com"]);
+        git_out(clone.path(), &["config", "user.name", "Test"]);
+        clone
+    }
+
+    #[test]
+    fn a_walk_that_reaches_the_shallow_boundary_fails_loudly() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        commit_file(source.path(), "two");
+        commit_file(source.path(), "three");
+        let clone = shallow_clone(source.path(), 1);
+
+        let err = catch_up(clone.path(), &[])
+            .err()
+            .expect("a full walk of a depth-1 clone must fail");
+
+        let message = err.to_string();
+        assert!(message.contains("fetch-depth: 0"), "{message}");
+        assert!(message.contains("git fetch --unshallow"), "{message}");
+    }
+
+    #[test]
+    fn a_walk_that_stops_before_the_boundary_passes() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        let two = commit_file(source.path(), "two");
+        commit_file(source.path(), "three");
+        // Depth 2 holds `three` and `two`. `two` is the boundary, and a tip at `two` keeps it out of the walk.
+        let clone = shallow_clone(source.path(), 2);
+
+        let selected = catch_up(clone.path(), &[tip(&two, &[])]).unwrap().unwrap();
+
+        assert_eq!(subjects(&selected), vec!["add three"]);
+    }
+
+    #[test]
+    fn a_bulk_walk_of_a_shallow_clone_fails_too() {
+        let source = tempfile::tempdir().unwrap();
+        init_test_repo(source.path());
+        commit_file(source.path(), "one");
+        commit_file(source.path(), "two");
+        let clone = shallow_clone(source.path(), 1);
+
+        let result = select_commits(&SelectionInputs {
+            repo_path: clone.path(),
+            mode: IngestMode::Bulk,
+            no_filter: true,
+            source: CatchUpSource::Held(&[]),
+        });
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_full_clone_has_no_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        init_test_repo(dir.path());
+        commit_file(dir.path(), "one");
+
+        assert!(shallow_boundary(dir.path()).unwrap().is_empty());
     }
 
     // ── normalize_origin_url ─────────────────────────────────────────

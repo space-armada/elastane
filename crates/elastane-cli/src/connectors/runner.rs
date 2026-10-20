@@ -362,7 +362,7 @@ pub(crate) fn ingest_documents(
 
     match target {
         ResolvedInstance::Local { db_dir } => {
-            let route = ingest_route::resolve_local(RunKind::Wiki, &db_dir, &setup)?;
+            let route = ingest_route::resolve_local(RunKind::Wiki, &db_dir, &setup, None)?;
             let target = route.as_ref().map(|route| &route.target);
             ingest_route::announce_target(target, json);
             // `persist_documents_local` spins up its own runtime for the async scan
@@ -425,8 +425,10 @@ fn persist_remote(
         transport,
         session_id,
         setup,
+        None,
     ))?;
     ingest_route::announce_target(route.target.as_ref(), json);
+    // A connector keeps its own sync state, so the server records no skip entries for its files.
     let result = runtime.block_on(ingest_docs::persist_documents_remote(
         transport,
         session_id,
@@ -434,6 +436,7 @@ fn persist_remote(
         docs,
         ingestion_run,
         &route,
+        false,
         json,
     ))?;
     report_remote(&result, route.target.as_ref(), json)

@@ -577,6 +577,35 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_shared_layer_drops_its_catch_up_records_and_a_recreated_layer_inherits_none() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+        let tiers = tiers();
+        let top = tiers.first().unwrap();
+        let selectors = sel(&[("project", "web")]);
+        cmd_create_local(dir.path(), top, &selectors, None, false, true).unwrap();
+        let id = LayerId::new(format!("@shared/{top}/project=web")).unwrap();
+        {
+            let manager = open_existing(dir.path()).unwrap();
+            let registry = manager.registry().unwrap();
+            registry
+                .add_ingest_tip(&id, "github.com/o/r", &"a".repeat(40), &[], &[])
+                .unwrap();
+            registry
+                .store_doc_skip(&id, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+                .unwrap();
+        }
+
+        cmd_delete_local(dir.path(), id.as_str(), false).unwrap();
+        cmd_create_local(dir.path(), top, &selectors, None, false, true).unwrap();
+
+        let manager = open_existing(dir.path()).unwrap();
+        let registry = manager.registry().unwrap();
+        assert!(registry.list_ingest_tips(&id, "github.com/o/r").unwrap().is_empty());
+        assert!(registry.load_doc_skip(&id, "docs").unwrap().is_empty());
+    }
+
+    #[test]
     fn local_delete_refuses_a_layer_that_holds_data() {
         let dir = tempfile::tempdir().unwrap();
         seed_db(dir.path());
