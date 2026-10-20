@@ -255,6 +255,7 @@ impl ResolvedRoute {
                 basis: self.verdict.basis().to_string(),
                 grant_id: self.verdict.grant().map(|g| g.grant_id.clone()),
             },
+            identity_target: self.identity_target,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

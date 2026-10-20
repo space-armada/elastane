@@ -20,7 +20,8 @@ use elastane_protocol::{
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
-use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
+use crate::git_tree::{self, UncommittedFile};
+use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
 use crate::project_config;
 use crate::source_document::{
@@ -877,9 +878,16 @@ fn parse_frontmatter_date(date_str: &str) -> Option<i64> {
 }
 
 /// Sort files by frontmatter Created/Date field, falling back to mtime.
-fn sort_by_date(files: &mut [PathBuf]) {
+///
+/// A committed file has no mtime. With `head` set, an undated file sorts after every dated one, and undated files keep
+/// the order they came in. The caller lists committed files by path.
+fn sort_by_date(files: &mut [PathBuf], head: Option<&BTreeMap<PathBuf, String>>) {
     files.sort_by_key(|path| {
-        if let Ok(content) = fs::read_to_string(path) {
+        let content = match head {
+            Some(contents) => contents.get(path).cloned(),
+            None => fs::read_to_string(path).ok(),
+        };
+        if let Some(content) = content {
             // Sorting is best-effort: a malformed frontmatter block is surfaced
             // loudly later during ingestion, so here it just falls back to mtime.
             if let Ok((fm, _)) = extract_frontmatter(&content) {
@@ -891,6 +899,9 @@ fn sort_by_date(files: &mut [PathBuf]) {
                     }
                 }
             }
+        }
+        if head.is_some() {
+            return i64::MAX;
         }
         // Fall back to mtime (seconds since epoch).
         path.metadata()
@@ -1019,17 +1030,24 @@ fn doc_skip_keys(source_dir: &str, source_system: Option<&str>) -> Vec<String> {
 }
 
 /// Filter files to only those whose content hash differs from what the run already holds.
+///
+/// With `head` set, a file's content is its committed content, and a file that is not in it is skipped.
 fn filter_changed(
     files: &[PathBuf],
     directory: &Path,
     skip: &SkipSet,
     source_dir: &str,
     source_system: Option<&str>,
+    head: Option<&BTreeMap<PathBuf, String>>,
 ) -> Vec<(PathBuf, String, String)> {
     // Returns (path, content, hash) for changed files.
     let mut changed = Vec::new();
     for path in files {
-        let Ok(content) = fs::read_to_string(path) else {
+        let content = match head {
+            Some(contents) => contents.get(path).cloned(),
+            None => fs::read_to_string(path).ok(),
+        };
+        let Some(content) = content else {
             continue;
         };
         let hash = hash_content(&content);
@@ -1062,6 +1080,87 @@ fn try_resolve_head_sha(dir: &Path) -> Option<String> {
     }
     let sha = String::from_utf8(output.stdout).ok()?.trim().to_string();
     if sha.is_empty() { None } else { Some(sha) }
+}
+
+/// The committed documents a run reads in place of the working tree.
+///
+/// A git-source run whose target is not the identity tier writes to a layer others read. It reads one commit, so
+/// uncommitted edits never reach that layer under a revision they are not at.
+struct HeadDocs {
+    sha: String,
+    /// The committed markdown files, keyed by `directory.join(relative path)`. That is the path form the working-tree
+    /// read produces, so both forms derive the same document IDs and skip keys.
+    contents: BTreeMap<PathBuf, String>,
+    /// The markdown files under the directory that the commit does not hold as they are on disk.
+    uncommitted: Vec<UncommittedFile>,
+}
+
+/// Reads the committed tree for a run that needs it, or `None` for a run that reads the working tree.
+///
+/// Only a git-source run whose target is not the identity tier reads the committed tree. A run outside git has no
+/// commit, and an identity-tier run keeps capturing work in progress. HEAD is resolved to one SHA here, and every blob
+/// comes from it.
+fn open_head_docs(setup: &RunSetup, directory: &Path, identity_target: bool) -> CliResult<Option<HeadDocs>> {
+    let Some(toplevel) = setup.toplevel.as_deref() else {
+        return Ok(None);
+    };
+    if identity_target {
+        return Ok(None);
+    }
+    let dir_rel = directory
+        .strip_prefix(toplevel)
+        .ok()
+        .and_then(Path::to_str)
+        .ok_or_else(|| CliError::IngestDocs {
+            reason: format!(
+                "`{}` is not a UTF-8 path inside the git work tree `{}`",
+                directory.display(),
+                toplevel.display()
+            ),
+        })?;
+    let sha = git_tree::resolve_head_commit(toplevel)?.ok_or_else(|| CliError::IngestDocs {
+        reason: format!(
+            "this checkout has no commits yet. A run that writes to a shared tier reads the committed tree, so there \
+             is nothing to ingest from `{}`. Commit the documents first, or write to your own tier",
+            directory.display()
+        ),
+    })?;
+    let entries = git_tree::list_markdown(toplevel, &sha, dir_rel)?;
+    let oids: Vec<String> = entries.iter().map(|entry| entry.oid.clone()).collect();
+    let blobs = git_tree::read_blobs(toplevel, &oids)?;
+    let mut contents = BTreeMap::new();
+    for (entry, blob) in entries.iter().zip(blobs) {
+        // A file that is not UTF-8 is skipped, as the working-tree read skips one it cannot read.
+        if let Ok(text) = String::from_utf8(blob) {
+            contents.insert(directory.join(&entry.path), text);
+        }
+    }
+    let uncommitted = git_tree::uncommitted_markdown(toplevel, dir_rel)?;
+    Ok(Some(HeadDocs {
+        sha,
+        contents,
+        uncommitted,
+    }))
+}
+
+/// Tells the user which tree the run reads, and which files it left out, in text mode.
+fn announce_head_read(head: Option<&HeadDocs>, json: bool) {
+    let Some(head) = head else {
+        return;
+    };
+    if json {
+        return;
+    }
+    println!("Reading the committed tree at {}.", &head.sha[..head.sha.len().min(12)]);
+    if !head.uncommitted.is_empty() {
+        println!(
+            "Not ingested, because they differ from that commit ({} file(s)):",
+            head.uncommitted.len()
+        );
+        for file in &head.uncommitted {
+            println!("  {} ({})", file.path, file.reason);
+        }
+    }
 }
 
 /// Resolve (and, when `create_if_missing`, create) the writable layer for a
@@ -1154,8 +1253,9 @@ pub(crate) fn run(
     // Mint a single run UUID per invocation; the same UUID rides on every
     // sub-batch so the server's idempotent IngestionRun creation kicks in.
     let run_uuid = uuid::Uuid::new_v4().to_string();
+    // A run that reads the committed tree records that commit instead, once its target is known.
     let source_repo_revision = try_resolve_head_sha(&directory);
-    let ingestion_run = IngestionRunMeta {
+    let mut ingestion_run = IngestionRunMeta {
         run_uuid: run_uuid.clone(),
         source_repo_revision,
         argv: argv_subset,
@@ -1188,6 +1288,14 @@ pub(crate) fn run(
             ingest_route::announce_target(target, json);
             let routed_layer = route.as_ref().and_then(|route| route.routed_layer.as_ref());
 
+            // No route means no rules, so the run writes to the principal's own layer.
+            let head = open_head_docs(&setup, &directory, routed_layer.is_none())?;
+            if let Some(head) = &head {
+                ingestion_run.source_repo_revision = Some(head.sha.clone());
+            }
+            announce_head_read(head.as_ref(), json);
+            let uncommitted: &[UncommittedFile] = head.as_ref().map_or(&[], |head| &head.uncommitted);
+
             // A resolved local route keeps its skip entries in the local registry.
             let held = route.as_ref().map(|route| &route.catch_up);
             let skip = skip_set(mode, held, &state_path);
@@ -1196,15 +1304,16 @@ pub(crate) fn run(
                 source_dir: &source_dir,
                 source_system: resolved_source_system.as_deref(),
                 skip: &skip,
+                head: head.as_ref(),
                 dry_run,
                 json,
             };
             let ready = match select_documents(&inputs)? {
                 DocSelection::Ready(ready) => ready,
-                empty => return report_empty_selection(&empty, &directory, mode, target, json),
+                empty => return report_empty_selection(&empty, &directory, mode, target, uncommitted, json),
             };
             if dry_run {
-                report_dry_run(&ready, target, json)?;
+                report_dry_run(&ready, target, uncommitted, json)?;
                 // Preview the layer the real run would write to or create. A routed layer already exists.
                 if !json && routed_layer.is_none() {
                     let mut manager = transport::open_existing(&db_dir)?;
@@ -1228,6 +1337,7 @@ pub(crate) fn run(
                 &ready.prepared,
                 &ingestion_run,
                 ready.files_skipped,
+                uncommitted,
                 routed_layer,
                 target,
                 infer,
@@ -1252,6 +1362,15 @@ pub(crate) fn run(
                 ))?;
                 ingest_route::announce_target(route.target.as_ref(), json);
 
+                // The server says whether the target is the principal's own layer. A server that predates routing
+                // writes there, and a response that does not say reads as a shared target.
+                let head = open_head_docs(&setup, &directory, route.identity_target)?;
+                if let Some(head) = &head {
+                    ingestion_run.source_repo_revision = Some(head.sha.clone());
+                }
+                announce_head_read(head.as_ref(), json);
+                let uncommitted: &[UncommittedFile] = head.as_ref().map_or(&[], |head| &head.uncommitted);
+
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
                 // the run keeps its client file and never touches the server's records.
                 let held = route
@@ -1263,15 +1382,25 @@ pub(crate) fn run(
                     source_dir: &source_dir,
                     source_system: resolved_source_system.as_deref(),
                     skip: &skip,
+                    head: head.as_ref(),
                     dry_run,
                     json,
                 };
                 let mut ready = match select_documents(&inputs)? {
                     DocSelection::Ready(ready) => ready,
-                    empty => return report_empty_selection(&empty, &directory, mode, route.target.as_ref(), json),
+                    empty => {
+                        return report_empty_selection(
+                            &empty,
+                            &directory,
+                            mode,
+                            route.target.as_ref(),
+                            uncommitted,
+                            json,
+                        );
+                    }
                 };
                 if dry_run {
-                    return report_dry_run(&ready, route.target.as_ref(), json);
+                    return report_dry_run(&ready, route.target.as_ref(), uncommitted, json);
                 }
                 runtime.block_on(run_remote(
                     &transport,
@@ -1283,6 +1412,7 @@ pub(crate) fn run(
                     &mut ready.client_state,
                     &state_path,
                     ready.files_skipped,
+                    uncommitted,
                     json,
                 ))
             })();
@@ -1315,6 +1445,8 @@ struct DocInputs<'a> {
     source_dir: &'a str,
     source_system: Option<&'a str>,
     skip: &'a SkipSet,
+    /// The committed documents to read in place of the working tree.
+    head: Option<&'a HeadDocs>,
     dry_run: bool,
     json: bool,
 }
@@ -1346,23 +1478,28 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
         source_dir,
         source_system,
         skip,
+        head,
         dry_run,
         json,
     } = *inputs;
 
-    let mut all_files = discover_documents(directory, "**/*.md")?;
+    let head_contents = head.map(|head| &head.contents);
+    let mut all_files = match head_contents {
+        Some(contents) => contents.keys().cloned().collect(),
+        None => discover_documents(directory, "**/*.md")?,
+    };
     if all_files.is_empty() {
         return Ok(DocSelection::NoFiles);
     }
 
-    sort_by_date(&mut all_files);
+    sort_by_date(&mut all_files, head_contents);
 
     let client_state = match skip {
         SkipSet::Client(state) => Some(state.clone()),
         SkipSet::Held(_) => None,
     };
 
-    let to_process = filter_changed(&all_files, directory, skip, source_dir, source_system);
+    let to_process = filter_changed(&all_files, directory, skip, source_dir, source_system, head_contents);
 
     let files_skipped = all_files.len() - to_process.len();
     let total = to_process.len();
@@ -1416,19 +1553,20 @@ fn report_empty_selection(
     directory: &Path,
     mode: IngestMode,
     target: Option<&TargetReport>,
+    uncommitted: &[UncommittedFile],
     json: bool,
 ) -> CliResult<()> {
     match selection {
         DocSelection::NoFiles => {
             if json {
-                emit_run_json_local(0, 0, 0, 0, &[], target)?;
+                emit_run_json_local(0, 0, 0, 0, &[], target, uncommitted)?;
             } else {
                 println!("No markdown files found in {}.", directory.display());
             }
         }
         DocSelection::NothingChanged { files_skipped } => {
             if json {
-                emit_run_json_local(0, 0, 0, *files_skipped, &[], target)?;
+                emit_run_json_local(0, 0, 0, *files_skipped, &[], target, uncommitted)?;
             } else {
                 println!(
                     "No {}files to ingest ({} already up-to-date).",
@@ -1446,10 +1584,23 @@ fn report_empty_selection(
     Ok(())
 }
 
-fn report_dry_run(ready: &ReadyDocs, target: Option<&TargetReport>, json: bool) -> CliResult<()> {
+fn report_dry_run(
+    ready: &ReadyDocs,
+    target: Option<&TargetReport>,
+    uncommitted: &[UncommittedFile],
+    json: bool,
+) -> CliResult<()> {
     let total = ready.prepared.len();
     if json {
-        emit_run_json_local(total, ready.total_chunks, 0, ready.files_skipped, &[], target)?;
+        emit_run_json_local(
+            total,
+            ready.total_chunks,
+            0,
+            ready.files_skipped,
+            &[],
+            target,
+            uncommitted,
+        )?;
     } else {
         println!(
             "\nDry run: {} files, {} chunks would be ingested, {} skipped",
@@ -1467,6 +1618,8 @@ struct IngestDocsOutput<'a> {
     skipped: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a TargetReport>,
+    #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
+    uncommitted_not_ingested: &'a [UncommittedFile],
     errors: &'a [String],
 }
 
@@ -1479,6 +1632,8 @@ struct IngestDocsRemoteOutput<'a> {
     sub_batches_sent: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a TargetReport>,
+    #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
+    uncommitted_not_ingested: &'a [UncommittedFile],
     errors: &'a [String],
 }
 
@@ -1502,9 +1657,12 @@ struct IngestDocsEnrichedOutput<'a> {
     enrichment: Option<IngestDocsEnrichment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<&'a TargetReport>,
+    #[serde(skip_serializing_if = "<[UncommittedFile]>::is_empty")]
+    uncommitted_not_ingested: &'a [UncommittedFile],
     errors: &'a [String],
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_run_json_local_enriched(
     processed: usize,
     chunks: usize,
@@ -1513,6 +1671,7 @@ fn emit_run_json_local_enriched(
     enrich: Option<&crate::enrich_docs_cmd::LayerCounts>,
     errors: &[String],
     target: Option<&TargetReport>,
+    uncommitted: &[UncommittedFile],
 ) -> CliResult<()> {
     let output = IngestDocsEnrichedOutput {
         processed,
@@ -1526,6 +1685,7 @@ fn emit_run_json_local_enriched(
             derived_from_created: c.derived_from_created,
         }),
         target,
+        uncommitted_not_ingested: uncommitted,
         errors,
     };
     println!(
@@ -1544,6 +1704,7 @@ fn emit_run_json_local(
     skipped: usize,
     errors: &[String],
     target: Option<&TargetReport>,
+    uncommitted: &[UncommittedFile],
 ) -> CliResult<()> {
     let output = IngestDocsOutput {
         processed,
@@ -1551,6 +1712,7 @@ fn emit_run_json_local(
         already_ingested,
         skipped,
         target,
+        uncommitted_not_ingested: uncommitted,
         errors,
     };
     println!(
@@ -1562,6 +1724,7 @@ fn emit_run_json_local(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_run_json_remote(
     processed: usize,
     chunks: usize,
@@ -1570,6 +1733,7 @@ fn emit_run_json_remote(
     sub_batches_sent: usize,
     errors: &[String],
     target: Option<&TargetReport>,
+    uncommitted: &[UncommittedFile],
 ) -> CliResult<()> {
     let output = IngestDocsRemoteOutput {
         processed,
@@ -1578,6 +1742,7 @@ fn emit_run_json_remote(
         skipped,
         sub_batches_sent,
         target,
+        uncommitted_not_ingested: uncommitted,
         errors,
     };
     println!(
@@ -1763,6 +1928,7 @@ fn run_local(
     prepared: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     files_skipped: usize,
+    uncommitted: &[UncommittedFile],
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
     infer: bool,
@@ -1831,6 +1997,7 @@ fn run_local(
             enrich.as_ref(),
             &[],
             target,
+            uncommitted,
         )?;
     } else {
         println!(
@@ -2092,6 +2259,7 @@ async fn run_remote(
     client_state: &mut Option<DocState>,
     state_path: &Path,
     files_skipped: usize,
+    uncommitted: &[UncommittedFile],
     json: bool,
 ) -> CliResult<()> {
     let RemotePersistResult {
@@ -2134,6 +2302,7 @@ async fn run_remote(
             sub_batches_sent,
             &[],
             route.target.as_ref(),
+            uncommitted,
         )?;
     } else {
         println!(
@@ -2403,7 +2572,7 @@ mod tests {
         // b.md is not in state (new file).
 
         let files = vec![file_a.clone(), file_b.clone()];
-        let changed = filter_changed(&files, dir.path(), &SkipSet::Client(state), "docs", None);
+        let changed = filter_changed(&files, dir.path(), &SkipSet::Client(state), "docs", None, None);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].0, file_b);
     }
@@ -2423,6 +2592,7 @@ mod tests {
             dir.path(),
             &SkipSet::Client(state),
             "docs",
+            None,
             None,
         );
         assert_eq!(changed.len(), 1);
@@ -2460,6 +2630,7 @@ mod tests {
             &skip,
             "docs",
             None,
+            None,
         );
 
         let paths: Vec<_> = changed.iter().map(|(path, _, _)| path.clone()).collect();
@@ -2482,7 +2653,8 @@ mod tests {
                 dir.path(),
                 &under_corpus,
                 "docs",
-                Some("wiki")
+                Some("wiki"),
+                None
             )
             .is_empty()
         );
@@ -2493,7 +2665,8 @@ mod tests {
                 dir.path(),
                 &under_dir,
                 "docs",
-                Some("wiki")
+                Some("wiki"),
+                None
             )
             .len(),
             1
@@ -2688,9 +2861,65 @@ mod tests {
         fs::write(&file_b, "---\nCreated: 2026-04-10\n---\n\nEarlier.").unwrap();
 
         let mut files = vec![file_a.clone(), file_b.clone()];
-        sort_by_date(&mut files);
+        sort_by_date(&mut files, None);
         assert_eq!(files[0], file_b); // Earlier date first.
         assert_eq!(files[1], file_a);
+    }
+
+    #[test]
+    fn committed_files_sort_by_date_then_by_path() {
+        let dir = Path::new("/docs");
+        let contents: BTreeMap<PathBuf, String> = [
+            ("a.md", "undated a"),
+            ("b.md", "---\nCreated: 2026-04-20\n---\n\nLater."),
+            ("c.md", "---\nCreated: 2026-04-10\n---\n\nEarlier."),
+            ("d.md", "undated d"),
+        ]
+        .into_iter()
+        .map(|(name, text)| (dir.join(name), text.to_string()))
+        .collect();
+        let mut files: Vec<PathBuf> = contents.keys().cloned().collect();
+        sort_by_date(&mut files, Some(&contents));
+        let names: Vec<_> = files.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["c.md", "b.md", "a.md", "d.md"]);
+    }
+
+    #[test]
+    fn filter_changed_reads_committed_content_and_skips_what_the_commit_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let committed = dir.path().join("a.md");
+        let absent = dir.path().join("b.md");
+        // The working tree differs from the commit. Only the commit's content counts.
+        fs::write(&committed, "dirty").unwrap();
+        fs::write(&absent, "untracked").unwrap();
+        let contents: BTreeMap<PathBuf, String> = [(committed.clone(), "committed".to_string())].into();
+        let mut state = DocState::default();
+        state.files.insert("a.md".to_string(), hash_content("committed"));
+
+        let none = filter_changed(
+            &[committed.clone(), absent.clone()],
+            dir.path(),
+            &SkipSet::Client(state),
+            "docs",
+            None,
+            Some(&contents),
+        );
+        assert!(
+            none.is_empty(),
+            "the committed hash matches, and the other file is not committed"
+        );
+
+        let all = filter_changed(
+            &[committed.clone()],
+            dir.path(),
+            &SkipSet::Client(DocState::default()),
+            "docs",
+            None,
+            Some(&contents),
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].1, "committed");
+        assert_eq!(all[0].2, hash_content("committed"));
     }
 
     // ── parse_frontmatter_date ──────────────────────────────────────

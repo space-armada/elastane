@@ -438,6 +438,9 @@ pub(crate) struct RemoteRoute {
     /// The target's catch-up records the run asked for. `None` when it asked for none, and against a server that
     /// predates routing. That server holds none, so the run keeps its client state files.
     pub catch_up: Option<CatchUpState>,
+    /// Whether the target is the principal's own identity-tier layer. A server that predates routing writes there,
+    /// so it counts as one. A response that does not say reads as a shared target.
+    pub identity_target: bool,
 }
 
 impl RemoteRoute {
@@ -447,6 +450,7 @@ impl RemoteRoute {
             routing: None,
             target: None,
             catch_up: None,
+            identity_target: true,
         }
     }
 
@@ -497,6 +501,7 @@ pub(crate) async fn resolve_remote(
                     rule: response.rule,
                 }),
                 catch_up: response.catch_up,
+                identity_target: response.identity_target,
             })
         }
         Err(failure) if failure.status == Some(404) => {

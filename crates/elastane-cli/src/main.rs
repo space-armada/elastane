@@ -15,6 +15,7 @@ mod enrich_docs_cmd;
 mod extraction_cmd;
 mod fingerprint_cmd;
 mod gc_cmd;
+mod git_tree;
 mod graph_cmd;
 mod graph_expansion_cmd;
 mod hooks;
@@ -430,14 +431,14 @@ enum Command {
         force: bool,
     },
 
-    /// Install a post-commit git hook for automatic commit ingestion.
+    /// Install post-commit and post-merge git hooks for automatic commit ingestion.
     InstallHook {
         /// Path to the git repository (default: current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
     },
 
-    /// Remove the elastane post-commit hook.
+    /// Remove the elastane post-commit and post-merge hooks.
     UninstallHook {
         /// Path to the git repository (default: current directory).
         #[arg(long, default_value = ".")]
@@ -1801,20 +1802,27 @@ fn run(cli: Cli) -> CliResult<()> {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
                 reason: format!("failed to resolve repo path: {e}"),
             })?;
-            let hook_path = hooks::install_hook(&repo)?;
-            println!("Installed post-commit hook: {}", hook_path.display());
-            Ok(())
+            let mut installed = Vec::new();
+            let result = hooks::install_hook(&repo, &mut installed);
+            // Report the hooks already written before any error, so a partial install is not silent.
+            for hook_path in &installed {
+                println!("Installed hook: {}", hook_path.display());
+            }
+            result
         }
         Command::UninstallHook { repo } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {
                 reason: format!("failed to resolve repo path: {e}"),
             })?;
-            if hooks::uninstall_hook(&repo)? {
-                println!("Removed elastane post-commit hook.");
-            } else {
+            let mut removed = Vec::new();
+            let result = hooks::uninstall_hook(&repo, &mut removed);
+            if removed.is_empty() && result.is_ok() {
                 println!("No elastane hook found; nothing to remove.");
             }
-            Ok(())
+            for name in &removed {
+                println!("Removed elastane {name} hook.");
+            }
+            result
         }
         Command::InstallCron { repo, interval } => {
             let repo = repo.canonicalize().map_err(|e| CliError::Hook {

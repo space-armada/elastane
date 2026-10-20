@@ -628,3 +628,126 @@ fn a_local_run_routes_the_same_way() {
         "a routed local run never creates the identity layer",
     );
 }
+
+/// Edits a committed doc and adds an untracked one, so the working tree holds two files the commit does not.
+fn dirty_docs(repo: &Path) {
+    std::fs::write(repo.join("docs/guide.md"), "# Guide\n\nUncommitted edit.\n").expect("edit guide");
+    std::fs::write(repo.join("docs/draft.md"), "# Draft\n\nNot committed.\n").expect("write draft");
+}
+
+/// The paths a run reported as left out because they differ from the commit it read.
+fn not_ingested(report: &serde_json::Value) -> Vec<(String, String)> {
+    report["uncommitted_not_ingested"]
+        .as_array()
+        .map(|files| {
+            files
+                .iter()
+                .map(|file| {
+                    (
+                        file["path"].as_str().expect("path").to_owned(),
+                        file["reason"].as_str().expect("reason").to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assert_committed_tree_run(report: &serde_json::Value) {
+    assert_eq!(target_of(report), ("project", SHARED_LAYER), "got {report}");
+    assert_eq!(report["processed"], 1, "only the committed guide is ingested: {report}");
+    let mut left_out = not_ingested(report);
+    left_out.sort();
+    assert_eq!(
+        left_out,
+        vec![
+            ("draft.md".to_owned(), "untracked".to_owned()),
+            ("guide.md".to_owned(), "modified since the commit".to_owned()),
+        ],
+        "got {report}"
+    );
+}
+
+#[test]
+fn a_shared_tier_run_reads_the_committed_tree_and_a_feature_branch_reads_the_working_tree() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+    dirty_docs(&repo);
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+
+    let shared = docs_run(&project, &repo, &url, &[]);
+    assert_committed_tree_run(&shared);
+
+    // A `--target-tier` run into the shared tier reads the committed tree whatever the branch.
+    let explicit = docs_run(&project, &repo, &url, &["--target-tier", "project"]);
+    assert_committed_tree_run(&explicit);
+
+    // A feature branch targets the identity tier, which keeps capturing work in progress.
+    git(&repo, &["checkout", "--quiet", "-b", "feature/x"]);
+    let feature = docs_run(&project, &repo, &url, &[]);
+    assert_eq!(target_of(&feature), ("user", "e2e"), "got {feature}");
+    assert_eq!(
+        feature["processed"], 2,
+        "both working-tree files are ingested: {feature}"
+    );
+    assert!(not_ingested(&feature).is_empty(), "got {feature}");
+}
+
+#[test]
+fn a_local_shared_tier_run_reads_the_committed_tree() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = routed_repo(tmp.path());
+    let instance = format!("local://{}", project.slug());
+    dirty_docs(&repo);
+
+    let shared = docs_run(&project, &repo, &instance, &[]);
+    assert_committed_tree_run(&shared);
+
+    // A dry run reads the same tree and reports the same files.
+    let dry = docs_run(&project, &repo, &instance, &["--dry-run"]);
+    assert_eq!(dry["processed"], 1, "got {dry}");
+    assert_eq!(not_ingested(&dry).len(), 2, "got {dry}");
+
+    git(&repo, &["checkout", "--quiet", "-b", "feature/x"]);
+    let feature = docs_run(&project, &repo, &instance, &[]);
+    assert_eq!(feature["processed"], 2, "got {feature}");
+    assert!(not_ingested(&feature).is_empty(), "got {feature}");
+}
+
+#[test]
+fn a_shared_tier_run_on_a_branch_with_no_commits_fails_loudly() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    add_rule_and_shared_layer(&project);
+    let repo = tmp.path().join("fresh");
+    git_repo(&repo);
+    std::fs::write(repo.join(".elastane.toml"), CONFIG).expect("write config");
+    std::fs::create_dir_all(repo.join("docs")).expect("docs dir");
+    std::fs::write(repo.join("docs/guide.md"), "# Guide\n\nNot committed.\n").expect("write guide");
+    let instance = format!("local://{}", project.slug());
+
+    let failed = project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--instance",
+            &instance,
+            "--target-tier",
+            "project",
+            "--directory",
+        ])
+        .arg(repo.join("docs"))
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&failed.get_output().stderr).to_string();
+    assert!(stderr.contains("no commits yet"), "got: {stderr}");
+}

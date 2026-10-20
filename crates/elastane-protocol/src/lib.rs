@@ -731,6 +731,12 @@ pub struct RouteResolveResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<RoutingRuleDto>,
     pub authorization: RouteAuthorizationDto,
+    /// Whether the target is the principal's own identity-tier layer.
+    ///
+    /// A response without the field reads as `false`, a shared target. That is the safe direction for a client that
+    /// uses it to decide whether uncommitted files may be written.
+    #[serde(default)]
+    pub identity_target: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -3218,6 +3224,7 @@ mod tests {
         let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
         assert_eq!(parsed.authorization.basis, "service-only");
         assert!(parsed.rule.is_none());
+        assert!(!parsed.identity_target, "an absent field reads as a shared target");
     }
 
     #[test]

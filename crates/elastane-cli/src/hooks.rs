@@ -5,8 +5,10 @@ use std::process::Command;
 
 use crate::{CliError, CliResult};
 
-const HOOK_START_MARKER: &str = "# >>> elastane post-commit hook >>>";
-const HOOK_END_MARKER: &str = "# <<< elastane post-commit hook <<<";
+/// The git hooks that run catch-up ingestion.
+///
+/// `git merge` runs `post-merge`, not `post-commit`, so both are needed.
+const HOOK_NAMES: [&str; 2] = ["post-commit", "post-merge"];
 const CRON_MARKER_PREFIX: &str = "# elastane: catch-up";
 const SHEBANG: &str = "#!/bin/sh\n";
 
@@ -49,10 +51,18 @@ fn resolve_git_dir(repo: &Path) -> CliResult<PathBuf> {
     Ok(dot_git)
 }
 
-/// Return the path to .git/hooks/post-commit for the given repo.
-fn hook_path(repo: &Path) -> CliResult<PathBuf> {
+/// Return the path to `.git/hooks/<name>` for the given repo.
+fn hook_path(repo: &Path, name: &str) -> CliResult<PathBuf> {
     let git_dir = resolve_git_dir(repo)?;
-    Ok(git_dir.join("hooks").join("post-commit"))
+    Ok(git_dir.join("hooks").join(name))
+}
+
+fn start_marker(name: &str) -> String {
+    format!("# >>> elastane {name} hook >>>")
+}
+
+fn end_marker(name: &str) -> String {
+    format!("# <<< elastane {name} hook <<<")
 }
 
 /// Return a command string for invoking elastane.
@@ -67,47 +77,59 @@ fn elastane_binary() -> String {
     "elastane".to_string()
 }
 
-/// Generate the marked shell block for the post-commit hook.
-pub(crate) fn generate_hook_block(repo: &Path) -> CliResult<String> {
+/// Generate the marked shell block for one hook file.
+pub(crate) fn generate_hook_block(repo: &Path, name: &str) -> CliResult<String> {
     let binary = elastane_binary();
     let abs_repo = repo.canonicalize().map_err(|e| CliError::Hook {
         reason: format!("failed to resolve repo path: {e}"),
     })?;
     let abs_repo = abs_repo.display();
+    let start = start_marker(name);
+    let end = end_marker(name);
     Ok(format!(
-        "{HOOK_START_MARKER}\n\
+        "{start}\n\
          # Installed by: elastane install-hook\n\
          # To remove: elastane uninstall-hook --repo {abs_repo}\n\
          nohup {binary} ingest-commits --catch-up --repo {abs_repo} >/dev/null 2>&1 &\n\
-         {HOOK_END_MARKER}\n"
+         {end}\n"
     ))
 }
 
-/// Check whether the elastane marker is present in the post-commit hook.
+/// Check whether the elastane marker is present in the named hook.
 #[allow(dead_code)]
-pub(crate) fn is_hook_installed(repo: &Path) -> CliResult<bool> {
-    let hook = hook_path(repo)?;
+pub(crate) fn is_hook_installed(repo: &Path, name: &str) -> CliResult<bool> {
+    let hook = hook_path(repo, name)?;
     if !hook.exists() {
         return Ok(false);
     }
     let content = fs::read_to_string(&hook).map_err(|e| CliError::Hook {
         reason: format!("failed to read hook file: {e}"),
     })?;
-    Ok(content.contains(HOOK_START_MARKER))
+    Ok(content.contains(&start_marker(name)))
 }
 
-/// Install the post-commit hook. Returns the path to the hook file.
+/// Install every elastane hook.
 ///
-/// Idempotent: if the marker is already present, does nothing.
-pub(crate) fn install_hook(repo: &Path) -> CliResult<PathBuf> {
-    let hook = hook_path(repo)?;
-    let block = generate_hook_block(repo)?;
+/// Each hook file is handled on its own, so re-running on an older install adds the missing hooks and leaves the
+/// present ones alone. `done` collects the path of each hook file as it is handled, so a caller can report the hooks
+/// already changed when a later one fails.
+pub(crate) fn install_hook(repo: &Path, done: &mut Vec<PathBuf>) -> CliResult<()> {
+    for name in HOOK_NAMES {
+        done.push(install_one(repo, name)?);
+    }
+    Ok(())
+}
+
+/// Install one hook file. Idempotent: does nothing when its marker is present.
+fn install_one(repo: &Path, name: &str) -> CliResult<PathBuf> {
+    let hook = hook_path(repo, name)?;
+    let block = generate_hook_block(repo, name)?;
 
     if hook.exists() {
         let content = fs::read_to_string(&hook).map_err(|e| CliError::Hook {
             reason: format!("failed to read hook file: {e}"),
         })?;
-        if content.contains(HOOK_START_MARKER) {
+        if content.contains(&start_marker(name)) {
             // Already installed.
             return Ok(hook);
         }
@@ -148,9 +170,22 @@ pub(crate) fn install_hook(repo: &Path) -> CliResult<PathBuf> {
     Ok(hook)
 }
 
-/// Remove the elastane block from post-commit. Returns true if removed.
-pub(crate) fn uninstall_hook(repo: &Path) -> CliResult<bool> {
-    let hook = hook_path(repo)?;
+/// Remove the elastane block from every hook file.
+///
+/// `done` collects the names of the hooks it was removed from as it goes, so a caller can report the hooks already
+/// changed when a later one fails.
+pub(crate) fn uninstall_hook(repo: &Path, done: &mut Vec<&'static str>) -> CliResult<()> {
+    for name in HOOK_NAMES {
+        if uninstall_one(repo, name)? {
+            done.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// Remove the elastane block from one hook file. Returns true if removed.
+fn uninstall_one(repo: &Path, name: &str) -> CliResult<bool> {
+    let hook = hook_path(repo, name)?;
     if !hook.exists() {
         return Ok(false);
     }
@@ -158,18 +193,20 @@ pub(crate) fn uninstall_hook(repo: &Path) -> CliResult<bool> {
     let content = fs::read_to_string(&hook).map_err(|e| CliError::Hook {
         reason: format!("failed to read hook file: {e}"),
     })?;
-    if !content.contains(HOOK_START_MARKER) {
+    let start = start_marker(name);
+    let end = end_marker(name);
+    if !content.contains(&start) {
         return Ok(false);
     }
 
     let mut new_lines: Vec<&str> = Vec::new();
     let mut inside_block = false;
     for line in content.lines() {
-        if line == HOOK_START_MARKER {
+        if line == start {
             inside_block = true;
             continue;
         }
-        if line == HOOK_END_MARKER {
+        if line == end {
             inside_block = false;
             continue;
         }
@@ -341,6 +378,19 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    // These shadow the glob-imported functions so a test sees one result.
+    fn install_hook(repo: &Path) -> CliResult<Vec<PathBuf>> {
+        let mut done = Vec::new();
+        super::install_hook(repo, &mut done)?;
+        Ok(done)
+    }
+
+    fn uninstall_hook(repo: &Path) -> CliResult<Vec<&'static str>> {
+        let mut done = Vec::new();
+        super::uninstall_hook(repo, &mut done)?;
+        Ok(done)
+    }
+
     fn make_git_repo(tmp: &TempDir) -> PathBuf {
         let repo = tmp.path().to_path_buf();
         let git_dir = repo.join(".git");
@@ -354,16 +404,17 @@ mod tests {
     fn hook_block_contains_markers() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        let block = generate_hook_block(&repo).unwrap();
-        assert!(block.contains(HOOK_START_MARKER));
-        assert!(block.contains(HOOK_END_MARKER));
+        let block = generate_hook_block(&repo, "post-merge").unwrap();
+        assert!(block.contains(&start_marker("post-merge")));
+        assert!(block.contains(&end_marker("post-merge")));
+        assert!(!block.contains(&start_marker("post-commit")));
     }
 
     #[test]
     fn hook_block_contains_repo_path() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        let block = generate_hook_block(&repo).unwrap();
+        let block = generate_hook_block(&repo, "post-commit").unwrap();
         let abs = repo.canonicalize().unwrap();
         assert!(block.contains(&abs.display().to_string()));
     }
@@ -372,7 +423,7 @@ mod tests {
     fn hook_block_runs_in_background() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        let block = generate_hook_block(&repo).unwrap();
+        let block = generate_hook_block(&repo, "post-commit").unwrap();
         assert!(block.contains("nohup"));
         assert!(block.contains(">/dev/null 2>&1 &"));
     }
@@ -381,31 +432,55 @@ mod tests {
     fn hook_block_uses_catch_up() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        let block = generate_hook_block(&repo).unwrap();
-        assert!(block.contains("--catch-up"));
+        for name in HOOK_NAMES {
+            let block = generate_hook_block(&repo, name).unwrap();
+            assert!(block.contains("--catch-up"));
+        }
     }
 
     // -- Hook installation ----------------------------------------------------
 
     #[test]
-    fn install_creates_new_hook() {
+    fn install_creates_both_hooks() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        let hook = repo.join(".git").join("hooks").join("post-commit");
-        assert!(!hook.exists());
+        let hooks_dir = repo.join(".git").join("hooks");
 
         let result = install_hook(&repo).unwrap();
-        assert_eq!(result, hook);
-        assert!(hook.exists());
+        assert_eq!(
+            result,
+            vec![hooks_dir.join("post-commit"), hooks_dir.join("post-merge")]
+        );
 
-        let content = fs::read_to_string(&hook).unwrap();
-        assert!(content.starts_with("#!/bin/sh\n"));
-        assert!(content.contains(HOOK_START_MARKER));
-        assert!(content.contains(HOOK_END_MARKER));
+        for name in HOOK_NAMES {
+            let hook = hooks_dir.join(name);
+            let content = fs::read_to_string(&hook).unwrap();
+            assert!(content.starts_with("#!/bin/sh\n"));
+            assert!(content.contains(&start_marker(name)));
+            assert!(content.contains(&end_marker(name)));
+            assert!(content.contains("ingest-commits --catch-up"));
 
-        // Check executable bit.
-        let mode = fs::metadata(&hook).unwrap().permissions().mode();
-        assert_ne!(mode & 0o111, 0);
+            // Check executable bit.
+            let mode = fs::metadata(&hook).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0);
+        }
+    }
+
+    #[test]
+    fn install_adds_missing_post_merge() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_git_repo(&tmp);
+        let hooks_dir = repo.join(".git").join("hooks");
+        let post_commit = hooks_dir.join("post-commit");
+        let block = generate_hook_block(&repo, "post-commit").unwrap();
+        fs::write(&post_commit, format!("{SHEBANG}\n{block}")).unwrap();
+        let before = fs::read_to_string(&post_commit).unwrap();
+
+        install_hook(&repo).unwrap();
+
+        assert_eq!(fs::read_to_string(&post_commit).unwrap(), before);
+        let merge = fs::read_to_string(hooks_dir.join("post-merge")).unwrap();
+        assert!(merge.contains(&start_marker("post-merge")));
     }
 
     #[test]
@@ -422,7 +497,7 @@ mod tests {
 
         let content = fs::read_to_string(&hook).unwrap();
         assert!(content.contains("echo 'existing hook'"));
-        assert!(content.contains(HOOK_START_MARKER));
+        assert!(content.contains(&start_marker("post-commit")));
     }
 
     #[test]
@@ -431,10 +506,16 @@ mod tests {
         let repo = make_git_repo(&tmp);
 
         install_hook(&repo).unwrap();
-        let first = fs::read_to_string(repo.join(".git/hooks/post-commit")).unwrap();
+        let first: Vec<String> = HOOK_NAMES
+            .iter()
+            .map(|n| fs::read_to_string(repo.join(".git/hooks").join(n)).unwrap())
+            .collect();
 
         install_hook(&repo).unwrap();
-        let second = fs::read_to_string(repo.join(".git/hooks/post-commit")).unwrap();
+        let second: Vec<String> = HOOK_NAMES
+            .iter()
+            .map(|n| fs::read_to_string(repo.join(".git/hooks").join(n)).unwrap())
+            .collect();
 
         assert_eq!(first, second);
     }
@@ -453,8 +534,8 @@ mod tests {
         fs::create_dir(repo.join(".git")).unwrap();
         // No hooks subdirectory.
 
-        let hook = install_hook(&repo).unwrap();
-        assert!(hook.exists());
+        let hooks = install_hook(&repo).unwrap();
+        assert!(hooks.iter().all(|h| h.exists()));
     }
 
     #[test]
@@ -467,10 +548,11 @@ mod tests {
         fs::create_dir(&worktree).unwrap();
         fs::write(worktree.join(".git"), format!("gitdir: {}\n", actual_git.display())).unwrap();
 
-        let hook = install_hook(&worktree).unwrap();
-        let expected = actual_git.join("hooks").join("post-commit").canonicalize().unwrap();
-        assert_eq!(hook.canonicalize().unwrap(), expected);
-        assert!(hook.exists());
+        let hooks = install_hook(&worktree).unwrap();
+        for (hook, name) in hooks.iter().zip(HOOK_NAMES) {
+            let expected = actual_git.join("hooks").join(name).canonicalize().unwrap();
+            assert_eq!(hook.canonicalize().unwrap(), expected);
+        }
     }
 
     // -- Hook uninstallation --------------------------------------------------
@@ -484,27 +566,60 @@ mod tests {
         // Create with existing content, then install.
         fs::write(&hook, "#!/bin/sh\necho 'before'\n").unwrap();
         install_hook(&repo).unwrap();
-        assert!(fs::read_to_string(&hook).unwrap().contains(HOOK_START_MARKER));
+        assert!(
+            fs::read_to_string(&hook)
+                .unwrap()
+                .contains(&start_marker("post-commit"))
+        );
 
         let removed = uninstall_hook(&repo).unwrap();
 
-        assert!(removed);
+        assert_eq!(removed, vec!["post-commit", "post-merge"]);
         let content = fs::read_to_string(&hook).unwrap();
-        assert!(!content.contains(HOOK_START_MARKER));
+        assert!(!content.contains(&start_marker("post-commit")));
         assert!(content.contains("echo 'before'"));
+        assert!(!repo.join(".git/hooks/post-merge").exists());
     }
 
     #[test]
-    fn uninstall_deletes_empty_file() {
+    fn uninstall_deletes_empty_files() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
         install_hook(&repo).unwrap();
-        let hook = repo.join(".git/hooks/post-commit");
-        assert!(hook.exists());
 
         let removed = uninstall_hook(&repo).unwrap();
-        assert!(removed);
-        assert!(!hook.exists());
+        assert_eq!(removed, vec!["post-commit", "post-merge"]);
+        for name in HOOK_NAMES {
+            assert!(!repo.join(".git/hooks").join(name).exists());
+        }
+    }
+
+    #[test]
+    fn uninstall_keeps_foreign_content_in_post_merge() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_git_repo(&tmp);
+        let merge = repo.join(".git/hooks/post-merge");
+        fs::write(&merge, "#!/bin/sh\necho 'foreign merge hook'\n").unwrap();
+        install_hook(&repo).unwrap();
+
+        uninstall_hook(&repo).unwrap();
+
+        let content = fs::read_to_string(&merge).unwrap();
+        assert!(content.contains("echo 'foreign merge hook'"));
+        assert!(!content.contains("elastane"));
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_present_hook() {
+        let tmp = TempDir::new().unwrap();
+        let repo = make_git_repo(&tmp);
+        let post_commit = repo.join(".git/hooks/post-commit");
+        let block = generate_hook_block(&repo, "post-commit").unwrap();
+        fs::write(&post_commit, format!("{SHEBANG}\n{block}")).unwrap();
+
+        let removed = uninstall_hook(&repo).unwrap();
+        assert_eq!(removed, vec!["post-commit"]);
+        assert!(!post_commit.exists());
     }
 
     #[test]
@@ -515,7 +630,7 @@ mod tests {
         fs::write(&hook, "#!/bin/sh\necho 'other'\n").unwrap();
 
         let removed = uninstall_hook(&repo).unwrap();
-        assert!(!removed);
+        assert!(removed.is_empty());
         assert!(hook.exists());
     }
 
@@ -524,7 +639,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
         let removed = uninstall_hook(&repo).unwrap();
-        assert!(!removed);
+        assert!(removed.is_empty());
     }
 
     // -- is_hook_installed ----------------------------------------------------
@@ -534,14 +649,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
         install_hook(&repo).unwrap();
-        assert!(is_hook_installed(&repo).unwrap());
+        assert!(is_hook_installed(&repo, "post-commit").unwrap());
+        assert!(is_hook_installed(&repo, "post-merge").unwrap());
     }
 
     #[test]
     fn is_hook_installed_false_when_absent() {
         let tmp = TempDir::new().unwrap();
         let repo = make_git_repo(&tmp);
-        assert!(!is_hook_installed(&repo).unwrap());
+        assert!(!is_hook_installed(&repo, "post-commit").unwrap());
     }
 
     // -- Cron line generation -------------------------------------------------

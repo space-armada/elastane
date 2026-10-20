@@ -15,6 +15,7 @@ use elastane_protocol::{
 };
 use elastane_timeline::Timeline;
 
+use crate::git_tree::run_git;
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
@@ -87,33 +88,6 @@ struct CommitState {
 // ---------------------------------------------------------------------------
 // Git interaction
 // ---------------------------------------------------------------------------
-
-/// Run a git command in the given repo and return stdout.
-fn run_git(repo_path: &Path, args: &[&str]) -> CliResult<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo_path)
-        .output()
-        .map_err(|e| CliError::GitCommand {
-            reason: format!("failed to run git: {e}"),
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CliError::GitCommand {
-            reason: format!(
-                "git {} failed (exit {}): {}",
-                args.join(" "),
-                output.status.code().unwrap_or(-1),
-                stderr.trim()
-            ),
-        });
-    }
-
-    String::from_utf8(output.stdout).map_err(|e| CliError::GitCommand {
-        reason: format!("non-UTF-8 git output: {e}"),
-    })
-}
 
 /// The members of `shas` that are commit objects in the clone, from one `git cat-file --batch-check` call.
 ///
