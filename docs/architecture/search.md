@@ -110,6 +110,45 @@ contradicting assertion authored under a *different* id is not a `canonical_id`
 collision, so dedup never compares the two. Retrieval surfaces it alongside the
 decree; nothing shadows it.
 
+## Pages read from one layer
+
+Ingested documents are split into section chunks. The chunks of one document form a **page**, and its key is the
+section's `canonical_id` without its anchor. When two layers hold different versions of one page, a search must not
+mix them. Per-`canonical_id` dedup would keep a section from one layer and another from the other.
+
+Search reads a page from one layer, the same layer a page read uses:
+
+1. The layer whose version holds a decree wins. If several do, the most-authoritative one wins. Strength does not rank
+   versions.
+2. Otherwise the most-authoritative layer holding a live section of the page wins. Ties break by layer ID.
+
+A hit from any other layer's version of the page is dropped. The conflict policy is not consulted.
+
+- **Where the filter runs.** Inside each layer's fetch, after the layer's hits are sorted and before they are cut to
+  the request's `k`. Dropping hits after fusion would return fewer than `k` hits with no sign why.
+- **Refetch.** When the filter drops hits, the layer fetches again with twice as many, until `k` hits survive or the
+  layer has no more. The refetch runs at most three times. At that bound the layer returns the hits it has, so latency
+  never grows with the size of the corpus. A layer's result can come back short on a page-heavy corpus.
+- **Decrees.** For the sections of a page, the page-level choice replaces the per-ID decree pre-pass above. Running both
+  would keep a lower layer's decree copy, which the filter then drops, and the section would vanish from results. A
+  metadata filter does not bring the pre-pass back for these sections.
+- **What is untouched.** Hits whose ID forms no page, such as facts, commits and notes with generated IDs, keep the
+  behavior described above. So does `ReturnAll`, except that the page filter still applies.
+- **Count.** `/search` sets the response header `x-elastane-shadowed-hits` to the number of hits dropped this way. It
+  is set on every response, `0` included, so a client can tell "none dropped" from a server that predates the header.
+  The body does not change. Clients that cannot see headers, such as the MCP tools, do not get the count.
+- **Narrowed searches.** A search limited to some tiers still chooses each page's version among every layer the
+  reader can see. If the winning version sits in a tier the search leaves out, the hits of the page from the searched
+  tiers are dropped and counted. Search and a page read never pick different versions.
+- **Cost.** The choice comes from one scan of every live memory in the visible layers. The scan reads only each ID and
+  its decree. It runs once per search, on the first hit that forms a page. A search whose hits form no page does not
+  scan.
+- **Bad decree.** A memory of a page with a malformed decree strength fails the search only when a hit of that page
+  comes up.
+
+The key comes from the ID alone. A note cannot join a page by setting source properties, and an ingested ID that does
+not parse forms no page.
+
 ## Diversity reranking (MMR)
 
 The optional **`DiversityPolicyDto`** runs after stage two:

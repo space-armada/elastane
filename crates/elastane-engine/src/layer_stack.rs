@@ -14,7 +14,7 @@ use elastane_core::{
     DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
     ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
     PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
-    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions, is_page_owned_id,
+    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions, is_page_owned_id, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
@@ -41,6 +41,69 @@ fn ensure_not_page_owned(canonical_id: &str) -> Result<()> {
         canonical_id: canonical_id.to_owned(),
         guidance,
     })
+}
+
+/// How many times one layer's search fetch may grow to refill the hits a page filter dropped.
+///
+/// Each refetch doubles the number of hits asked for. At the bound the layer returns short, so the cost of a search
+/// never grows with the size of the corpus.
+pub const PAGE_FILTER_MAX_REFETCHES: usize = 3;
+
+/// Decides which hits of a page the reader may see.
+///
+/// A page that differs between layers is read from one layer only. The filter says whether `layer_id` holds the
+/// version the reader sees for `page_key`. The engine calls it inside each layer's fetch, from several threads, and
+/// only for hits whose ID forms a page.
+pub trait PageShadowFilter: Sync {
+    /// Whether a hit of page `page_key` from layer `layer_id` is kept.
+    fn keeps(&self, layer_id: &str, page_key: &str) -> Result<bool>;
+}
+
+/// Fetches one layer's hits, dropping the ones a page filter shadows.
+///
+/// `fetch` takes the number of hits to ask for and returns them best first. The loop refetches until it stops.
+/// It stops when `effective_k` hits survive, when the layer returned fewer than asked (it is exhausted), or after
+/// [`PAGE_FILTER_MAX_REFETCHES`] refetches. The survivors are cut to `effective_k`.
+///
+/// The count is of hits dropped from the final fetch, ahead of the last survivor kept. A hit dropped on every pass
+/// counts once.
+fn fetch_through_page_filter<T>(
+    layer_id: &str,
+    effective_k: usize,
+    filter: Option<&dyn PageShadowFilter>,
+    fetch: impl Fn(usize) -> Result<Vec<T>>,
+    canonical_id_of: impl Fn(&T) -> Option<&str>,
+) -> Result<(Vec<T>, usize)> {
+    let Some(filter) = filter else {
+        return Ok((fetch(effective_k)?, 0));
+    };
+    let mut asked = effective_k;
+    let mut refetches = 0;
+    loop {
+        let fetched = fetch(asked)?;
+        let exhausted = fetched.len() < asked;
+        let mut kept = Vec::with_capacity(effective_k.min(fetched.len()));
+        let mut shadowed = 0;
+        for item in fetched {
+            if kept.len() >= effective_k {
+                break;
+            }
+            let drop_it = match canonical_id_of(&item).and_then(page_key_of) {
+                Some(page_key) => !filter.keeps(layer_id, page_key)?,
+                None => false,
+            };
+            if drop_it {
+                shadowed += 1;
+            } else {
+                kept.push(item);
+            }
+        }
+        if kept.len() >= effective_k || exhausted || refetches >= PAGE_FILTER_MAX_REFETCHES {
+            return Ok((kept, shadowed));
+        }
+        refetches += 1;
+        asked = asked.saturating_mul(2);
+    }
 }
 
 /// Orchestrates cross-layer operations over a set of [`Layer`] instances.
@@ -169,6 +232,14 @@ impl LayerStack {
     /// Returns a reference to the layer with the given ID, if present.
     pub fn get_layer(&self, id: &str) -> Option<&dyn Layer> {
         self.layers.get(id).map(|b| b.as_ref())
+    }
+
+    /// The IDs of every layer in the stack, most authoritative first. Ties break by layer ID.
+    pub fn layer_ids(&self) -> Vec<String> {
+        let mut ranked: Vec<(Priority, &String)> =
+            self.layers.iter().map(|(id, layer)| (layer.priority(), id)).collect();
+        ranked.sort();
+        ranked.into_iter().map(|(_, id)| id.clone()).collect()
     }
 
     /// Removes layers whose tier is not in the given set.
@@ -1834,6 +1905,22 @@ impl LayerStack {
         request: &SearchRequest,
         expansion: Option<&ExpansionPolicy>,
     ) -> Result<Vec<RankedHit>> {
+        Ok(self.search_with_expansion_page_filtered(request, expansion, None)?.0)
+    }
+
+    /// As [`LayerStack::search_with_expansion`], with an optional page filter.
+    ///
+    /// The filter runs inside each layer's fetch. See [`PageShadowFilter`]. The second value counts the hits it
+    /// dropped. Hits whose ID forms no page are never touched.
+    ///
+    /// A hit that forms a page skips the per-ID decree pre-pass when a filter is given. The filter's choice of one
+    /// page version replaces it.
+    pub fn search_with_expansion_page_filtered(
+        &self,
+        request: &SearchRequest,
+        expansion: Option<&ExpansionPolicy>,
+        page_filter: Option<&dyn PageShadowFilter>,
+    ) -> Result<(Vec<RankedHit>, usize)> {
         if request.diversity.is_some() && request.vector.is_none() {
             return Err(Error::DiversityRequiresVector);
         }
@@ -1841,19 +1928,24 @@ impl LayerStack {
         // A filter matches each copy's own metadata, so ordinary priority shadowing stays
         // per-copy. A decree is the exception: it wins by fiat, even when the decreed copy fails
         // the filter, so its shadowed copies drop either way.
-        let mut layer_results = self.search_fan_out_for_request(request)?;
+        let (mut layer_results, shadowed) = self.search_fan_out_for_request(request, page_filter)?;
         if decree_prepass_applies(&request.ranking, request.include_derivations) {
             let unmatched = self.decrees_the_filter_hid(
                 request.filter.is_some(),
+                page_filter.is_some(),
                 layer_results
                     .iter()
                     .flat_map(|lr| lr.hits.iter().filter_map(|h| h.canonical_id.as_deref())),
             )?;
-            layer_results = apply_decree_prepass_layer_results(layer_results, &unmatched)?;
+            layer_results = apply_decree_prepass_layer_results(layer_results, &unmatched, page_filter.is_some())?;
         }
         let mut fused = fuse_cross_layer(layer_results, &request.ranking, request.k, request.include_derivations);
 
         if let Some(policy) = expansion {
+            // The page filter is not applied to neighbors. Expansion walks `MENTIONS` and `RELATES_TO` edges, and
+            // the neighbors are the facts that mention a shared entity. Only extracted facts carry `MENTIONS`, so no
+            // neighbor is a page section. Enrichment links a fact to its chunks with `DERIVED_FROM`, which expansion
+            // does not walk, and crossref's `REFERENCES` edges are not walked either.
             let neighbors = self.expand_neighbors(&fused, policy, request.filter.as_ref())?;
             fused.extend(neighbors);
             fused.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -1863,7 +1955,7 @@ impl LayerStack {
             fused = rerank_mmr(fused, div, &vq.property, &vq.query_vector, request.k);
         }
 
-        Ok(fused)
+        Ok((fused, shadowed))
     }
 
     /// As [`LayerStack::search_with_expansion`], but returns a per-hit
@@ -1877,25 +1969,40 @@ impl LayerStack {
         request: &SearchRequest,
         expansion: Option<&ExpansionPolicy>,
     ) -> Result<Vec<(RankedHit, HitExplain)>> {
+        Ok(self
+            .search_with_expansion_explained_page_filtered(request, expansion, None)?
+            .0)
+    }
+
+    /// As [`LayerStack::search_with_expansion_explained`], with an optional page filter. See
+    /// [`LayerStack::search_with_expansion_page_filtered`].
+    pub fn search_with_expansion_explained_page_filtered(
+        &self,
+        request: &SearchRequest,
+        expansion: Option<&ExpansionPolicy>,
+        page_filter: Option<&dyn PageShadowFilter>,
+    ) -> Result<(Vec<(RankedHit, HitExplain)>, usize)> {
         if request.diversity.is_some() && request.vector.is_none() {
             return Err(Error::DiversityRequiresVector);
         }
 
         // See `search_with_expansion` for how a filter meets shadowing and decrees.
-        let mut layer_results = self.search_fan_out_for_request_explained(request)?;
+        let (mut layer_results, shadowed) = self.search_fan_out_for_request_explained(request, page_filter)?;
         if decree_prepass_applies(&request.ranking, request.include_derivations) {
             let unmatched = self.decrees_the_filter_hid(
                 request.filter.is_some(),
+                page_filter.is_some(),
                 layer_results
                     .iter()
                     .flat_map(|lr| lr.hits.iter().filter_map(|(h, _)| h.canonical_id.as_deref())),
             )?;
-            layer_results = apply_decree_prepass_explained(layer_results, &unmatched)?;
+            layer_results = apply_decree_prepass_explained(layer_results, &unmatched, page_filter.is_some())?;
         }
         let mut fused =
             fuse_cross_layer_explained(layer_results, &request.ranking, request.k, request.include_derivations);
 
         if let Some(policy) = expansion {
+            // No page filter on neighbors. See `search_with_expansion_page_filtered`.
             let neighbors = self.expand_neighbors_explained(&fused, policy, request.filter.as_ref())?;
             fused.extend(neighbors);
             fused.sort_by(|a, b| b.0.score.partial_cmp(&a.0.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -1905,7 +2012,7 @@ impl LayerStack {
             fused = rerank_mmr_explained(fused, div, &vq.property, &vq.query_vector, request.k);
         }
 
-        Ok(fused)
+        Ok((fused, shadowed))
     }
 
     /// The winning decree layer for each ID in `cids`, looked up across the whole stack.
@@ -1914,9 +2021,13 @@ impl LayerStack {
     /// filter never reaches the decree pre-pass. Without this lookup, a lower copy that does match
     /// would survive a decree that overrides it. Unfiltered searches see every copy already, so
     /// they skip the lookup.
+    ///
+    /// With `skip_pages`, an ID that forms a page is left out. A page filter chose that page's version already, and
+    /// re-injecting a decreed copy from another version would bring back a section the filter dropped.
     fn decrees_the_filter_hid<'a>(
         &self,
         filtered: bool,
+        skip_pages: bool,
         cids: impl Iterator<Item = &'a str>,
     ) -> Result<HashMap<String, i32>> {
         let mut winners = HashMap::new();
@@ -1926,6 +2037,9 @@ impl LayerStack {
         let layers = self.layers_by_priority();
         let mut seen: HashSet<&str> = HashSet::new();
         for cid in cids {
+            if skip_pages && page_key_of(cid).is_some() {
+                continue;
+            }
             if !seen.insert(cid) {
                 continue;
             }
@@ -2297,11 +2411,12 @@ impl LayerStack {
         } else {
             let unmatched = self.decrees_the_filter_hid(
                 filtered,
+                false,
                 fan_out
                     .iter()
                     .flat_map(|(_, hits)| hits.iter().filter_map(|h| h.canonical_id.as_deref())),
             )?;
-            apply_decree_prepass(fan_out, &unmatched)?
+            apply_decree_prepass(fan_out, &unmatched, false)?
         };
 
         let mut hits = match &self.conflict_policy {
@@ -2344,84 +2459,99 @@ impl LayerStack {
     /// Stage-1 fusion (within each layer) happens automatically when both
     /// `vector` and `text` queries are set — Grafeo's `hybrid_search` fuses
     /// them internally via RRF.
-    fn search_fan_out_for_request(&self, request: &SearchRequest) -> Result<Vec<LayerSearchResult>> {
+    ///
+    /// With a page filter, each layer drops the hits of page versions the reader cannot see inside its own fetch. The
+    /// second value counts the hits dropped that way.
+    fn search_fan_out_for_request(
+        &self,
+        request: &SearchRequest,
+        page_filter: Option<&dyn PageShadowFilter>,
+    ) -> Result<(Vec<LayerSearchResult>, usize)> {
         let layers = self.layers_by_priority();
         let effective_k = effective_k_for_request(request);
 
         let results: Vec<Result<_>> = layers
             .par_iter()
             .map(|layer| {
-                let mut hits = match (&request.vector, &request.text, request.filter.as_ref()) {
-                    // A filtered hybrid search fuses its two legs here, as the explain path does.
-                    // Grafeo's own fused call takes no filter.
-                    (Some(v), Some(t), Some(filter)) => layer
-                        .hybrid_search_explained(
+                let fetch = |k: usize| -> Result<Vec<SearchHit>> {
+                    let mut hits = match (&request.vector, &request.text, request.filter.as_ref()) {
+                        // A filtered hybrid search fuses its two legs here, as the explain path does.
+                        // Grafeo's own fused call takes no filter.
+                        (Some(v), Some(t), Some(filter)) => layer
+                            .hybrid_search_explained(
+                                &request.label,
+                                &t.property,
+                                &v.property,
+                                &t.query_text,
+                                &v.query_vector,
+                                k,
+                                request.per_layer_fusion.as_ref(),
+                                Some(filter),
+                            )?
+                            .into_iter()
+                            .map(|(hit, _)| hit)
+                            .collect(),
+                        (Some(v), Some(t), None) => layer.hybrid_search(
                             &request.label,
                             &t.property,
                             &v.property,
                             &t.query_text,
                             &v.query_vector,
-                            effective_k,
+                            k,
                             request.per_layer_fusion.as_ref(),
-                            Some(filter),
-                        )?
-                        .into_iter()
-                        .map(|(hit, _)| hit)
-                        .collect(),
-                    (Some(v), Some(t), None) => layer.hybrid_search(
-                        &request.label,
-                        &t.property,
-                        &v.property,
-                        &t.query_text,
-                        &v.query_vector,
-                        effective_k,
-                        request.per_layer_fusion.as_ref(),
-                    )?,
-                    (Some(v), None, filter) => {
-                        layer.vector_search(&request.label, &v.property, &v.query_vector, effective_k, v.ef, filter)?
-                    }
-                    (None, Some(t), Some(filter)) => {
-                        layer.text_search_filtered(&request.label, &t.property, &t.query_text, effective_k, filter)?
-                    }
-                    (None, Some(t), None) => {
-                        layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?
-                    }
-                    (None, None, _) => {
-                        return Ok(LayerSearchResult {
-                            layer_id: layer.id().clone(),
-                            priority: layer.priority(),
-                            hits: Vec::new(),
-                        });
-                    }
+                        )?,
+                        (Some(v), None, filter) => {
+                            layer.vector_search(&request.label, &v.property, &v.query_vector, k, v.ef, filter)?
+                        }
+                        (None, Some(t), Some(filter)) => {
+                            layer.text_search_filtered(&request.label, &t.property, &t.query_text, k, filter)?
+                        }
+                        (None, Some(t), None) => layer.text_search(&request.label, &t.property, &t.query_text, k)?,
+                        (None, None, _) => Vec::new(),
+                    };
+
+                    // Break score ties on `canonical_id` so the per-layer order — and
+                    // thus the cross-layer RRF ranks and the top-k cutoff — is stable
+                    // across runs. The underlying index can return equal-scored hits
+                    // (e.g. BM25 ties) in an order that depends on internal node
+                    // identity, which is not reproducible run to run; `canonical_id`
+                    // is content-derived and stable.
+                    hits.sort_by(|a, b| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+                    });
+                    Ok(hits)
                 };
+                let (hits, shadowed) = fetch_through_page_filter(
+                    layer.id().as_str(),
+                    effective_k,
+                    page_filter,
+                    fetch,
+                    |hit: &SearchHit| hit.canonical_id.as_deref(),
+                )?;
 
-                // Break score ties on `canonical_id` so the per-layer order — and
-                // thus the cross-layer RRF ranks and the top-k cutoff — is stable
-                // across runs. The underlying index can return equal-scored hits
-                // (e.g. BM25 ties) in an order that depends on internal node
-                // identity, which is not reproducible run to run; `canonical_id`
-                // is content-derived and stable.
-                hits.sort_by(|a, b| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.canonical_id.cmp(&b.canonical_id))
-                });
-
-                Ok(LayerSearchResult {
-                    layer_id: layer.id().clone(),
-                    priority: layer.priority(),
-                    hits,
-                })
+                Ok((
+                    LayerSearchResult {
+                        layer_id: layer.id().clone(),
+                        priority: layer.priority(),
+                        hits,
+                    },
+                    shadowed,
+                ))
             })
             .collect();
 
         let mut collected = Vec::with_capacity(results.len());
+        let mut shadowed_total = 0;
         for r in results {
-            collected.push(r?);
+            let (layer_result, shadowed) = r?;
+            shadowed_total += shadowed;
+            collected.push(layer_result);
         }
         collected.sort_by_key(|r| r.priority);
-        Ok(collected)
+        Ok((collected, shadowed_total))
     }
 
     /// As [`LayerStack::search_fan_out_for_request`], but calls
@@ -2430,38 +2560,62 @@ impl LayerStack {
     /// request, no stage-1 fusion happens at all, so `per_layer_fusion` is
     /// `None` and the single raw score is reported as `text_score` /
     /// `vector_score`.
-    fn search_fan_out_for_request_explained(&self, request: &SearchRequest) -> Result<Vec<LayerSearchResultExplained>> {
+    fn search_fan_out_for_request_explained(
+        &self,
+        request: &SearchRequest,
+        page_filter: Option<&dyn PageShadowFilter>,
+    ) -> Result<(Vec<LayerSearchResultExplained>, usize)> {
         let layers = self.layers_by_priority();
         let effective_k = effective_k_for_request(request);
 
         let results: Vec<Result<_>> = layers
             .par_iter()
             .map(|layer| {
-                let mut hits = match (&request.vector, &request.text) {
-                    (Some(v), Some(t)) => layer.hybrid_search_explained(
-                        &request.label,
-                        &t.property,
-                        &v.property,
-                        &t.query_text,
-                        &v.query_vector,
-                        effective_k,
-                        request.per_layer_fusion.as_ref(),
-                        request.filter.as_ref(),
-                    )?,
-                    (Some(v), None) => layer
-                        .vector_search(
+                let fetch = |k: usize| -> Result<Vec<(SearchHit, HitExplain)>> {
+                    let mut hits = match (&request.vector, &request.text) {
+                        (Some(v), Some(t)) => layer.hybrid_search_explained(
                             &request.label,
+                            &t.property,
                             &v.property,
+                            &t.query_text,
                             &v.query_vector,
-                            effective_k,
-                            v.ef,
+                            k,
+                            request.per_layer_fusion.as_ref(),
                             request.filter.as_ref(),
-                        )?
+                        )?,
+                        (Some(v), None) => layer
+                            .vector_search(
+                                &request.label,
+                                &v.property,
+                                &v.query_vector,
+                                k,
+                                v.ef,
+                                request.filter.as_ref(),
+                            )?
+                            .into_iter()
+                            .map(|hit| {
+                                let explain = HitExplain {
+                                    text_score: None,
+                                    vector_score: Some(hit.score),
+                                    per_layer_fusion: None,
+                                    cross_layer_fusion: None,
+                                    expansion: None,
+                                    classification: HitClassification::Direct,
+                                };
+                                (hit, explain)
+                            })
+                            .collect(),
+                        (None, Some(t)) => match request.filter.as_ref() {
+                            Some(filter) => {
+                                layer.text_search_filtered(&request.label, &t.property, &t.query_text, k, filter)?
+                            }
+                            None => layer.text_search(&request.label, &t.property, &t.query_text, k)?,
+                        }
                         .into_iter()
                         .map(|hit| {
                             let explain = HitExplain {
-                                text_score: None,
-                                vector_score: Some(hit.score),
+                                text_score: Some(hit.score),
+                                vector_score: None,
                                 per_layer_fusion: None,
                                 cross_layer_fusion: None,
                                 expansion: None,
@@ -2470,61 +2624,47 @@ impl LayerStack {
                             (hit, explain)
                         })
                         .collect(),
-                    (None, Some(t)) => match request.filter.as_ref() {
-                        Some(filter) => layer.text_search_filtered(
-                            &request.label,
-                            &t.property,
-                            &t.query_text,
-                            effective_k,
-                            filter,
-                        )?,
-                        None => layer.text_search(&request.label, &t.property, &t.query_text, effective_k)?,
-                    }
-                    .into_iter()
-                    .map(|hit| {
-                        let explain = HitExplain {
-                            text_score: Some(hit.score),
-                            vector_score: None,
-                            per_layer_fusion: None,
-                            cross_layer_fusion: None,
-                            expansion: None,
-                            classification: HitClassification::Direct,
-                        };
-                        (hit, explain)
-                    })
-                    .collect(),
-                    (None, None) => {
-                        return Ok(LayerSearchResultExplained {
-                            layer_id: layer.id().clone(),
-                            priority: layer.priority(),
-                            hits: Vec::new(),
-                        });
-                    }
+                        (None, None) => Vec::new(),
+                    };
+
+                    // Same tie-break as `search_fan_out_for_request`: descending
+                    // score, then `canonical_id`, for a stable per-layer order.
+                    hits.sort_by(|(a, _), (b, _)| {
+                        b.score
+                            .partial_cmp(&a.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+                    });
+                    Ok(hits)
                 };
+                let (hits, shadowed) = fetch_through_page_filter(
+                    layer.id().as_str(),
+                    effective_k,
+                    page_filter,
+                    fetch,
+                    |(hit, _): &(SearchHit, HitExplain)| hit.canonical_id.as_deref(),
+                )?;
 
-                // Same tie-break as `search_fan_out_for_request`: descending
-                // score, then `canonical_id`, for a stable per-layer order.
-                hits.sort_by(|(a, _), (b, _)| {
-                    b.score
-                        .partial_cmp(&a.score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| a.canonical_id.cmp(&b.canonical_id))
-                });
-
-                Ok(LayerSearchResultExplained {
-                    layer_id: layer.id().clone(),
-                    priority: layer.priority(),
-                    hits,
-                })
+                Ok((
+                    LayerSearchResultExplained {
+                        layer_id: layer.id().clone(),
+                        priority: layer.priority(),
+                        hits,
+                    },
+                    shadowed,
+                ))
             })
             .collect();
 
         let mut collected = Vec::with_capacity(results.len());
+        let mut shadowed_total = 0;
         for r in results {
-            collected.push(r?);
+            let (layer_result, shadowed) = r?;
+            shadowed_total += shadowed;
+            collected.push(layer_result);
         }
         collected.sort_by_key(|r| r.priority);
-        Ok(collected)
+        Ok((collected, shadowed_total))
     }
 
     /// Fans out a query to all layers in parallel via rayon and returns
@@ -3547,10 +3687,18 @@ fn extract_canonical_id(row: &[Value], columns: &[String]) -> Option<String> {
 fn decree_winner_priorities<'a>(
     hits: impl Iterator<Item = (i32, &'a SearchHit)>,
     unmatched: &HashMap<String, i32>,
+    skip_pages: bool,
 ) -> Result<HashMap<String, i32>> {
     let mut winners: HashMap<String, i32> = unmatched.clone();
     for (priority, hit) in hits {
-        if hit.decree_strength().map_err(Error::Core)?.is_some() {
+        let is_decree = hit.decree_strength().map_err(Error::Core)?.is_some();
+        // A page's decree was weighed when its version was chosen, so it adds no per-ID winner.
+        let in_page = skip_pages
+            && hit
+                .canonical_id
+                .as_deref()
+                .is_some_and(|cid| page_key_of(cid).is_some());
+        if is_decree && !in_page {
             if let Some(cid) = &hit.canonical_id {
                 winners
                     .entry(cid.clone())
@@ -3585,10 +3733,12 @@ fn survives_decree_prepass(canonical_id: Option<&str>, priority: i32, winners: &
 fn apply_decree_prepass(
     fan_out: Vec<(i32, Vec<SearchHit>)>,
     unmatched: &HashMap<String, i32>,
+    skip_pages: bool,
 ) -> Result<Vec<(i32, Vec<SearchHit>)>> {
     let winners = decree_winner_priorities(
         fan_out.iter().flat_map(|(p, hits)| hits.iter().map(move |h| (*p, h))),
         unmatched,
+        skip_pages,
     )?;
     if winners.is_empty() {
         return Ok(fan_out);
@@ -3610,12 +3760,14 @@ fn apply_decree_prepass(
 fn apply_decree_prepass_layer_results(
     layer_results: Vec<LayerSearchResult>,
     unmatched: &HashMap<String, i32>,
+    skip_pages: bool,
 ) -> Result<Vec<LayerSearchResult>> {
     let winners = decree_winner_priorities(
         layer_results
             .iter()
             .flat_map(|lr| lr.hits.iter().map(move |h| (lr.priority.value(), h))),
         unmatched,
+        skip_pages,
     )?;
     if winners.is_empty() {
         return Ok(layer_results);
@@ -3636,12 +3788,14 @@ fn apply_decree_prepass_layer_results(
 fn apply_decree_prepass_explained(
     layer_results: Vec<LayerSearchResultExplained>,
     unmatched: &HashMap<String, i32>,
+    skip_pages: bool,
 ) -> Result<Vec<LayerSearchResultExplained>> {
     let winners = decree_winner_priorities(
         layer_results
             .iter()
             .flat_map(|lr| lr.hits.iter().map(move |(h, _)| (lr.priority.value(), h))),
         unmatched,
+        skip_pages,
     )?;
     if winners.is_empty() {
         return Ok(layer_results);

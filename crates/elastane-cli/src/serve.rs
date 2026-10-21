@@ -76,11 +76,12 @@ use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
 use tracing::{debug, error, info, warn};
 
-use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy};
+use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy, require_visible_layer};
 use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
     TokenIntrospector,
 };
+use crate::page_service::PageVersionFilter;
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
     check_ingest_gate, decide_write_scope, grant_matches, not_own_layer_message, resolve_route,
@@ -90,6 +91,9 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, String)>;
 type HandlerResult<T> = Result<T, (StatusCode, String)>;
 
 const SESSION_HEADER: &str = "x-elastane-session";
+
+/// Response header on `/search`: how many hits were dropped for coming from a page version the reader cannot see.
+const SHADOWED_HITS_HEADER: &str = "x-elastane-shadowed-hits";
 
 struct SessionState {
     active_layer_ids: Vec<LayerId>,
@@ -5506,18 +5510,32 @@ async fn memory_search(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(request): Json<MemorySearchRequest>,
-) -> ApiResult<MemorySearchResponse> {
-    let hits = run_search(&state, &headers, request).await?;
-    Ok(Json(MemorySearchResponse { hits }))
+) -> HandlerResult<(HeaderMap, Json<MemorySearchResponse>)> {
+    let (hits, shadowed) = run_search_counted(&state, &headers, request).await?;
+    // The count rides in a header, not the body. The body is unchanged, so old clients read it as before. The header
+    // is always set, so a client can tell "none shadowed" from a server that predates it.
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(SHADOWED_HITS_HEADER, axum::http::HeaderValue::from(shadowed));
+    Ok((response_headers, Json(MemorySearchResponse { hits })))
 }
 
 /// Shared search core, called by the JSON handler and the operator UI's search
 /// page so a rendered search cannot diverge from the equivalent JSON search.
+#[cfg(feature = "ui")]
 pub(crate) async fn run_search(
     state: &AppState,
     headers: &HeaderMap,
-    mut request: MemorySearchRequest,
+    request: MemorySearchRequest,
 ) -> HandlerResult<Vec<RankedHitDto>> {
+    Ok(run_search_counted(state, headers, request).await?.0)
+}
+
+/// As [`run_search`], and the number of hits dropped because they came from a page version the reader cannot see.
+async fn run_search_counted(
+    state: &AppState,
+    headers: &HeaderMap,
+    mut request: MemorySearchRequest,
+) -> HandlerResult<(Vec<RankedHitDto>, usize)> {
     // Auto-embed query text for hybrid search when an embedding provider is
     // available and no explicit vector was supplied.
     if let (Some(provider), Some(text), None) = (&state.embedding_provider, &request.text, &request.vector) {
@@ -5547,20 +5565,27 @@ pub(crate) async fn run_search(
     let engine_request = request.into_engine_request().map_err(map_core_error)?;
     let manager = lock_manager(state)?;
 
-    let mut stack = if let Some(sid) = extract_session_id(headers) {
-        let sessions = state
-            .sessions
-            .read()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
-        let session = lookup_session(&sessions, &sid)?;
-        manager
-            .build_active_layer_stack(&session.activation, &session.project)
-            .map_err(map_error)?
-    } else {
-        manager.build_layer_stack().map_err(map_error)?
+    let build_stack = || -> HandlerResult<elastane_engine::LayerStack> {
+        if let Some(sid) = extract_session_id(headers) {
+            let sessions = state
+                .sessions
+                .read()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("session lock poisoned: {e}")))?;
+            let session = lookup_session(&sessions, &sid)?;
+            manager
+                .build_active_layer_stack(&session.activation, &session.project)
+                .map_err(map_error)
+        } else {
+            manager.build_layer_stack().map_err(map_error)
+        }
     };
+    let mut stack = build_stack()?;
 
+    // A tier-narrowed search covers fewer layers, but each page's version is still chosen among every layer the
+    // reader can see, as a page read chooses it. The filter gets the full stack, and the fan-out gets the narrowed one.
+    let mut visible_stack_for_pages = None;
     if let Some(names) = tier_names {
+        visible_stack_for_pages = Some(build_stack()?);
         let tiers: HashSet<TierName> = names.into_iter().filter_map(|n| TierName::new(&n).ok()).collect();
         stack.retain_tiers(&tiers);
     }
@@ -5591,24 +5616,32 @@ pub(crate) async fn run_search(
         min_score.is_none_or(|threshold| score >= threshold) && (!certified_only || certified_current)
     };
 
-    let dto_hits: Vec<RankedHitDto> = if explain {
-        let hits = stack
-            .search_with_expansion_explained(&engine_request, expansion.as_ref())
+    // A page that differs between layers is read from one layer. Each layer drops the hits of the versions the reader
+    // does not see inside its own fetch, so the cut to `k` never leaves a layer short.
+    let page_filter = PageVersionFilter::new(visible_stack_for_pages.as_ref().unwrap_or(&stack));
+
+    let (dto_hits, shadowed): (Vec<RankedHitDto>, usize) = if explain {
+        let (hits, shadowed) = stack
+            .search_with_expansion_explained_page_filtered(&engine_request, expansion.as_ref(), Some(&page_filter))
             .map_err(map_error)?;
-        hits.into_iter()
+        let hits = hits
+            .into_iter()
             .filter(|(hit, _)| keeps(hit.score, hit.certification_is_current().unwrap_or(false)))
             .map(|(hit, explain)| RankedHitDto::from_explained(hit, explain))
-            .collect()
+            .collect();
+        (hits, shadowed)
     } else {
-        let hits = stack
-            .search_with_expansion(&engine_request, expansion.as_ref())
+        let (hits, shadowed) = stack
+            .search_with_expansion_page_filtered(&engine_request, expansion.as_ref(), Some(&page_filter))
             .map_err(map_error)?;
-        hits.into_iter()
+        let hits = hits
+            .into_iter()
             .filter(|h| keeps(h.score, h.certification_is_current().unwrap_or(false)))
             .map(RankedHitDto::from)
-            .collect()
+            .collect();
+        (hits, shadowed)
     };
-    Ok(dto_hits)
+    Ok((dto_hits, shadowed))
 }
 
 /// One-hop graph pivot: from an anchor (a fact's `canonical_id` the agent
@@ -6762,12 +6795,7 @@ async fn memory_list(
     // An explicit layer narrows the listing, and must be visible to the request.
     let layer_ids = match request.layer_id {
         Some(ref explicit) => {
-            if !visible.iter().any(|id| id == explicit.as_str()) {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    format!("layer `{}` is not a visible layer", explicit.as_str()),
-                ));
-            }
+            require_visible_layer(&visible, explicit.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
             vec![explicit.as_str().to_owned()]
         }
         None => visible,
@@ -8085,15 +8113,8 @@ fn resolve_copy(
     target: CopyTarget,
 ) -> HandlerResult<ResolvedCopy> {
     // Order the visible layers by authority, then by layer ID.
-    let mut ordered: Vec<(i32, String)> = Vec::with_capacity(visible.len());
-    for id in visible {
-        let layer = stack
-            .get_layer(id)
-            .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, format!("layer not found: {id}")))?;
-        ordered.push((layer.priority().value(), id.clone()));
-    }
-    ordered.sort();
-    let ordered: Vec<String> = ordered.into_iter().map(|(_, id)| id).collect();
+    let ordered = crate::page_service::order_visible_layers(stack, visible)
+        .map_err(|message| (StatusCode::INTERNAL_SERVER_ERROR, message))?;
 
     let mut holders: Vec<String> = Vec::new();
     for id in &ordered {
@@ -10379,6 +10400,119 @@ mod tests {
         assert!(first.get("source_priority").is_some());
         assert!(first.get("score").is_some());
         assert!(first.get("label").is_some());
+    }
+
+    #[test]
+    fn memory_search_reads_one_version_of_a_page_and_counts_the_shadowed_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // Two layers hold different versions of one page. Shared outranks alice.
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in the shared version");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in alice's version");
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:extra", "fox only alice wrote");
+            insert_searchable_node(layer, "plain-note", "fox in a plain note");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let client = reqwest::blocking::Client::new();
+        let search = |query: &str| {
+            client
+                .post(format!("{}/search", server.base_url))
+                .json(&serde_json::json!({
+                    "label": "Memory",
+                    "text": { "property": "body", "query_text": query },
+                    "k": 10
+                }))
+                .send()
+                .unwrap()
+        };
+
+        let resp = search("fox");
+        assert_eq!(resp.status(), 200);
+        let shadowed = resp.headers().get("x-elastane-shadowed-hits").cloned();
+        let body: serde_json::Value = resp.json().unwrap();
+        let mut ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["canonical_id"].as_str().unwrap())
+            .collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["ingest:doc:docs:guide.md:intro", "plain-note"],
+            "alice's version of the page is dropped, and a plain note is untouched"
+        );
+        assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+        // Alice's two sections are the dropped hits.
+        assert_eq!(shadowed.unwrap(), "2");
+
+        // The count is always present. A search that meets no page reports none.
+        let resp = search("plain");
+        assert_eq!(resp.headers().get("x-elastane-shadowed-hits").unwrap(), "0");
+    }
+
+    #[test]
+    fn a_tier_narrowed_search_still_chooses_the_page_version_among_all_visible_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+
+        // The winning version sits in the shared tier, which the search leaves out.
+        with_layer(dir.path(), "shared", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in the shared version");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_searchable_node(layer, "ingest:doc:docs:guide.md:intro", "fox in alice's version");
+            insert_searchable_node(layer, "plain-note", "fox in a plain note");
+        });
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let stack = manager.build_layer_stack().unwrap();
+            for id in &["shared", "alice"] {
+                stack
+                    .get_layer(id)
+                    .unwrap()
+                    .create_text_index("Memory", "body")
+                    .unwrap();
+            }
+        });
+
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("{}/search", server.base_url))
+            .json(&serde_json::json!({
+                "label": "Memory",
+                "text": { "property": "body", "query_text": "fox" },
+                "tier_names": ["user"],
+                "k": 10
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-elastane-shadowed-hits").unwrap(), "1");
+        let body: serde_json::Value = resp.json().unwrap();
+        let ids: Vec<&str> = body["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["canonical_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["plain-note"],
+            "alice's page section loses to the shared version"
+        );
     }
 
     #[test]

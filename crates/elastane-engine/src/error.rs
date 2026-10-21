@@ -180,6 +180,10 @@ pub enum Error {
         guidance: &'static str,
     },
 
+    /// The page filter could not decide which layer's version of a page the reader sees.
+    #[error("page version lookup failed: {0}")]
+    PageVersion(String),
+
     /// Diversity reranking was requested without a vector query.
     #[error("diversity reranking requires a vector query")]
     DiversityRequiresVector,

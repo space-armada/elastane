@@ -1,0 +1,1891 @@
+//! Pages assembled from ingested `Memory` chunks.
+//!
+//! A page has no node of its own. Its sections are `Memory` chunks, and its key is the section ID minus its anchor,
+//! parsed by the one function that the ID mint shares. This module groups the chunks of every visible layer by that
+//! key, picks one layer's version of the page, and rebuilds the page's text.
+//!
+//! The service takes plain facts: an actor, the visible stack and the visible layer IDs. It holds no session and no
+//! HTTP type. The server maps its results and refusals onto responses.
+//!
+//! One version wins a whole page. A layer's version that holds a decree wins first, then the most authoritative layer.
+//! The same choice drives the search filter, so a page read and a search hit never come from different versions.
+//!
+//! The page reads have no caller until the page tools are wired in. The search filter is live.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
+use std::sync::OnceLock;
+
+use elastane_core::{DOC_CANONICAL_ID_PREFIX, DecreeStrength, Layer, decree_strength_from, parse_section_id};
+use elastane_engine::{LayerStack, PageShadowFilter};
+use grafeo::Value;
+use tracing::debug;
+
+use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
+
+/// Rows a `page_list` call returns when the caller names no limit.
+pub(crate) const PAGE_LIST_DEFAULT_LIMIT: usize = 50;
+
+/// The most rows a `page_list` call returns.
+pub(crate) const PAGE_LIST_MAX_LIMIT: usize = 200;
+
+/// Joins a section's chunks, and sits between the lines of a chunk's prefix.
+const BLANK_LINE: &str = "\n\n";
+
+/// Separates the titles in the stored `heading_path` string.
+const HEADING_SEPARATOR: &str = " > ";
+
+/// The deepest heading level the chunker writes.
+const MAX_HEADING_LEVEL: usize = 6;
+
+/// What the caller asked for and could not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PageError {
+    /// The named layer is not visible to the request.
+    Refused(CopyRefusal),
+    /// No page, layer holding, or section matches.
+    NotFound(String),
+    /// The target is neither a page key nor a section ID.
+    InvalidTarget(String),
+    /// A layer could not be read.
+    Storage(String),
+}
+
+impl PageError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Refused(refusal) => refusal.message(),
+            Self::NotFound(message) | Self::InvalidTarget(message) | Self::Storage(message) => message.clone(),
+        }
+    }
+}
+
+impl From<CopyRefusal> for PageError {
+    fn from(refusal: CopyRefusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+/// The caller and the layers a page read may use.
+#[derive(Clone, Copy)]
+pub(crate) struct PageContext<'a> {
+    /// Who asked. Recorded in the log, since a read changes nothing.
+    pub actor: &'a str,
+    pub stack: &'a LayerStack,
+    /// The layers the request can see.
+    pub visible: &'a [String],
+}
+
+// ---------------------------------------------------------------------------
+// Layer order
+// ---------------------------------------------------------------------------
+
+fn rank_layers(stack: &LayerStack, visible: &[String]) -> Result<Vec<(i32, String)>, String> {
+    let mut ranked = Vec::with_capacity(visible.len());
+    for id in visible {
+        let layer = stack.get_layer(id).ok_or_else(|| format!("layer not found: {id}"))?;
+        ranked.push((layer.priority().value(), id.clone()));
+    }
+    ranked.sort();
+    Ok(ranked)
+}
+
+/// The visible layers, most authoritative first. Ties break by layer ID.
+pub(crate) fn order_visible_layers(stack: &LayerStack, visible: &[String]) -> Result<Vec<String>, String> {
+    Ok(rank_layers(stack, visible)?.into_iter().map(|(_, id)| id).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Scan
+// ---------------------------------------------------------------------------
+
+/// One live chunk, as the scan sees it. The body is not read here.
+#[derive(Debug, Clone)]
+struct ChunkRow {
+    canonical_id: String,
+    /// The anchor from the ID, without any sub-chunk suffix.
+    anchor: String,
+    ordinal: Option<u64>,
+    sub_chunk_index: Option<u64>,
+    last_ingested_at: Option<i64>,
+    decree: Option<DecreeStrength>,
+    title: Option<String>,
+    source_url: Option<String>,
+}
+
+/// One layer's live page chunks, grouped by page key.
+struct LayerScan {
+    layer_id: String,
+    pages: HashMap<String, Vec<ChunkRow>>,
+    /// Live `ingest:doc:` IDs that form no page.
+    unparseable: usize,
+    /// Pages with a node whose `_decree_strength` is malformed, and what is wrong. The version of such a page cannot
+    /// be decided, so the failure belongs to that page alone.
+    undecidable: HashMap<String, String>,
+}
+
+/// The page chunks of every scanned layer, in authority order.
+struct PageScan {
+    layers: Vec<LayerScan>,
+}
+
+/// One layer's version of a page.
+struct Version<'a> {
+    layer: &'a str,
+    rows: &'a [ChunkRow],
+}
+
+impl Version<'_> {
+    fn live_sections(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| r.anchor.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn has_decree(&self) -> bool {
+        self.rows.iter().any(|r| r.decree.is_some())
+    }
+}
+
+impl PageScan {
+    fn page_keys(&self) -> BTreeSet<&str> {
+        self.layers
+            .iter()
+            .flat_map(|l| l.pages.keys().map(String::as_str))
+            .collect()
+    }
+
+    /// The layers holding a live section of `page_key`, most authoritative first.
+    fn versions(&self, page_key: &str) -> Vec<Version<'_>> {
+        self.layers
+            .iter()
+            .filter_map(|l| {
+                l.pages
+                    .get(page_key)
+                    .filter(|rows| !rows.is_empty())
+                    .map(|rows| Version {
+                        layer: l.layer_id.as_str(),
+                        rows: rows.as_slice(),
+                    })
+            })
+            .collect()
+    }
+
+    fn unparseable(&self) -> usize {
+        self.layers.iter().map(|l| l.unparseable).sum()
+    }
+
+    /// Why the version of `page_key` cannot be decided, when a node of it holds a malformed decree.
+    fn undecidable(&self, page_key: &str) -> Option<&str> {
+        self.layers
+            .iter()
+            .find_map(|l| l.undecidable.get(page_key))
+            .map(String::as_str)
+    }
+}
+
+fn text_of(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(s)) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+/// A stored number. Ingest stores them as strings. A writer that sends a number is read as well.
+fn number_of(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Int64(n)) => Some(*n),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn unsigned_of(value: Option<&Value>) -> Option<u64> {
+    number_of(value).and_then(|n| u64::try_from(n).ok())
+}
+
+/// How much of each chunk a scan reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanDepth {
+    /// Only what the choice of a version needs: the ID and the decree.
+    Choice,
+    /// Also order, freshness, title and URL, which the page reads need.
+    Page,
+}
+
+fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> {
+    let layer_id = layer.id().as_str().to_owned();
+    let query = match depth {
+        ScanDepth::Choice => "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n._decree_strength",
+        ScanDepth::Page => {
+            "MATCH (n:Memory) WHERE n.retired_at IS NULL \
+             RETURN n.canonical_id, n._decree_strength, n.ordinal, n.sub_chunk_index, n.last_ingested_at, \
+             n.title, n.source_url"
+        }
+    };
+    let result = layer
+        .execute_query(query)
+        .map_err(|e| format!("layer `{layer_id}` could not be scanned: {e}"))?;
+
+    let mut pages: HashMap<String, Vec<ChunkRow>> = HashMap::new();
+    let mut undecidable: HashMap<String, String> = HashMap::new();
+    let mut unparseable = 0;
+    for row in result.rows() {
+        let Some(Value::String(canonical_id)) = row.first() else {
+            continue;
+        };
+        let canonical_id = canonical_id.to_string();
+        let Some(parsed) = parse_section_id(&canonical_id) else {
+            if canonical_id.starts_with(DOC_CANONICAL_ID_PREFIX) {
+                unparseable += 1;
+            }
+            continue;
+        };
+        // A malformed decree makes the page's version undecidable. It is loud for that page and no other.
+        let decree = match row.get(1) {
+            Some(Value::String(strength)) => {
+                let properties = HashMap::from([("_decree_strength".to_owned(), Value::String(strength.clone()))]);
+                match decree_strength_from(&properties) {
+                    Ok(decree) => decree,
+                    Err(e) => {
+                        undecidable.entry(parsed.page_key.to_owned()).or_insert_with(|| {
+                            format!("layer `{layer_id}` holds `{canonical_id}` with a bad decree: {e}")
+                        });
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        pages.entry(parsed.page_key.to_owned()).or_default().push(ChunkRow {
+            anchor: parsed.anchor.to_owned(),
+            ordinal: unsigned_of(row.get(2)),
+            sub_chunk_index: unsigned_of(row.get(3)),
+            last_ingested_at: number_of(row.get(4)),
+            decree,
+            title: text_of(row.get(5)),
+            source_url: text_of(row.get(6)),
+            canonical_id,
+        });
+    }
+    Ok(LayerScan {
+        layer_id,
+        pages,
+        unparseable,
+        undecidable,
+    })
+}
+
+fn scan_layers(stack: &LayerStack, ordered: &[String], depth: ScanDepth) -> Result<PageScan, String> {
+    let mut layers = Vec::with_capacity(ordered.len());
+    for id in ordered {
+        let layer = stack.get_layer(id).ok_or_else(|| format!("layer not found: {id}"))?;
+        layers.push(scan_layer(layer, depth)?);
+    }
+    Ok(PageScan { layers })
+}
+
+fn load_scan(ctx: &PageContext<'_>) -> Result<PageScan, PageError> {
+    let ordered = order_visible_layers(ctx.stack, ctx.visible).map_err(PageError::Storage)?;
+    scan_layers(ctx.stack, &ordered, ScanDepth::Page).map_err(PageError::Storage)
+}
+
+// ---------------------------------------------------------------------------
+// Version choice
+// ---------------------------------------------------------------------------
+
+/// Why a version was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChosenBy {
+    /// The caller named the layer.
+    Explicit,
+    /// The most authoritative version that holds a decree.
+    Decree,
+    /// The most authoritative version.
+    Priority,
+}
+
+/// What the choice reads about one layer's version of a page.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VersionFacts<'a> {
+    pub layer_id: &'a str,
+    /// Whether the version holds a live section with a decree.
+    pub has_decree: bool,
+}
+
+/// Picks the version of a page to read, as an index into `versions`.
+///
+/// `versions` must hold only layers with a live section, most authoritative first, with ties broken by layer ID.
+/// A named layer wins. Otherwise the first version with a decree wins whole, whatever its strength. Otherwise the
+/// first version wins. The configured conflict policy plays no part. Returns `None` when a named layer holds no
+/// version.
+pub(crate) fn choose_version(versions: &[VersionFacts<'_>], explicit: Option<&str>) -> Option<(usize, ChosenBy)> {
+    if let Some(layer) = explicit {
+        return versions
+            .iter()
+            .position(|v| v.layer_id == layer)
+            .map(|i| (i, ChosenBy::Explicit));
+    }
+    if let Some(i) = versions.iter().position(|v| v.has_decree) {
+        return Some((i, ChosenBy::Decree));
+    }
+    (!versions.is_empty()).then_some((0, ChosenBy::Priority))
+}
+
+fn choose<'a>(versions: &[Version<'a>], explicit: Option<&str>) -> Option<(usize, ChosenBy)> {
+    let facts: Vec<VersionFacts<'_>> = versions
+        .iter()
+        .map(|v| VersionFacts {
+            layer_id: v.layer,
+            has_decree: v.has_decree(),
+        })
+        .collect();
+    choose_version(&facts, explicit)
+}
+
+/// The version of each page a reader sees, and the pages whose version cannot be decided.
+struct Choices {
+    chosen: HashMap<String, String>,
+    undecidable: HashMap<String, String>,
+}
+
+/// The search filter. A hit is kept when its layer holds the version of its page that a page read would choose.
+///
+/// `stack` must hold every layer the reader can see, not only the layers the search covers. A search narrowed to some
+/// tiers still agrees with a page read, and a hit from a lower tier is dropped when the winning version sits in a tier
+/// the search leaves out.
+///
+/// The choice is built from one scan of every live `Memory` node in `stack`, reading only the ID and the decree. It
+/// runs on the first hit that forms a page, so a search with no such hit pays nothing. Each page's choice is exact,
+/// because the key comes from the ID by the shared parse and never from stored source properties. A page the scan
+/// cannot see keeps its hits. A page with a malformed decree fails only the hits of that page.
+pub(crate) struct PageVersionFilter<'a> {
+    stack: &'a LayerStack,
+    choices: OnceLock<Result<Choices, String>>,
+}
+
+impl<'a> PageVersionFilter<'a> {
+    pub(crate) fn new(stack: &'a LayerStack) -> Self {
+        Self {
+            stack,
+            choices: OnceLock::new(),
+        }
+    }
+
+    fn scan_choices(&self) -> Result<Choices, String> {
+        let ordered = self.stack.layer_ids();
+        let scan = scan_layers(self.stack, &ordered, ScanDepth::Choice)?;
+        let mut chosen = HashMap::new();
+        let mut undecidable = HashMap::new();
+        for key in scan.page_keys() {
+            if let Some(why) = scan.undecidable(key) {
+                undecidable.insert(key.to_owned(), why.to_owned());
+                continue;
+            }
+            let versions = scan.versions(key);
+            if let Some((i, _)) = choose(&versions, None) {
+                chosen.insert(key.to_owned(), versions[i].layer.to_owned());
+            }
+        }
+        Ok(Choices { chosen, undecidable })
+    }
+}
+
+impl PageShadowFilter for PageVersionFilter<'_> {
+    fn keeps(&self, layer_id: &str, page_key: &str) -> elastane_engine::Result<bool> {
+        match self.choices.get_or_init(|| self.scan_choices()) {
+            Ok(choices) => {
+                if let Some(why) = choices.undecidable.get(page_key) {
+                    return Err(elastane_engine::Error::PageVersion(why.clone()));
+                }
+                Ok(choices.chosen.get(page_key).is_none_or(|layer| layer == layer_id))
+            }
+            Err(message) => Err(elastane_engine::Error::PageVersion(message.clone())),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sections: grouping, order and flags
+// ---------------------------------------------------------------------------
+
+/// One section's chunks, with the flags the rows alone can set.
+struct SectionPlan<'a> {
+    anchor: &'a str,
+    ordinal: Option<u64>,
+    rows: Vec<&'a ChunkRow>,
+    /// A chunk was written before the version's newest, or two chunks claim one index.
+    probably_stale: bool,
+    /// The known indexes are not 0, 1, 2 and so on.
+    non_contiguous: bool,
+}
+
+/// Groups a version's chunks into sections and sorts them by ordinal, then anchor.
+///
+/// A section is probably stale when one of its chunks has a `last_ingested_at` below the version's maximum, or when
+/// two of its chunks share a `sub_chunk_index`. A chunk with no `last_ingested_at` takes no part in the first test.
+/// Nothing is dropped. A stale section still reads.
+fn plan_sections(rows: &[ChunkRow]) -> Vec<SectionPlan<'_>> {
+    let newest = rows.iter().filter_map(|r| r.last_ingested_at).max();
+    let mut by_anchor: BTreeMap<&str, Vec<&ChunkRow>> = BTreeMap::new();
+    for row in rows {
+        by_anchor.entry(row.anchor.as_str()).or_default().push(row);
+    }
+
+    let mut plans: Vec<SectionPlan<'_>> = by_anchor
+        .into_iter()
+        .map(|(anchor, rows)| {
+            let older = rows
+                .iter()
+                .any(|r| matches!((r.last_ingested_at, newest), (Some(at), Some(max)) if at < max));
+            let known: Vec<u64> = rows.iter().filter_map(|r| r.sub_chunk_index).collect();
+            let distinct: BTreeSet<u64> = known.iter().copied().collect();
+            let repeated = distinct.len() < known.len();
+            let non_contiguous = distinct.iter().enumerate().any(|(i, index)| *index != i as u64);
+            SectionPlan {
+                anchor,
+                ordinal: rows.iter().filter_map(|r| r.ordinal).min(),
+                rows,
+                probably_stale: older || repeated,
+                non_contiguous,
+            }
+        })
+        .collect();
+    plans.sort_by(|a, b| {
+        a.ordinal
+            .unwrap_or(u64::MAX)
+            .cmp(&b.ordinal.unwrap_or(u64::MAX))
+            .then_with(|| a.anchor.cmp(b.anchor))
+    });
+    plans
+}
+
+/// The title and source URL of a version: the first chunk of its lowest-ordinal section.
+fn page_title_and_url(plans: &[SectionPlan<'_>]) -> (Option<String>, Option<String>) {
+    let first = plans.first().and_then(|plan| {
+        plan.rows
+            .iter()
+            .min_by(|a, b| {
+                a.sub_chunk_index
+                    .unwrap_or(u64::MAX)
+                    .cmp(&b.sub_chunk_index.unwrap_or(u64::MAX))
+                    .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+            })
+            .copied()
+    });
+    match first {
+        Some(row) => (row.title.clone(), row.source_url.clone()),
+        None => (None, None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------
+
+/// Why a chunk's body came back whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Unstripped {
+    /// The stored offset is the sentinel for a cut point that redaction made unknown.
+    UnknownOffset,
+    /// The stored offset is negative, past the body, or not a number.
+    OffsetOutOfRange,
+    /// The stored offset falls inside a character.
+    OffsetNotOnBoundary,
+    /// The text before the offset is not the prefix the chunk should carry.
+    PrefixShape,
+    /// A chunk with no stored offset does not match the prefixes that ingest writes.
+    LegacyMismatch,
+}
+
+/// The stored `body_offset` of a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredOffset {
+    Absent,
+    Value(i64),
+    /// Present, and not a number.
+    Invalid,
+}
+
+/// Cuts a chunk at its stored offset, after checking the prefix before it.
+///
+/// The prefix must end in a blank line and hold exactly the blank lines that ingest writes into it. A markdown chunk
+/// (`source_file` set) carries a document header, which is one blank line. A chunk after the first in its section also
+/// carries one heading line per level of the heading path, which is one blank line each. The check catches a prefix
+/// that redaction rewrote under an offset that no longer points at the raw text.
+fn cut_at_offset<'b>(
+    body: &'b str,
+    offset: i64,
+    source_file: &str,
+    sub_chunk_index: u64,
+    heading_levels: usize,
+) -> Result<&'b str, Unstripped> {
+    if offset == -1 {
+        return Err(Unstripped::UnknownOffset);
+    }
+    let Ok(cut) = usize::try_from(offset) else {
+        return Err(Unstripped::OffsetOutOfRange);
+    };
+    if cut > body.len() {
+        return Err(Unstripped::OffsetOutOfRange);
+    }
+    if !body.is_char_boundary(cut) {
+        return Err(Unstripped::OffsetNotOnBoundary);
+    }
+    let expected = usize::from(!source_file.is_empty()) + if sub_chunk_index > 0 { heading_levels } else { 0 };
+    let prefix = &body[..cut];
+    let shaped = if expected == 0 {
+        prefix.is_empty()
+    } else {
+        prefix.ends_with(BLANK_LINE) && prefix.matches(BLANK_LINE).count() == expected
+    };
+    if shaped {
+        Ok(&body[cut..])
+    } else {
+        Err(Unstripped::PrefixShape)
+    }
+}
+
+/// How the heading lines at the start of a chunk read against its heading path.
+enum HeadingPrefix<'b> {
+    /// The text starts with no heading line.
+    Absent,
+    /// The text starts with exactly the section's heading lines. The rest follows them.
+    Matches(&'b str),
+    /// The text starts with heading lines that are not the section's.
+    Mismatch,
+}
+
+/// Counts the heading lines (`# title`, then a blank line) at the start of `text`.
+fn leading_heading_lines(text: &str) -> usize {
+    let mut rest = text;
+    let mut count = 0;
+    loop {
+        let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+        if !(1..=MAX_HEADING_LEVEL).contains(&hashes) {
+            return count;
+        }
+        let Some(after) = rest[hashes..].strip_prefix(' ') else {
+            return count;
+        };
+        let Some(end) = after.find(BLANK_LINE) else {
+            return count;
+        };
+        if after[..end].contains('\n') {
+            return count;
+        }
+        count += 1;
+        rest = &after[end + BLANK_LINE.len()..];
+    }
+}
+
+/// Strips the heading lines that the splitter prepends to a later sub-chunk.
+///
+/// Each line is `#`s, a space, a title from the heading path, and a blank line, in path order.
+fn strip_heading_prefix<'b>(text: &'b str, heading_path: &[String]) -> HeadingPrefix<'b> {
+    if leading_heading_lines(text) == 0 {
+        return HeadingPrefix::Absent;
+    }
+    if heading_path.is_empty() {
+        return HeadingPrefix::Mismatch;
+    }
+    let mut rest = text;
+    for title in heading_path {
+        let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+        let line = (1..=MAX_HEADING_LEVEL)
+            .contains(&hashes)
+            .then(|| rest[hashes..].strip_prefix(' '))
+            .flatten()
+            .and_then(|r| r.strip_prefix(title.as_str()))
+            .and_then(|r| r.strip_prefix(BLANK_LINE));
+        match line {
+            Some(after) => rest = after,
+            None => return HeadingPrefix::Mismatch,
+        }
+    }
+    HeadingPrefix::Matches(rest)
+}
+
+/// Strips the document header from a markdown chunk. A chunk with no `source_file` has none.
+fn strip_document_header<'b>(body: &'b str, source_file: &str) -> Result<&'b str, Unstripped> {
+    if source_file.is_empty() {
+        return Ok(body);
+    }
+    let first_line = format!("[Document: {source_file}]\n");
+    if !body.starts_with(&first_line) {
+        return Err(Unstripped::LegacyMismatch);
+    }
+    match body.find(BLANK_LINE) {
+        Some(end) => Ok(&body[end + BLANK_LINE.len()..]),
+        None => Err(Unstripped::LegacyMismatch),
+    }
+}
+
+/// Strips both prefixes from a chunk that has no stored offset.
+///
+/// The document header goes only when the body starts with `[Document: {source_file}]` and a newline. The heading
+/// lines go only when they are exactly the section's heading path. Any other shape returns the body whole.
+fn strip_legacy<'b>(body: &'b str, source_file: &str, heading_path: &[String]) -> Result<&'b str, Unstripped> {
+    let after_header = strip_document_header(body, source_file)?;
+    match strip_heading_prefix(after_header, heading_path) {
+        HeadingPrefix::Absent => Ok(after_header),
+        HeadingPrefix::Matches(rest) => Ok(rest),
+        HeadingPrefix::Mismatch => Err(Unstripped::LegacyMismatch),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+/// A layer that holds a live section of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Holder {
+    pub layer: String,
+    pub live_sections: usize,
+}
+
+/// A decree section that the chosen version hides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HiddenDecree {
+    pub layer: String,
+    pub strength: DecreeStrength,
+    pub canonical_id: String,
+}
+
+/// One chunk of a section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SectionChunk {
+    pub canonical_id: String,
+    /// Whether the chunk stores its position in the section.
+    pub index_known: bool,
+}
+
+/// One section of a page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageSection {
+    pub anchor: String,
+    pub ordinal: Option<u64>,
+    pub heading_path: Vec<String>,
+    /// The heading path came from splitting a joined string, and the split may be wrong.
+    pub heading_path_ambiguous: bool,
+    /// The section's raw text, chunks joined by a blank line.
+    pub text: String,
+    /// Why chunks came back whole, once each. Empty when every chunk was cut.
+    pub unstripped: Vec<Unstripped>,
+    /// The section has several chunks and not all of them store their position.
+    pub order_unknown: bool,
+    pub probably_stale: bool,
+    pub non_contiguous: bool,
+    pub chunks: Vec<SectionChunk>,
+}
+
+impl PageSection {
+    pub(crate) fn is_unstripped(&self) -> bool {
+        !self.unstripped.is_empty()
+    }
+}
+
+/// A page read from one layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageView {
+    pub page_key: String,
+    pub title: Option<String>,
+    pub source_url: Option<String>,
+    pub chosen_layer: String,
+    pub chosen_by: ChosenBy,
+    /// Every visible layer with a live section, most authoritative first.
+    pub holders: Vec<Holder>,
+    /// The sections in order. Only the one asked for, when the read named an anchor.
+    pub sections: Vec<PageSection>,
+    /// The live sections of the chosen version, whether or not they are returned.
+    pub section_count: usize,
+    /// The probably-stale sections of the chosen version.
+    pub probably_stale_count: usize,
+    pub hidden_decrees: Vec<HiddenDecree>,
+    /// Live `ingest:doc:` IDs in the visible layers that form no page.
+    pub unparseable_ids: usize,
+}
+
+/// One row of a page listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageSummary {
+    pub page_key: String,
+    pub title: Option<String>,
+    pub source_url: Option<String>,
+    pub chosen_layer: String,
+    pub chosen_by: ChosenBy,
+    pub holders: Vec<Holder>,
+    /// Live sections of the chosen version, probably-stale ones included.
+    pub section_count: usize,
+    pub probably_stale_count: usize,
+    pub hidden_decree_count: usize,
+}
+
+/// A page of the listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageListing {
+    pub pages: Vec<PageSummary>,
+    /// Pass this as `after` for the next page. `None` on the last page.
+    pub next_after: Option<String>,
+    pub unparseable_ids: usize,
+}
+
+fn holders_of(versions: &[Version<'_>]) -> Vec<Holder> {
+    versions
+        .iter()
+        .map(|v| Holder {
+            layer: v.layer.to_owned(),
+            live_sections: v.live_sections(),
+        })
+        .collect()
+}
+
+/// The decree sections held by every version but the chosen one.
+fn hidden_decrees(versions: &[Version<'_>], chosen: usize) -> Vec<HiddenDecree> {
+    let mut hidden = Vec::new();
+    for (i, version) in versions.iter().enumerate() {
+        if i == chosen {
+            continue;
+        }
+        let mut found: Vec<HiddenDecree> = version
+            .rows
+            .iter()
+            .filter_map(|r| {
+                r.decree.map(|strength| HiddenDecree {
+                    layer: version.layer.to_owned(),
+                    strength,
+                    canonical_id: r.canonical_id.clone(),
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| a.canonical_id.cmp(&b.canonical_id));
+        hidden.extend(found);
+    }
+    hidden
+}
+
+// ---------------------------------------------------------------------------
+// page_list
+// ---------------------------------------------------------------------------
+
+/// Lists pages in page-key order, one row per page.
+///
+/// Without `layer`, each row reads the version that `page_get` would read. With `layer`, the listing holds the pages
+/// that layer holds, each read from that layer. `after` is the last page key of the previous page. Every call scans
+/// every visible layer, since no page key is stored.
+pub(crate) fn page_list(
+    ctx: &PageContext<'_>,
+    layer: Option<&str>,
+    after: Option<&str>,
+    limit: Option<usize>,
+) -> Result<PageListing, PageError> {
+    if let Some(layer) = layer {
+        require_visible_layer(ctx.visible, layer)?;
+    }
+    debug!(actor = ctx.actor, layer, after, "page list");
+    let scan = load_scan(ctx)?;
+    let limit = limit.unwrap_or(PAGE_LIST_DEFAULT_LIMIT).clamp(1, PAGE_LIST_MAX_LIMIT);
+
+    // The BTreeSet orders keys by their UTF-8 bytes.
+    let keys = scan.page_keys();
+    let start = match after {
+        Some(after) => Bound::Excluded(after),
+        None => Bound::Unbounded,
+    };
+    let mut pages = Vec::new();
+    let mut more = false;
+    for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+        let versions = scan.versions(key);
+        let Some((chosen, chosen_by)) = choose(&versions, layer) else {
+            continue;
+        };
+        if let Some(why) = scan.undecidable(key) {
+            return Err(PageError::Storage(format!("page {key} cannot be read: {why}")));
+        }
+        if pages.len() == limit {
+            more = true;
+            break;
+        }
+        let plans = plan_sections(versions[chosen].rows);
+        let (title, source_url) = page_title_and_url(&plans);
+        pages.push(PageSummary {
+            page_key: (*key).to_owned(),
+            title,
+            source_url,
+            chosen_layer: versions[chosen].layer.to_owned(),
+            chosen_by,
+            holders: holders_of(&versions),
+            section_count: plans.len(),
+            probably_stale_count: plans.iter().filter(|p| p.probably_stale).count(),
+            hidden_decree_count: hidden_decrees(&versions, chosen).len(),
+        });
+    }
+    let next_after = more.then(|| pages.last().map(|p| p.page_key.clone())).flatten();
+    Ok(PageListing {
+        pages,
+        next_after,
+        unparseable_ids: scan.unparseable(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// page_get
+// ---------------------------------------------------------------------------
+
+/// Whether `target` is a page key: the prefix and keying segments, with no anchor.
+fn is_page_key(target: &str) -> bool {
+    parse_section_id(&format!("{target}:x")).is_some_and(|parsed| parsed.page_key == target)
+}
+
+/// What a `page_get` target names: a page, and maybe one of its sections.
+fn resolve_target(target: &str) -> Result<(String, Option<String>), PageError> {
+    if let Some(parsed) = parse_section_id(target) {
+        return Ok((parsed.page_key.to_owned(), Some(parsed.anchor.to_owned())));
+    }
+    if is_page_key(target) {
+        return Ok((target.to_owned(), None));
+    }
+    Err(PageError::InvalidTarget(format!(
+        "`{target}` is neither a page key nor a section ID"
+    )))
+}
+
+/// Reads a page from one layer.
+///
+/// `target` is a page key or a section `canonical_id`. A section ID reads that section, unless `anchor` names another.
+/// A named `layer` reads that layer's version, and must be visible. Without one, the version that holds a decree wins,
+/// then the most authoritative layer. The result names the chosen layer, every holder, and the decree sections the
+/// chosen version hides.
+pub(crate) fn page_get(
+    ctx: &PageContext<'_>,
+    target: &str,
+    anchor: Option<&str>,
+    layer: Option<&str>,
+) -> Result<PageView, PageError> {
+    if let Some(layer) = layer {
+        require_visible_layer(ctx.visible, layer)?;
+    }
+    let (page_key, target_anchor) = resolve_target(target)?;
+    let anchor = anchor.map(str::to_owned).or(target_anchor);
+    debug!(actor = ctx.actor, page_key, ?anchor, layer, "page get");
+
+    let scan = load_scan(ctx)?;
+    if let Some(why) = scan.undecidable(&page_key) {
+        return Err(PageError::Storage(format!("page {page_key} cannot be read: {why}")));
+    }
+    let versions = scan.versions(&page_key);
+    if versions.is_empty() {
+        return Err(PageError::NotFound(format!(
+            "page not found: {page_key} has no live section in a visible layer"
+        )));
+    }
+    let Some((chosen, chosen_by)) = choose(&versions, layer) else {
+        let held: Vec<String> = versions.iter().map(|v| v.layer.to_owned()).collect();
+        return Err(PageError::NotFound(format!(
+            "page not found: {page_key} has no live section in layer `{}`. It is held by: {}",
+            layer.unwrap_or_default(),
+            quoted_layers(&held)
+        )));
+    };
+
+    let version = &versions[chosen];
+    let plans = plan_sections(version.rows);
+    let (title, source_url) = page_title_and_url(&plans);
+    let probably_stale_count = plans.iter().filter(|p| p.probably_stale).count();
+    let section_count = plans.len();
+
+    let layer_ref = ctx
+        .stack
+        .get_layer(version.layer)
+        .ok_or_else(|| PageError::Storage(format!("layer not found: {}", version.layer)))?;
+    let mut sections = Vec::new();
+    for plan in &plans {
+        if anchor.as_deref().is_some_and(|wanted| wanted != plan.anchor) {
+            continue;
+        }
+        sections.push(build_section(layer_ref, plan).map_err(PageError::Storage)?);
+    }
+    if let Some(wanted) = &anchor
+        && sections.is_empty()
+    {
+        return Err(PageError::NotFound(format!(
+            "section not found: {page_key} has no section `{wanted}` in layer `{}`",
+            version.layer
+        )));
+    }
+
+    Ok(PageView {
+        page_key,
+        title,
+        source_url,
+        chosen_layer: version.layer.to_owned(),
+        chosen_by,
+        holders: holders_of(&versions),
+        sections,
+        section_count,
+        probably_stale_count,
+        hidden_decrees: hidden_decrees(&versions, chosen),
+        unparseable_ids: scan.unparseable(),
+    })
+}
+
+/// A chunk, read in full.
+struct LoadedChunk<'a> {
+    row: &'a ChunkRow,
+    body: String,
+    source_file: String,
+    offset: StoredOffset,
+    heading_path_list: Option<Vec<String>>,
+    heading_path: Option<String>,
+}
+
+fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a>, String> {
+    let subgraph = layer
+        .export_subgraph(&row.canonical_id)
+        .map_err(|e| format!("section `{}` could not be read: {e}", row.canonical_id))?;
+    let properties = &subgraph.properties;
+    let offset = match properties.get("body_offset") {
+        None | Some(Value::Null) => StoredOffset::Absent,
+        value => number_of(value).map_or(StoredOffset::Invalid, StoredOffset::Value),
+    };
+    let heading_path_list = match properties.get("heading_path_list") {
+        Some(Value::List(items)) => items
+            .iter()
+            .map(|item| text_of(Some(item)))
+            .collect::<Option<Vec<String>>>(),
+        _ => None,
+    };
+    Ok(LoadedChunk {
+        row,
+        body: text_of(properties.get("body")).unwrap_or_default(),
+        source_file: text_of(properties.get("source_file")).unwrap_or_default(),
+        offset,
+        heading_path_list,
+        heading_path: text_of(properties.get("heading_path")),
+    })
+}
+
+/// The section's heading path, and whether it came from a split that may be wrong.
+fn section_heading_path(chunks: &[LoadedChunk<'_>]) -> (Vec<String>, bool) {
+    if let Some(list) = chunks.iter().find_map(|c| c.heading_path_list.clone()) {
+        return (list, false);
+    }
+    match chunks.iter().find_map(|c| c.heading_path.as_deref()) {
+        Some(joined) => {
+            let parts: Vec<String> = joined.split(HEADING_SEPARATOR).map(str::to_owned).collect();
+            let empty_part = parts.iter().any(String::is_empty);
+            (parts, empty_part)
+        }
+        None => (Vec::new(), false),
+    }
+}
+
+/// Orders chunks that store no position: the one without a heading prefix first, the rest by `canonical_id`.
+fn legacy_order<'a>(mut chunks: Vec<LoadedChunk<'a>>, heading_path: &[String]) -> Vec<LoadedChunk<'a>> {
+    chunks.sort_by(|a, b| a.row.canonical_id.cmp(&b.row.canonical_id));
+    let has_prefix = |c: &LoadedChunk<'_>| -> bool {
+        let after_header = strip_document_header(&c.body, &c.source_file).unwrap_or(&c.body);
+        !matches!(strip_heading_prefix(after_header, heading_path), HeadingPrefix::Absent)
+    };
+    let bare: Vec<usize> = (0..chunks.len()).filter(|i| !has_prefix(&chunks[*i])).collect();
+    if chunks.len() > 1 && bare.len() == 1 {
+        let first = chunks.remove(bare[0]);
+        chunks.insert(0, first);
+    }
+    chunks
+}
+
+fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<PageSection, String> {
+    let mut chunks = plan
+        .rows
+        .iter()
+        .map(|row| load_chunk(layer, row))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let (heading_path, mut ambiguous) = section_heading_path(&chunks);
+    let all_indexed = chunks.iter().all(|c| c.row.sub_chunk_index.is_some());
+    let order_unknown = chunks.len() > 1 && !all_indexed;
+    if all_indexed {
+        chunks.sort_by(|a, b| {
+            a.row
+                .sub_chunk_index
+                .cmp(&b.row.sub_chunk_index)
+                .then_with(|| a.row.canonical_id.cmp(&b.row.canonical_id))
+        });
+    } else {
+        chunks = legacy_order(chunks, &heading_path);
+    }
+
+    let mut texts: Vec<&str> = Vec::with_capacity(chunks.len());
+    let mut causes: BTreeSet<Unstripped> = BTreeSet::new();
+    for chunk in &chunks {
+        let body = chunk.body.as_str();
+        let cut = match (chunk.offset, chunk.row.sub_chunk_index) {
+            // An offset that says the cut point is unknown, or says nothing usable, never falls back to the legacy
+            // strip. The index does not matter for these.
+            (StoredOffset::Value(-1), _) => Err(Unstripped::UnknownOffset),
+            (StoredOffset::Value(offset), _) if offset < 0 => Err(Unstripped::OffsetOutOfRange),
+            (StoredOffset::Invalid, _) => Err(Unstripped::OffsetOutOfRange),
+            (StoredOffset::Value(offset), Some(index)) => {
+                cut_at_offset(body, offset, &chunk.source_file, index, heading_path.len())
+            }
+            // No offset, or a valid one with no index to size the prefix by: read it the way a chunk from before
+            // the offset is read.
+            _ => strip_legacy(body, &chunk.source_file, &heading_path),
+        };
+        match cut {
+            Ok(text) => texts.push(text),
+            Err(cause) => {
+                if cause == Unstripped::LegacyMismatch && chunk.heading_path_list.is_none() {
+                    ambiguous = true;
+                }
+                causes.insert(cause);
+                texts.push(body);
+            }
+        }
+    }
+
+    Ok(PageSection {
+        anchor: plan.anchor.to_owned(),
+        ordinal: plan.ordinal,
+        heading_path,
+        heading_path_ambiguous: ambiguous,
+        text: texts.join(BLANK_LINE),
+        unstripped: causes.into_iter().collect(),
+        order_unknown,
+        probably_stale: plan.probably_stale,
+        non_contiguous: plan.non_contiguous,
+        chunks: chunks
+            .iter()
+            .map(|c| SectionChunk {
+                canonical_id: c.row.canonical_id.clone(),
+                index_known: c.row.sub_chunk_index.is_some(),
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use elastane_core::{LayerId, Priority};
+    use elastane_layer::SeparateDbLayer;
+
+    // ── Text ────────────────────────────────────────────────────────
+
+    #[test]
+    fn cut_at_offset_strips_a_markdown_header() {
+        let body = "[Document: g.md]\n[Section: A]\n\nRaw text.";
+        let offset = (body.len() - "Raw text.".len()) as i64;
+        assert_eq!(cut_at_offset(body, offset, "g.md", 0, 1), Ok("Raw text."));
+    }
+
+    #[test]
+    fn cut_at_offset_strips_the_heading_lines_of_a_later_chunk() {
+        let body = "[Document: g.md]\n[Section: A > B]\n\n# A\n\n## B\n\nSecond.";
+        let offset = (body.len() - "Second.".len()) as i64;
+        assert_eq!(cut_at_offset(body, offset, "g.md", 1, 2), Ok("Second."));
+        // A chunk of the first position expects no heading lines, so the same cut no longer fits.
+        assert_eq!(cut_at_offset(body, offset, "g.md", 0, 2), Err(Unstripped::PrefixShape));
+    }
+
+    #[test]
+    fn cut_at_offset_accepts_a_connector_chunk_with_no_prefix() {
+        assert_eq!(cut_at_offset("Raw.", 0, "", 0, 1), Ok("Raw."));
+        // A later connector chunk carries only the heading lines.
+        assert_eq!(cut_at_offset("# A\n\nRaw.", 5, "", 1, 1), Ok("Raw."));
+    }
+
+    #[test]
+    fn cut_at_offset_flags_each_cause() {
+        let body = "[Document: g.md]\n\nRaw.";
+        assert_eq!(cut_at_offset(body, -1, "g.md", 0, 0), Err(Unstripped::UnknownOffset));
+        assert_eq!(cut_at_offset(body, -7, "g.md", 0, 0), Err(Unstripped::OffsetOutOfRange));
+        assert_eq!(
+            cut_at_offset(body, 999, "g.md", 0, 0),
+            Err(Unstripped::OffsetOutOfRange)
+        );
+        // The prefix does not end in a blank line.
+        assert_eq!(cut_at_offset(body, 10, "g.md", 0, 0), Err(Unstripped::PrefixShape));
+        // The prefix holds one blank line too many: a server redacted the header and moved the cut.
+        assert_eq!(
+            cut_at_offset("[Document: g.md]\n\nx\n\nRaw.", 21, "g.md", 0, 0),
+            Err(Unstripped::PrefixShape)
+        );
+        // A connector chunk with a nonzero offset has a prefix it should not have.
+        assert_eq!(cut_at_offset("ab\n\nRaw.", 4, "", 0, 0), Err(Unstripped::PrefixShape));
+        // The offset falls inside a character.
+        assert_eq!(
+            cut_at_offset("[Document: é]\n\nRaw.", 12, "é", 0, 0),
+            Err(Unstripped::OffsetNotOnBoundary)
+        );
+    }
+
+    #[test]
+    fn legacy_strip_removes_a_header_and_matching_heading_lines() {
+        let path = vec!["A".to_owned(), "B".to_owned()];
+        let first = "[Document: g.md]\n[Section: A > B]\n\nOne.";
+        assert_eq!(strip_legacy(first, "g.md", &path), Ok("One."));
+        let later = "[Document: g.md]\n[Section: A > B]\n\n# A\n\n## B\n\nTwo.";
+        assert_eq!(strip_legacy(later, "g.md", &path), Ok("Two."));
+    }
+
+    #[test]
+    fn legacy_strip_flags_a_header_it_does_not_recognise() {
+        let path = vec!["A".to_owned()];
+        assert_eq!(
+            strip_legacy("[Document: other.md]\n\nOne.", "g.md", &path),
+            Err(Unstripped::LegacyMismatch)
+        );
+        assert_eq!(strip_legacy("One.", "g.md", &path), Err(Unstripped::LegacyMismatch));
+        // Heading lines whose titles are not the path's.
+        assert_eq!(
+            strip_legacy("[Document: g.md]\n\n# Z\n\nOne.", "g.md", &path),
+            Err(Unstripped::LegacyMismatch)
+        );
+        // A connector chunk has no header to strip.
+        assert_eq!(strip_legacy("One.", "", &path), Ok("One."));
+    }
+
+    // ── Choice ──────────────────────────────────────────────────────
+
+    #[test]
+    fn choice_prefers_the_decree_version_over_authority() {
+        let versions = [
+            VersionFacts {
+                layer_id: "a",
+                has_decree: false,
+            },
+            VersionFacts {
+                layer_id: "b",
+                has_decree: true,
+            },
+            VersionFacts {
+                layer_id: "c",
+                has_decree: true,
+            },
+        ];
+        assert_eq!(choose_version(&versions, None), Some((1, ChosenBy::Decree)));
+        assert_eq!(choose_version(&versions, Some("a")), Some((0, ChosenBy::Explicit)));
+        assert_eq!(choose_version(&versions, Some("z")), None);
+        assert_eq!(choose_version(&versions[..1], None), Some((0, ChosenBy::Priority)));
+        assert_eq!(choose_version(&[], None), None);
+    }
+
+    // ── Fixtures ────────────────────────────────────────────────────
+
+    const PAGE: &str = "ingest:doc:docs:guide.md";
+
+    fn stack() -> LayerStack {
+        let mut stack = LayerStack::new();
+        for (name, priority) in [("shared", 0), ("team", 5), ("alice", 10)] {
+            stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+                LayerId::new(name).unwrap(),
+                Priority::new(priority),
+            )));
+        }
+        stack
+    }
+
+    fn visible() -> Vec<String> {
+        vec!["alice".into(), "shared".into(), "team".into()]
+    }
+
+    fn s(text: &str) -> Value {
+        Value::String(text.into())
+    }
+
+    /// Writes a chunk with the keys ingest writes. `extra` overrides or adds properties.
+    fn put(stack: &LayerStack, layer: &str, cid: &str, body: &str, extra: &[(&str, Value)]) {
+        let mut props: HashMap<String, Value> = HashMap::new();
+        props.insert("canonical_id".into(), s(cid));
+        props.insert("body".into(), s(body));
+        for (key, value) in extra {
+            props.insert((*key).to_owned(), value.clone());
+        }
+        stack.get_layer(layer).unwrap().insert_node("Memory", props).unwrap();
+    }
+
+    /// A markdown chunk whose body is `[Document: guide.md]` plus the raw text, with a correct offset.
+    fn put_md(stack: &LayerStack, layer: &str, cid: &str, ordinal: u64, index: u64, raw: &str, at: i64) {
+        let header = "[Document: guide.md]\n\n";
+        let body = format!("{header}{raw}");
+        put(
+            stack,
+            layer,
+            cid,
+            &body,
+            &[
+                ("source_file", s("guide.md")),
+                ("ordinal", s(&ordinal.to_string())),
+                ("sub_chunk_index", s(&index.to_string())),
+                ("body_offset", s(&header.len().to_string())),
+                ("last_ingested_at", Value::Int64(at)),
+                ("title", s("Guide")),
+                ("source_url", s("https://example.test/guide")),
+            ],
+        );
+    }
+
+    fn get(stack: &LayerStack, target: &str, anchor: Option<&str>, layer: Option<&str>) -> Result<PageView, PageError> {
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack,
+            visible: &visible,
+        };
+        page_get(&ctx, target, anchor, layer)
+    }
+
+    fn list(stack: &LayerStack, layer: Option<&str>, after: Option<&str>, limit: Option<usize>) -> PageListing {
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack,
+            visible: &visible,
+        };
+        page_list(&ctx, layer, after, limit).unwrap()
+    }
+
+    fn anchors(view: &PageView) -> Vec<&str> {
+        view.sections.iter().map(|s| s.anchor.as_str()).collect()
+    }
+
+    // ── page_get ────────────────────────────────────────────────────
+
+    #[test]
+    fn sections_sort_by_integer_ordinal_then_anchor() {
+        let stack = stack();
+        // Ordinals are strings, so a text sort would put 10 before 2.
+        put_md(&stack, "shared", &format!("{PAGE}:ten"), 10, 0, "Ten.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:two"), 2, 0, "Two.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:b"), 3, 0, "B.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:a"), 3, 0, "A.", 5);
+
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(anchors(&view), vec!["two", "a", "b", "ten"]);
+        assert_eq!(view.section_count, 4);
+        assert_eq!(view.title.as_deref(), Some("Guide"));
+        assert_eq!(view.source_url.as_deref(), Some("https://example.test/guide"));
+    }
+
+    #[test]
+    fn chunks_sort_by_integer_index_and_join_with_a_blank_line() {
+        let stack = stack();
+        for (n, raw) in [(0, "First."), (2, "Third."), (10, "Eleventh."), (1, "Second.")] {
+            // The hash suffix does not order them.
+            let cid = format!("{PAGE}:big#{:08x}", 100 - n);
+            put_md(&stack, "shared", &cid, 0, n, raw, 5);
+        }
+        // Indexes 0, 1, 2 and 10 are not contiguous.
+        let view = get(&stack, PAGE, None, None).unwrap();
+        let section = &view.sections[0];
+        assert_eq!(section.text, "First.\n\nSecond.\n\nThird.\n\nEleventh.");
+        assert!(section.non_contiguous);
+        assert!(!section.order_unknown);
+        assert!(!section.is_unstripped());
+        assert!(section.chunks.iter().all(|c| c.index_known));
+    }
+
+    #[test]
+    fn contiguous_indexes_raise_no_flag() {
+        let stack = stack();
+        for (n, raw) in [(0, "One."), (1, "Two.")] {
+            put_md(&stack, "shared", &format!("{PAGE}:big#0000000{n}"), 0, n, raw, 5);
+        }
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert!(!view.sections[0].non_contiguous);
+        assert!(!view.sections[0].probably_stale);
+        assert_eq!(view.probably_stale_count, 0);
+    }
+
+    #[test]
+    fn a_repeated_index_flags_the_section_as_probably_stale() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:big#00000001"), 0, 0, "Old.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:big#00000002"), 0, 0, "New.", 5);
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert!(view.sections[0].probably_stale);
+        assert_eq!(view.probably_stale_count, 1);
+        // Nothing is hidden.
+        assert_eq!(view.sections[0].chunks.len(), 2);
+    }
+
+    #[test]
+    fn an_older_section_is_flagged_and_still_listed() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:kept"), 0, 0, "Kept.", 100);
+        put_md(&stack, "shared", &format!("{PAGE}:dropped-heading"), 1, 0, "Gone.", 40);
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(anchors(&view), vec!["kept", "dropped-heading"]);
+        assert!(!view.sections[0].probably_stale);
+        assert!(view.sections[1].probably_stale);
+        assert_eq!(view.probably_stale_count, 1);
+        assert_eq!(view.section_count, 2);
+    }
+
+    #[test]
+    fn legacy_chunks_without_an_index_read_in_prefix_order_and_are_flagged() {
+        let stack = stack();
+        let path = [("heading_path", s("Intro")), ("source_file", s("guide.md"))];
+        // The later chunk sorts first by ID. It carries the heading line, so it is not the first.
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:intro#00000001"),
+            "[Document: guide.md]\n[Section: Intro]\n\n# Intro\n\nSecond.",
+            &path,
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:intro#00000002"),
+            "[Document: guide.md]\n[Section: Intro]\n\nFirst.",
+            &path,
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        let section = &view.sections[0];
+        assert!(section.order_unknown);
+        assert_eq!(section.text, "First.\n\nSecond.");
+        assert_eq!(section.chunks[0].canonical_id, format!("{PAGE}:intro#00000002"));
+        assert!(section.chunks.iter().all(|c| !c.index_known));
+        assert_eq!(section.heading_path, vec!["Intro".to_owned()]);
+        assert!(!section.is_unstripped());
+    }
+
+    #[test]
+    fn a_single_legacy_chunk_is_not_order_unknown() {
+        let stack = stack();
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:intro"),
+            "[Document: guide.md]\n\nOnly.",
+            &[("source_file", s("guide.md"))],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert!(!view.sections[0].order_unknown);
+        assert_eq!(view.sections[0].text, "Only.");
+    }
+
+    #[test]
+    fn a_chunk_that_fails_the_shape_check_comes_back_whole() {
+        let stack = stack();
+        let body = "[Document: guide.md]\n\nRaw.";
+        // A stale ASCII offset, as an old server leaves after redacting the header.
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            body,
+            &[
+                ("source_file", s("guide.md")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("4")),
+            ],
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:b"),
+            body,
+            &[
+                ("source_file", s("guide.md")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("-1")),
+                ("ordinal", s("1")),
+            ],
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:c"),
+            body,
+            &[
+                ("source_file", s("guide.md")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("9999")),
+                ("ordinal", s("2")),
+            ],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        let by_anchor = |a: &str| view.sections.iter().find(|s| s.anchor == a).unwrap();
+        assert_eq!(by_anchor("a").unstripped, vec![Unstripped::PrefixShape]);
+        assert_eq!(by_anchor("a").text, body);
+        assert_eq!(by_anchor("b").unstripped, vec![Unstripped::UnknownOffset]);
+        assert_eq!(by_anchor("c").unstripped, vec![Unstripped::OffsetOutOfRange]);
+    }
+
+    #[test]
+    fn heading_path_comes_from_the_list_and_a_legacy_split_flags_a_bad_join() {
+        let stack = stack();
+        let list = Value::List(vec![s("A > B"), s("C")].into());
+        put_md(&stack, "shared", &format!("{PAGE}:listed"), 0, 0, "Listed.", 5);
+        // Overwrite is not possible, so use a second chunk that carries the list.
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:withlist"),
+            "Listed.",
+            &[
+                ("heading_path_list", list),
+                ("heading_path", s("A > B > C")),
+                ("ordinal", s("1")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("0")),
+            ],
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:joinedonly"),
+            "Joined.",
+            &[("heading_path", s("A > B > C")), ("ordinal", s("2"))],
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:emptypart"),
+            "Empty.",
+            &[("heading_path", s("A >  > C")), ("ordinal", s("3"))],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        let by_anchor = |a: &str| view.sections.iter().find(|s| s.anchor == a).unwrap();
+        // The list keeps a title that holds the separator.
+        assert_eq!(
+            by_anchor("withlist").heading_path,
+            vec!["A > B".to_owned(), "C".to_owned()]
+        );
+        assert!(!by_anchor("withlist").heading_path_ambiguous);
+        // The joined string splits into three. It cannot be told from three real titles.
+        assert_eq!(by_anchor("joinedonly").heading_path.len(), 3);
+        assert!(!by_anchor("joinedonly").heading_path_ambiguous);
+        assert!(by_anchor("emptypart").heading_path_ambiguous);
+    }
+
+    #[test]
+    fn a_legacy_title_with_the_separator_is_flagged_when_the_heading_lines_disagree() {
+        let stack = stack();
+        // The real path is one title, `A > B`. The splitter wrote one heading line for it.
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:ab#00000001"),
+            "# A > B\n\nSecond.",
+            &[("heading_path", s("A > B"))],
+        );
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:ab#00000002"),
+            "First.",
+            &[("heading_path", s("A > B"))],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        let section = &view.sections[0];
+        assert!(section.heading_path_ambiguous);
+        assert_eq!(section.unstripped, vec![Unstripped::LegacyMismatch]);
+        // The chunk with the heading line is returned whole. The order still finds the bare chunk first.
+        assert_eq!(section.text, "First.\n\n# A > B\n\nSecond.");
+    }
+
+    #[test]
+    fn a_section_id_reads_that_section_and_an_anchor_overrides() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:two"), 1, 0, "Two.", 5);
+
+        let by_id = get(&stack, &format!("{PAGE}:two"), None, None).unwrap();
+        assert_eq!(anchors(&by_id), vec!["two"]);
+        assert_eq!(by_id.section_count, 2);
+
+        let by_anchor = get(&stack, &format!("{PAGE}:two"), Some("one"), None).unwrap();
+        assert_eq!(anchors(&by_anchor), vec!["one"]);
+
+        let missing = get(&stack, PAGE, Some("nope"), None).unwrap_err();
+        assert!(matches!(missing, PageError::NotFound(_)), "{missing:?}");
+
+        let bad = get(&stack, "fact:abc", None, None).unwrap_err();
+        assert!(matches!(bad, PageError::InvalidTarget(_)), "{bad:?}");
+
+        let unknown_page = get(&stack, "ingest:doc:docs:none.md", None, None).unwrap_err();
+        assert!(matches!(unknown_page, PageError::NotFound(_)), "{unknown_page:?}");
+    }
+
+    #[test]
+    fn the_most_authoritative_layer_wins_and_the_holders_are_named() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "Shared one.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:one"), 0, 0, "Team one.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:two"), 1, 0, "Team two.", 5);
+        // A retired section does not make alice a holder.
+        put_md(&stack, "alice", &format!("{PAGE}:old"), 0, 0, "Old.", 5);
+        stack
+            .get_layer("alice")
+            .unwrap()
+            .execute_query("MATCH (n:Memory) SET n.retired_at = 1")
+            .unwrap();
+
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.chosen_layer, "shared");
+        assert_eq!(view.chosen_by, ChosenBy::Priority);
+        assert_eq!(view.sections[0].text, "Shared one.");
+        assert_eq!(
+            view.holders,
+            vec![
+                Holder {
+                    layer: "shared".into(),
+                    live_sections: 1
+                },
+                Holder {
+                    layer: "team".into(),
+                    live_sections: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sibling_layers_of_equal_priority_break_ties_by_layer_id() {
+        let mut stack = LayerStack::new();
+        for name in ["zeta", "beta"] {
+            stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+                LayerId::new(name).unwrap(),
+                Priority::new(3),
+            )));
+        }
+        put_md(&stack, "zeta", &format!("{PAGE}:one"), 0, 0, "Zeta.", 5);
+        put_md(&stack, "beta", &format!("{PAGE}:one"), 0, 0, "Beta.", 5);
+        let visible = vec!["zeta".to_owned(), "beta".to_owned()];
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+        };
+        let view = page_get(&ctx, PAGE, None, None).unwrap();
+        assert_eq!(view.chosen_layer, "beta");
+    }
+
+    #[test]
+    fn a_decree_version_beats_a_more_authoritative_plain_one() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "Shared one.", 5);
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "[Document: guide.md]\n\nTeam one.",
+            &[
+                ("source_file", s("guide.md")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("22")),
+                ("_decree_strength", s("advisory")),
+            ],
+        );
+        // A binding decree in a less authoritative layer does not outrank team's advisory one.
+        put(
+            &stack,
+            "alice",
+            &format!("{PAGE}:two"),
+            "Alice two.",
+            &[("_decree_strength", s("binding"))],
+        );
+
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.chosen_layer, "team");
+        assert_eq!(view.chosen_by, ChosenBy::Decree);
+        assert_eq!(view.sections[0].text, "Team one.");
+        assert_eq!(
+            view.hidden_decrees,
+            vec![HiddenDecree {
+                layer: "alice".into(),
+                strength: DecreeStrength::Binding,
+                canonical_id: format!("{PAGE}:two"),
+            }]
+        );
+        assert_eq!(view.holders.len(), 3);
+    }
+
+    #[test]
+    fn an_explicit_layer_wins_and_flags_the_decrees_it_hides() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "Shared one.", 5);
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Team one.",
+            &[("_decree_strength", s("binding"))],
+        );
+
+        let view = get(&stack, PAGE, None, Some("shared")).unwrap();
+        assert_eq!(view.chosen_layer, "shared");
+        assert_eq!(view.chosen_by, ChosenBy::Explicit);
+        assert_eq!(view.hidden_decrees.len(), 1);
+        assert_eq!(view.hidden_decrees[0].layer, "team");
+        assert_eq!(view.hidden_decrees[0].strength, DecreeStrength::Binding);
+    }
+
+    #[test]
+    fn an_unknown_layer_is_refused_by_name_and_a_visible_one_that_lacks_the_page_is_not_found() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+
+        let unknown = get(&stack, PAGE, None, Some("nowhere")).unwrap_err();
+        assert_eq!(
+            unknown,
+            PageError::Refused(CopyRefusal::UnknownLayer {
+                layer: "nowhere".into()
+            })
+        );
+        assert_eq!(unknown.message(), "layer `nowhere` is not a visible layer");
+
+        let absent = get(&stack, PAGE, None, Some("team")).unwrap_err();
+        assert!(
+            matches!(&absent, PageError::NotFound(m) if m.contains("held by: `shared`")),
+            "{absent:?}"
+        );
+
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+        };
+        let listing = page_list(&ctx, Some("nowhere"), None, None).unwrap_err();
+        assert!(matches!(listing, PageError::Refused(_)));
+    }
+
+    #[test]
+    fn unparseable_document_ids_are_counted_not_grouped() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put(&stack, "shared", "ingest:doc:one-segment", "x", &[]);
+        put(&stack, "team", "ingest:doc:docs:no-anchor", "x", &[]);
+        // Other namespaces form no page and are not counted.
+        put(&stack, "shared", "ingest:commit:repo:abc", "x", &[]);
+        put(&stack, "shared", "fact:abc", "x", &[]);
+
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.unparseable_ids, 2);
+        assert_eq!(list(&stack, None, None, None).unparseable_ids, 2);
+        assert_eq!(list(&stack, None, None, None).pages.len(), 1);
+    }
+
+    #[test]
+    fn source_properties_never_form_a_key() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        // A note with a UUID ID claims the page through its source properties. It joins nothing.
+        put(
+            &stack,
+            "alice",
+            "5f0e0f6c-0000-0000-0000-000000000000",
+            "Spoof.",
+            &[
+                ("source_directory", s("docs")),
+                ("source_file", s("guide.md")),
+                ("section_anchor", s("one")),
+            ],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.holders.len(), 1);
+        assert_eq!(view.chosen_layer, "shared");
+    }
+
+    #[test]
+    fn wiki_pages_group_by_their_slug() {
+        let stack = stack();
+        put(
+            &stack,
+            "team",
+            "wiki:page:onboarding:intro",
+            "Welcome.",
+            &[
+                ("ordinal", s("0")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("0")),
+            ],
+        );
+        put(
+            &stack,
+            "team",
+            "wiki:page:onboarding:setup",
+            "Install.",
+            &[
+                ("ordinal", s("1")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s("0")),
+            ],
+        );
+        let view = get(&stack, "wiki:page:onboarding", None, None).unwrap();
+        assert_eq!(view.page_key, "wiki:page:onboarding");
+        assert_eq!(anchors(&view), vec!["intro", "setup"]);
+        assert_eq!(view.sections[1].text, "Install.");
+    }
+
+    // ── page_list ───────────────────────────────────────────────────
+
+    #[test]
+    fn listing_sorts_by_key_bytes_and_pages_by_cursor() {
+        let stack = stack();
+        for name in ["b.md", "a.md", "c.md", "B.md"] {
+            put_md(&stack, "shared", &format!("ingest:doc:docs:{name}:one"), 0, 0, "x", 5);
+        }
+        let first = list(&stack, None, None, Some(3));
+        let keys: Vec<&str> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        // Uppercase sorts before lowercase in UTF-8 byte order.
+        assert_eq!(
+            keys,
+            vec!["ingest:doc:docs:B.md", "ingest:doc:docs:a.md", "ingest:doc:docs:b.md"]
+        );
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:b.md"));
+
+        let second = list(&stack, None, first.next_after.as_deref(), Some(3));
+        assert_eq!(second.pages.len(), 1);
+        assert_eq!(second.pages[0].page_key, "ingest:doc:docs:c.md");
+        assert_eq!(second.next_after, None);
+    }
+
+    #[test]
+    fn listing_rows_carry_the_chosen_layer_holders_and_counts() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 100);
+        put_md(&stack, "shared", &format!("{PAGE}:two"), 1, 0, "Two.", 10);
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Team.",
+            &[("_decree_strength", s("binding"))],
+        );
+
+        let rows = list(&stack, None, None, None).pages;
+        assert_eq!(rows.len(), 1);
+        // Team's decree version wins, and it hides nothing. Shared's version holds no decree.
+        assert_eq!(rows[0].chosen_layer, "team");
+        assert_eq!(rows[0].chosen_by, ChosenBy::Decree);
+        assert_eq!(rows[0].section_count, 1);
+        assert_eq!(rows[0].hidden_decree_count, 0);
+        assert_eq!(rows[0].holders.len(), 2);
+
+        // Read from shared, the same page shows its stale section and the decree it hides.
+        let rows = list(&stack, Some("shared"), None, None).pages;
+        assert_eq!(rows[0].chosen_layer, "shared");
+        assert_eq!(rows[0].section_count, 2);
+        assert_eq!(rows[0].probably_stale_count, 1);
+        assert_eq!(rows[0].hidden_decree_count, 1);
+        assert_eq!(rows[0].title.as_deref(), Some("Guide"));
+
+        // A layer that holds nothing lists nothing.
+        assert!(list(&stack, Some("alice"), None, None).pages.is_empty());
+    }
+
+    // ── Search filter ───────────────────────────────────────────────
+
+    #[test]
+    fn the_filter_keeps_the_chosen_layer_and_what_it_cannot_see() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        let filter = PageVersionFilter::new(&stack);
+        assert!(filter.keeps("shared", PAGE).unwrap());
+        assert!(!filter.keeps("team", PAGE).unwrap());
+        assert!(filter.keeps("team", "ingest:doc:docs:unseen.md").unwrap());
+    }
+
+    #[test]
+    fn an_unusable_offset_never_falls_back_to_the_legacy_strip_even_with_no_index() {
+        let stack = stack();
+        // The body would pass the legacy strip, so a fall back would hide the problem.
+        let body = "[Document: guide.md]\n\nRaw.";
+        for (anchor, offset, cause) in [
+            ("sentinel", "-1", Unstripped::UnknownOffset),
+            ("negative", "-5", Unstripped::OffsetOutOfRange),
+            ("garbage", "abc", Unstripped::OffsetOutOfRange),
+        ] {
+            put(
+                &stack,
+                "shared",
+                &format!("{PAGE}:{anchor}"),
+                body,
+                &[("source_file", s("guide.md")), ("body_offset", s(offset))],
+            );
+            let view = get(&stack, PAGE, Some(anchor), None).unwrap();
+            assert_eq!(view.sections[0].unstripped, vec![cause], "{anchor}");
+            assert_eq!(view.sections[0].text, body, "{anchor}");
+        }
+        // A valid offset with no index is the one case that reads as legacy.
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:valid"),
+            body,
+            &[("source_file", s("guide.md")), ("body_offset", s("22"))],
+        );
+        let view = get(&stack, PAGE, Some("valid"), None).unwrap();
+        assert!(view.sections[0].unstripped.is_empty());
+        assert_eq!(view.sections[0].text, "Raw.");
+    }
+
+    #[test]
+    fn a_malformed_decree_fails_only_its_own_page() {
+        let stack = stack();
+        let bad = "ingest:doc:docs:bad.md";
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "Fine.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:one"), 0, 0, "Fine too.", 5);
+        put(
+            &stack,
+            "shared",
+            &format!("{bad}:one"),
+            "Bad.",
+            &[("_decree_strength", s("mandatory"))],
+        );
+
+        // The filter still decides the good page, and fails the bad one by name.
+        let filter = PageVersionFilter::new(&stack);
+        assert!(filter.keeps("shared", PAGE).unwrap());
+        assert!(!filter.keeps("team", PAGE).unwrap());
+        let err = filter.keeps("shared", bad).unwrap_err().to_string();
+        assert!(err.contains("bad decree") && err.contains("mandatory"), "{err}");
+
+        // Page reads stay loud for the bad page and work for the good one.
+        let err = get(&stack, bad, None, None).unwrap_err();
+        assert!(
+            matches!(&err, PageError::Storage(m) if m.contains("mandatory")),
+            "{err:?}"
+        );
+        assert!(get(&stack, PAGE, None, None).is_ok());
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+        };
+        assert!(page_list(&ctx, None, None, None).is_err());
+        assert!(
+            page_list(&ctx, None, Some(bad), None).is_ok(),
+            "the cursor starts past the bad page"
+        );
+    }
+
+    #[test]
+    fn the_filter_follows_the_decree_version() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Team.",
+            &[("_decree_strength", s("advisory"))],
+        );
+        let filter = PageVersionFilter::new(&stack);
+        assert!(!filter.keeps("shared", PAGE).unwrap());
+        assert!(filter.keeps("team", PAGE).unwrap());
+    }
+}

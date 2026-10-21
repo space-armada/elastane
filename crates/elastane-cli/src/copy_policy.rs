@@ -55,6 +55,19 @@ pub(crate) fn quoted_layers(ids: &[String]) -> String {
     ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
 }
 
+/// Refuses a layer the request cannot see.
+///
+/// Every read and write that takes a `layer` checks it here, so an unknown layer is refused the same way, by name.
+pub(crate) fn require_visible_layer(visible: &[String], layer: &str) -> Result<(), CopyRefusal> {
+    if visible.iter().any(|v| v == layer) {
+        Ok(())
+    } else {
+        Err(CopyRefusal::UnknownLayer {
+            layer: layer.to_owned(),
+        })
+    }
+}
+
 /// Picks the layer whose copy the operation acts on.
 ///
 /// A named layer wins and must be visible and hold the ID. Without one, `target` decides.
@@ -79,11 +92,7 @@ pub(crate) fn choose_copy(facts: CopyFacts<'_>, target: CopyTarget) -> Result<St
     };
 
     if let Some(layer) = explicit {
-        if !visible.iter().any(|v| v == layer) {
-            return Err(CopyRefusal::UnknownLayer {
-                layer: layer.to_owned(),
-            });
-        }
+        require_visible_layer(visible, layer)?;
         if !holders.iter().any(|h| h == layer) {
             return Err(not_found(&format!(" in layer `{layer}`")));
         }
