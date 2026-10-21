@@ -13107,14 +13107,18 @@ mod tests {
     /// Imports the same fact into both `alice` and `bob` over the sync-import
     /// path, driving the on-write materialization trigger after the second one.
     fn import_shared_fact(server: &TestServer, client: &reqwest::blocking::Client) {
+        import_shared_fact_as(server, client, "cfact");
+    }
+
+    fn import_shared_fact_as(server: &TestServer, client: &reqwest::blocking::Client, cid: &str) {
         for layer in ["alice", "bob"] {
             let payload = serde_json::json!({
                 "layer_id": layer,
                 "subgraph": {
-                    "canonical_id": "cfact",
+                    "canonical_id": cid,
                     "label": "Memory",
                     "properties": {
-                        "canonical_id": { "String": "cfact" },
+                        "canonical_id": { "String": cid },
                         "body": { "String": "shared truth" }
                     },
                     "edges": []
@@ -13162,6 +13166,59 @@ mod tests {
             export_subgraph_node(&server, &client, "shared", "cfact").is_none(),
             "auto off: nothing should be promoted into the shared tier"
         );
+    }
+
+    #[test]
+    fn import_subgraph_of_page_owned_ids_succeeds_but_never_materializes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), true);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // The sync import path is what an incremental sync pushes through, including a materialized node.
+        let cid = "ingest:doc:docs:guide.md:intro";
+        import_shared_fact_as(&server, &client, cid);
+
+        assert!(export_subgraph_node(&server, &client, "alice", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "bob", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "shared", cid).is_none());
+    }
+
+    #[test]
+    fn add_batch_of_document_ids_writes_but_never_materializes() {
+        let dir = tempfile::tempdir().unwrap();
+        init_consensus_db(dir.path(), true);
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        // One batch writes the same section ID into both siblings, with the same content and timestamp.
+        // This reaches quorum for any other ID.
+        let cid = "ingest:doc:docs:guide.md:intro";
+        let item = |layer: &str| {
+            serde_json::json!({
+                "content": "section body",
+                "actor": "alice",
+                "layer_id": layer,
+                "metadata": { "canonical_id": cid }
+            })
+        };
+        let resp = client
+            .post(format!("{}/memory/add-batch", server.base_url))
+            .json(&serde_json::json!({ "items": [item("alice"), item("bob")] }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        assert!(export_subgraph_node(&server, &client, "alice", cid).is_some());
+        assert!(export_subgraph_node(&server, &client, "bob", cid).is_some());
+        assert!(
+            export_subgraph_node(&server, &client, "shared", cid).is_none(),
+            "a page-owned ID is never promoted, even with auto materialization on"
+        );
+
+        // The trigger itself is live: an ordinary fact still promotes in the same database.
+        import_shared_fact(&server, &client);
+        assert!(export_subgraph_node(&server, &client, "shared", "cfact").is_some());
     }
 
     #[test]

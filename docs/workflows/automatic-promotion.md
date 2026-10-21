@@ -86,6 +86,36 @@ elastane db materialize trigger fact-abc123 --trigger-layer user:alice
 `status` and `dry-run` inspect without writing. `trigger` performs the promotion.
 All three work whether or not automatic promotion is on.
 
+## Document sections are never promoted
+
+Consensus compares one node at a time. A document is a set of sections, so
+promoting one section would write a partial page into the parent layer. Consensus
+therefore skips every page-owned ID: those starting with `ingest:doc:`,
+`wiki:page:` or `page:`. This holds for automatic promotion, sync import and
+manual `trigger` alike.
+
+- **Automatic promotion skips them quietly.** The write that fired the trigger
+  succeeds. The server logs the skip.
+- **Manual commands refuse them.** `status`, `dry-run` and `trigger` return an
+  error instead of reporting that quorum was not met. For an `ingest:doc:` ID,
+  ingest the source into the target layer directly.
+- **Two setups change behavior.** A tier with `consensus_threshold = 1` no longer
+  promotes document sections. One batch that writes the same section ID into
+  several sibling layers no longer promotes it either.
+
+Sections that an older release already promoted stay in the parent layer. They
+do not refresh when their source changes. List them, then remove them by other
+means:
+
+```bash
+elastane db materialize page-copies --all-layers
+elastane db materialize page-copies --layer shared --json
+```
+
+The report is read-only and local-only. Re-ingest the source into the target layer
+to replace a removed copy. The report does not flag the re-ingested node, because
+its `last_ingested_at` is later than the old materialize entry.
+
 ## Choosing automatic or manual
 
 - Leave automatic promotion **off** when promotion should be a deliberate act, or

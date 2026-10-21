@@ -19,6 +19,7 @@ pub mod graph_traversal;
 mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
+pub mod page_copies;
 pub mod provenance;
 pub mod provenance_trace;
 pub mod reembed;
@@ -65,6 +66,7 @@ pub use graph_traversal::{
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
 pub use layer_stack::{LayerStack, changes_consensus_compared_property, diff_properties_match};
+pub use page_copies::{PageCopy, list_page_copies};
 pub use provenance::{
     DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
 };

@@ -185,6 +185,26 @@ impl Timeline {
                     Value::String(to.as_str().into()),
                 );
             }
+            // The sources ride in the from-column as a JSON array of strings, because nothing stops a layer ID from
+            // holding a comma. The target rides in the to-column.
+            ChangeAction::Materialize { sources, target } => {
+                let names: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+                let joined = serde_json::to_string(&names)?;
+                add_param(
+                    &mut prop_parts,
+                    &mut params,
+                    &mut param_idx,
+                    "action_from_layer",
+                    Value::String(joined.into()),
+                );
+                add_param(
+                    &mut prop_parts,
+                    &mut params,
+                    &mut param_idx,
+                    "action_to_layer",
+                    Value::String(target.as_str().into()),
+                );
+            }
             _ => {}
         }
 
@@ -399,8 +419,31 @@ fn next_entry_id(db: &GrafeoDB) -> Result<u64> {
 }
 
 /// Reconstructs a `ChangeAction` from stored string values.
-fn parse_change_action(action: &str, from_layer: Option<&str>, to_layer: Option<&str>) -> Result<ChangeAction> {
+///
+/// `entry_layer` is the layer the entry was recorded in. A materialize entry is recorded in its target layer, so it
+/// stands in for the target of an entry written before the target was stored.
+fn parse_change_action(
+    action: &str,
+    from_layer: Option<&str>,
+    to_layer: Option<&str>,
+    entry_layer: &LayerId,
+) -> Result<ChangeAction> {
     match action {
+        "Materialize" => {
+            let names: Vec<String> = match from_layer {
+                Some(s) if !s.is_empty() => serde_json::from_str(s)?,
+                _ => Vec::new(),
+            };
+            let sources = names
+                .iter()
+                .map(|s| LayerId::new(s.as_str()))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let target = match to_layer {
+                Some(t) if !t.is_empty() => LayerId::new(t)?,
+                _ => entry_layer.clone(),
+            };
+            Ok(ChangeAction::Materialize { sources, target })
+        }
         "Create" => Ok(ChangeAction::Create),
         "Update" => Ok(ChangeAction::Update),
         "Delete" => Ok(ChangeAction::Delete),
@@ -491,7 +534,7 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
         None => None,
     };
 
-    let action = parse_change_action(action_str, from_layer, to_layer)?;
+    let action = parse_change_action(action_str, from_layer, to_layer, &layer)?;
     let entity_kind: EntityKind = entity_kind_str.parse()?;
 
     Ok(ChangelogEntry {
@@ -862,6 +905,48 @@ mod tests {
             ChangeAction::ConsensusPromote {
                 from: test_layer_id("team"),
                 to: test_layer_id("shared"),
+            }
+        );
+    }
+
+    #[test]
+    fn record_materialize_roundtrips_through_query() {
+        let tl = Timeline::in_memory().unwrap();
+        let action = ChangeAction::Materialize {
+            // A comma in a layer ID must not split into two sources.
+            sources: vec![test_layer_id("alice"), test_layer_id("bob,x")],
+            target: test_layer_id("shared"),
+        };
+
+        tl.record(
+            "system",
+            &test_layer_id("shared"),
+            action.clone(),
+            EntityKind::Node,
+            "node-mat",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let entries = tl.query_entity("node-mat").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, action);
+        // A layer query reads the entry too.
+        let by_layer = tl.query_layer(&test_layer_id("shared"), UNIX_EPOCH).unwrap();
+        assert_eq!(by_layer.len(), 1);
+    }
+
+    #[test]
+    fn materialize_row_without_stored_layers_reads_back_with_the_entry_layer_as_target() {
+        let layer = test_layer_id("shared");
+        let action = parse_change_action("Materialize", None, None, &layer).unwrap();
+        assert_eq!(
+            action,
+            ChangeAction::Materialize {
+                sources: vec![],
+                target: layer,
             }
         );
     }

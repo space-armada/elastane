@@ -14,14 +14,34 @@ use elastane_core::{
     DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
     ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
     PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest,
-    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions,
+    TierConfigMap, TierName, content_fingerprint, decompose_fusion_contributions, is_page_owned_id,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::error::{Error, Result};
 use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
+
+/// Refuses a page-owned ID. This is the one check behind every manual, rematerialization and cascade entry.
+///
+/// Consensus compares one node at a time. A page is a set of sections, so promoting one section writes a partial page
+/// into the parent layer. The scans skip these IDs as well, so a refusal here is what keeps an empty scan from reading
+/// as "quorum not met".
+fn ensure_not_page_owned(canonical_id: &str) -> Result<()> {
+    if !is_page_owned_id(canonical_id) {
+        return Ok(());
+    }
+    let guidance = if canonical_id.starts_with(elastane_core::DOC_CANONICAL_ID_PREFIX) {
+        "ingest the source into the target layer directly"
+    } else {
+        "pages move between layers only by an explicit page operation"
+    };
+    Err(Error::PageOwnedId {
+        canonical_id: canonical_id.to_owned(),
+        guidance,
+    })
+}
 
 /// Orchestrates cross-layer operations over a set of [`Layer`] instances.
 ///
@@ -574,6 +594,8 @@ impl LayerStack {
     /// The layer identified by `shared_layer_id` is excluded even if it
     /// contains the same node. Returned candidates are ordered by layer
     /// priority (lower value first). Retired and missing nodes are skipped.
+    ///
+    /// A page-owned ID is never a candidate, so the scan returns nothing for it.
     pub fn scan_consensus_candidates(
         &self,
         canonical_id: &str,
@@ -583,6 +605,9 @@ impl LayerStack {
             return Err(Error::LayerNotFound {
                 id: shared_layer_id.to_owned(),
             });
+        }
+        if is_page_owned_id(canonical_id) {
+            return Ok(Vec::new());
         }
 
         let mut candidates = Vec::new();
@@ -648,6 +673,7 @@ impl LayerStack {
         shared_layer_id: &str,
         config: ConsensusConfig,
     ) -> Result<ConsensusDecision> {
+        ensure_not_page_owned(canonical_id)?;
         let candidates = self.scan_consensus_candidates(canonical_id, shared_layer_id)?;
         Ok(build_decision(canonical_id, &candidates, config))
     }
@@ -665,6 +691,7 @@ impl LayerStack {
         shared_layer_id: &str,
         config: ConsensusConfig,
     ) -> Result<ConflictReport> {
+        ensure_not_page_owned(canonical_id)?;
         let candidates = self.scan_consensus_candidates(canonical_id, shared_layer_id)?;
         let total_layers = candidates.len();
         let decision = build_decision(canonical_id, &candidates, config);
@@ -765,6 +792,7 @@ impl LayerStack {
         config: ConsensusConfig,
         actor: &str,
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        ensure_not_page_owned(canonical_id)?;
         let decision = self.evaluate_consensus(canonical_id, shared_layer_id, config)?;
         if !decision.quorum_met {
             return Ok(None);
@@ -902,6 +930,8 @@ impl LayerStack {
     ///
     /// Returned candidates are ordered by layer priority (lower value first).
     /// Retired and missing nodes are skipped.
+    ///
+    /// A page-owned ID is never a candidate, so the scan returns nothing for it.
     pub fn scan_consensus_candidates_in_context(
         &self,
         canonical_id: &str,
@@ -909,6 +939,9 @@ impl LayerStack {
     ) -> Result<Vec<ConsensusCandidate>> {
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
+        if is_page_owned_id(canonical_id) {
+            return Ok(Vec::new());
+        }
 
         let siblings = tree.siblings(&trigger_lid)?;
         let mut participants: HashSet<&str> = siblings.iter().map(|id| id.as_str()).collect();
@@ -954,11 +987,15 @@ impl LayerStack {
 
     /// Evaluates context-scoped consensus using the threshold configured for
     /// the trigger layer's tier (looked up from the context tree).
+    ///
+    /// This is the operator-facing entry (`db materialize dry-run`). It refuses a page-owned ID, so an empty scan
+    /// cannot read as "quorum not met".
     pub fn evaluate_consensus_in_context_for_tier(
         &self,
         canonical_id: &str,
         trigger_layer_id: &str,
     ) -> Result<ConsensusDecision> {
+        ensure_not_page_owned(canonical_id)?;
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
         let tier = tree.tier_of(&trigger_lid)?;
@@ -974,6 +1011,7 @@ impl LayerStack {
         trigger_layer_id: &str,
         config: ConsensusConfig,
     ) -> Result<ConflictReport> {
+        ensure_not_page_owned(canonical_id)?;
         let candidates = self.scan_consensus_candidates_in_context(canonical_id, trigger_layer_id)?;
         let total_layers = candidates.len();
         let decision = build_decision(canonical_id, &candidates, config);
@@ -1016,11 +1054,15 @@ impl LayerStack {
 
     /// Produces a context-scoped conflict report using the threshold
     /// configured for the trigger layer's tier.
+    ///
+    /// This is the operator-facing entry (`db materialize status`). It refuses a page-owned ID, for the same reason
+    /// as the evaluation above.
     pub fn report_conflicts_in_context_for_tier(
         &self,
         canonical_id: &str,
         trigger_layer_id: &str,
     ) -> Result<ConflictReport> {
+        ensure_not_page_owned(canonical_id)?;
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
         let tier = tree.tier_of(&trigger_lid)?;
@@ -1072,6 +1114,7 @@ impl LayerStack {
         config: ConsensusConfig,
         actor: &str,
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        ensure_not_page_owned(canonical_id)?;
         let decision = self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)?;
         if !decision.quorum_met {
             return Ok(None);
@@ -1192,6 +1235,8 @@ impl LayerStack {
     /// operator action always promotes. The automatic on-write trigger is
     /// [`auto_materialize_on_write`](Self::auto_materialize_on_write).
     ///
+    /// A page-owned ID is refused with [`Error::PageOwnedId`], before any scan runs.
+    ///
     /// Returns `Ok(None)` when quorum is not met or the guard is already held.
     pub fn materialize_by_consensus(
         &self,
@@ -1212,6 +1257,8 @@ impl LayerStack {
     /// enabled. The destination tier is the parent tier of the triggering layer,
     /// so the gate is checked before any consensus scan runs. Disabling an
     /// intermediate tier stops the cascade at that tier.
+    ///
+    /// A page-owned ID is skipped with a log line and returns `Ok(None)`, so the write that triggered this never fails.
     ///
     /// Returns `Ok(None)` when the gate is closed, quorum is not met, or the
     /// guard is already held.
@@ -1249,6 +1296,19 @@ impl LayerStack {
         synthesizer: Option<&dyn ContentSynthesizer>,
         honor_auto_gate: bool,
     ) -> Result<Option<CascadeMaterializationResult>> {
+        // A page-owned ID never promotes. This runs before the gate and before any scan, so the manual path fails loudly
+        // and the automatic path never fails the write that triggered it.
+        if let Err(refusal) = ensure_not_page_owned(canonical_id) {
+            if honor_auto_gate {
+                info!(
+                    canonical_id,
+                    trigger_layer_id, "skipping automatic materialization of a page-owned ID"
+                );
+                return Ok(None);
+            }
+            return Err(refusal);
+        }
+
         let tree = self.require_context_tree()?;
         let trigger_lid = LayerId::new(trigger_layer_id)?;
 
@@ -1369,6 +1429,7 @@ impl LayerStack {
         actor: &str,
         preserved_certification: &HashMap<String, Value>,
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        ensure_not_page_owned(canonical_id)?;
         let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
 
         // Build the subgraph content based on strategy.
@@ -1494,6 +1555,8 @@ impl LayerStack {
     ///   via `retired_at`) and retirement cascades upward through any parent
     ///   tiers where quorum is now broken.
     ///
+    /// A page-owned ID is refused with [`Error::PageOwnedId`].
+    ///
     /// Returns [`RematerializationOutcome::NoChange`] if no materialized entity
     /// existed for this `canonical_id` in the parent layer.
     #[allow(clippy::while_let_loop)]
@@ -1504,6 +1567,9 @@ impl LayerStack {
         actor: &str,
         synthesizer: Option<&dyn ContentSynthesizer>,
     ) -> Result<RematerializationOutcome> {
+        // The scan skips page-owned IDs, so without this check a page-owned copy would read as broken consensus and be
+        // removed.
+        ensure_not_page_owned(canonical_id)?;
         let tree = self.require_context_tree()?;
         let updated_lid = LayerId::new(updated_layer_id)?;
 

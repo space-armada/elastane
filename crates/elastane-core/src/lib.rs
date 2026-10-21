@@ -9,6 +9,7 @@ pub mod auth;
 mod context;
 mod database_open;
 mod error;
+mod id_prefix;
 mod json_value;
 mod layer;
 mod metadata_filter;
@@ -31,6 +32,9 @@ pub use auth::{
 pub use context::{ContextPath, ContextTree};
 pub use database_open::{open_database, open_database_read_only, spill_dir_for};
 pub use error::{Error, NODE_ALREADY_EXISTS_MESSAGE, Result};
+pub use id_prefix::{
+    PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES, has_reserved_id_prefix, is_page_owned_id,
+};
 pub use json_value::json_to_grafeo;
 pub use layer::{ContentSynthesizer, Layer, NodeMatch};
 pub use metadata_filter::{FilterCondition, MetadataFilter};

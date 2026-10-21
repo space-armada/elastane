@@ -8,7 +8,10 @@
 
 use std::collections::HashMap;
 
-use elastane_core::{DecreeStrength, ServerKeyClass, json_to_grafeo, server_key_class};
+use elastane_core::{
+    DecreeStrength, RESERVED_CANONICAL_ID_PREFIXES, ServerKeyClass, has_reserved_id_prefix, json_to_grafeo,
+    server_key_class,
+};
 use elastane_engine::UpsertOutcome;
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
 use elastane_protocol::{MemoryAddRequest, MemoryUpdateRequest};
@@ -28,19 +31,7 @@ pub(crate) const METADATA_CANONICAL_ID_PREFIXES: &[&str] = &["ingest:"];
 /// The longest caller-chosen `canonical_id` field, in bytes.
 pub(crate) const MAX_CALLER_CANONICAL_ID_BYTES: usize = 256;
 
-/// The ID prefixes a caller may not choose through the `canonical_id` field.
-///
-/// Each prefix belongs to a pipeline that writes those nodes itself. This list is the one place
-/// that decides which prefixes are reserved.
-pub(crate) const RESERVED_CANONICAL_ID_PREFIXES: &[&str] =
-    &["ingest:", "fact:", "entity:", "ref:", "wiki:page:", "page:"];
-
 const CANONICAL_ID_KEY: &str = "canonical_id";
-
-/// Whether `id` starts with a reserved prefix.
-pub(crate) fn has_reserved_id_prefix(id: &str) -> bool {
-    RESERVED_CANONICAL_ID_PREFIXES.iter().any(|p| id.starts_with(p))
-}
 
 fn reserved_prefix_list() -> String {
     RESERVED_CANONICAL_ID_PREFIXES

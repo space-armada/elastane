@@ -672,6 +672,7 @@ automatically on write.
 elastane db materialize [NAME] status CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] dry-run CANONICAL_ID --trigger-layer ID
 elastane db materialize [NAME] trigger CANONICAL_ID --trigger-layer ID [--actor NAME]
+elastane db materialize [NAME] page-copies (--layer ID | --all-layers) [--json]
 elastane db materialize config get [--format text|json]
 elastane db materialize config set --tier TIER --auto on|off
 ```
@@ -679,6 +680,21 @@ elastane db materialize config set --tier TIER --auto on|off
 `status`, `dry-run`, and `trigger` are manual. They work regardless of the
 automatic setting: `status` and `dry-run` inspect without writing, `trigger`
 performs the promotion.
+
+Consensus never promotes a page-owned ID: one that starts with `ingest:doc:`,
+`wiki:page:` or `page:`. A page moves between layers as a whole, so promoting one
+section would leave a partial page in the parent layer. `status`, `dry-run` and
+`trigger` refuse such an ID with an error. For an `ingest:doc:` ID the error says
+to ingest the source into the target layer directly. The automatic trigger skips
+these IDs and never fails the write that fired it.
+
+`page-copies` lists live nodes under page-owned IDs that consensus materialized
+before this rule existed. It finds a copy by its consensus provenance, by a
+materialize entry in the timeline, or both. A timeline entry flags a node only if
+the node's `last_ingested_at` is not later than the entry, so a source ingested
+again after a copy was removed is not flagged. It is local-only and deletes nothing.
+Remove the copies by other means. `--json` prints an array with one object per copy, holding
+`layer`, `canonical_id`, `signals` and `materialized_from`.
 
 `config get` and `config set` control automatic promotion per tier. It is off by
 default. A `set` applies immediately to a running `elastane serve`; no restart is

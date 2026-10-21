@@ -1096,6 +1096,25 @@ enum MaterializeAction {
         actor: String,
     },
 
+    /// List section copies that consensus already materialized under page-owned IDs.
+    ///
+    /// Local only: it opens the database directly, like `status`, `dry-run` and `trigger`.
+    /// It deletes nothing. Remove the copies by other means.
+    PageCopies {
+        /// Report a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Report every registered layer.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Show or set the per-tier automatic-materialization control.
     Config {
         #[command(subcommand)]
@@ -1787,6 +1806,11 @@ fn run(cli: Cli) -> CliResult<()> {
                     trigger_layer,
                     actor,
                 } => cmd_materialize_trigger(&name, &canonical_id, &trigger_layer, &actor),
+                MaterializeAction::PageCopies {
+                    layer,
+                    all_layers,
+                    json,
+                } => cmd_materialize_page_copies(&name, layer.as_deref(), all_layers, json),
                 // `config` resolves its target from --db-dir/--project/--instance
                 // (it can reach a remote server), so the `name` slug does not apply.
                 MaterializeAction::Config { action } => materialize_config_cmd::run_materialize_config(action),
@@ -3470,9 +3494,21 @@ fn open_db_with_context(name: &str) -> CliResult<(LayerStack, RegistryState)> {
     Ok((stack, state))
 }
 
+/// Maps an engine error from a manual materialization command to a CLI error.
+///
+/// A page-owned ID gets the engine's own message, which says what to do instead.
+fn map_materialize_error(e: elastane_engine::Error) -> CliError {
+    match e {
+        elastane_engine::Error::PageOwnedId { .. } => CliError::Materialize { reason: e.to_string() },
+        other => other.into(),
+    }
+}
+
 fn cmd_materialize_status(name: &str, canonical_id: &str, trigger_layer: &str) -> CliResult<()> {
     let (stack, _state) = open_db_with_context(name)?;
-    let report = stack.report_conflicts_in_context_for_tier(canonical_id, trigger_layer)?;
+    let report = stack
+        .report_conflicts_in_context_for_tier(canonical_id, trigger_layer)
+        .map_err(map_materialize_error)?;
 
     let tree = stack.context_tree().ok_or_else(|| CliError::Materialize {
         reason: "context tree not configured".to_owned(),
@@ -3528,7 +3564,9 @@ fn cmd_materialize_status(name: &str, canonical_id: &str, trigger_layer: &str) -
 
 fn cmd_materialize_dry_run(name: &str, canonical_id: &str, trigger_layer: &str) -> CliResult<()> {
     let (stack, state) = open_db_with_context(name)?;
-    let decision = stack.evaluate_consensus_in_context_for_tier(canonical_id, trigger_layer)?;
+    let decision = stack
+        .evaluate_consensus_in_context_for_tier(canonical_id, trigger_layer)
+        .map_err(map_materialize_error)?;
 
     let tree = stack.context_tree().ok_or_else(|| CliError::Materialize {
         reason: "context tree not configured".to_owned(),
@@ -3615,8 +3653,57 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
                          Reconfigure the tier to use copy-winner or use the server API."
                 .to_owned(),
         }),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(map_materialize_error(e)),
     }
+}
+
+fn cmd_materialize_page_copies(name: &str, layer_filter: Option<&str>, all_layers: bool, json: bool) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+
+    let mut manager = transport::open_existing(&db_dir)?;
+    let state = registry_state_from_manager(&manager, &db_dir)?;
+
+    let layer_ids: Vec<String> = if let Some(id) = layer_filter {
+        if !state.layers.iter().any(|l| l.layer_id.as_str() == id) {
+            return Err(CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            });
+        }
+        vec![id.to_owned()]
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        state.layers.iter().map(|l| l.layer_id.as_str().to_owned()).collect()
+    };
+
+    let stack = manager.build_layer_stack()?;
+    let timeline_db = manager.open_timeline()?;
+    let timeline = elastane_timeline::Timeline::from_db(timeline_db).map_err(elastane_engine::Error::Timeline)?;
+    let copies = elastane_engine::list_page_copies(&stack, Some(&timeline), &layer_ids)?;
+
+    println!("{}", format_page_copies(&copies, json)?);
+    Ok(())
+}
+
+fn format_page_copies(copies: &[elastane_engine::PageCopy], json: bool) -> CliResult<String> {
+    if json {
+        return serde_json::to_string_pretty(copies).map_err(|e| CliError::Server {
+            reason: format!("failed to serialize page copies as JSON: {e}"),
+        });
+    }
+    let mut out = String::from("materialized copies under page-owned IDs:");
+    if copies.is_empty() {
+        out.push_str("\n  (none)");
+    }
+    for copy in copies {
+        let from = copy.materialized_from.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "\n  {layer}  {id}  found-by={signals} materialized-from={from}",
+            layer = copy.layer,
+            id = copy.canonical_id,
+            signals = copy.signals.join("+"),
+        ));
+    }
+    Ok(out)
 }
 
 fn cmd_migrate(db_dir: &Path, plan_path: Option<&Path>, apply: bool, list: bool) -> CliResult<()> {
@@ -6321,6 +6408,112 @@ new_parent_layer_id = "shared"
             }
             other => panic!("expected db materialize trigger, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_materialize_page_copies() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "materialize",
+            "my-db",
+            "page-copies",
+            "--layer",
+            "shared",
+        ]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Materialize {
+                        name,
+                        action:
+                            MaterializeAction::PageCopies {
+                                layer,
+                                all_layers,
+                                json,
+                            },
+                    },
+            } => {
+                assert_eq!(name, "my-db");
+                assert_eq!(layer.as_deref(), Some("shared"));
+                assert!(!all_layers);
+                assert!(!json);
+            }
+            other => panic!("expected db materialize page-copies, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["elastane", "db", "materialize", "page-copies", "--all-layers", "--json"]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Materialize {
+                        action:
+                            MaterializeAction::PageCopies {
+                                layer,
+                                all_layers,
+                                json,
+                            },
+                        ..
+                    },
+            } => {
+                assert_eq!(layer, None);
+                assert!(all_layers);
+                assert!(json);
+            }
+            other => panic!("expected db materialize page-copies, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_requires_one_of_layer_or_all_layers_for_page_copies() {
+        assert!(Cli::try_parse_from(["elastane", "db", "materialize", "page-copies"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "elastane",
+                "db",
+                "materialize",
+                "page-copies",
+                "--layer",
+                "a",
+                "--all-layers"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn page_copies_output_lists_rows_or_none() {
+        let copy = elastane_engine::PageCopy {
+            layer: "shared".to_owned(),
+            canonical_id: "ingest:doc:docs:g.md:intro".to_owned(),
+            signals: vec!["provenance".to_owned(), "timeline".to_owned()],
+            materialized_from: Some("alice,bob".to_owned()),
+        };
+        let text = format_page_copies(std::slice::from_ref(&copy), false).unwrap();
+        assert!(text.contains("shared  ingest:doc:docs:g.md:intro  found-by=provenance+timeline"));
+        assert!(text.contains("materialized-from=alice,bob"));
+
+        let json = format_page_copies(std::slice::from_ref(&copy), true).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["canonical_id"], "ingest:doc:docs:g.md:intro");
+        assert_eq!(parsed[0]["signals"][1], "timeline");
+
+        assert!(format_page_copies(&[], false).unwrap().contains("(none)"));
+        assert_eq!(format_page_copies(&[], true).unwrap(), "[]");
+    }
+
+    #[test]
+    fn materialize_refuses_a_page_owned_id_with_a_clear_cli_error() {
+        let err = map_materialize_error(elastane_engine::Error::PageOwnedId {
+            canonical_id: "ingest:doc:docs:g.md:intro".to_owned(),
+            guidance: "ingest the source into the target layer directly",
+        });
+        let CliError::Materialize { reason } = err else {
+            panic!("expected a materialize error");
+        };
+        assert!(reason.contains("page-owned"));
+        assert!(reason.contains("ingest the source into the target layer directly"));
+        assert!(!reason.contains("Quorum"));
     }
 
     #[test]

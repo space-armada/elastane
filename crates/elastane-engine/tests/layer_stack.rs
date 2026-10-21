@@ -7186,3 +7186,289 @@ fn rematerialize_marks_certification_stale_when_content_changes() {
         "changed content must mark the materialized certification stale while retaining it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Page-owned IDs stay out of consensus
+// ---------------------------------------------------------------------------
+
+const PAGE_SECTION_ID: &str = "ingest:doc:docs:guide.md:intro";
+
+/// Puts the same page-owned ID into alice and bob, which would reach quorum for any other ID.
+fn stack_with_agreeing_page_sections(team_auto: bool) -> LayerStack {
+    let stack = build_auto_gate_stack(team_auto, false);
+    for id in ["alice", "bob"] {
+        insert_node(stack.get_layer(id).unwrap(), PAGE_SECTION_ID, "Memory");
+    }
+    stack
+}
+
+#[test]
+fn page_owned_ids_are_never_consensus_candidates() {
+    let stack = build_auto_gate_stack(true, false);
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
+    for id in [PAGE_SECTION_ID, "wiki:page:slug:a", "page:x"] {
+        for layer_id in ["alice", "bob"] {
+            insert_node(stack.get_layer(layer_id).unwrap(), id, "Memory");
+        }
+        assert!(
+            stack
+                .scan_consensus_candidates_in_context(id, "alice")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(stack.scan_consensus_candidates(id, "global").unwrap().is_empty());
+        let decision = stack.evaluate_consensus_in_context(id, "alice", config).unwrap();
+        assert!(!decision.quorum_met, "{id}");
+    }
+}
+
+#[test]
+fn automatic_materialization_skips_a_page_owned_id_without_error() {
+    let stack = stack_with_agreeing_page_sections(true);
+
+    let result = stack
+        .auto_materialize_on_write(PAGE_SECTION_ID, "alice", "test-actor", None)
+        .unwrap();
+
+    assert!(result.is_none());
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id(PAGE_SECTION_ID).unwrap().is_none());
+}
+
+#[test]
+fn manual_materialization_refuses_a_page_owned_id_before_any_scan() {
+    // No node exists anywhere. An empty scan would otherwise read as "quorum not met".
+    let stack = build_auto_gate_stack(false, false);
+
+    let err = stack
+        .materialize_by_consensus(PAGE_SECTION_ID, "alice", "test-actor", None)
+        .unwrap_err();
+    assert!(matches!(err, elastane_engine::Error::PageOwnedId { .. }), "{err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("ingest the source into the target layer directly"),
+        "{msg}"
+    );
+
+    let err = stack
+        .materialize_by_consensus("wiki:page:slug:a", "alice", "test-actor", None)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("explicit page operation"), "{msg}");
+    assert!(!msg.contains("ingest the source"), "{msg}");
+}
+
+#[test]
+fn dry_run_and_status_refuse_a_page_owned_id() {
+    let stack = stack_with_agreeing_page_sections(false);
+
+    let err = stack
+        .evaluate_consensus_in_context_for_tier(PAGE_SECTION_ID, "alice")
+        .unwrap_err();
+    assert!(matches!(err, elastane_engine::Error::PageOwnedId { .. }), "{err:?}");
+    let err = stack
+        .report_conflicts_in_context_for_tier(PAGE_SECTION_ID, "alice")
+        .unwrap_err();
+    assert!(matches!(err, elastane_engine::Error::PageOwnedId { .. }), "{err:?}");
+}
+
+#[test]
+fn every_manual_promotion_entry_refuses_a_page_owned_id() {
+    let stack = stack_with_agreeing_page_sections(false);
+    let config = ConsensusConfig {
+        quorum_k: 2,
+        min_layers: 2,
+    };
+    let refused = |err: elastane_engine::Error| matches!(err, elastane_engine::Error::PageOwnedId { .. });
+
+    assert!(refused(
+        stack
+            .promote_by_consensus(PAGE_SECTION_ID, "global", config, "a")
+            .unwrap_err()
+    ));
+    assert!(refused(
+        stack
+            .promote_by_consensus_in_context(PAGE_SECTION_ID, "alice", config, "a")
+            .unwrap_err()
+    ));
+    assert!(refused(
+        stack.evaluate_consensus(PAGE_SECTION_ID, "global", config).unwrap_err()
+    ));
+    assert!(refused(
+        stack.report_conflicts(PAGE_SECTION_ID, "global", config).unwrap_err()
+    ));
+    assert!(refused(
+        stack
+            .report_conflicts_in_context(PAGE_SECTION_ID, "alice", config)
+            .unwrap_err()
+    ));
+    let global = stack.get_layer("global").unwrap();
+    assert!(global.node_by_canonical_id(PAGE_SECTION_ID).unwrap().is_none());
+}
+
+#[test]
+fn rematerialize_refuses_a_page_owned_id_and_keeps_the_copy() {
+    let stack = stack_with_agreeing_page_sections(false);
+    insert_node(stack.get_layer("team-foo").unwrap(), PAGE_SECTION_ID, "Memory");
+
+    let err = stack
+        .rematerialize_on_update(PAGE_SECTION_ID, "alice", "test-actor", None)
+        .unwrap_err();
+    assert!(matches!(err, elastane_engine::Error::PageOwnedId { .. }), "{err:?}");
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    assert!(team_foo.node_by_canonical_id(PAGE_SECTION_ID).unwrap().is_some());
+}
+
+#[test]
+fn non_page_ids_still_materialize() {
+    let stack = build_auto_gate_stack(true, false);
+    let ids = ["5f0e0f6c-0000-0000-0000-000000000001", "fact:abc"];
+    for layer_id in ["alice", "bob"] {
+        for id in ids {
+            insert_node(stack.get_layer(layer_id).unwrap(), id, "Memory");
+        }
+    }
+
+    for id in ids {
+        let result = stack
+            .auto_materialize_on_write(id, "alice", "test-actor", None)
+            .unwrap();
+        assert!(result.is_some(), "{id}");
+        let team_foo = stack.get_layer("team-foo").unwrap();
+        assert!(team_foo.node_by_canonical_id(id).unwrap().is_some(), "{id}");
+    }
+
+    // The manual path accepts them too.
+    let stack = build_auto_gate_stack(false, false);
+    for layer_id in ["alice", "bob"] {
+        insert_node(stack.get_layer(layer_id).unwrap(), "fact:def", "Memory");
+    }
+    let result = stack
+        .materialize_by_consensus("fact:def", "alice", "test-actor", None)
+        .unwrap();
+    assert!(result.is_some());
+}
+
+#[test]
+fn page_copies_report_finds_provenance_and_timeline_only_copies() {
+    use elastane_core::{ImportMetadata, Provenance};
+
+    let stack = build_context_stack();
+    let timeline = Timeline::in_memory().unwrap();
+    let team_foo = stack.get_layer("team-foo").unwrap();
+    let team_foo_id = LayerId::new("team-foo").unwrap();
+    let alice_id = LayerId::new("alice").unwrap();
+    let bob_id = LayerId::new("bob").unwrap();
+
+    // A copy that still carries consensus provenance.
+    let mut provenance = Provenance::new(team_foo_id.clone(), "test-actor", 1);
+    provenance.materialized_from = vec![alice_id.clone(), bob_id.clone()];
+    provenance.materialization_type = Some("consensus".to_owned());
+    let with_provenance = Subgraph {
+        canonical_id: "ingest:doc:docs:guide.md:with-provenance".to_owned(),
+        label: "Memory".to_owned(),
+        properties: HashMap::new(),
+        edges: vec![],
+    };
+    team_foo
+        .import_subgraph(
+            &with_provenance,
+            &ImportMetadata {
+                provenance: Some(provenance),
+                sync: None,
+            },
+        )
+        .unwrap();
+
+    // A copy whose provenance keys a later edit dropped. Only the timeline remembers it.
+    insert_node(team_foo, "ingest:doc:docs:guide.md:timeline-only", "Memory");
+    let record_materialize = |canonical_id: &str, sources: Vec<LayerId>| {
+        timeline
+            .record(
+                "test-actor",
+                &team_foo_id,
+                ChangeAction::Materialize {
+                    sources,
+                    target: team_foo_id.clone(),
+                },
+                EntityKind::Node,
+                canonical_id,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    };
+    record_materialize(
+        "ingest:doc:docs:guide.md:timeline-only",
+        vec![alice_id.clone(), bob_id.clone()],
+    );
+
+    // A stamp older than the entry still reads as the copy. A stamp newer than the entry is a re-ingest after the
+    // operator removed the copy, so the old entry must not flag it.
+    for (id, stamp) in [("old-stamp", 1), ("re-ingested", i64::MAX)] {
+        let id = format!("ingest:doc:docs:guide.md:{id}");
+        insert_node_with_properties(team_foo, &id, "Memory", &[("last_ingested_at", Value::Int64(stamp))]);
+        record_materialize(&id, vec![alice_id.clone(), bob_id.clone()]);
+    }
+
+    // Not copies: a page-owned node written directly, and a materialized non-page ID.
+    insert_node(team_foo, "ingest:doc:docs:guide.md:direct", "Memory");
+    insert_node(team_foo, "fact:materialized", "Memory");
+    record_materialize("fact:materialized", vec![LayerId::new("alice").unwrap()]);
+
+    let layer_ids = vec!["team-foo".to_owned(), "alice".to_owned()];
+    let copies = elastane_engine::list_page_copies(&stack, Some(&timeline), &layer_ids).unwrap();
+    let rows: Vec<(&str, &str, Vec<&str>, Option<&str>)> = copies
+        .iter()
+        .map(|c| {
+            (
+                c.layer.as_str(),
+                c.canonical_id.as_str(),
+                c.signals.iter().map(String::as_str).collect(),
+                c.materialized_from.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "team-foo",
+                "ingest:doc:docs:guide.md:old-stamp",
+                vec!["timeline"],
+                Some("alice,bob")
+            ),
+            (
+                "team-foo",
+                "ingest:doc:docs:guide.md:timeline-only",
+                vec!["timeline"],
+                Some("alice,bob")
+            ),
+            (
+                "team-foo",
+                "ingest:doc:docs:guide.md:with-provenance",
+                vec!["provenance"],
+                Some("alice,bob")
+            ),
+        ]
+    );
+
+    // Without a timeline only the provenance signal runs.
+    let copies = elastane_engine::list_page_copies(&stack, None, &layer_ids).unwrap();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].canonical_id, "ingest:doc:docs:guide.md:with-provenance");
+
+    // Removing a copy drops it from the report.
+    team_foo
+        .remove_node("ingest:doc:docs:guide.md:with-provenance")
+        .unwrap();
+    let copies = elastane_engine::list_page_copies(&stack, Some(&timeline), &layer_ids).unwrap();
+    assert_eq!(copies.len(), 2);
+
+    let err = elastane_engine::list_page_copies(&stack, None, &["nope".to_owned()]).unwrap_err();
+    assert!(matches!(err, elastane_engine::Error::LayerNotFound { .. }));
+}
