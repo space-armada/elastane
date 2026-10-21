@@ -663,7 +663,8 @@ fn lookup_repo_identity(toplevel: &Path, repo_name: Option<&str>) -> CliResult<R
 /// Picks the doc ID form of a run, once its route is known.
 ///
 /// `new_forms` says the target can take the repo-scoped forms: always for a local run, and for a remote run when the
-/// server says it understands them. Without it the run keeps the legacy form. A run that writes a layer others read
+/// server says it understands them. Without it the run keeps the legacy form, unless it writes a shared tier. That
+/// run fails, because basename IDs collide across repos. A run that writes a layer others read
 /// needs an identity in its doc IDs, so a shared-tier run with no repo identity (git) or no corpus name (no git) fails
 /// here, before anything is written.
 fn choose_keying(
@@ -677,7 +678,15 @@ fn choose_keying(
 ) -> CliResult<DocKeying> {
     let fail = |reason: String| CliError::IngestDocs { reason };
     if !new_forms {
-        return Ok(DocKeying::legacy(legacy_dir, directory));
+        // A server that predates routing reports its own layer, so a shared target here means a routing server that
+        // lacks the repo-scoped forms. Basename IDs in a shared layer collide across repos.
+        return match shared_target {
+            Some(tier) => Err(fail(format!(
+                "this run writes to the shared tier `{tier}`, and the server does not support repo-scoped doc IDs. \
+                 Basename doc IDs would collide there across repos. Upgrade the server"
+            ))),
+            None => Ok(DocKeying::legacy(legacy_dir, directory)),
+        };
     }
     match (setup.toplevel.as_deref(), identity, corpus) {
         (Some(toplevel), RepoIdentity::Known(identity), _) => {
@@ -4081,6 +4090,17 @@ mod tests {
             let keying = keying_for(toplevel, &known("github.com/o/web"), corpus, false, None).unwrap();
             assert_eq!(keying.form, DocIdForm::Legacy);
             assert_eq!(keying.first_segment, "docs");
+        }
+    }
+
+    #[test]
+    fn a_shared_tier_run_against_a_server_without_the_new_forms_fails_closed() {
+        for (toplevel, corpus) in [(Some("/work/web"), None), (None, Some("wiki"))] {
+            let err = keying_for(toplevel, &known("github.com/o/web"), corpus, false, Some("project")).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("repo-scoped doc IDs"), "{message}");
+            assert!(message.contains("`project`"), "{message}");
+            assert!(message.contains("Upgrade the server"), "{message}");
         }
     }
 

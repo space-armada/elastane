@@ -155,9 +155,8 @@ impl PageIndex {
 /// ties deterministically, so even a page of ordinal-less chunks resolves
 /// stably.
 ///
-/// `source_dir` is the first segment of the path-form doc ID, marker included.
-/// That is a repo or corpus key, or the directory basename for legacy IDs. Two
-/// repos that hold the same path index two pages.
+/// `source_dir` is the first segment of the path-form doc ID, marker included. That is a repo or corpus key, or the
+/// directory basename for legacy IDs. Two repos that hold the same path index two pages.
 fn build_page_index(chunks: &[DocChunk]) -> PageIndex {
     // Gather chunks per path key, preserving everything needed for the rep pick
     // and anchor map.

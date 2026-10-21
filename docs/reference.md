@@ -319,7 +319,7 @@ elastane ingest-commits --bulk|--catch-up [--repo PATH] [--repo-name NAME] [--in
 | `--bulk` | Full history from the beginning |
 | `--catch-up` | Only commits the target layer has not ingested yet. See below |
 | `--repo` | Git repository path (default: `.`) |
-| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote |
+| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for repos without an `origin` remote. Values starting with `@repo/` or `@corpus/` are refused |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
 | `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
