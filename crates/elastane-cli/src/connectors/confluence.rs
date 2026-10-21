@@ -1877,6 +1877,17 @@ mod tests {
         for id in canonical_ids(&doc) {
             assert!(id.starts_with("ingest:doc:confluence:101:"), "unexpected id: {id}");
         }
+        // Every chunk carries the order and text keys. Connector bodies have no prefix.
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                let meta = crate::source_document::chunk_metadata(&doc, section, chunk);
+                assert_eq!(meta["sub_chunk_index"], json!(0));
+                assert_eq!(meta["body_offset"], json!(0));
+                if !section.heading_path.is_empty() {
+                    assert_eq!(meta["heading_path_list"], json!(section.heading_path));
+                }
+            }
+        }
     }
 
     #[tokio::test]

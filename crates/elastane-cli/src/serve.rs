@@ -5197,6 +5197,12 @@ async fn import_subgraph(
         let hits = crate::secret_scan::scan_subgraph_properties(&request.subgraph.properties, &allowlist)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        // Redaction moves a chunk's raw content, so its `body_offset` follows the spans removed from the body.
+        let body_spans: Vec<elastane_secret_scanner::Hit> = hits
+            .iter()
+            .filter(|h| h.property_key == "body")
+            .map(|h| h.hit.clone())
+            .collect();
         let outcome = crate::secret_scan::enforce_subgraph_scan(
             &mut request.subgraph.properties,
             hits,
@@ -5215,6 +5221,9 @@ async fn import_subgraph(
             }
             crate::secret_scan::SubgraphScanOutcome::Redact { .. }
             | crate::secret_scan::SubgraphScanOutcome::Flag { .. } => {
+                if matches!(state.secret_scan_policy, SecretScanPolicy::Redact) {
+                    crate::secret_scan::adjust_body_offset_property(&mut request.subgraph.properties, &body_spans);
+                }
                 // Properties were either mutated (Redact) or left intact
                 // (Flag); in both cases the audit JSON rides along on the
                 // imported node so downstream queries see the marker.
@@ -13242,6 +13251,41 @@ mod tests {
         assert!(hits_json.contains("rule_id"));
         assert!(hits_json.contains("\"source\":\"subgraph\""));
         assert_no_match_bytes(hits_json, SYNTHETIC_AKIA_KEY);
+    }
+
+    #[test]
+    fn import_subgraph_moves_body_offset_with_the_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server =
+            spawn_server_with_extraction_and_setup(dir.path().to_path_buf(), None, |manager: &DatabaseManager| {
+                let registry = manager.registry().unwrap();
+                registry.store_secret_scan_policy(SecretScanPolicy::Redact).unwrap();
+                registry.store_sync_scan_enabled(true).unwrap();
+            });
+        let client = reqwest::blocking::Client::new();
+
+        // The secret sits in the prefix, so the raw content moves when it is redacted.
+        let prefix = format!("[Document: {SYNTHETIC_AKIA_KEY}.md]\n\n");
+        let mut payload = import_subgraph_payload("imported-offset", &format!("{prefix}raw"));
+        payload["subgraph"]["properties"]["body_offset"] = serde_json::json!({ "String": prefix.len().to_string() });
+        let resp = client
+            .post(format!("{}/sync/import-subgraph", server.base_url))
+            .json(&payload)
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+
+        let stored = export_subgraph_node(&server, &client, "alice", "imported-offset")
+            .expect("imported node should be present");
+        let stored_body = stored["properties"]["body"]["String"].as_str().unwrap();
+        let offset: usize = stored["properties"]["body_offset"]["String"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(!stored_body.contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(&stored_body[offset..], "raw");
     }
 
     #[test]

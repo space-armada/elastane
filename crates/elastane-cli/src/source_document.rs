@@ -28,9 +28,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ingest_docs::{
-    Frontmatter, ROOT_SECTION_ANCHOR, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP, assemble_doc_canonical_id,
-};
+use elastane_core::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
+
+use crate::ingest_docs::{Frontmatter, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP};
 use crate::slug::slug_section_anchor;
 use crate::{CliError, CliResult};
 
@@ -104,6 +104,11 @@ pub(crate) struct SourceChunk {
     /// canonical ID gets a content-hash disambiguator so each sub-chunk is
     /// independently addressable.
     pub sub_chunk_total: usize,
+    /// 0-based position of this chunk within its section. `0` for an unsplit section.
+    pub sub_chunk_index: usize,
+    /// UTF-8 byte offset into `body` where the raw section content starts. Everything before it is a metadata prefix
+    /// or a heading prefix.
+    pub body_offset: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -326,7 +331,7 @@ pub(crate) fn derive_canonical_id(
             "relative_path",
         ),
     };
-    assemble_doc_canonical_id(
+    Ok(assemble_doc_canonical_id(
         seg_a,
         seg_a_label,
         seg_b,
@@ -334,7 +339,7 @@ pub(crate) fn derive_canonical_id(
         &anchor,
         chunk.sub_chunk_total,
         &chunk.body,
-    )
+    )?)
 }
 
 /// Fill every chunk's `canonical_id` in place from its document/section context.
@@ -364,6 +369,11 @@ pub(crate) fn assign_canonical_ids(doc: &mut SourceDocument) -> CliResult<()> {
     Ok(())
 }
 
+/// Chunk metadata key holding the heading path as a JSON array of strings.
+///
+/// It is the one chunk key persisted as a list. Persistence passes it through unstringified.
+pub(crate) const HEADING_PATH_LIST_KEY: &str = "heading_path_list";
+
 /// Build the source-coordinate metadata a `Memory` chunk carries so a search
 /// result can identify its originating page and section.
 ///
@@ -385,6 +395,8 @@ pub(crate) fn chunk_metadata(
     meta.insert("source_file".into(), Value::String(doc.relative_path.clone()));
     meta.insert("section_anchor".into(), Value::String(section_anchor(section)));
     meta.insert("ordinal".into(), Value::Number(section.ordinal.into()));
+    meta.insert("sub_chunk_index".into(), Value::Number(chunk.sub_chunk_index.into()));
+    meta.insert("body_offset".into(), Value::Number(chunk.body_offset.into()));
 
     if let Some(page_id) = &doc.source_page_id {
         meta.insert("source_page_id".into(), Value::String(page_id.clone()));
@@ -397,6 +409,11 @@ pub(crate) fn chunk_metadata(
     }
     if !section.heading_path.is_empty() {
         meta.insert("heading_path".into(), Value::String(section.heading_path.join(" > ")));
+        // A title may contain " > ", so the joined string cannot be split back. The list can.
+        meta.insert(
+            HEADING_PATH_LIST_KEY.into(),
+            Value::Array(section.heading_path.iter().cloned().map(Value::String).collect()),
+        );
     }
 
     meta
@@ -515,6 +532,8 @@ mod tests {
             token_estimate: 1,
             content_hash: "h".into(),
             sub_chunk_total,
+            sub_chunk_index: 0,
+            body_offset: 0,
         }
     }
 

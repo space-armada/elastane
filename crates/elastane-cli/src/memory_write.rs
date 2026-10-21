@@ -12,7 +12,7 @@ use elastane_core::{DecreeStrength, ServerKeyClass, json_to_grafeo, server_key_c
 use elastane_engine::UpsertOutcome;
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
 use elastane_protocol::{MemoryAddRequest, MemoryUpdateRequest};
-use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
+use elastane_secret_scanner::{Allowlist, Hit, SecretScanPolicy};
 use grafeo::Value;
 
 use crate::memory_ingest::IngestError;
@@ -311,12 +311,13 @@ pub(crate) async fn scan_write(
     context_chars: usize,
     document: &str,
 ) -> Result<ScannedWrite, IngestError> {
-    let (content, mut hits) = scan_body(content, allowlist, policy, context_chars, document).await?;
+    let (content, mut hits, redacted_spans) = scan_body(content, allowlist, policy, context_chars, document).await?;
 
     match scan_caller_metadata(&mut metadata, allowlist, policy, context_chars).await? {
         MetadataScan::Rejected(details) => return Err(IngestError::Invalid(details.render_message())),
         MetadataScan::Hits(metadata_hits) => hits.extend(metadata_hits),
     }
+    secret_scan::adjust_body_offset_property(&mut metadata, &redacted_spans);
     Ok(ScannedWrite {
         content,
         metadata,
@@ -324,18 +325,24 @@ pub(crate) async fn scan_write(
     })
 }
 
-/// Scans a body and applies the policy. Returns the body, redacted when the policy says so, and its
-/// hits.
+/// Scans a body and applies the policy. Returns the body, redacted when the policy says so, its
+/// hits, and the raw spans a redaction removed. The spans are empty unless the body changed. A
+/// `body_offset` on the same write is adjusted by them.
 async fn scan_body(
     content: String,
     allowlist: &Allowlist,
     policy: SecretScanPolicy,
     context_chars: usize,
     document: &str,
-) -> Result<(String, Vec<PersistedScanHit>), IngestError> {
+) -> Result<(String, Vec<PersistedScanHit>, Vec<Hit>), IngestError> {
     let doc_hits = secret_scan::scan_document_text(&content, allowlist.clone())
         .await
         .map_err(IngestError::Message)?;
+    let redacted_spans = if matches!(policy, SecretScanPolicy::Redact) {
+        doc_hits.clone()
+    } else {
+        Vec::new()
+    };
     let doc_outcome = secret_scan::enforce_document_scan(&content, doc_hits, policy, document, context_chars);
     let hits = secret_scan::document_outcome_hits(&doc_outcome);
     let content = match doc_outcome {
@@ -345,7 +352,7 @@ async fn scan_body(
         secret_scan::DocumentScanOutcome::Redact { redacted_text, .. } => redacted_text,
         _ => content,
     };
-    Ok((content, hits))
+    Ok((content, hits, redacted_spans))
 }
 
 /// What an update changes in a node's caller metadata.
@@ -397,6 +404,13 @@ pub(crate) fn plan_update(request: &MemoryUpdateRequest) -> Result<UpdatePlan, I
             "`metadata` and `remove_metadata` are not accepted on an ID with a reserved prefix ({}): the pipeline that owns those nodes writes their metadata",
             reserved_prefix_list()
         )));
+    }
+
+    // New content replaces the text a stored `body_offset` points into, so the stored offset is dropped. Reads then
+    // fall back to the legacy strip. A request that sets its own offset keeps it.
+    let mut remove_keys = remove_keys;
+    if request.content.is_some() && !set_keys.contains_key(secret_scan::BODY_OFFSET_KEY) {
+        remove_keys.push(secret_scan::BODY_OFFSET_KEY.to_owned());
     }
 
     Ok(UpdatePlan {
@@ -460,9 +474,12 @@ pub(crate) async fn scan_update(
     context_chars: usize,
     document: &str,
 ) -> Result<ScannedUpdate, IngestError> {
+    // The spans a redaction of this update's body removed. Empty when the body was not redacted.
+    let mut redacted_spans: Vec<Hit> = Vec::new();
     let (content, body_changed, mut hits) = match body {
         UpdateBody::New(content) => {
-            let (content, hits) = scan_body(content, allowlist, policy, context_chars, document).await?;
+            let (content, hits, spans) = scan_body(content, allowlist, policy, context_chars, document).await?;
+            redacted_spans = spans;
             (content, true, hits)
         }
         UpdateBody::Kept {
@@ -483,14 +500,21 @@ pub(crate) async fn scan_update(
                     (body.to_owned(), false, body_hits)
                 }
                 None => {
-                    let (rescanned, hits) = scan_body(body.to_owned(), allowlist, policy, context_chars, document)
-                        .await
-                        .map_err(|e| match e {
-                            IngestError::Invalid(m) => IngestError::Invalid(format!(
-                                "{m}. The stored content now matches the secret-scan policy: resend corrected `content`"
-                            )),
-                            other => other,
-                        })?;
+                    let (rescanned, hits, spans) = scan_body(
+                        body.to_owned(),
+                        allowlist,
+                        policy,
+                        context_chars,
+                        document,
+                    )
+                    .await
+                    .map_err(|e| match e {
+                        IngestError::Invalid(m) => IngestError::Invalid(format!(
+                            "{m}. The stored content now matches the secret-scan policy: resend corrected `content`"
+                        )),
+                        other => other,
+                    })?;
+                    redacted_spans = spans;
                     let changed = rescanned != body;
                     (rescanned, changed, hits)
                 }
@@ -507,6 +531,7 @@ pub(crate) async fn scan_update(
         }
         MetadataScan::Hits(metadata_hits) => hits.extend(metadata_hits),
     }
+    secret_scan::adjust_body_offset_property(&mut metadata, &redacted_spans);
     Ok(ScannedUpdate {
         content,
         body_changed,
@@ -1450,6 +1475,32 @@ mod tests {
     }
 
     #[test]
+    fn new_content_drops_the_stored_body_offset_but_a_metadata_only_update_keeps_it() {
+        let mut existing = existing_node();
+        existing.insert("body_offset".into(), s("12"));
+
+        // The offset points into the replaced text, so it goes, even on a reserved ID.
+        let mut request = update_request("ingest:doc:docs:g.md:s");
+        request.content = Some("replacement".to_owned());
+        let merged = merge_caller_metadata(&existing, &plan_update(&request).unwrap());
+        assert!(!merged.contains_key("body_offset"));
+        assert_eq!(merged["source_file"], s("old.md"));
+
+        // A request that sets its own offset keeps it.
+        let mut request = update_request("notes:a");
+        request.content = Some("replacement".to_owned());
+        request.metadata = Some([("body_offset".to_owned(), serde_json::json!("3"))].into());
+        let merged = merge_caller_metadata(&existing, &plan_update(&request).unwrap());
+        assert_eq!(merged["body_offset"], s("3"));
+
+        // Without new content the body stands, and so does its offset.
+        let mut request = update_request("notes:a");
+        request.metadata = Some([("k".to_owned(), serde_json::json!(1))].into());
+        let merged = merge_caller_metadata(&existing, &plan_update(&request).unwrap());
+        assert_eq!(merged["body_offset"], s("12"));
+    }
+
+    #[test]
     fn update_refuses_a_newer_revision() {
         let mut request = update_request("notes:a");
         request.content = Some("x".to_owned());
@@ -1647,5 +1698,127 @@ mod tests {
         assert!(scanned.body_changed);
         assert!(!scanned.content.contains(SYNTHETIC_AKIA_KEY));
         assert_eq!(scanned.hits.len(), 1);
+    }
+
+    // ── body_offset follows redaction ───────────────────────────────
+
+    /// A body whose prefix holds a secret, and the offset of the raw content after it.
+    fn secret_prefixed_body() -> (String, usize) {
+        let prefix = format!("[Document: {SYNTHETIC_AKIA_KEY}.md]\n\n");
+        (format!("{prefix}raw"), prefix.len())
+    }
+
+    #[tokio::test]
+    async fn scan_write_moves_body_offset_with_the_redaction() {
+        let (body, offset) = secret_prefixed_body();
+        let scanned = scan_write(
+            body,
+            typed(&[("body_offset", s(&offset.to_string()))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        let Value::String(stored) = &scanned.metadata["body_offset"] else {
+            panic!("body_offset is not a string");
+        };
+        assert_eq!(&scanned.content[stored.parse::<usize>().unwrap()..], "raw");
+    }
+
+    #[tokio::test]
+    async fn scan_write_leaves_body_offset_alone_when_the_policy_flags() {
+        let (body, offset) = secret_prefixed_body();
+        let scanned = scan_write(
+            body,
+            typed(&[("body_offset", s(&offset.to_string()))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Flag,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert_eq!(scanned.metadata["body_offset"], s(&offset.to_string()));
+    }
+
+    #[tokio::test]
+    async fn scan_update_moves_body_offset_for_new_content() {
+        let (body, offset) = secret_prefixed_body();
+        let scanned = scan_update(
+            UpdateBody::New(body),
+            typed(&[("body_offset", s(&offset.to_string()))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        let Value::String(stored) = &scanned.metadata["body_offset"] else {
+            panic!("body_offset is not a string");
+        };
+        assert_eq!(&scanned.content[stored.parse::<usize>().unwrap()..], "raw");
+    }
+
+    #[tokio::test]
+    async fn scan_update_moves_body_offset_when_a_kept_body_is_rescanned() {
+        let (body, offset) = secret_prefixed_body();
+        let scanned = scan_update(
+            UpdateBody::Kept {
+                body: &body,
+                stored_action: Some("flagged"),
+                stored_hits_json: Some("[]"),
+            },
+            typed(&[("body_offset", s(&offset.to_string()))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(scanned.body_changed);
+        let Value::String(stored) = &scanned.metadata["body_offset"] else {
+            panic!("body_offset is not a string");
+        };
+        assert_eq!(&scanned.content[stored.parse::<usize>().unwrap()..], "raw");
+    }
+
+    #[tokio::test]
+    async fn scan_update_keeps_body_offset_for_a_kept_body_with_stored_hits() {
+        let (body, offset) = secret_prefixed_body();
+        let scanned = scan_update(
+            UpdateBody::Kept {
+                body: &body,
+                stored_action: Some("redacted"),
+                stored_hits_json: Some("[]"),
+            },
+            typed(&[("body_offset", s(&offset.to_string()))]),
+            &Allowlist::empty(),
+            SecretScanPolicy::Redact,
+            32,
+            "doc",
+        )
+        .await
+        .unwrap();
+        assert!(!scanned.body_changed);
+        assert_eq!(scanned.metadata["body_offset"], s(&offset.to_string()));
+    }
+
+    #[test]
+    fn the_chunk_keys_are_caller_keys() {
+        let keys: Vec<String> = [
+            "heading_path_list",
+            "sub_chunk_index",
+            "body_offset",
+            "heading_path",
+            "ordinal",
+        ]
+        .iter()
+        .map(|k| (*k).to_owned())
+        .collect();
+        gate_metadata_keys(keys.iter()).unwrap();
     }
 }

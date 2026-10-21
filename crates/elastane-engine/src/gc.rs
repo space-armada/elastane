@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use grafeo::Value;
 
-use elastane_core::{Layer, LayerId};
+use elastane_core::{Layer, LayerId, PageNamespace, parse_section_id};
 
 use crate::{LayerStack, Result};
 
@@ -37,12 +37,6 @@ pub const GC_ORPHAN_SCAN_ACTOR: &str = "system:gc:orphan-scan";
 /// [`GC_ORPHAN_SCAN_ACTOR`] so the timeline carries both halves of the
 /// soft-delete lifecycle.
 pub const GC_REVIVE_ACTOR: &str = "system:gc:revive";
-
-/// Static prefix shared by every document canonical ID. Kept in sync with the
-/// authoritative copy in the CLI ingestion module. Promoting the constant to a
-/// shared crate is left for a future change that already modifies write-side
-/// ingestion code.
-const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
 
 /// Configuration for an orphan scan.
 #[derive(Debug, Clone)]
@@ -237,11 +231,7 @@ fn read_ingest_doc_rows(layer: &dyn Layer) -> Result<Vec<IngestDocRow>> {
             // evidence nor candidates.
             _ => continue,
         };
-        let suffix = match canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX) {
-            Some(s) => s,
-            None => continue,
-        };
-        let (source_dir, relative_path) = match parse_namespace_key(suffix) {
+        let (source_dir, relative_path) = match parse_namespace_key(&canonical_id) {
             Some(ns) => ns,
             None => continue,
         };
@@ -255,20 +245,15 @@ fn read_ingest_doc_rows(layer: &dyn Layer) -> Result<Vec<IngestDocRow>> {
     Ok(rows)
 }
 
-/// Splits the post-prefix suffix on `:` and returns `(source_dir,
-/// relative_path)`. Returns `None` when the suffix has fewer than three
-/// `:`-delimited segments (i.e. the canonical ID is missing the
-/// `section_anchor` component and therefore is not a well-formed document
-/// canonical ID).
-fn parse_namespace_key(suffix: &str) -> Option<(String, String)> {
-    let mut parts = suffix.splitn(3, ':');
-    let source_dir = parts.next()?;
-    let relative_path = parts.next()?;
-    let _anchor = parts.next()?;
-    if source_dir.is_empty() || relative_path.is_empty() {
+/// Returns `(source_dir, relative_path)` for an `ingest:doc:` canonical ID, by the parse the ingest mint shares.
+/// Returns `None` for any other ID, and for a document ID that is missing a keying segment or its `section_anchor`
+/// component, since that is not a well-formed document canonical ID.
+fn parse_namespace_key(canonical_id: &str) -> Option<(String, String)> {
+    let parsed = parse_section_id(canonical_id)?;
+    if parsed.namespace != PageNamespace::IngestDoc {
         return None;
     }
-    Some((source_dir.to_owned(), relative_path.to_owned()))
+    Some((parsed.first_segment.to_owned(), parsed.second_segment?.to_owned()))
 }
 
 /// `ceil(total_live_nodes * fraction)`. Negative or NaN fractions clamp to
@@ -287,45 +272,57 @@ mod tests {
 
     #[test]
     fn parses_three_segment_namespace_key() {
-        let key = parse_namespace_key("docs:guide/intro.md:setup").unwrap();
+        let key = parse_namespace_key("ingest:doc:docs:guide/intro.md:setup").unwrap();
         assert_eq!(key, ("docs".to_owned(), "guide/intro.md".to_owned()));
     }
 
     #[test]
     fn parses_repo_and_corpus_form_namespace_keys() {
         // The markers contain `/` and never `:`, so the first segment still ends at the first colon.
-        let repo = parse_namespace_key("@repo/github.com/org/web:docs/guide.md:setup#a1b2c3d4").unwrap();
+        let repo = parse_namespace_key("ingest:doc:@repo/github.com/org/web:docs/guide.md:setup#a1b2c3d4").unwrap();
         assert_eq!(
             repo,
             ("@repo/github.com/org/web".to_owned(), "docs/guide.md".to_owned())
         );
-        let corpus = parse_namespace_key("@corpus/wiki:sub/a.md:intro").unwrap();
+        let corpus = parse_namespace_key("ingest:doc:@corpus/wiki:sub/a.md:intro").unwrap();
         assert_eq!(corpus, ("@corpus/wiki".to_owned(), "sub/a.md".to_owned()));
     }
 
     #[test]
     fn parses_namespace_key_with_hash_suffix() {
-        let key = parse_namespace_key("docs:guide/intro.md:setup#a1b2c3d4").unwrap();
+        let key = parse_namespace_key("ingest:doc:docs:guide/intro.md:setup#a1b2c3d4").unwrap();
         assert_eq!(key, ("docs".to_owned(), "guide/intro.md".to_owned()));
     }
 
     #[test]
     fn parses_namespace_key_preserves_path_separators() {
-        let key = parse_namespace_key("repo:a/b/c.md:section/sub").unwrap();
+        let key = parse_namespace_key("ingest:doc:repo:a/b/c.md:section/sub").unwrap();
         assert_eq!(key, ("repo".to_owned(), "a/b/c.md".to_owned()));
     }
 
     #[test]
     fn rejects_short_namespace_keys() {
-        assert!(parse_namespace_key("docs").is_none());
-        assert!(parse_namespace_key("docs:guide.md").is_none());
+        assert!(parse_namespace_key("ingest:doc:docs").is_none());
+        assert!(parse_namespace_key("ingest:doc:docs:guide.md").is_none());
         assert!(parse_namespace_key("").is_none());
     }
 
     #[test]
     fn rejects_empty_segments() {
-        assert!(parse_namespace_key(":guide.md:setup").is_none());
-        assert!(parse_namespace_key("docs::setup").is_none());
+        assert!(parse_namespace_key("ingest:doc::guide.md:setup").is_none());
+        assert!(parse_namespace_key("ingest:doc:docs::setup").is_none());
+    }
+
+    #[test]
+    fn rejects_an_empty_anchor() {
+        assert!(parse_namespace_key("ingest:doc:docs:guide.md:").is_none());
+    }
+
+    #[test]
+    fn only_document_ids_have_a_namespace() {
+        assert!(parse_namespace_key("ingest:commit:repo:abc123").is_none());
+        assert!(parse_namespace_key("wiki:page:slug:intro").is_none());
+        assert!(parse_namespace_key("docs:guide.md:setup").is_none());
     }
 
     #[test]

@@ -61,14 +61,9 @@ use std::collections::HashSet;
 
 use grafeo::Value;
 
-use elastane_core::{Layer, LayerId};
+use elastane_core::{DOC_CANONICAL_ID_PREFIX, Layer, LayerId, PageNamespace, parse_section_id};
 
 use crate::{LayerStack, Result};
-
-/// Static prefix shared by every document canonical ID. Kept in sync with the
-/// authoritative copy in the CLI ingestion module and the matching constant
-/// in [`crate::gc`].
-const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
 
 /// Default minimum Jaccard similarity for the body-similarity rule. A score
 /// below this threshold causes the rule to skip the orphan.
@@ -664,7 +659,7 @@ fn top_and_runner_up_scores(scored: &[(&LiveRow, f64)]) -> (Option<f64>, Option<
 /// can spot "leaf-level orphan" (stem `""`) versus "nested orphan" (stem
 /// ending in `/`).
 fn anchor_stem(section_anchor: &str) -> String {
-    let base = section_anchor.split('#').next().unwrap_or(section_anchor);
+    let base = elastane_core::strip_sub_chunk_suffix(section_anchor);
     match base.rfind('/') {
         Some(idx) => base[..=idx].to_owned(),
         None => String::new(),
@@ -742,11 +737,7 @@ fn read_soft_marked_orphan_rows(layer: &dyn Layer) -> Result<Vec<OrphanRow>> {
             // simply cannot win the body-similarity rule.
             _ => String::new(),
         };
-        let suffix = match canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX) {
-            Some(s) => s,
-            None => continue,
-        };
-        let (source_dir, relative_path, section_anchor) = match parse_namespace_and_anchor(suffix) {
+        let (source_dir, relative_path, section_anchor) = match parse_namespace_and_anchor(&canonical_id) {
             Some(parts) => parts,
             None => continue,
         };
@@ -785,8 +776,7 @@ fn read_live_namespace_rows(layer: &dyn Layer, source_dir: &str, relative_path: 
             Some(Value::String(s)) => s.to_string(),
             _ => String::new(),
         };
-        let suffix = canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX).unwrap_or("");
-        let section_anchor = match parse_namespace_and_anchor(suffix) {
+        let section_anchor = match parse_namespace_and_anchor(&canonical_id) {
             Some((_, _, anchor)) => anchor,
             None => continue,
         };
@@ -799,24 +789,19 @@ fn read_live_namespace_rows(layer: &dyn Layer, source_dir: &str, relative_path: 
     Ok(rows)
 }
 
-/// Splits the post-prefix suffix on `:` and returns `(source_dir,
-/// relative_path, section_anchor)`. The section anchor is returned as the
-/// raw third segment (still carrying any `#<hash>` suffix); callers that
-/// need the hash-stripped form pass it through [`anchor_stem`]. Returns
-/// `None` when the suffix has fewer than three `:`-delimited segments or
-/// any segment is empty.
-fn parse_namespace_and_anchor(suffix: &str) -> Option<(String, String, String)> {
-    let mut parts = suffix.splitn(3, ':');
-    let source_dir = parts.next()?;
-    let relative_path = parts.next()?;
-    let section_anchor = parts.next()?;
-    if source_dir.is_empty() || relative_path.is_empty() || section_anchor.is_empty() {
+/// Returns `(source_dir, relative_path, section_anchor)` for an `ingest:doc:` canonical ID, by the parse the ingest mint
+/// shares. The section anchor is returned as everything after the keying segments (still carrying any `#<hash>`
+/// suffix); callers that need the hash-stripped form pass it through [`anchor_stem`]. Returns `None` for any other ID,
+/// and when a keying segment or the anchor is empty.
+fn parse_namespace_and_anchor(canonical_id: &str) -> Option<(String, String, String)> {
+    let parsed = parse_section_id(canonical_id)?;
+    if parsed.namespace != PageNamespace::IngestDoc {
         return None;
     }
     Some((
-        source_dir.to_owned(),
-        relative_path.to_owned(),
-        section_anchor.to_owned(),
+        parsed.first_segment.to_owned(),
+        parsed.second_segment?.to_owned(),
+        parsed.anchor_with_suffix.to_owned(),
     ))
 }
 
@@ -841,6 +826,14 @@ mod tests {
         assert_eq!(anchor_stem("setup#abcd1234"), "");
         assert_eq!(anchor_stem("setup/configure#abcd1234"), "setup/");
         assert_eq!(anchor_stem("a/b/c#deadbeef"), "a/b/");
+    }
+
+    #[test]
+    fn anchor_stem_keeps_a_native_hash_in_the_anchor() {
+        // Only an eight-hex-character suffix is a sub-chunk suffix. Any other `#` is part of the anchor.
+        assert_eq!(anchor_stem("a#b/c"), "a#b/");
+        assert_eq!(anchor_stem("a#b/c#abcd1234"), "a#b/");
+        assert_eq!(anchor_stem("notes#1"), "");
     }
 
     #[test]
@@ -884,7 +877,7 @@ mod tests {
 
     #[test]
     fn parse_namespace_and_anchor_extracts_three_segments() {
-        let parts = parse_namespace_and_anchor("docs:guide/intro.md:setup").unwrap();
+        let parts = parse_namespace_and_anchor("ingest:doc:docs:guide/intro.md:setup").unwrap();
         assert_eq!(parts.0, "docs");
         assert_eq!(parts.1, "guide/intro.md");
         assert_eq!(parts.2, "setup");
@@ -892,11 +885,11 @@ mod tests {
 
     #[test]
     fn parse_namespace_and_anchor_reads_repo_and_corpus_form_ids() {
-        let repo = parse_namespace_and_anchor("@repo/github.com/org/web:docs/guide.md:setup/db").unwrap();
+        let repo = parse_namespace_and_anchor("ingest:doc:@repo/github.com/org/web:docs/guide.md:setup/db").unwrap();
         assert_eq!(repo.0, "@repo/github.com/org/web");
         assert_eq!(repo.1, "docs/guide.md");
         assert_eq!(repo.2, "setup/db");
-        let corpus = parse_namespace_and_anchor("@corpus/wiki:a.md:intro").unwrap();
+        let corpus = parse_namespace_and_anchor("ingest:doc:@corpus/wiki:a.md:intro").unwrap();
         assert_eq!(
             corpus,
             ("@corpus/wiki".to_owned(), "a.md".to_owned(), "intro".to_owned())
@@ -905,17 +898,24 @@ mod tests {
 
     #[test]
     fn parse_namespace_and_anchor_retains_hash_suffix_on_anchor() {
-        let parts = parse_namespace_and_anchor("docs:guide.md:setup#abcd1234").unwrap();
+        let parts = parse_namespace_and_anchor("ingest:doc:docs:guide.md:setup#abcd1234").unwrap();
         assert_eq!(parts.2, "setup#abcd1234");
     }
 
     #[test]
     fn parse_namespace_and_anchor_rejects_short_or_empty_segments() {
-        assert!(parse_namespace_and_anchor("docs").is_none());
-        assert!(parse_namespace_and_anchor("docs:guide.md").is_none());
-        assert!(parse_namespace_and_anchor(":guide.md:setup").is_none());
-        assert!(parse_namespace_and_anchor("docs::setup").is_none());
-        assert!(parse_namespace_and_anchor("docs:guide.md:").is_none());
+        assert!(parse_namespace_and_anchor("ingest:doc:docs").is_none());
+        assert!(parse_namespace_and_anchor("ingest:doc:docs:guide.md").is_none());
+        assert!(parse_namespace_and_anchor("ingest:doc::guide.md:setup").is_none());
+        assert!(parse_namespace_and_anchor("ingest:doc:docs::setup").is_none());
+        assert!(parse_namespace_and_anchor("ingest:doc:docs:guide.md:").is_none());
+    }
+
+    #[test]
+    fn parse_namespace_and_anchor_ignores_other_namespaces() {
+        assert!(parse_namespace_and_anchor("ingest:commit:repo:abc123").is_none());
+        assert!(parse_namespace_and_anchor("wiki:page:slug:intro").is_none());
+        assert!(parse_namespace_and_anchor("docs:guide.md:setup").is_none());
     }
 
     // ── apply_lineage_edges ────────────────────────────────────────────

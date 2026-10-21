@@ -49,15 +49,11 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use elastane_core::LayerRegistry;
+use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, LayerRegistry};
 use elastane_inference::{ExtractionContext, ExtractionProvider, MemoryType, RateLimitConfig, RateLimited};
 use grafeo::Value;
 
 use crate::{CliError, CliResult, instance, serve, transport};
-
-/// Canonical-id prefix shared by every ingested document chunk; the eligibility
-/// gate for enrichment.
-const DOC_NODE_PREFIX: &str = "ingest:doc:";
 
 /// Actor recorded for nodes and edges this pass writes (mirrors the
 /// `crossref-seed` convention).
@@ -105,23 +101,11 @@ pub(crate) struct Projection {
 }
 
 /// The page a chunk belongs to: its canonical id with the section anchor removed,
-/// i.e. the first four colon-delimited segments `ingest:doc:{seg_a}:{seg_b}`.
-/// `seg_a`/`seg_b` are colon-free by construction (validated at ingest in
-/// `source_document.rs`), so the section anchor — which may itself carry colons —
-/// is everything from the fifth segment on. Derived purely from the canonical id
-/// the scan already collects, mirroring the orphan-GC namespace grouping; a
-/// malformed id with fewer than four colons groups under itself.
+/// i.e. `ingest:doc:{seg_a}:{seg_b}`. Derived purely from the canonical id the
+/// scan already collects, by the parse the mint shares. A malformed id groups
+/// under itself.
 fn page_key(canonical_id: &str) -> &str {
-    let mut colons = 0;
-    for (idx, ch) in canonical_id.char_indices() {
-        if ch == ':' {
-            colons += 1;
-            if colons == 4 {
-                return &canonical_id[..idx];
-            }
-        }
-    }
-    canonical_id
+    elastane_core::page_key_of(canonical_id).unwrap_or(canonical_id)
 }
 
 /// Project the token/page cost of a layer's eligible chunks. Per-layer because a

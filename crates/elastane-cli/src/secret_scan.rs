@@ -271,6 +271,211 @@ pub(crate) fn parse_persisted_hits(json: &str) -> Option<Vec<PersistedScanHit>> 
         .collect()
 }
 
+/// The chunk key holding the byte offset where a chunk's raw content starts in its stored body.
+pub(crate) const BODY_OFFSET_KEY: &str = "body_offset";
+
+/// The `body_offset` a redaction writes when one of its spans straddles the offset.
+///
+/// No offset is right then, since the raw start now lies inside a marker. Readers treat a negative
+/// offset as out of range and return the body whole, flagged as unstripped.
+pub(crate) const BODY_OFFSET_STRADDLED: i64 = -1;
+
+/// The `body_offset` after `hits` are redacted out of the body.
+///
+/// The spans are merged and given markers the way [`redact_text`] does it. Each merged span that ends at or
+/// before `offset` moves the offset by its marker length minus its own length. A span that starts before the
+/// offset and ends after it returns [`BODY_OFFSET_STRADDLED`]. A span at or past the offset leaves it alone.
+pub(crate) fn adjust_body_offset(hits: &[Hit], offset: usize) -> i64 {
+    let mut sorted: Vec<&Hit> = hits.iter().collect();
+    sorted.sort_by_key(|h| (h.start, h.end));
+
+    let mut shift: i64 = 0;
+    let mut i = 0;
+    while i < sorted.len() {
+        let start = sorted[i].start;
+        let mut end = sorted[i].end;
+        // The marker carries the leftmost rule, as in `redact_text`.
+        let marker_len = "[REDACTED:".len() + sorted[i].rule_id.len() + "]".len();
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].start <= end {
+            end = end.max(sorted[j].end);
+            j += 1;
+        }
+        if start < offset && end > offset {
+            return BODY_OFFSET_STRADDLED;
+        }
+        if end > offset {
+            // Merged spans only move right, so none of the rest is before the offset.
+            break;
+        }
+        shift += marker_len as i64 - (end - start) as i64;
+        i = j;
+    }
+    offset as i64 + shift
+}
+
+/// Adjusts the `body_offset` among `properties` for the redaction of `hits` from the body.
+///
+/// A property that is absent, or holds no non-negative integer, is left alone. The adjusted offset
+/// keeps the type the property had: a string stays a string, and a number stays a number.
+pub(crate) fn adjust_body_offset_property(properties: &mut HashMap<String, Value>, hits: &[Hit]) {
+    if hits.is_empty() {
+        return;
+    }
+    let Some(current) = properties.get(BODY_OFFSET_KEY) else {
+        return;
+    };
+    let (offset, as_string) = match current {
+        Value::String(s) => (s.parse::<i64>().ok(), true),
+        Value::Int64(n) => (Some(*n), false),
+        _ => (None, false),
+    };
+    let Some(offset) = offset.and_then(|o| usize::try_from(o).ok()) else {
+        return;
+    };
+    let adjusted = adjust_body_offset(hits, offset);
+    let value = if as_string {
+        Value::String(adjusted.to_string().into())
+    } else {
+        Value::Int64(adjusted)
+    };
+    properties.insert(BODY_OFFSET_KEY.to_owned(), value);
+}
+
+#[cfg(test)]
+mod body_offset_tests {
+    use super::*;
+
+    fn hit(rule_id: &str, start: usize, end: usize) -> Hit {
+        Hit {
+            rule_id: rule_id.to_owned(),
+            start,
+            end,
+        }
+    }
+
+    /// Redacts `text` and checks that the adjusted offset still points at `raw`.
+    fn assert_offset_follows(text: &str, hits: &[Hit], offset: usize, raw: &str) {
+        let (redacted, _) = redact_text(text, hits);
+        let adjusted = adjust_body_offset(hits, offset);
+        assert!(adjusted >= 0, "straddled: {adjusted}");
+        assert_eq!(&redacted[adjusted as usize..], raw);
+    }
+
+    #[test]
+    fn no_hits_leave_the_offset() {
+        assert_eq!(adjust_body_offset(&[], 42), 42);
+    }
+
+    #[test]
+    fn a_span_before_the_offset_shifts_it_by_the_marker_difference() {
+        // The secret sits in the prefix, and the marker is longer than the span.
+        let text = "[Document: sk-1]\n\nbody";
+        let hits = [hit("k", 11, 15)];
+        assert_offset_follows(text, &hits, text.find("body").unwrap(), "body");
+        // A marker shorter than its span shifts the offset down.
+        let long = "[Document: AAAAAAAAAAAAAAAAAAAAAAAAAAAA]\n\nbody";
+        let hits = [hit("k", 11, 39)];
+        assert_offset_follows(long, &hits, long.find("body").unwrap(), "body");
+    }
+
+    #[test]
+    fn spans_after_the_offset_leave_it_alone() {
+        let text = "prefix\n\nbody AKIAIOSFODNN7EXAMPLE";
+        let offset = text.find("body").unwrap();
+        let start = text.find("AKIA").unwrap();
+        let hits = [hit("aws-access-token", start, start + 20)];
+        assert_eq!(adjust_body_offset(&hits, offset), offset as i64);
+    }
+
+    #[test]
+    fn a_span_starting_at_the_offset_leaves_it_alone() {
+        let text = "prefix\n\nAKIAIOSFODNN7EXAMPLE tail";
+        let offset = text.find("AKIA").unwrap();
+        let hits = [hit("aws-access-token", offset, offset + 20)];
+        assert_offset_follows(text, &hits, offset, "[REDACTED:aws-access-token] tail");
+    }
+
+    #[test]
+    fn a_span_ending_at_the_offset_shifts_it() {
+        let text = "secret1234\nbody";
+        let hits = [hit("r", 0, 10)];
+        assert_offset_follows(text, &hits, 10, "\nbody");
+    }
+
+    #[test]
+    fn overlapping_and_touching_spans_merge_with_the_leftmost_rule() {
+        let text = "0123456789abcdefghij\n\nbody";
+        let offset = text.find("body").unwrap();
+        // Two overlapping spans and one touching: a single marker named for the leftmost rule.
+        let hits = [hit("beta", 3, 9), hit("alpha", 0, 6), hit("gamma", 9, 12)];
+        assert_offset_follows(text, &hits, offset, "body");
+        let (redacted, _) = redact_text(text, &hits);
+        assert!(redacted.starts_with("[REDACTED:alpha]"));
+    }
+
+    #[test]
+    fn several_spans_before_the_offset_each_shift_it() {
+        let text = "aaaa bbbb cccc\n\nbody";
+        let offset = text.find("body").unwrap();
+        let hits = [hit("x", 0, 4), hit("yy", 5, 9), hit("zzz", 10, 14)];
+        assert_offset_follows(text, &hits, offset, "body");
+    }
+
+    #[test]
+    fn a_span_that_straddles_the_offset_returns_the_sentinel() {
+        let text = "prefix\n\nbody";
+        assert_eq!(adjust_body_offset(&[hit("r", 3, 10)], 8), BODY_OFFSET_STRADDLED);
+        // A merged span straddles even when no single hit does.
+        let hits = [hit("r", 3, 7), hit("s", 7, 10)];
+        assert_eq!(adjust_body_offset(&hits, 8), BODY_OFFSET_STRADDLED);
+        assert_eq!(text.len(), 12);
+    }
+
+    #[test]
+    fn the_property_keeps_its_type() {
+        let hits = [hit("k", 0, 4)];
+        let marker = "[REDACTED:k]".len() as i64;
+        let mut props: HashMap<String, Value> = HashMap::new();
+        props.insert(BODY_OFFSET_KEY.to_owned(), Value::String("10".into()));
+        adjust_body_offset_property(&mut props, &hits);
+        assert_eq!(
+            props[BODY_OFFSET_KEY],
+            Value::String((10 + marker - 4).to_string().into())
+        );
+
+        props.insert(BODY_OFFSET_KEY.to_owned(), Value::Int64(10));
+        adjust_body_offset_property(&mut props, &hits);
+        assert_eq!(props[BODY_OFFSET_KEY], Value::Int64(10 + marker - 4));
+    }
+
+    #[test]
+    fn the_property_helper_leaves_odd_values_alone() {
+        let hits = [hit("k", 0, 4)];
+        let mut props: HashMap<String, Value> = HashMap::new();
+        adjust_body_offset_property(&mut props, &hits);
+        assert!(props.is_empty());
+        for odd in [
+            Value::String("junk".into()),
+            Value::String("-1".into()),
+            Value::Int64(-1),
+        ] {
+            props.insert(BODY_OFFSET_KEY.to_owned(), odd.clone());
+            adjust_body_offset_property(&mut props, &hits);
+            assert_eq!(props[BODY_OFFSET_KEY], odd);
+        }
+    }
+
+    #[test]
+    fn the_property_helper_writes_the_sentinel_in_the_property_type() {
+        let hits = [hit("k", 2, 9)];
+        let mut props: HashMap<String, Value> = HashMap::new();
+        props.insert(BODY_OFFSET_KEY.to_owned(), Value::String("5".into()));
+        adjust_body_offset_property(&mut props, &hits);
+        assert_eq!(props[BODY_OFFSET_KEY], Value::String("-1".into()));
+    }
+}
+
 /// Scan `text` against the vendored ruleset with an in-scope allowlist,
 /// choosing sync vs. `spawn_blocking` based on `LARGE_DOC_THRESHOLD_BYTES`.
 ///

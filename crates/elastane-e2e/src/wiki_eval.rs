@@ -171,13 +171,11 @@ pub type Section = (String, String);
 /// Shared by the dev-report bench (`benches/wiki_eval.rs`) and the gated
 /// invariants (`tests/wiki_eval_invariants.rs`) so both score against one rule.
 pub fn resolve_section(canonical_id: &str) -> Option<Section> {
-    let rest = canonical_id.strip_prefix("ingest:doc:")?;
-    // relative_path and section_anchor never contain ':' (rejected at ingestion),
-    // so the first two ':' separators bound source_dir and relative_path.
-    let mut parts = rest.splitn(3, ':');
-    let _source_dir = parts.next()?;
-    let page = parts.next()?;
-    let anchor = parts.next()?;
-    let anchor = anchor.split('#').next().unwrap_or(anchor);
-    Some((page.to_owned(), anchor.to_owned()))
+    let parsed = elastane_core::parse_section_id(canonical_id)?;
+    if parsed.namespace != elastane_core::PageNamespace::IngestDoc {
+        return None;
+    }
+    // The two keying segments are colon-free, so the parse is positional. The anchor is everything after them. It may
+    // hold `:` and `#`, and only a trailing eight-hex-character suffix is dropped.
+    Some((parsed.second_segment?.to_owned(), parsed.anchor.to_owned()))
 }

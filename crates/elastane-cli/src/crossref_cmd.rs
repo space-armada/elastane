@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use elastane_core::Layer;
+use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, Layer};
 use grafeo::Value;
 use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
@@ -44,7 +44,6 @@ use crate::{CliError, CliResult, instance, transport};
 const REFERENCE_LABEL: &str = "Reference";
 const REFERENCES_EDGE_TYPE: &str = "REFERENCES";
 const CROSSREF_ACTOR: &str = "crossref-seed";
-const DOC_NODE_PREFIX: &str = "ingest:doc:";
 
 /// A stable-reference token recognized in a document body. `token` is the full
 /// match (`FOO-123`); `key` is the leading key segment (`FOO`), kept as a node

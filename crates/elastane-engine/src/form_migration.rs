@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 
 use grafeo::Value;
 
+use elastane_core::{PageNamespace, parse_section_id};
 use elastane_protocol::{DocPageKey, FormMigrationReport, MigratedFile};
 
 use crate::lineage::{
@@ -32,9 +33,6 @@ use crate::{Error, LayerStack, Result};
 /// from the lineage actors, so an operator can tell an ingest-time retire from a GC retire.
 pub const FORM_MIGRATION_ACTOR: &str = "system:ingest:form-migration";
 
-/// Static prefix shared by every document canonical ID.
-const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
-
 /// One live section of a page: its canonical ID and the anchor part of it.
 #[derive(Debug, Clone)]
 struct LiveSection {
@@ -44,7 +42,7 @@ struct LiveSection {
 
 /// The anchor without its `#hash` sub-chunk suffix.
 fn anchor_base(anchor: &str) -> &str {
-    anchor.split('#').next().unwrap_or(anchor)
+    elastane_core::strip_sub_chunk_suffix(anchor)
 }
 
 /// Reads the live sections of the pages in `wanted`, in one pass over the layer's live memories.
@@ -66,23 +64,23 @@ fn read_live_pages(
         let Some(Value::String(canonical_id)) = row.first() else {
             continue;
         };
-        let Some(suffix) = canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX) else {
+        let Some(parsed) = parse_section_id(canonical_id) else {
             continue;
         };
-        let mut parts = suffix.splitn(3, ':');
-        let (Some(namespace), Some(name), Some(anchor)) = (parts.next(), parts.next(), parts.next()) else {
+        let (PageNamespace::IngestDoc, Some(name)) = (parsed.namespace, parsed.second_segment) else {
             continue;
         };
         let key = DocPageKey {
-            namespace: namespace.to_owned(),
+            namespace: parsed.first_segment.to_owned(),
             name: name.to_owned(),
         };
         if !wanted.contains(&key) {
             continue;
         }
+        // The anchor keeps its sub-chunk suffix, so the exact-match rule below tells sub-chunks apart.
         pages.entry(key).or_default().push(LiveSection {
             canonical_id: canonical_id.to_string(),
-            anchor: anchor.to_owned(),
+            anchor: parsed.anchor_with_suffix.to_owned(),
         });
     }
     for sections in pages.values_mut() {
@@ -246,6 +244,22 @@ mod tests {
 
     fn a_file() -> MigratedFile {
         file(("@repo/github.com/o/r", "docs/a.md"), ("docs", "a.md"))
+    }
+
+    fn section(id: &str, anchor: &str) -> LiveSection {
+        LiveSection {
+            canonical_id: id.to_owned(),
+            anchor: anchor.to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_hash_free_match_keeps_a_native_hash_in_the_anchor() {
+        // Both forms split the section, so their sub-chunk hashes differ. The `#` inside the anchor stays.
+        let legacy = section("old", "notes#1#aaaaaaaa");
+        let own = [section("new", "notes#1#bbbbbbbb"), section("other", "notes#2#bbbbbbbb")];
+        assert_eq!(anchor_base("notes#1#aaaaaaaa"), "notes#1");
+        assert_eq!(successor_of(&legacy, std::slice::from_ref(&legacy), &own), Some("new"));
     }
 
     #[test]

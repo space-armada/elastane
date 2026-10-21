@@ -1275,6 +1275,14 @@ impl From<SyncConflictArg> for SyncConflictStrategy {
     }
 }
 
+impl From<elastane_core::PageKeyError> for CliError {
+    fn from(err: elastane_core::PageKeyError) -> Self {
+        CliError::IngestDocs {
+            reason: err.reason().to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 enum CliError {
     #[error("unknown template `{name}`. Valid templates: {valid}")]

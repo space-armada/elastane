@@ -628,6 +628,8 @@ mod tests {
                         token_estimate: 4,
                         content_hash: String::new(),
                         sub_chunk_total: 1,
+                        sub_chunk_index: 0,
+                        body_offset: 0,
                     }],
                 }],
             };
@@ -638,6 +640,17 @@ mod tests {
             crate::source_document::assign_canonical_ids(&mut doc).unwrap();
             Ok(doc)
         }
+    }
+
+    #[tokio::test]
+    async fn fetched_chunks_carry_the_order_and_text_keys() {
+        let connector = FakeConnector::unversioned(2, &["1"]);
+        let doc = connector.fetch_page("1").await.unwrap();
+        let section = &doc.sections[0];
+        let meta = crate::source_document::chunk_metadata(&doc, section, &section.chunks[0]);
+        assert_eq!(meta["sub_chunk_index"], serde_json::json!(0));
+        assert_eq!(meta["body_offset"], serde_json::json!(0));
+        assert_eq!(meta["heading_path_list"], serde_json::json!(["Page 1"]));
     }
 
     #[tokio::test]

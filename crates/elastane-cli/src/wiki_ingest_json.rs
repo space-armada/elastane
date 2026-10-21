@@ -253,6 +253,26 @@ mod tests {
     }
 
     #[test]
+    fn every_chunk_carries_the_order_and_text_keys() {
+        let docs = parse_from_json(&valid_envelope()).unwrap();
+        let doc = &docs[0];
+        for section in &doc.sections {
+            for chunk in &section.chunks {
+                let meta = crate::source_document::chunk_metadata(doc, section, chunk);
+                assert_eq!(meta["sub_chunk_index"], serde_json::json!(0));
+                // Connector bodies carry no prefix, so the raw content starts at zero.
+                assert_eq!(meta["body_offset"], serde_json::json!(0));
+                assert_eq!(
+                    meta["heading_path_list"],
+                    serde_json::json!(section.heading_path),
+                    "{}",
+                    chunk.canonical_id
+                );
+            }
+        }
+    }
+
+    #[test]
     fn parses_multiple_documents() {
         let payload = serde_json::json!({
             "schema_version": 1,

@@ -81,6 +81,28 @@ pub(crate) struct PreparedBatch {
     /// Positions of items whose live node already holds this content, so they cost no embedding.
     /// [`persist_batch`] checks each again before it writes.
     pub unchanged: HashSet<usize>,
+    /// Positions of items whose live node holds the same body under the active embedding config, so the node's vector
+    /// is carried forward and they cost no embedding even when their metadata changed. [`persist_batch`] checks each
+    /// again before it writes.
+    pub carried: HashSet<usize>,
+}
+
+/// The stored vector to keep when a write replaces a node with the same body.
+///
+/// The vector stays only when the stored body is byte-equal to the new one and the stored embedding config is the
+/// active one. A different body or config needs a new vector.
+fn carried_embedding(
+    existing: &HashMap<String, grafeo::Value>,
+    body: &str,
+    active_config_id: Option<i64>,
+) -> Option<grafeo::Value> {
+    let active = active_config_id?;
+    let same_body = matches!(existing.get("body"), Some(grafeo::Value::String(s)) if &**s == body);
+    let same_config = matches!(existing.get("embedding_config_id"), Some(grafeo::Value::Int64(c)) if *c == active);
+    match existing.get("embedding") {
+        Some(vector @ grafeo::Value::Vector(_)) if same_body && same_config => Some(vector.clone()),
+        _ => None,
+    }
 }
 
 /// Reads the live nodes a batch is about to overwrite.
@@ -182,8 +204,14 @@ pub(crate) async fn prepare_batch(
         } else {
             label_from_meta
         };
+        // Redaction moves the raw content, so the chunk's `body_offset` follows the spans before it. The raw hits
+        // carry the span ends, which the outcome's tuples do not.
+        let redacted_spans = matches!(policy, SecretScanPolicy::Redact).then(|| hits.clone());
         let mut outcome =
             crate::secret_scan::enforce_document_scan(&item.content, hits, policy, &document_label, context_chars);
+        if let (DocumentScanOutcome::Redact { .. }, Some(spans)) = (&outcome, &redacted_spans) {
+            crate::secret_scan::adjust_body_offset_property(&mut plans[i].caller_keys, spans);
+        }
 
         // Metadata values are scanned too, including strings nested in lists
         // and maps. A rejection there rejects the item like a body hit does.
@@ -206,6 +234,7 @@ pub(crate) async fn prepare_batch(
     // Find the items that would change nothing, so they are not embedded. Only a real run with a provider pays for
     // embeddings, so only that run reads the live nodes.
     let mut unchanged: HashSet<usize> = HashSet::new();
+    let mut carried: HashSet<usize> = HashSet::new();
     if let (Some(live_nodes), Some(_), false) = (live_nodes, embedding_provider, dry_run) {
         let candidates: Vec<usize> = (0..request_items.len())
             .filter(|&i| !matches!(item_outcomes[i], DocumentScanOutcome::Reject { .. }))
@@ -237,6 +266,9 @@ pub(crate) async fn prepare_batch(
             );
             if elastane_engine::diff_properties_match(&existing, &properties, &non_diffable) {
                 unchanged.insert(i);
+            } else if properties.contains_key("embedding") {
+                // The body and the embedding config match, so the write keeps the stored vector.
+                carried.insert(i);
             }
         }
     }
@@ -246,14 +278,14 @@ pub(crate) async fn prepare_batch(
     // boundary at all. Skipped in dry-run because the prediction is independent
     // of embedding values (they're in non_diffable), so a provider call would
     // burn quota and produce no signal the caller can observe. An item whose
-    // live node already holds the same content is skipped too.
+    // live node already holds the same body under the active config is skipped too, since its vector is kept.
     let embed_targets: Vec<(usize, &str)> = request_items
         .iter()
         .enumerate()
         .zip(item_outcomes.iter())
         .filter_map(|((i, item), outcome)| match outcome {
             DocumentScanOutcome::Reject { .. } => None,
-            _ if unchanged.contains(&i) => None,
+            _ if unchanged.contains(&i) || carried.contains(&i) => None,
             _ => Some((i, item.content.as_str())),
         })
         .collect();
@@ -282,6 +314,7 @@ pub(crate) async fn prepare_batch(
         metadata_hits,
         embeddings_by_index,
         unchanged,
+        carried,
     })
 }
 
@@ -305,7 +338,11 @@ fn item_properties(
 ) -> HashMap<String, grafeo::Value> {
     let mut hits = crate::secret_scan::document_outcome_hits(outcome);
     hits.extend(metadata_hits.iter().cloned());
-    compose_properties(
+    let carried = match (&embedding, existing) {
+        (None, Some(existing)) => carried_embedding(existing, &item.content, embedding_config_id),
+        _ => None,
+    };
+    let mut properties = compose_properties(
         MemoryDraft {
             canonical_id: plan.canonical_id.clone(),
             body: item.content.clone(),
@@ -320,7 +357,11 @@ fn item_properties(
             last_ingested_at: now_ms,
         },
         existing,
-    )
+    );
+    if let Some(vector) = carried {
+        properties.insert("embedding".to_owned(), vector);
+    }
+    properties
 }
 
 /// Step two (database lock held by caller, `stack` already built with its
@@ -359,6 +400,7 @@ pub(crate) fn persist_batch(
         metadata_hits,
         embeddings_by_index,
         unchanged,
+        carried,
     } = prepared;
 
     let mut results = Vec::with_capacity(request_items.len());
@@ -481,6 +523,14 @@ pub(crate) fn persist_batch(
                     "`{canonical_id}` changed after it was found unchanged and left unembedded. Run the ingest again"
                 )));
             }
+        }
+
+        // This item was left unembedded because its vector was to be kept. A node that changed since then would be
+        // written with no vector. Fail loudly and let the run be sent again.
+        if carried.contains(&i) && !dry_run && !properties.contains_key("embedding") {
+            return Err(IngestError::Message(format!(
+                "`{canonical_id}` changed after it was found to keep its embedding and left unembedded. Run the ingest again"
+            )));
         }
 
         if dry_run {
@@ -1453,6 +1503,105 @@ mod tests {
         assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
     }
 
+    // ── chunk keys ───────────────────────────────────────────────────
+
+    #[test]
+    fn the_heading_list_is_stored_as_a_list_of_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let item = item_with(
+            "ingest:doc:docs:g.md:s",
+            "body",
+            serde_json::json!({"heading_path_list": ["A > B", "C"], "sub_chunk_index": "0", "body_offset": "0"}),
+        );
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![item],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        let props = exported(dir.path(), "ingest:doc:docs:g.md:s");
+        let grafeo::Value::List(items) = &props["heading_path_list"] else {
+            panic!("heading_path_list is not a list: {:?}", props["heading_path_list"]);
+        };
+        assert_eq!(
+            items.iter().collect::<Vec<_>>(),
+            [
+                &grafeo::Value::String("A > B".into()),
+                &grafeo::Value::String("C".into())
+            ]
+        );
+        assert_eq!(props["body_offset"], grafeo::Value::String("0".into()));
+    }
+
+    #[test]
+    fn redaction_moves_the_stored_body_offset_with_the_raw_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        // The secret sits in the prefix, before the raw content.
+        let prefix = format!("[Document: {SYNTHETIC_AKIA_KEY}.md]\n\n");
+        let body = format!("{prefix}raw content");
+        let item = item_with(
+            "ingest:doc:docs:g.md:s",
+            &body,
+            serde_json::json!({"body_offset": prefix.len().to_string()}),
+        );
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Redact).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Redact, 1_000);
+
+        let props = exported(dir.path(), "ingest:doc:docs:g.md:s");
+        let grafeo::Value::String(stored_body) = &props["body"] else {
+            panic!("no body");
+        };
+        let grafeo::Value::String(offset) = &props["body_offset"] else {
+            panic!("no body_offset");
+        };
+        assert!(!stored_body.contains(SYNTHETIC_AKIA_KEY));
+        assert_ne!(offset.as_ref(), prefix.len().to_string());
+        assert_eq!(&stored_body[offset.parse::<usize>().unwrap()..], "raw content");
+    }
+
+    #[test]
+    fn a_redaction_across_the_offset_stores_the_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let body = format!("head {SYNTHETIC_AKIA_KEY} tail");
+        // The offset falls inside the secret.
+        let item = item_with(
+            "ingest:doc:docs:g.md:s",
+            &body,
+            serde_json::json!({"body_offset": "10"}),
+        );
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Redact).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Redact, 1_000);
+
+        let props = exported(dir.path(), "ingest:doc:docs:g.md:s");
+        assert_eq!(props["body_offset"], grafeo::Value::String("-1".into()));
+    }
+
+    #[test]
+    fn a_flagged_body_keeps_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let body = format!("{SYNTHETIC_AKIA_KEY}\n\nraw");
+        let item = item_with(
+            "ingest:doc:docs:g.md:s",
+            &body,
+            serde_json::json!({"body_offset": (SYNTHETIC_AKIA_KEY.len() + 2).to_string()}),
+        );
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Flag).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Flag, 1_000);
+
+        let props = exported(dir.path(), "ingest:doc:docs:g.md:s");
+        assert_eq!(
+            props["body_offset"],
+            grafeo::Value::String((SYNTHETIC_AKIA_KEY.len() + 2).to_string().into())
+        );
+    }
+
     // ── unchanged items are not embedded ─────────────────────────────
 
     /// Reads live nodes from the database in `dir`, as the server does under its lock.
@@ -1534,6 +1683,182 @@ mod tests {
             exported(dir.path(), "ingest:doc:b")["embedding"],
             grafeo::Value::Vector(_)
         ));
+    }
+
+    // ── a same-body rewrite keeps the vector ─────────────────────────
+
+    const ACTIVE_CONFIG: i64 = 7;
+
+    fn prepare_with_config(
+        dir: &Path,
+        layer: &LayerId,
+        items: Vec<MemoryAddRequest>,
+        provider: Option<&Arc<CountingProvider>>,
+        config: i64,
+    ) -> PreparedBatch {
+        let dyn_provider: Option<Arc<dyn EmbeddingProvider>> =
+            provider.map(|p| p.clone() as Arc<dyn EmbeddingProvider>);
+        let nodes = DirNodes { dir: dir.to_path_buf() };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(prepare_batch(
+            items,
+            &[],
+            SecretScanPolicy::default(),
+            64,
+            layer,
+            dyn_provider.as_ref(),
+            Some(config),
+            dyn_provider.as_ref().map(|_| &nodes as &dyn LiveNodes),
+            false,
+        ))
+        .unwrap()
+    }
+
+    fn persist_with_config(
+        dir: &Path,
+        layer: &LayerId,
+        prepared: PreparedBatch,
+        config: i64,
+        now_ms: i64,
+    ) -> Vec<MemoryAddResponse> {
+        let mut manager = open_manager(dir);
+        let mut stack = build_stack(&mut manager);
+        let operator = local_operator();
+        persist_batch(
+            &mut stack,
+            prepared,
+            layer,
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            Some(config),
+            SecretScanPolicy::default(),
+            false,
+            now_ms,
+            &mut |_, _, _| {},
+        )
+        .unwrap_or_else(|e| panic!("persist_batch failed: {e}"))
+    }
+
+    fn seed_embedded(dir: &Path, layer: &LayerId, provider: &Arc<CountingProvider>) -> grafeo::Value {
+        let seeded = prepare_with_config(
+            dir,
+            layer,
+            vec![doc_item("ingest:doc:a", "alpha body")],
+            Some(provider),
+            ACTIVE_CONFIG,
+        );
+        persist_with_config(dir, layer, seeded, ACTIVE_CONFIG, 1_000);
+        let vector = exported(dir, "ingest:doc:a")["embedding"].clone();
+        assert!(matches!(vector, grafeo::Value::Vector(_)));
+        vector
+    }
+
+    #[test]
+    fn a_metadata_only_rewrite_keeps_the_vector_and_costs_no_embedding() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        let vector = seed_embedded(dir.path(), &layer, &provider);
+        assert_eq!(provider.texts(), 1);
+
+        let item = item_with(
+            "ingest:doc:a",
+            "alpha body",
+            serde_json::json!({"sub_chunk_index": "0"}),
+        );
+        let prepared = prepare_with_config(dir.path(), &layer, vec![item], Some(&provider), ACTIVE_CONFIG);
+        assert!(prepared.unchanged.is_empty());
+        assert_eq!(prepared.carried, HashSet::from([0]));
+        assert_eq!(provider.texts(), 1, "the provider is not called");
+        persist_with_config(dir.path(), &layer, prepared, ACTIVE_CONFIG, 2_000);
+
+        let props = exported(dir.path(), "ingest:doc:a");
+        assert_eq!(props["embedding"], vector);
+        assert_eq!(props["embedding_config_id"], grafeo::Value::Int64(ACTIVE_CONFIG));
+        assert_eq!(props["sub_chunk_index"], grafeo::Value::String("0".into()));
+    }
+
+    #[test]
+    fn a_local_metadata_only_rewrite_keeps_the_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        let vector = seed_embedded(dir.path(), &layer, &provider);
+
+        // The local path has no provider, so it embeds nothing and must not drop the stored vector.
+        let item = item_with(
+            "ingest:doc:a",
+            "alpha body",
+            serde_json::json!({"sub_chunk_index": "0"}),
+        );
+        let prepared = prepare_with_config(dir.path(), &layer, vec![item], None, ACTIVE_CONFIG);
+        persist_with_config(dir.path(), &layer, prepared, ACTIVE_CONFIG, 2_000);
+        let props = exported(dir.path(), "ingest:doc:a");
+        assert_eq!(props["embedding"], vector);
+        assert_eq!(props["sub_chunk_index"], grafeo::Value::String("0".into()));
+        assert_eq!(provider.texts(), 1);
+    }
+
+    #[test]
+    fn a_changed_body_or_config_is_embedded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        seed_embedded(dir.path(), &layer, &provider);
+
+        let edited = item_with("ingest:doc:a", "alpha body, edited", serde_json::json!({"k": "v"}));
+        let prepared = prepare_with_config(dir.path(), &layer, vec![edited], Some(&provider), ACTIVE_CONFIG);
+        assert!(prepared.carried.is_empty());
+        assert_eq!(provider.texts(), 2);
+
+        // A node stored under another config needs a new vector.
+        persist_with_config(dir.path(), &layer, prepared, ACTIVE_CONFIG, 2_000);
+        let same_body = item_with("ingest:doc:a", "alpha body, edited", serde_json::json!({"k": "w"}));
+        let prepared = prepare_with_config(dir.path(), &layer, vec![same_body], Some(&provider), ACTIVE_CONFIG + 1);
+        assert!(prepared.carried.is_empty());
+        assert_eq!(provider.texts(), 3);
+    }
+
+    #[test]
+    fn a_node_that_changed_after_the_carry_check_fails_the_write_loudly() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = create_layer(dir.path());
+        let provider = CountingProvider::new();
+        seed_embedded(dir.path(), &layer, &provider);
+
+        let item = item_with("ingest:doc:a", "alpha body", serde_json::json!({"k": "v"}));
+        let prepared = prepare_with_config(dir.path(), &layer, vec![item], Some(&provider), ACTIVE_CONFIG);
+        assert_eq!(prepared.carried.len(), 1);
+        // Another writer edits the body between the check and the write.
+        persist(
+            dir.path(),
+            &layer,
+            vec![doc_item("ingest:doc:a", "alpha, edited elsewhere")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_500,
+        );
+
+        let mut manager = open_manager(dir.path());
+        let mut stack = build_stack(&mut manager);
+        let operator = local_operator();
+        let err = persist_batch(
+            &mut stack,
+            prepared,
+            &layer,
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            Some(ACTIVE_CONFIG),
+            SecretScanPolicy::default(),
+            false,
+            3_000,
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Run the ingest again"), "{err}");
     }
 
     #[test]

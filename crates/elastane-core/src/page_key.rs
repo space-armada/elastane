@@ -1,0 +1,412 @@
+//! Section canonical IDs: the mint and the positional parse, in one module.
+//!
+//! A document section is stored under `ingest:doc:{seg_a}:{seg_b}:{section_anchor}`, with a `#{hash}` suffix on the
+//! anchor when the section split into several sub-chunks. Agent-written pages use `wiki:page:{slug}:{section_anchor}`.
+//! The page a section belongs to is the ID minus its anchor.
+//!
+//! The mint and the parse live together so a change to one cannot drift from the other. Every reader that needs a
+//! page key, from GC to the MCP bridge, calls the parse here.
+//!
+//! The keying segments are colon-free by construction, so the parse is positional. The anchor is everything after the
+//! keying segments, and it may hold `:` and `#`. The `#hash` suffix is split off at the right-most `#`, and only when
+//! it is exactly eight lowercase hex characters.
+
+use sha2::{Digest, Sha256};
+
+/// Static prefix shared by every ingested document canonical ID.
+pub const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
+
+/// Static prefix shared by every agent-written page section ID.
+pub const WIKI_PAGE_ID_PREFIX: &str = "wiki:page:";
+
+/// Sentinel section anchor used for content appearing before the first heading.
+///
+/// The leading underscore cannot collide with any heading-derived slug, whose alphabet is `[a-z0-9/-]`.
+pub const ROOT_SECTION_ANCHOR: &str = "_root";
+
+/// Number of hex characters from the sub-chunk content's sha256 digest used as the disambiguator suffix when a section
+/// is split into two or more sub-chunks.
+pub const SUB_CHUNK_HASH_LEN: usize = 8;
+
+/// Maximum byte length of an assembled document canonical ID.
+pub const DOC_CANONICAL_ID_BYTE_CAP: usize = 2048;
+
+/// A canonical ID that cannot be minted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{reason}")]
+pub struct PageKeyError {
+    reason: String,
+}
+
+impl PageKeyError {
+    fn new(reason: String) -> Self {
+        Self { reason }
+    }
+
+    /// The human-readable reason, without any wrapper.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+/// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
+pub fn sub_chunk_hash(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    digest[..SUB_CHUNK_HASH_LEN].to_string()
+}
+
+/// Assemble and validate a document canonical ID of the shape `ingest:doc:{seg_a}:{seg_b}:{section_anchor}`, with a
+/// `#hash` suffix when the parent section was split into two or more sub-chunks.
+///
+/// This is the single choke point both document ID forms route through: the path form (`source_dir` plus
+/// `relative_path`) and the external page-ID form (`source_system` plus `source_page_id`). `seg_a_label` and
+/// `seg_b_label` name the two keying fields, so overflow diagnostics report each caller's own coordinate names.
+///
+/// An anchor that contains empty `/`-separated segments (a non-ASCII or all-punctuation heading slugged to `""`) is
+/// rejected loudly here rather than risking collisions. The total byte length is capped.
+///
+/// A source-provided anchor that itself ends in `#` plus eight lowercase hex characters reads back as a sub-chunk
+/// suffix. The parse cannot tell the two apart.
+pub fn assemble_doc_canonical_id(
+    seg_a: &str,
+    seg_a_label: &str,
+    seg_b: &str,
+    seg_b_label: &str,
+    section_anchor: &str,
+    sub_chunk_total: usize,
+    content: &str,
+) -> Result<String, PageKeyError> {
+    if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
+        return Err(PageKeyError::new(format!(
+            "section anchor {section_anchor:?} contains empty segment(s) \
+            (a heading or section component slugged to the empty string — non-ASCII or \
+            punctuation-only). Rename the offending heading so it contains ASCII alphanumerics"
+        )));
+    }
+
+    // `:` is the canonical-ID segment separator, and the namespace parse recovers `(seg_a, seg_b)` positionally by
+    // splitting on it. A colon in either keying field would mis-split that parse and collapse distinct namespaces.
+    // The section anchor, the trailing segment, may contain colons. It does not affect grouping.
+    let mut colon_offenders: Vec<&str> = Vec::new();
+    if seg_a.contains(':') {
+        colon_offenders.push(seg_a_label);
+    }
+    if seg_b.contains(':') {
+        colon_offenders.push(seg_b_label);
+    }
+    if !colon_offenders.is_empty() {
+        return Err(PageKeyError::new(format!(
+            "keying field(s) {} contain a `:`, which is the canonical-ID segment \
+            separator; they must be colon-free so orphan-GC namespace grouping stays sound",
+            colon_offenders.join(" and ")
+        )));
+    }
+
+    let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
+    if sub_chunk_total >= 2 {
+        let hash = sub_chunk_hash(content);
+        id.push('#');
+        id.push_str(&hash);
+    }
+
+    if id.len() <= DOC_CANONICAL_ID_BYTE_CAP {
+        return Ok(id);
+    }
+
+    let mut offenders: Vec<String> = Vec::new();
+    if seg_a.len() > 1024 {
+        offenders.push(format!("{seg_a_label} is {} bytes", seg_a.len()));
+    }
+    if seg_b.len() > 1024 {
+        offenders.push(format!("{seg_b_label} is {} bytes", seg_b.len()));
+    }
+    if section_anchor.len() > 1024 {
+        offenders.push(format!("section_anchor is {} bytes", section_anchor.len()));
+    }
+    if offenders.is_empty() {
+        offenders.push(format!(
+            "combined {seg_a_label} ({} bytes) + {seg_b_label} ({} bytes) + section_anchor ({} bytes){} exceed budget",
+            seg_a.len(),
+            seg_b.len(),
+            section_anchor.len(),
+            if sub_chunk_total >= 2 {
+                format!(" + sub-chunk hash ({} bytes)", SUB_CHUNK_HASH_LEN + 1)
+            } else {
+                String::new()
+            },
+        ));
+    }
+    Err(PageKeyError::new(format!(
+        "canonical ID is {} bytes, exceeds {}-byte cap: {}",
+        id.len(),
+        DOC_CANONICAL_ID_BYTE_CAP,
+        offenders.join("; ")
+    )))
+}
+
+/// Which namespace a page-forming section ID belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageNamespace {
+    /// `ingest:doc:` sections, keyed by two segments.
+    IngestDoc,
+    /// `wiki:page:` sections, keyed by the slug.
+    WikiPage,
+}
+
+/// A section canonical ID split into its page key, anchor and sub-chunk suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionId<'a> {
+    pub namespace: PageNamespace,
+    /// The ID minus its anchor: the prefix plus the keying segments.
+    pub page_key: &'a str,
+    /// First keying segment: `source_dir` or `source_system` for `ingest:doc:`, the slug for `wiki:page:`.
+    pub first_segment: &'a str,
+    /// Second keying segment: `relative_path` or `source_page_id`. Always `None` for `wiki:page:`.
+    pub second_segment: Option<&'a str>,
+    /// The section anchor, without any sub-chunk suffix. Never empty.
+    pub anchor: &'a str,
+    /// The sub-chunk hash, without its `#`, when the section split.
+    pub sub_chunk_hash: Option<&'a str>,
+    /// Everything after the keying segments, suffix included.
+    pub anchor_with_suffix: &'a str,
+}
+
+/// Parse a section canonical ID. Returns `None` for any ID that forms no page.
+///
+/// Only `ingest:doc:` and `wiki:page:` IDs form pages. `ingest:commit:` and every other namespace return `None`, as
+/// does an ID with an empty keying segment or an empty anchor.
+pub fn parse_section_id(canonical_id: &str) -> Option<SectionId<'_>> {
+    if let Some(rest) = canonical_id.strip_prefix(DOC_CANONICAL_ID_PREFIX) {
+        let mut parts = rest.splitn(3, ':');
+        let first = parts.next()?;
+        let second = parts.next()?;
+        let tail = parts.next()?;
+        if first.is_empty() || second.is_empty() {
+            return None;
+        }
+        let key_len = DOC_CANONICAL_ID_PREFIX.len() + first.len() + 1 + second.len();
+        let (anchor, hash) = split_sub_chunk_suffix(tail);
+        if anchor.is_empty() {
+            return None;
+        }
+        return Some(SectionId {
+            namespace: PageNamespace::IngestDoc,
+            page_key: &canonical_id[..key_len],
+            first_segment: first,
+            second_segment: Some(second),
+            anchor,
+            sub_chunk_hash: hash,
+            anchor_with_suffix: tail,
+        });
+    }
+    if let Some(rest) = canonical_id.strip_prefix(WIKI_PAGE_ID_PREFIX) {
+        let (slug, tail) = rest.split_once(':')?;
+        if slug.is_empty() {
+            return None;
+        }
+        let key_len = WIKI_PAGE_ID_PREFIX.len() + slug.len();
+        let (anchor, hash) = split_sub_chunk_suffix(tail);
+        if anchor.is_empty() {
+            return None;
+        }
+        return Some(SectionId {
+            namespace: PageNamespace::WikiPage,
+            page_key: &canonical_id[..key_len],
+            first_segment: slug,
+            second_segment: None,
+            anchor,
+            sub_chunk_hash: hash,
+            anchor_with_suffix: tail,
+        });
+    }
+    None
+}
+
+/// The page key of a section ID, or `None` when the ID forms no page.
+pub fn page_key_of(canonical_id: &str) -> Option<&str> {
+    parse_section_id(canonical_id).map(|id| id.page_key)
+}
+
+/// An anchor without its sub-chunk suffix, by the rule the parse uses. An anchor with no suffix comes back whole.
+pub fn strip_sub_chunk_suffix(anchor: &str) -> &str {
+    split_sub_chunk_suffix(anchor).0
+}
+
+/// Split a trailing `#{hash}` off an anchor. The cut is at the right-most `#`, and only when what follows is exactly
+/// `SUB_CHUNK_HASH_LEN` lowercase hex characters. Paths and native anchors may hold `#`, so any other `#` stays.
+fn split_sub_chunk_suffix(tail: &str) -> (&str, Option<&str>) {
+    if let Some(pos) = tail.rfind('#') {
+        let hash = &tail[pos + 1..];
+        if hash.len() == SUB_CHUNK_HASH_LEN && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return (&tail[..pos], Some(hash));
+        }
+    }
+    (tail, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mint(a: &str, b: &str, anchor: &str, total: usize, content: &str) -> String {
+        assemble_doc_canonical_id(a, "source_dir", b, "relative_path", anchor, total, content).unwrap()
+    }
+
+    #[test]
+    fn round_trips_plain_ids() {
+        let id = mint("docs", "guide.md", "setup/db", 1, "x");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.namespace, PageNamespace::IngestDoc);
+        assert_eq!(parsed.page_key, "ingest:doc:docs:guide.md");
+        assert_eq!(parsed.first_segment, "docs");
+        assert_eq!(parsed.second_segment, Some("guide.md"));
+        assert_eq!(parsed.anchor, "setup/db");
+        assert_eq!(parsed.sub_chunk_hash, None);
+        assert_eq!(parsed.anchor_with_suffix, "setup/db");
+    }
+
+    #[test]
+    fn round_trips_split_sections() {
+        let id = mint("docs", "guide.md", "big", 3, "some text");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.page_key, "ingest:doc:docs:guide.md");
+        assert_eq!(parsed.anchor, "big");
+        let hash = sub_chunk_hash("some text");
+        assert_eq!(parsed.sub_chunk_hash, Some(hash.as_str()));
+        assert_eq!(parsed.anchor_with_suffix, format!("big#{hash}"));
+    }
+
+    #[test]
+    fn round_trips_anchors_containing_colons() {
+        let id = mint("docs", "guide.md", "block:abc:def", 2, "t");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.page_key, "ingest:doc:docs:guide.md");
+        assert_eq!(parsed.anchor, "block:abc:def");
+        assert!(parsed.sub_chunk_hash.is_some());
+    }
+
+    #[test]
+    fn round_trips_paths_containing_hashes() {
+        let id = mint("docs", "notes#1/a#b.md", "intro", 2, "t");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.second_segment, Some("notes#1/a#b.md"));
+        assert_eq!(parsed.page_key, "ingest:doc:docs:notes#1/a#b.md");
+        assert_eq!(parsed.anchor, "intro");
+        assert!(parsed.sub_chunk_hash.is_some());
+    }
+
+    #[test]
+    fn round_trips_repo_and_corpus_first_segments() {
+        let repo = mint("@repo/github.com/org/web", "docs/guide.md", "setup", 1, "t");
+        let parsed = parse_section_id(&repo).unwrap();
+        assert_eq!(parsed.page_key, "ingest:doc:@repo/github.com/org/web:docs/guide.md");
+        assert_eq!(parsed.first_segment, "@repo/github.com/org/web");
+        let corpus = mint("@corpus/wiki", "a.md", "intro", 2, "t");
+        let parsed = parse_section_id(&corpus).unwrap();
+        assert_eq!(parsed.page_key, "ingest:doc:@corpus/wiki:a.md");
+        assert_eq!(parsed.first_segment, "@corpus/wiki");
+    }
+
+    #[test]
+    fn round_trips_the_root_anchor() {
+        let id = mint("docs", "guide.md", ROOT_SECTION_ANCHOR, 2, "t");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.anchor, ROOT_SECTION_ANCHOR);
+        assert!(parsed.sub_chunk_hash.is_some());
+    }
+
+    #[test]
+    fn page_id_form_round_trips() {
+        let id = assemble_doc_canonical_id(
+            "confluence",
+            "source_system",
+            "12345",
+            "source_page_id",
+            "setup",
+            1,
+            "t",
+        )
+        .unwrap();
+        assert_eq!(page_key_of(&id), Some("ingest:doc:confluence:12345"));
+    }
+
+    #[test]
+    fn only_eight_lowercase_hex_characters_are_a_suffix() {
+        for tail in ["a#ABCDEF12", "a#abcdef1", "a#abcdef123", "a#abcdefgh", "a#"] {
+            let id = format!("ingest:doc:docs:g.md:{tail}");
+            let parsed = parse_section_id(&id).unwrap();
+            assert_eq!(parsed.sub_chunk_hash, None, "{tail}");
+            assert_eq!(parsed.anchor, tail, "{tail}");
+        }
+    }
+
+    #[test]
+    fn strip_sub_chunk_suffix_keeps_a_native_hash() {
+        assert_eq!(strip_sub_chunk_suffix("setup#abcd1234"), "setup");
+        assert_eq!(strip_sub_chunk_suffix("a#b/c"), "a#b/c");
+        assert_eq!(strip_sub_chunk_suffix("a#b#abcd1234"), "a#b");
+        assert_eq!(strip_sub_chunk_suffix("#abcd1234"), "");
+    }
+
+    #[test]
+    fn suffix_splits_at_the_rightmost_hash() {
+        let parsed = parse_section_id("ingest:doc:docs:g.md:a#b#deadbeef").unwrap();
+        assert_eq!(parsed.anchor, "a#b");
+        assert_eq!(parsed.sub_chunk_hash, Some("deadbeef"));
+    }
+
+    #[test]
+    fn empty_anchor_forms_no_page() {
+        assert_eq!(parse_section_id("ingest:doc:docs:g.md:"), None);
+        assert_eq!(parse_section_id("ingest:doc:docs:g.md"), None);
+        assert_eq!(parse_section_id("ingest:doc:docs:g.md:#deadbeef"), None);
+        assert_eq!(parse_section_id("wiki:page:slug:"), None);
+    }
+
+    #[test]
+    fn empty_keying_segment_forms_no_page() {
+        assert_eq!(parse_section_id("ingest:doc::g.md:a"), None);
+        assert_eq!(parse_section_id("ingest:doc:docs::a"), None);
+        assert_eq!(parse_section_id("wiki:page::a"), None);
+    }
+
+    #[test]
+    fn wiki_page_keys_are_prefix_plus_slug() {
+        let parsed = parse_section_id("wiki:page:my-page:sec:one#deadbeef").unwrap();
+        assert_eq!(parsed.namespace, PageNamespace::WikiPage);
+        assert_eq!(parsed.page_key, "wiki:page:my-page");
+        assert_eq!(parsed.second_segment, None);
+        assert_eq!(parsed.anchor, "sec:one");
+        assert_eq!(parsed.sub_chunk_hash, Some("deadbeef"));
+    }
+
+    #[test]
+    fn other_namespaces_form_no_page() {
+        for id in [
+            "ingest:commit:repo:abc123",
+            "ingest:commit:docs:g.md:a",
+            "fact:docs:g.md:a",
+            "page:x:y",
+            "5f0e0f6c-0000-0000-0000-000000000000",
+            "",
+            "garbage",
+            "ingest:doc:",
+        ] {
+            assert_eq!(parse_section_id(id), None, "{id:?}");
+            assert_eq!(page_key_of(id), None, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn mint_keeps_its_checks() {
+        let colon = assemble_doc_canonical_id("a:b", "source_dir", "g.md", "relative_path", "_root", 1, "t");
+        assert!(colon.unwrap_err().reason().contains("source_dir"));
+        let empty_seg = assemble_doc_canonical_id("a", "source_dir", "g.md", "relative_path", "a//b", 1, "t");
+        assert!(empty_seg.unwrap_err().reason().contains("empty segment"));
+        let long = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP);
+        let over = assemble_doc_canonical_id("a", "source_dir", &long, "relative_path", "s", 1, "t");
+        assert!(over.unwrap_err().reason().contains("exceeds"));
+    }
+}

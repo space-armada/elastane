@@ -26,8 +26,8 @@ use crate::instance;
 use crate::project_config;
 use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
-    SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata, frontmatter_passthrough,
-    resolve_frontmatter_identity,
+    HEADING_PATH_LIST_KEY, SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata,
+    frontmatter_passthrough, resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
@@ -41,26 +41,10 @@ use crate::{CliError, CliResult};
 /// identity form, which occupies the same positional namespace slot.
 pub(crate) const SOURCE_DIR_BYTE_CAP: usize = 256;
 
-/// Maximum byte length accepted for a frontmatter-supplied `source_page_id` in
-/// the page-ID identity form. Sized to match the per-field threshold
-/// [`assemble_doc_canonical_id`] already uses, keeping a single keying field
-/// comfortably under [`DOC_CANONICAL_ID_BYTE_CAP`].
+/// Maximum byte length accepted for a frontmatter-supplied `source_page_id` in the page-ID identity form. Sized to match
+/// the per-field threshold `assemble_doc_canonical_id` already uses, keeping a single keying field comfortably under
+/// the canonical-ID byte cap.
 pub(crate) const SOURCE_PAGE_ID_BYTE_CAP: usize = 1024;
-
-/// Static prefix shared by every document canonical ID.
-const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
-
-/// Maximum byte length of an assembled document canonical ID.
-const DOC_CANONICAL_ID_BYTE_CAP: usize = 2048;
-
-/// Sentinel section anchor used for content appearing before the first
-/// heading. The leading underscore cannot collide with any heading-derived
-/// slug (the slug alphabet is `[a-z0-9/-]`).
-pub(crate) const ROOT_SECTION_ANCHOR: &str = "_root";
-
-/// Number of hex characters from the sub-chunk content's sha256 digest used
-/// as the disambiguator suffix when a section is split into N>=2 sub-chunks.
-const SUB_CHUNK_HASH_LEN: usize = 8;
 
 /// Token budget a section may hold before the chunker splits it at paragraph
 /// boundaries. Shared so every document source — the Markdown path and the
@@ -269,6 +253,16 @@ struct ParsedSection {
     /// token budget. Length 1 when the section fits in a single chunk; the
     /// canonical ID gets a content-hash suffix only when this is 2 or more.
     sub_contents: Vec<String>,
+    /// Byte length of the heading prefix on every sub-chunk after the first. Zero when the section is not split.
+    later_sub_prefix_len: usize,
+}
+
+/// Byte length of the heading prefix `split_oversized` put on the sub-chunks after the first.
+fn later_prefix_len(sub_contents: &[String], heading_stack: &[(String, u8)]) -> usize {
+    if sub_contents.len() < 2 {
+        return 0;
+    }
+    build_heading_prefix(heading_stack).len()
 }
 
 fn heading_level_to_u8(level: HeadingLevel) -> u8 {
@@ -424,10 +418,12 @@ fn parse_sections(text: &str, max_tokens: usize) -> Vec<ParsedSection> {
 
     let pre_content = text[..first_content_end].trim();
     if !pre_content.is_empty() {
+        let sub_contents = split_oversized(pre_content, &heading_stack, max_tokens);
         sections.push(ParsedSection {
             heading_hierarchy: Vec::new(),
             raw_content: pre_content.to_string(),
-            sub_contents: split_oversized(pre_content, &heading_stack, max_tokens),
+            later_sub_prefix_len: later_prefix_len(&sub_contents, &heading_stack),
+            sub_contents,
         });
     }
 
@@ -454,10 +450,12 @@ fn parse_sections(text: &str, max_tokens: usize) -> Vec<ParsedSection> {
 
         let hierarchy: Vec<String> = heading_stack.iter().map(|(t, _)| t.clone()).collect();
 
+        let sub_contents = split_oversized(content, &heading_stack, max_tokens);
         sections.push(ParsedSection {
             heading_hierarchy: hierarchy,
             raw_content: content.to_string(),
-            sub_contents: split_oversized(content, &heading_stack, max_tokens),
+            later_sub_prefix_len: later_prefix_len(&sub_contents, &heading_stack),
+            sub_contents,
         });
     }
 
@@ -742,112 +740,6 @@ fn doc_skip_keys(
     keys
 }
 
-/// First `SUB_CHUNK_HASH_LEN` hex characters of `sha256(text)`.
-fn sub_chunk_hash(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
-    digest[..SUB_CHUNK_HASH_LEN].to_string()
-}
-
-/// Assemble and validate a document canonical ID of the shape
-/// `ingest:doc:{seg_a}:{seg_b}:{section_anchor}` (with a `#hash` suffix when the
-/// parent section was split into N>=2 sub-chunks).
-///
-/// This is the single choke point both document ID forms route through: the
-/// path form (`source_dir` + `relative_path`) and the external page-ID form
-/// (`source_system` + `source_page_id`). `seg_a_label`/`seg_b_label` name the
-/// two keying fields so overflow diagnostics report each caller's own
-/// coordinate names.
-///
-/// An anchor that contains empty `/`-separated segments (a non-ASCII or
-/// all-punctuation heading slugged to `""`) is rejected loudly here rather than
-/// silently risking collisions, and the total byte length is capped.
-pub(crate) fn assemble_doc_canonical_id(
-    seg_a: &str,
-    seg_a_label: &str,
-    seg_b: &str,
-    seg_b_label: &str,
-    section_anchor: &str,
-    sub_chunk_total: usize,
-    content: &str,
-) -> CliResult<String> {
-    if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
-        return Err(CliError::IngestDocs {
-            reason: format!(
-                "section anchor {section_anchor:?} contains empty segment(s) \
-                (a heading or section component slugged to the empty string — non-ASCII or \
-                punctuation-only). Rename the offending heading so it contains ASCII alphanumerics"
-            ),
-        });
-    }
-
-    // `:` is the canonical-ID segment separator, and the orphan-GC namespace
-    // parse recovers `(seg_a, seg_b)` positionally by splitting on it. A colon in
-    // either keying field would mis-split that parse, collapsing distinct
-    // namespaces. Reject it here so both ID forms stay sound (the section anchor,
-    // the trailing segment, may contain colons — it does not affect grouping).
-    let mut colon_offenders: Vec<&str> = Vec::new();
-    if seg_a.contains(':') {
-        colon_offenders.push(seg_a_label);
-    }
-    if seg_b.contains(':') {
-        colon_offenders.push(seg_b_label);
-    }
-    if !colon_offenders.is_empty() {
-        return Err(CliError::IngestDocs {
-            reason: format!(
-                "keying field(s) {} contain a `:`, which is the canonical-ID segment \
-                separator; they must be colon-free so orphan-GC namespace grouping stays sound",
-                colon_offenders.join(" and ")
-            ),
-        });
-    }
-
-    let mut id = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}:{section_anchor}");
-    if sub_chunk_total >= 2 {
-        let hash = sub_chunk_hash(content);
-        id.push('#');
-        id.push_str(&hash);
-    }
-
-    if id.len() <= DOC_CANONICAL_ID_BYTE_CAP {
-        return Ok(id);
-    }
-
-    let mut offenders: Vec<String> = Vec::new();
-    if seg_a.len() > 1024 {
-        offenders.push(format!("{seg_a_label} is {} bytes", seg_a.len()));
-    }
-    if seg_b.len() > 1024 {
-        offenders.push(format!("{seg_b_label} is {} bytes", seg_b.len()));
-    }
-    if section_anchor.len() > 1024 {
-        offenders.push(format!("section_anchor is {} bytes", section_anchor.len()));
-    }
-    if offenders.is_empty() {
-        offenders.push(format!(
-            "combined {seg_a_label} ({} bytes) + {seg_b_label} ({} bytes) + section_anchor ({} bytes){} exceed budget",
-            seg_a.len(),
-            seg_b.len(),
-            section_anchor.len(),
-            if sub_chunk_total >= 2 {
-                format!(" + sub-chunk hash ({} bytes)", SUB_CHUNK_HASH_LEN + 1)
-            } else {
-                String::new()
-            },
-        ));
-    }
-    Err(CliError::IngestDocs {
-        reason: format!(
-            "canonical ID is {} bytes, exceeds {}-byte cap: {}",
-            id.len(),
-            DOC_CANONICAL_ID_BYTE_CAP,
-            offenders.join("; ")
-        ),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Normalized document construction
 // ---------------------------------------------------------------------------
@@ -880,14 +772,28 @@ pub(crate) fn chunk_markdown_body(
     for (ordinal, section) in parsed.into_iter().enumerate() {
         let sub_total = section.sub_contents.len();
         let mut chunks: Vec<SourceChunk> = Vec::with_capacity(sub_total);
-        for sub in &section.sub_contents {
+        for (sub_chunk_index, sub) in section.sub_contents.iter().enumerate() {
             let enriched = enrich(&section.heading_hierarchy, sub);
+            // `enrich` must keep `sub` as the tail of the body. What it puts before `sub` is prefix A. A sub-chunk after
+            // the first already starts with prefix B, which the splitter added to `sub`.
+            debug_assert!(
+                enriched.ends_with(sub.as_str()),
+                "enrich must keep the sub-chunk as the body's tail"
+            );
+            let prefix_a_len = enriched.len().saturating_sub(sub.len());
+            let prefix_b_len = if sub_chunk_index > 0 {
+                section.later_sub_prefix_len
+            } else {
+                0
+            };
             let chunk_hash = hash_content(&enriched);
             chunks.push(SourceChunk {
                 canonical_id: String::new(),
                 token_estimate: estimate_tokens(&enriched),
                 content_hash: chunk_hash,
                 sub_chunk_total: sub_total,
+                sub_chunk_index,
+                body_offset: prefix_a_len + prefix_b_len,
                 body: enriched,
             });
         }
@@ -975,19 +881,23 @@ fn build_source_document(
 /// for persistence. Numeric coordinates (e.g. `ordinal`) are stringified so
 /// both the local and remote paths store the same string values. Stored
 /// documents and filters already rely on that, so the strings stay.
+///
+/// The one exception is the list-valued heading path. It keeps its JSON array, since a title may contain the
+/// joined form's separator.
 fn chunk_metadata_string_props(
     doc: &SourceDocument,
     section: &SourceSection,
     chunk: &SourceChunk,
-) -> Vec<(String, String)> {
+) -> Vec<(String, serde_json::Value)> {
     chunk_metadata(doc, section, chunk)
         .into_iter()
         .map(|(k, v)| {
-            let s = match v {
-                serde_json::Value::String(s) => s,
-                other => other.to_string(),
+            let v = match v {
+                serde_json::Value::String(s) => serde_json::Value::String(s),
+                list @ serde_json::Value::Array(_) if k == HEADING_PATH_LIST_KEY => list,
+                other => serde_json::Value::String(other.to_string()),
             };
-            (k, s)
+            (k, v)
         })
         .collect()
 }
@@ -1007,10 +917,8 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<Memo
     for doc in prepared {
         for section in &doc.sections {
             for chunk in &section.chunks {
-                let mut metadata: HashMap<String, serde_json::Value> = chunk_metadata_string_props(doc, section, chunk)
-                    .into_iter()
-                    .map(|(k, v)| (k, serde_json::Value::String(v)))
-                    .collect();
+                let mut metadata: HashMap<String, serde_json::Value> =
+                    chunk_metadata_string_props(doc, section, chunk).into_iter().collect();
 
                 // Typed frontmatter passthrough rides untouched: the
                 // `frontmatter.` prefix cannot collide with a source coordinate,
@@ -2791,6 +2699,7 @@ async fn run_remote(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elastane_core::{DOC_CANONICAL_ID_PREFIX, assemble_doc_canonical_id, sub_chunk_hash};
 
     /// The legacy keying of a run over `dir`, whose basename is taken as `docs`.
     fn legacy_keying(dir: &Path) -> DocKeying {
@@ -3710,16 +3619,87 @@ mod tests {
         let section = &doc.sections[1]; // ordinal 1
         let props = chunk_metadata_string_props(&doc, section, &section.chunks[0]);
 
-        let ordinal = props.iter().find(|(k, _)| k == "ordinal").map(|(_, v)| v.as_str());
-        assert_eq!(ordinal, Some("1"));
+        // Every value is a string except the list-valued heading path.
+        for (key, value) in &props {
+            if key == HEADING_PATH_LIST_KEY {
+                assert!(value.is_array(), "{key} stays a list");
+            } else {
+                assert!(value.is_string(), "{key} must be a string, got {value}");
+            }
+        }
+        let get = |name: &str| props.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+        assert_eq!(get("ordinal"), Some(serde_json::json!("1")));
+        assert_eq!(get("sub_chunk_index"), Some(serde_json::json!("0")));
+        assert_eq!(get(HEADING_PATH_LIST_KEY), Some(serde_json::json!(["B"])));
         // Required coordinates are present and the source system is markdown.
-        let system = props
-            .iter()
-            .find(|(k, _)| k == "source_system")
-            .map(|(_, v)| v.as_str());
-        assert_eq!(system, Some("markdown"));
+        assert_eq!(get("source_system"), Some(serde_json::json!("markdown")));
         assert!(props.iter().any(|(k, _)| k == "section_anchor"));
         assert!(props.iter().any(|(k, _)| k == "source_file"));
+    }
+
+    #[test]
+    fn items_carry_the_heading_list_as_an_array_and_the_rest_as_strings() {
+        let fm = Frontmatter::default();
+        let text = "# A > B\n\nIntro.\n\n## C\n\nBody.\n";
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&doc));
+        let metadata = items.last().unwrap().metadata.as_ref().unwrap();
+        assert_eq!(metadata["heading_path_list"], serde_json::json!(["A > B", "C"]));
+        assert_eq!(metadata["heading_path"], serde_json::json!("A > B > C"));
+        assert_eq!(metadata["sub_chunk_index"], serde_json::json!("0"));
+        assert!(metadata["body_offset"].is_string());
+    }
+
+    // ── write-side chunk keys ───────────────────────────────────────
+
+    /// The raw content the offset points at, for every chunk of every section.
+    fn raw_tails(doc: &SourceDocument) -> Vec<(usize, String)> {
+        doc.sections
+            .iter()
+            .flat_map(|s| s.chunks.iter())
+            .map(|c| (c.sub_chunk_index, c.body[c.body_offset..].to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unsplit_chunks_get_index_zero_and_an_offset_past_prefix_a() {
+        let fm = fm_from("Status: draft");
+        let text = "# A\n\nAlpha.\n";
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
+        let chunk = &doc.sections[0].chunks[0];
+        assert_eq!(chunk.sub_chunk_index, 0);
+        assert_eq!(&chunk.body[chunk.body_offset..], "Alpha.");
+        assert!(chunk.body[..chunk.body_offset].ends_with("\n\n"));
+    }
+
+    #[test]
+    fn split_chunks_are_indexed_and_offsets_skip_both_prefixes() {
+        let fm = Frontmatter::default();
+        let text = "# Top\n\n## Big\n\nFirst para has several words here.\n\nSecond para also has several words here.\n\nThird para has even more words inside.\n";
+        let doc = build_source_document(Path::new("long.md"), "docs", None, &fm, text, "h", 5).unwrap();
+        let section = doc.sections.iter().find(|s| s.heading_path == ["Top", "Big"]).unwrap();
+        assert!(section.chunks.len() >= 2);
+        let indexes: Vec<usize> = section.chunks.iter().map(|c| c.sub_chunk_index).collect();
+        assert_eq!(indexes, (0..section.chunks.len()).collect::<Vec<_>>());
+        for chunk in &section.chunks {
+            let tail = &chunk.body[chunk.body_offset..];
+            assert!(!tail.starts_with('#') && !tail.starts_with('['), "tail: {tail:?}");
+            assert!(tail.contains("para"), "tail: {tail:?}");
+        }
+        // Joining the raw tails with a blank line rebuilds the section's raw text.
+        let joined: Vec<&str> = section.chunks.iter().map(|c| &c.body[c.body_offset..]).collect();
+        assert_eq!(joined.join("\n\n"), section.content);
+    }
+
+    #[test]
+    fn offsets_are_utf8_byte_offsets() {
+        let fm = Frontmatter::default();
+        // A non-ASCII path puts multi-byte characters in prefix A.
+        let text = "# Cafe\n\nカフェ.\n";
+        let doc = build_source_document(Path::new("日本.md"), "docs", None, &fm, text, "h", 800).unwrap();
+        for (_, tail) in raw_tails(&doc) {
+            assert_eq!(tail, "カフェ.");
+        }
     }
 
     // ── try_resolve_head_sha ────────────────────────────────────────

@@ -195,13 +195,37 @@ Always written:
   `source_collection` stays the basename of `--directory`.
 - `section_anchor` — the resolved anchor (source section ID or heading slug).
 - `ordinal` — the section's position within the document.
+- `sub_chunk_index` — the chunk's 0-based position within its section. It is
+  `0` for a section that did not split. Sub-chunks of one section share an
+  `ordinal` and an anchor, so this key is what orders them.
+- `body_offset` — the UTF-8 byte offset in the stored body where the raw
+  section text starts. Everything before it is a prefix that ingestion added:
+  the `[Document:]`/`[Status:]`/`[Section:]` lines on Markdown chunks, and the
+  repeated heading lines on every sub-chunk after the first. A secret scan that
+  redacts the body moves the offset by the spans before it. A redaction that
+  overlaps the offset itself writes `-1`, and a reader then returns the body
+  whole.
 
 Written only when present (omitted, never blank, when absent):
 
 - `source_page_id` — the external page ID, when the source has one.
 - `source_url`, `title` — the most volatile coordinates a wiki exposes. They
   travel as **metadata only** and are never part of identity.
-- `heading_path` — the heading hierarchy, joined for display.
+- `heading_path` — the heading hierarchy, joined with ` > ` for display.
+- `heading_path_list` — the same hierarchy as a list of strings. It is the one
+  chunk key stored as a list. A heading title can contain ` > `, so the joined
+  form cannot always be split back.
+
+All the other keys above are stored as strings, `sub_chunk_index` and
+`body_offset` included.
+
+Chunks ingested before these keys existed do not have `sub_chunk_index`,
+`body_offset` or `heading_path_list`. Run a full re-ingest (`--bulk`) once to
+add them. Catch-up mode and connector runs skip sources that have not changed,
+so they never rewrite those chunks. Each chunk is rewritten once, because the
+new keys count as a change to the stored metadata. The rewrite keeps the stored
+embedding when the body is unchanged and the embedding config is the active
+one, so it costs no embedding call.
 
 ### Commits
 
