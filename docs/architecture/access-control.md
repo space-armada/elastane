@@ -385,7 +385,7 @@ apply as if a human made the request.
 
 | Operation | Description | Actor | Source |
 |-----------|-------------|-------|--------|
-| Commit ingestion via hook/cron | Writes to the project layer (main branch) or user layer (feature branch) | Git commit author | `ingest_commits.rs`, `hooks.rs` |
+| Commit ingestion via hook/cron | Writes the layer that the routing rules pick for the checked-out branch. With no rules, or no matching rule, it writes the principal's own identity layer. A shared-tier target also passes the tier's `write_scope` | The run's authenticated identity (remote) or the local OS user (local) | `ingest_commits.rs`, `ingest_route.rs`, `routing.rs`, `hooks.rs` |
 | Scheduled sync | Writes to the target layer using the connection's authenticated identity | Connection's authenticated identity | `sync.rs` |
 
 ### 4. Implicit consequences
@@ -401,6 +401,57 @@ original write was authorized for.
 |-----------|-------------|--------|
 | Re-embedding on `memory_update` | Engine re-generates the embedding vector when the update supplies new content (or a rescan redacts the stored body), writing to the same layer. An update without content keeps the vector | `serve.rs`: `memory_update` handler |
 | Provenance metadata | `_provenance_*` properties written by the engine as part of materialization, sync, or internalization | `layer_stack.rs`: `do_materialize()`, `promote_by_consensus()` |
+
+## Deployment Model for Shared-Tier Ingestion
+
+Ingestion routing lets a run write a shared tier. See
+[workflows/branches-and-worktrees.md](../workflows/branches-and-worktrees.md)
+for the rules and flags. This section states what authorizes such a run, and
+where the trust boundary sits.
+
+**Routing chooses a target. Write authorization decides whether the write
+is allowed.** A routed run resolves its target before it writes anything. A
+target outside the identity tier always passes the tier's `write_scope`
+check. The check runs for dry runs too. A refused run writes nothing and
+moves no catch-up state. The error names the remedies: a service token, a
+grant from `elastane policy grant`, or `--target-tier` with the principal's
+own tier. Source: `crates/elastane-cli/src/routing.rs`.
+
+- **Service tokens write shared tiers.** Ancestor tiers default to
+  `service-only`. CI and other unattended jobs run under a token created
+  with `--principal-type service`. An interactive token is refused. A tier
+  set to `explicit` admits only a principal with a matching write grant on
+  the layer. No principal type bypasses it.
+- **Run shared-tier ingestion on protected branches only.** The checkout
+  chooses three inputs to routing: `default_branch`, the selectors, and
+  `[ingest.target]`. They all come from the repo's `.elastane.toml`. A branch
+  author controls that file on their own branch. A CI job that ingests every
+  pushed branch under a service token therefore lets a branch author steer
+  which layer in the tier it writes. Restrict the job to protected
+  branches. Have the job pass `--branch` itself, so the branch name comes
+  from the job's config and not from the checkout.
+- **Map the CI identity with `identity map`.** A CI token has no identity
+  mapping by default. Its session then rejects the repo's requested
+  selectors, because the default `activate_scope` is `mapped`. Run
+  `elastane identity map IDENTITY KEY=VALUE` to give the token the one
+  selector it needs. The alternative is to set `activate_scope` to `all` on
+  the tier named after the selector key. That lets the checkout request any
+  value for the key, and so pick any layer in that tier. Prefer the mapping.
+- **Write authorization is the trust boundary, not routing.** A principal who
+  may write a layer can already write it directly with `memory add`. Routing
+  adds no new write path. It only lets the checkout steer among the layers
+  the principal may already write.
+- **Auth-off and local mode are one trust domain.** `write_scope` is not
+  checked when auth is off. That covers local mode, which opens the database
+  directly, and a server run with `--insecure` on the data plane. Every
+  developer's run on the default branch then writes the shared tier, and
+  the interactive-versus-service split above does not hold. Use auth-off
+  only where everyone who can reach the database may write every layer.
+
+A stale binary does not honor routing. In local mode, a hook pinned to an
+older `elastane` writes the identity layer. Against a server, once a rule
+targets a non-identity tier, the server refuses an ingesting client that
+sends no routing input.
 
 ## Adding a New Operation
 

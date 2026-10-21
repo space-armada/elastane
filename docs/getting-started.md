@@ -331,9 +331,12 @@ version bumps), and stores each meaningful commit as a memory entry.
 
 Ingestion follows the **currently-checked-out HEAD** in reverse chronological
 order. To import only `main`'s history, run `git checkout main` before
-invoking — there's no `--branch` flag, so branch selection happens via your
-working tree's checkout. For workflow recommendations on which branches to
-ingest from in single-user, team, and worktree setups, see
+invoking. The checked-out branch also decides which layer the run writes. A
+database with no routing rules sends every run to your own layer. An operator
+can add rules that send a branch to a shared tier. `--branch NAME` declares
+the branch for a checkout that is detached, and `--target-tier TIER` skips the
+rules. For workflow recommendations on which branches to ingest from in
+single-user, team, and worktree setups, see
 [workflows/branches-and-worktrees.md](workflows/branches-and-worktrees.md).
 
 ### Catch-up mode
@@ -428,7 +431,8 @@ debug retrieval quality, or wire elastane into shell pipelines.
 
 ### Git hook
 
-Install a post-commit hook that automatically ingests new commits:
+Install `post-commit` and `post-merge` hooks that automatically ingest new
+commits:
 
 ```sh
 elastane install-hook --repo .

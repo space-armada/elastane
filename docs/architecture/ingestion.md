@@ -50,7 +50,7 @@ upserts onto the existing nodes.
 ### Documents
 
 Document identity is **layered**: a stable external page ID is used when the
-source provides one, and the filesystem path is the fallback when it does not.
+source provides one, and the file's location is the fallback when it does not.
 
 ```
 page_id present -> ingest:doc:{source_system}:{source_page_id}:{section_anchor}
@@ -64,11 +64,70 @@ the byte cap and segment checks below apply to either.
 - `source_system` — origin system, e.g. a connector name. Plain Markdown has
   no page ID, so it always uses the path form.
 - `source_page_id` — the source's own stable identifier for the page.
-- `source_dir` — basename of the directory passed to `--directory`.
-- `relative_path` — path of the markdown file, relative to `source_dir`.
+- `source_dir` — the first segment of the path form. It names the source of
+  the file. See [Path-form first segments](#path-form-first-segments).
+- `relative_path` — path of the markdown file.
 - `section_anchor` — see [Sections](#sections) below.
 
-Example (path form): `ingest:doc:docs:guide.md:setup/configure-db`.
+#### Path-form first segments
+
+A path-form ID takes one of three first segments. The first two start with a
+marker that contains `/`, which no directory basename can. A first segment of
+one kind therefore never equals one of another.
+
+| Source | First segment | `relative_path` is measured from |
+|--------|---------------|----------------------------------|
+| A file in a git checkout | `@repo/{repo_identity}` | the git toplevel |
+| A directory outside git, with a corpus name | `@corpus/{corpus}` | `--directory` |
+| Neither | the basename of `--directory` | `--directory` |
+
+Examples:
+
+```
+ingest:doc:@repo/github.com/org/web:docs/guide.md:setup/configure-db
+ingest:doc:@corpus/wiki:guide.md:setup/configure-db
+ingest:doc:docs:guide.md:setup/configure-db
+```
+
+- `repo_identity` is the one commit IDs use: the normalized `origin` URL, or
+  `--repo-name`. Two repos that hold the same path therefore never share an
+  ID, and two `docs` directories in one monorepo never collide. The ID does
+  not depend on `--directory`.
+- `corpus` is the `source_system` from `--source-system` or from `[ingest]` in
+  `.elastane.toml`. Set it in the file. A directory that sometimes runs with
+  the flag and sometimes without alternates between the corpus form and the
+  basename form.
+- A `--repo-name` or `source_system` value that starts with `@repo/` or
+  `@corpus/` is refused. A value such as `@acme/web` is allowed.
+- The new forms apply in every tier, so the identity-layer copy and the
+  shared-layer copy of a doc share one ID.
+- The basename form is kept in two cases. One is a git checkout with no
+  `origin` remote and no `--repo-name`, when the run writes the principal's
+  own layer. The other is a server that predates the new forms.
+- A run that writes a shared tier needs a repo identity (git) or a corpus
+  name (no git). Without one it fails before writing, and the error names
+  `--repo-name` or `source_system`.
+
+A file with a page ID keeps the ID form in every case.
+
+#### Moving from the basename form
+
+The first run that mints a new-form ID for a file also retires that file's
+live basename-form copy in the same layer. The retire runs for every file of
+the run, including files whose content is unchanged. It runs after the run's
+content has landed, and only when the file's own new-form page is live in
+that layer.
+
+Each new section is linked to the retired section with a `SUPERSEDES` edge.
+An exact anchor match wins. Otherwise the anchors match without their
+`#hash` suffix, and only when one section of each form shares them. A retired
+section with no match gets no edge. The retire stamps only the live copy.
+Both the retire and the edges are recorded under the actor
+`system:ingest:form-migration`.
+
+The basename form is found from this run's `--directory`. A copy written from
+a different `--directory` is not found, and stays until a garbage-collection
+scan or manual cleanup retires it.
 
 The layered form exists because wiki pages move and get renamed. An external
 page ID (Confluence, Notion, MediaWiki) survives a move; a URL or a file path
@@ -86,7 +145,9 @@ recovers the two keying fields positionally by splitting on it. ID
 construction therefore rejects a colon in either keying field
 (`source_system`/`source_page_id` for the ID form,
 `source_dir`/`relative_path` for the path form): a colon there would mis-split
-that parse and collapse distinct namespaces. The trailing `section_anchor`
+that parse and collapse distinct namespaces. A repo identity or corpus name
+that holds a colon fails a doc run for the same reason. A commit run accepts
+such a `--repo-name`, since commit IDs are never parsed. The trailing `section_anchor`
 segment may contain colons — it is parsed as the remainder and does not affect
 grouping.
 
@@ -129,6 +190,9 @@ Always written:
 - `canonical_id` — the chunk's deterministic ID.
 - `source_system`, `source_collection` — origin system and logical grouping.
 - `source_directory`, `source_file` — the path-form keying fields.
+  `source_directory` holds the ID's whole first segment, marker included,
+  such as `@repo/github.com/org/web`. A page-ID file carries it too.
+  `source_collection` stays the basename of `--directory`.
 - `section_anchor` — the resolved anchor (source section ID or heading slug).
 - `ordinal` — the section's position within the document.
 
@@ -166,13 +230,18 @@ Two consequences fall out of using deterministic IDs:
    double-counting.
 
 The catch is that any input that contributes to an ID must be stable across
-runs. For the document path form the load-bearing inputs are the basename of
-`--directory` and the file's relative path; for the document ID form they are
-the external `source_system` and `source_page_id`; for commits it is the
-repo's `origin` remote (or `--repo-name`). If a load-bearing input drifts,
-dedup breaks silently. The one expected drift — a Markdown file that later
-gains a page ID and shifts from the path form to the ID form — is bridged by
-`SUPERSEDES` lineage edges so the old and new nodes stay linked.
+runs. For the document path form the load-bearing inputs are the repo's
+`origin` remote (or `--repo-name`) and the file's path from the git toplevel,
+or the corpus name and the path from `--directory` outside git. In the
+basename form they are the basename of `--directory` and the file's relative
+path. For the document ID form they are the external `source_system` and
+`source_page_id`. For commits it is the repo's `origin` remote (or
+`--repo-name`). If a load-bearing input drifts, dedup breaks silently. Two
+drifts are expected. A Markdown file that later gains a page ID shifts from
+the path form to the ID form. A file that moves from the basename form to a
+repo or corpus form shifts once, as described under
+[Moving from the basename form](#moving-from-the-basename-form). Both are
+bridged by `SUPERSEDES` lineage edges so the old and new nodes stay linked.
 
 ## Markdown frontmatter
 
@@ -232,7 +301,7 @@ so a frontmatter page ID also needs a `source_system`. That value is resolved
 fields must be uniform across a corpus and stable across runs — the same property
 that makes deterministic dedup work. Letting it vary file-to-file would fork the
 canonical-ID namespace, so it is drawn from run-level configuration the operator
-keeps stable, mirroring how `source_dir` derives from a stable `--directory`.
+keeps stable, like the repo identity or corpus name that keys the path form.
 
 A document that supplies a frontmatter page ID but resolves *no* `source_system`
 fails loudly rather than minting a half-namespaced ID. A document with no page ID
@@ -345,9 +414,12 @@ The run metadata that travels on the batch request:
   resolved via `git rev-parse HEAD` before the run starts. (`ingest-commits`
   aborts if HEAD doesn't resolve; `ingest-docs` treats the field as
   best-effort.)
-- `argv` — whitelisted flags from the invocation (`--directory`,
-  `--catch-up`, `--since`, `--instance`). Other flags are excluded by design
-  so credentials and ad-hoc paths don't leak into provenance.
+- `argv` — whitelisted flags from the invocation. `ingest-commits` records
+  `--catch-up`, `--instance`, `--branch`, and `--target-tier`. `ingest-docs`
+  records `--directory`, `--catch-up`, `--instance`, `--source-system`,
+  `--repo-name`, `--branch`, `--target-tier`, and `--infer`. Other flags are
+  excluded by design so credentials and ad-hoc paths don't leak into
+  provenance.
 
 Operator identity is not in this struct: the server reads it from
 `AuthenticatedUser` (remote mode) or from the local OS user/hostname (local
@@ -423,10 +495,15 @@ or `--all-layers`, previewed with `--dry-run`, forced past the cap with
 
 ## Hooks and cron
 
-`elastane install-hook` writes a post-commit git hook into the target
-repo's `.git/hooks/post-commit` that invokes
-`elastane ingest-commits --catch-up`. `elastane install-cron` schedules a
-periodic catch-up run via the user's crontab.
+`elastane install-hook` writes two git hooks into the target repo's git
+directory: `post-commit` and `post-merge`. Each invokes
+`elastane ingest-commits --catch-up` in the background. `git merge` runs
+`post-merge` and not `post-commit`, so both are needed. `git pull --rebase`
+runs neither. The hooks do not run `ingest-docs`. `elastane install-cron`
+schedules a periodic catch-up run via the user's crontab.
+
+Each hook run resolves its target layer from the checked-out branch, like any
+other run. See [workflows/branches-and-worktrees.md](../workflows/branches-and-worktrees.md#hooks).
 
 Both wrappers respect the same instance resolution rules as a manual run,
 so a project's `.elastane.toml` `[defaults] instance` is honored

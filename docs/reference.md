@@ -85,16 +85,38 @@ The `[ingest]` section holds settings that `ingest-docs` and `ingest-commits` re
 [ingest]
 source_system = "wiki"
 default_branch = "main"
+
+[ingest.target]
+project = "web"
 ```
+
+`source_system` names the corpus. A flag, `--source-system`, overrides it for one run.
+Set it in the file rather than per invocation. It keys the doc IDs of a directory outside
+git, so a run that sometimes passes the flag and sometimes does not changes those IDs each
+time. See [architecture/ingestion.md](architecture/ingestion.md#documents). A value that
+starts with `@repo/` or `@corpus/` is refused.
 
 `default_branch` names the repo's default branch. It is what a routing rule written with
 `route add --default-branch` matches. A run that reaches such a rule in a repo with no
-`default_branch` fails and names the field. An empty value counts as absent.
+`default_branch` fails and names the field. An empty value counts as absent. When the
+upstream default branch is renamed, update this field too. An unedited value stops
+matching, and a default-branch run then writes the principal's own layer with no error.
+
+`[ingest.target]` names the one layer to write inside a shared tier. Each key is a selector
+key and takes a single value. Every pair must also appear under `[project.selectors]`.
+A repo that requests several values for a key, such as `project = ["api", "shared-lib"]`,
+needs this table, because one run writes one layer. Without it, such a run to a shared tier
+fails and names the key. The `user` and `language` keys are refused, as is a list or an
+empty value.
 
 For a git source, the ingest commands read the nearest `.elastane.toml` at or above the
-ingested directory, stopping at the repo root. That one file supplies the selectors, the
-instance, `source_system`, and `default_branch`. A nested file does not inherit anything
-from the root file. A run outside git reads the file in the ingested directory only.
+ingested directory, stopping at the git toplevel. That one file supplies the selectors, the
+instance, `source_system`, `default_branch`, and `[ingest.target]`. A nested file does not
+inherit anything from the root file. A directory with no file of its own inherits the
+nearest ancestor's file inside the repo, instance included. A run outside git reads the file
+in the ingested directory only. The exception is a `--target-tier` run on a directory with
+no file of its own, which walks up for a file to supply selectors. The instance still comes
+from the directory's own file.
 
 ### Instance resolution
 
@@ -235,7 +257,7 @@ can mint the first token (see [architecture/admin-api.md](architecture/admin-api
 Ingest markdown documents into the knowledge base.
 
 ```
-elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--branch NAME | --target-tier TIER] [--dry-run]
+elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--repo-name NAME] [--branch NAME | --target-tier TIER] [--dry-run]
 ```
 
 | Flag | Description |
@@ -245,6 +267,7 @@ elastane ingest-docs --bulk|--catch-up [--directory PATH] [--instance URI] [--br
 | `--directory` | Root directory to scan (default: `.`) |
 | `--instance` | Instance URI override (`local://slug` or `http(s)://host`) |
 | `--source-system` | Origin system tag for the corpus (overrides `[ingest].source_system` in `.elastane.toml`); required when a document's frontmatter supplies a page id |
+| `--repo-name` | Override the origin-derived repo identity (max 256 bytes) for a checkout with no `origin` remote. The value must not contain `:` or start with `@repo/` or `@corpus/`. Refused for a directory outside git |
 | `--branch` | Route as if the checkout were on this branch. Use it where CI checks out a detached commit. Takes a short name: an empty value, `HEAD`, and a remote-tracking name such as `origin/main` are refused. Conflicts with `--target-tier` |
 | `--target-tier` | Write the layer of this tier and skip the routing rules. Name your own tier to write your own layer. Fails against a server that predates routing |
 | `--infer` | After ingesting, extract facts, entities, and relations from the chunks just written (local instances only); equivalent to running `db enrich-docs` over them. See [workflows/semantic-enrichment.md](workflows/semantic-enrichment.md) |
@@ -255,6 +278,22 @@ id (`id`/`page_id`), `url`, and `title`, and any other key is persisted as a
 queryable `frontmatter.<key>` property. See
 [architecture/ingestion.md](architecture/ingestion.md#markdown-frontmatter) for
 the identity and metadata contract.
+
+A file with no page id gets a doc ID that names its source. A file in a git checkout is
+keyed by the repo identity and its path from the git toplevel, as in
+`ingest:doc:@repo/github.com/org/web:docs/guide.md:setup`. The repo identity is the
+normalized `origin` URL, or `--repo-name`. A directory outside git with a corpus name
+(`source_system`) is keyed by that name and its path from `--directory`, as in
+`ingest:doc:@corpus/wiki:guide.md:setup`. A file with a page id keeps the
+`ingest:doc:SOURCE_SYSTEM:PAGE_ID:ANCHOR` form. See
+[architecture/ingestion.md](architecture/ingestion.md#documents).
+
+When `ingest-docs` first writes the new form for a file, it retires that file's old
+`ingest:doc:DIRECTORY:PATH` copy in the same layer. Each new section links to the old one
+with a `SUPERSEDES` edge. A checkout with no `origin` remote that writes its own layer
+keeps the old form. A run that writes a shared tier from such a checkout fails and names
+`--repo-name`. A run on a directory outside git that writes a shared tier fails unless the
+directory has a corpus name.
 
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
@@ -1680,12 +1719,19 @@ elastane migrate-tier --db-dir PATH --plan FILE [--apply]
 
 ### elastane install-hook / uninstall-hook
 
-Manage the post-commit git hook for automatic commit ingestion.
+Manage the git hooks for automatic commit ingestion.
 
 ```
 elastane install-hook [--repo PATH]
 elastane uninstall-hook [--repo PATH]
 ```
+
+`install-hook` installs a `post-commit` hook and a `post-merge` hook. Each runs
+`ingest-commits --catch-up` in the background and discards its output. `git merge` runs
+`post-merge` and not `post-commit`, so both are needed. The two hooks are managed
+independently. `install-hook` adds whichever one is missing, and `uninstall-hook` removes
+whichever are present. `git pull --rebase` runs neither hook. See
+[workflows/branches-and-worktrees.md](workflows/branches-and-worktrees.md#hooks).
 
 ### elastane install-cron / uninstall-cron
 

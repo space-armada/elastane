@@ -35,7 +35,9 @@ still the simplest path.
 
 The ingest commands run unattended (CI, hooks), so the token must be
 scoped as a service principal. Service tokens are accepted by the
-ancestor-tier `write_scope` policy that interactive tokens are not.
+ancestor-tier `write_scope` policy that interactive tokens are not. A
+token that writes a shared tier needs this. A token that only writes its
+own identity layer does not.
 
 On the host that owns the database:
 
@@ -54,22 +56,80 @@ retrieve it later.
 `admin`. For ingestion use `service`. `admin` is reserved for token
 lifecycle commands and is not appropriate for CI workloads.
 
-## Step 2 — Confirm the target tier
+## Step 2 — Decide where runs write
 
-Both ingest commands write to the **least-authoritative** layer in the
-database's tier hierarchy. Check that the tier the token is scoped to
-matches that layer:
+Every run resolves its target layer before it reads or writes anything.
+The run summary names the layer and its tier.
+
+**With no routing rules**, a run writes the principal's own layer in the
+identity tier, which is the rightmost tier in the hierarchy (e.g., `user`
+in `shared > language > project > user`). For a CI token, that layer is
+named after the token's identity. Nobody else reads it. This is the
+default for a new database.
+
+To confirm the hierarchy and the layers:
 
 ```sh
 elastane db info <slug>
-elastane db layers <slug> --tier <least-authoritative-tier>
+elastane db layers <slug> --tier <identity-tier>
 ```
 
-The rightmost tier in the printed hierarchy (e.g., `user` in
-`shared > language > project > user`) is the ingest target. If the
-server enforces ancestor-tier `write_scope`, the token's principal type
-must be `service` (or `engine_autonomous`) for that target to accept
-writes.
+**To populate a shared tier**, such as a `project` tier that every
+contributor reads, the operator sets up routing first. A service token is
+not useful for this until the layer and the rule exist.
+
+1. Create the layer. Its selectors say which repos it serves. The first
+   layer in a database locks the tier hierarchy, so the command asks for
+   `--confirm` then.
+
+   ```sh
+   elastane shared-layer create --db-dir /path/to/db project \
+       --selector project=web --confirm
+   ```
+
+2. Add the rule. This one sends each repo's default branch to the
+   `project` tier:
+
+   ```sh
+   elastane route add --db-dir /path/to/db project --default-branch
+   ```
+
+   The command warns about each effect before you rely on it. A rule that
+   targets a non-identity tier makes older CLIs and connectors refuse to
+   ingest, and refuses detached runs.
+
+3. Map the CI identity to the selector the layer needs. The token has no
+   mapping by default, so its session rejects the repo's requested
+   selectors. A mapping is safer than turning `activate_scope` to `all` on
+   the tier. See
+   [access-control.md](../architecture/access-control.md#deployment-model-for-shared-tier-ingestion).
+
+   ```sh
+   elastane identity map --db-dir /path/to/db github-actions project=web
+   ```
+
+4. Commit `default_branch` to each repo's `.elastane.toml`, next to the
+   selectors the layer matches:
+
+   ```toml
+   [project.selectors]
+   project = "web"
+
+   [ingest]
+   default_branch = "main"
+   ```
+
+The token's principal type must be `service` for the shared tier to accept
+the write, because ancestor tiers default to `service-only`. An interactive
+token is refused, and the error lists the remedies.
+
+Run the CI job on protected branches only. The checkout chooses
+`default_branch`, the selectors, and the write target, so a job that
+ingests every pushed branch lets a branch author steer the write.
+
+If a run is refused, the error names the branch, the matching rule, the
+tier, and the fix. It prints the `--target-tier` invocation that writes the
+principal's own layer instead.
 
 ## Step 3 — Store the credential
 
@@ -116,15 +176,42 @@ elastane ingest-commits --catch-up --repo . \
     --instance https://elastane.corp.example.com
 ```
 
+Two flags matter for CI:
+
+- **`--branch NAME`** for a detached checkout. GitLab and Jenkins check out
+  a detached commit. Once any rule targets a shared tier, a detached run
+  fails before it writes. Pass the short branch name the job runs for, not
+  `origin/main`:
+
+  ```sh
+  elastane ingest-commits --catch-up --repo . --branch "$CI_COMMIT_BRANCH" \
+      --instance https://elastane.corp.example.com
+  ```
+
+  GitLab leaves `CI_COMMIT_BRANCH` unset in merge-request and tag
+  pipelines. Restrict the job to branch pipelines.
+- **`--repo-name NAME`** for a clone with no `origin` remote. The repo
+  identity comes from `origin`. Without one, `ingest-commits` fails and a
+  shared-tier `ingest-docs` run fails. Pass the same value to both commands
+  and on every machine, so IDs match.
+
 Each invocation mints a single run UUID and rides it on every batch the
 run produces. The server creates one `IngestionRun` node per
 `(run UUID, target layer)` and links every ingested Memory to it via a
 `PRODUCED_BY` edge. You can confirm this in the server logs or by
 querying for run nodes after a run completes.
 
-The wire payload's `argv` field contains only whitelisted flags
-(`--directory`, `--catch-up`, `--since`, `--instance`); other flags
-(including any that could carry a credential) are excluded by design.
+The wire payload's `argv` field contains only whitelisted flags. Other
+flags (including any that could carry a credential) are excluded by
+design.
+
+| Command | Flags recorded |
+|---------|----------------|
+| `ingest-commits` | `--catch-up`, `--instance`, `--branch`, `--target-tier` |
+| `ingest-docs` | `--directory`, `--catch-up`, `--instance`, `--source-system`, `--repo-name`, `--branch`, `--target-tier`, `--infer` |
+
+`--repo` and `--repo-name` are not recorded for `ingest-commits`. A run that
+used `--branch` or `--target-tier` shows it in `elastane ingest-runs`.
 
 ## Gotchas
 
@@ -140,6 +227,18 @@ The wire payload's `argv` field contains only whitelisted flags
 - **`--instance` precedence.** `--instance` flag > `ELASTANE_INSTANCE`
   env var > `.elastane.toml` `[defaults] instance` > `local://default`.
   Setting two of these is fine; the higher-precedence value wins.
+- **One `.elastane.toml` per run.** For a git checkout, both ingest
+  commands use the nearest `.elastane.toml` at or above the ingested
+  directory, stopping at the git toplevel. That one file supplies the
+  selectors, the instance, `source_system`, `default_branch`, and
+  `[ingest.target]`. A nested file does not inherit from the root file. A
+  directory with no file of its own inherits the nearest ancestor's file
+  inside the repo, instance included.
+- **Name the corpus in the file, not per run.** Set `source_system` under
+  `[ingest]` in `.elastane.toml`. A directory outside git that sometimes
+  runs with `--source-system` and sometimes without changes its doc ID
+  form each time, and the run without it leaves the other's docs behind.
+- **A detached run needs `--branch`.** See Step 4.
 - **Remote-mode catch-up state.** The server holds it, per target layer:
   the commit tips ingested for each repo and the hash of each doc file
   that landed. A run needs no cache file, so a fresh CI runner catches up

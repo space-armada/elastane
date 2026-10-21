@@ -28,15 +28,19 @@ the new ingest commands work as-is.
   database (the affected commands use the direct-DB access pattern; remote
   invocation does not help here).
 - `jq` available on `PATH` for the JSON pipelines below.
-- For commit ingestion, the `origin` remote on each affected repository
-  must resolve to a stable namespace (or operators must be ready to pass
-  `--repo-name`); otherwise re-ingested commit IDs will not match across
-  machines and dedup will not hold.
+- For commit ingestion, and for document ingestion in a git checkout, the
+  `origin` remote on each affected repository must resolve to a stable
+  namespace (or operators must be ready to pass `--repo-name`); otherwise
+  re-ingested commit and document IDs will not match across machines and
+  dedup will not hold.
 
 ## Step 1 — Identify the affected layer
 
-Both ingest paths write to the **least-authoritative** layer in the
-database's tier hierarchy. Print the hierarchy and locate that tier:
+A database with no routing rules sends both ingest paths to the principal's
+own layer in the **least-authoritative** tier, the identity tier. This
+runbook assumes no rules. If the database has rules, run `elastane route list`
+and repeat the steps for each tier a rule targets. Print the hierarchy and
+locate the identity tier:
 
 ```sh
 elastane db info <slug>
@@ -218,9 +222,14 @@ For commits:
 elastane ingest-commits --bulk --repo <same-repo-as-legacy-run>
 ```
 
-The basename of `--directory` is the `source_dir` segment of every
-document canonical ID, and the `origin` remote of `--repo` is the
-namespace segment of every commit canonical ID. Holding both stable
+The first segment of a document canonical ID depends on the source. For
+a file in a git checkout it is `@repo/` plus the repo identity, which is
+the `origin` remote or `--repo-name`. For a directory outside git that
+has a corpus name (`source_system`) it is `@corpus/` plus that name.
+Otherwise it is the basename of `--directory`. See
+[architecture/ingestion.md](../architecture/ingestion.md#path-form-first-segments).
+The `origin` remote of `--repo` (or `--repo-name`) is the namespace
+segment of every commit canonical ID. Holding these inputs stable
 across the legacy and new-build runs is what allows future re-ingestion
 on a different machine to dedup correctly.
 
@@ -242,7 +251,7 @@ present, and that the corresponding new-format ID exists:
 
 ```sh
 elastane memory get <a-legacy-uuid> --output json   # should fail / not-found
-elastane memory get 'ingest:doc:<dir>:<path>:<anchor>' --output json
+elastane memory get 'ingest:doc:<first-segment>:<path>:<anchor>' --output json
 ```
 
 Idempotency check (the canonical proof that dedup is working):
@@ -253,9 +262,11 @@ elastane ingest-commits --bulk --repo <same-repo>
 ```
 
 The second pass should report every chunk and commit as already
-ingested. If it creates new nodes, either `--source-dir` (or its
-implicit basename) or the `origin` remote is not stable across the two
-runs — investigate before declaring the migration complete.
+ingested. If it creates new nodes, an input to the IDs is not stable
+across the two runs. For a git checkout that is the `origin` remote or
+`--repo-name`. For a directory outside git it is the corpus name or the
+`--directory` basename. Investigate before declaring the migration
+complete.
 
 ## Recovery and interrupted runs
 
