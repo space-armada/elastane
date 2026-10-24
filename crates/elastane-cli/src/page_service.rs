@@ -9,9 +9,6 @@
 //!
 //! One version wins a whole page. A layer's version that holds a decree wins first, then the most authoritative layer.
 //! The same choice drives the search filter, so a page read and a search hit never come from different versions.
-//!
-//! The page reads have no caller until the page tools are wired in. The search filter is live.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -29,6 +26,10 @@ pub(crate) const PAGE_LIST_DEFAULT_LIMIT: usize = 50;
 
 /// The most rows a `page_list` call returns.
 pub(crate) const PAGE_LIST_MAX_LIMIT: usize = 200;
+
+/// The most serialized bytes a whole-page `page_get` response may hold. The service reads any size. The server refuses
+/// a whole-page response over this and points to the by-anchor form. It is the size of one remote add-batch request.
+pub(crate) const PAGE_GET_MAX_BYTES: usize = 1024 * 1024;
 
 /// Joins a section's chunks, and sits between the lines of a chunk's prefix.
 const BLANK_LINE: &str = "\n\n";
@@ -308,6 +309,16 @@ pub(crate) enum ChosenBy {
     Priority,
 }
 
+impl ChosenBy {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Decree => "decree",
+            Self::Priority => "priority",
+        }
+    }
+}
+
 /// What the choice reads about one layer's version of a page.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct VersionFacts<'a> {
@@ -501,6 +512,18 @@ pub(crate) enum Unstripped {
     LegacyMismatch,
 }
 
+impl Unstripped {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownOffset => "unknown_offset",
+            Self::OffsetOutOfRange => "offset_out_of_range",
+            Self::OffsetNotOnBoundary => "offset_not_on_boundary",
+            Self::PrefixShape => "prefix_shape",
+            Self::LegacyMismatch => "legacy_mismatch",
+        }
+    }
+}
+
 /// The stored `body_offset` of a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredOffset {
@@ -681,12 +704,6 @@ pub(crate) struct PageSection {
     pub probably_stale: bool,
     pub non_contiguous: bool,
     pub chunks: Vec<SectionChunk>,
-}
-
-impl PageSection {
-    pub(crate) fn is_unstripped(&self) -> bool {
-        !self.unstripped.is_empty()
-    }
 }
 
 /// A page read from one layer.
@@ -1287,7 +1304,7 @@ mod tests {
         assert_eq!(section.text, "First.\n\nSecond.\n\nThird.\n\nEleventh.");
         assert!(section.non_contiguous);
         assert!(!section.order_unknown);
-        assert!(!section.is_unstripped());
+        assert!(section.unstripped.is_empty());
         assert!(section.chunks.iter().all(|c| c.index_known));
     }
 
@@ -1354,7 +1371,7 @@ mod tests {
         assert_eq!(section.chunks[0].canonical_id, format!("{PAGE}:intro#00000002"));
         assert!(section.chunks.iter().all(|c| !c.index_known));
         assert_eq!(section.heading_path, vec!["Intro".to_owned()]);
-        assert!(!section.is_unstripped());
+        assert!(section.unstripped.is_empty());
     }
 
     #[test]

@@ -12,12 +12,12 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The fifteen tools fall into four categories that map onto the operation
+The seventeen tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
-| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
+| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
 | **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
 | **Engine-driven cascade** | Issued by the user as a write, but may trigger system-autonomous follow-on writes (consensus materialization). The user-visible write is checked normally; the engine-actor follow-ons are exempt. | `memory_add`, `memory_update`, `memory_delete` (when consensus crosses a threshold) |
@@ -41,6 +41,10 @@ results with provenance.
 | `min_score` | no | Drop results below this score |
 | `expansion` | no | Per-request override of the instance graph-expansion gate: `{ "enabled": true }` (optionally with `decay` / `max_per_anchor`) or `{ "enabled": false }` |
 | `filter` | no | Property filter, for example `{ "meta.priority": 5, "meta.tag": ["a", "b"] }`. See [Metadata filters](#metadata-filters) |
+
+A hit whose ID forms a page also shows the page key, the section anchor and the
+title. The key and anchor come from the ID alone. Read the page with
+[`page_get`](#page_get).
 
 The federated search algorithm is described in [search.md](search.md).
 Search-time **graph expansion** runs server-side as part of this tool: after
@@ -91,6 +95,71 @@ List memories across the active layer set.
 |-----------|----------|-------------|
 | `layer` | no | Restrict to a single layer ID |
 | `filter` | no | Property filter, in the grammar `memory_search` uses. See [Metadata filters](#metadata-filters) |
+
+#### `page_list`
+
+List the pages built from ingested documents. A page has no node of its own.
+Its sections are the ingested chunks that share a page key, which is the
+section ID without its anchor. Search hits from a page show the page key, the
+section anchor and the title, so an agent can go from a hit to its page.
+
+Rows are sorted by page key in UTF-8 byte order. Each row shows the page key,
+the title and source URL, the layer the page is read from, its live section
+count, the probably-stale count, every layer that holds it with that layer's
+section count, and the number of decree sections the chosen version hides. The
+reply ends with a cursor or the end of the list, and the count of ingested IDs
+that form no page.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `layer` | no | Restrict to the pages this layer holds, each read from it. An unknown or invisible layer is refused by name |
+| `after` | no | The cursor from the previous page |
+| `limit` | no | Rows per page. Default 50, at most 200 |
+
+Every call scans the live memories of every visible layer, whatever the cursor.
+
+Over HTTP this is `POST /page/list`, with `layer_id` in place of `layer`. The
+response carries `next_after` and `unparseable_ids`.
+
+#### `page_get`
+
+Read a whole page in section order, or one section of it.
+
+A page is read from one layer. Without `layer`, a layer whose version holds a
+decree wins, and the most authoritative of those if there are several.
+Otherwise the most authoritative layer with a live section wins, with ties
+broken by layer ID. The reply names that layer and how it was chosen, every
+layer that holds the page, and each decree section the chosen version hides,
+with its layer and strength. A page never mixes sections from two layers.
+
+Each section shows its anchor, heading path and text. The text is the raw
+section text, without the enrichment prefixes that ingest adds for embedding.
+It also shows the chunk IDs, and flags that say how far to trust it:
+
+- **order unknown:** the section has several chunks and some do not store their
+  position. They are in a best-guess order.
+- **probably stale:** a chunk is older than the newest of the page. An edit
+  leaves old chunks live until garbage collection prunes them, so a page can
+  read old and new text side by side.
+- **unstripped:** a chunk came back with its enrichment prefix, because its
+  stored cut point did not fit.
+- **non-contiguous:** the chunk positions skip a number.
+- **heading path ambiguous:** a title may hold ` > `, so the path may be split
+  wrongly.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `target` | yes | A page key, or the ID of one of its sections. A section ID reads that section |
+| `anchor` | no | Read only the section with this anchor |
+| `layer` | no | Read this layer's version. An unknown or invisible layer is refused by name |
+
+A whole-page reply over 1 MiB is refused, and the error lists the section
+anchors. Read such a page with `anchor`. A read by anchor or by section ID is
+never refused for size.
+
+Over HTTP this is `POST /page/get`, with `layer_id` in place of `layer`. A bad
+target is a 400, a missing page, section or layer is a 404, and an oversized
+page is a 413.
 
 #### Metadata filters
 

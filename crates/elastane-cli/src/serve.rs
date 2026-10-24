@@ -67,10 +67,11 @@ use elastane_protocol::{
     MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse,
-    SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto,
-    SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto,
-    VectorQueryDto,
+    PageChunkDto, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest,
+    PageListResponse, PageSectionDto, PageSummaryDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -81,7 +82,9 @@ use crate::oidc::{
     HttpJwksFetcher, HttpTokenIntrospector, IssuerConfig, JtiDenylist, JwksFetcher, OidcConfig, OidcValidator,
     TokenIntrospector,
 };
-use crate::page_service::PageVersionFilter;
+use crate::page_service::{
+    Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection, PageVersionFilter, PageView,
+};
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
     check_ingest_gate, decide_write_scope, grant_matches, not_own_layer_message, resolve_route,
@@ -412,6 +415,8 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/certify",
     "/memory/revoke-certification",
     "/memory/list",
+    "/page/list",
+    "/page/get",
     "/memory/history",
     "/memory/config",
     "/memory/stats",
@@ -1152,6 +1157,8 @@ pub(crate) async fn router(
         .route("/memory/certify", post(memory_certify))
         .route("/memory/revoke-certification", post(memory_revoke_certification))
         .route("/memory/list", post(memory_list))
+        .route("/page/list", post(page_list))
+        .route("/page/get", post(page_get))
         .route("/memory/history", post(memory_history))
         .route("/ingest/runs/list", post(ingestion_run_list))
         .route("/memory/config", post(memory_config))
@@ -6856,6 +6863,197 @@ async fn memory_list(
     }))
 }
 
+fn map_page_error(error: PageError) -> (StatusCode, String) {
+    let status = match &error {
+        PageError::Refused(_) | PageError::NotFound(_) => StatusCode::NOT_FOUND,
+        PageError::InvalidTarget(_) => StatusCode::BAD_REQUEST,
+        PageError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, error.message())
+}
+
+fn page_layer_id(layer: &str) -> HandlerResult<LayerId> {
+    LayerId::new(layer).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))
+}
+
+fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
+    holders
+        .into_iter()
+        .map(|h| {
+            Ok(PageHolderDto {
+                layer: page_layer_id(&h.layer)?,
+                live_sections: h.live_sections,
+            })
+        })
+        .collect()
+}
+
+fn page_section_dto(section: PageSection) -> PageSectionDto {
+    PageSectionDto {
+        anchor: section.anchor,
+        heading_path: section.heading_path,
+        text: section.text,
+        order_unknown: section.order_unknown,
+        probably_stale: section.probably_stale,
+        unstripped: section.unstripped.iter().map(|u| u.as_str().to_owned()).collect(),
+        non_contiguous: section.non_contiguous,
+        heading_path_ambiguous: section.heading_path_ambiguous,
+        chunks: section
+            .chunks
+            .into_iter()
+            .map(|c| PageChunkDto {
+                canonical_id: c.canonical_id,
+                index_known: c.index_known,
+            })
+            .collect(),
+    }
+}
+
+fn page_get_dto(view: PageView) -> HandlerResult<PageGetResponse> {
+    let hidden_decrees = view
+        .hidden_decrees
+        .into_iter()
+        .map(|d| {
+            Ok(PageHiddenDecreeDto {
+                layer: page_layer_id(&d.layer)?,
+                strength: d.strength.as_str().to_owned(),
+                canonical_id: d.canonical_id,
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    Ok(PageGetResponse {
+        chosen_layer: page_layer_id(&view.chosen_layer)?,
+        chosen_by: view.chosen_by.as_str().to_owned(),
+        holders: page_holders_dto(view.holders)?,
+        sections: view.sections.into_iter().map(page_section_dto).collect(),
+        page_key: view.page_key,
+        title: view.title,
+        source_url: view.source_url,
+        section_count: view.section_count,
+        probably_stale_count: view.probably_stale_count,
+        hidden_decrees,
+        unparseable_ids: view.unparseable_ids,
+    })
+}
+
+fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
+    let pages = listing
+        .pages
+        .into_iter()
+        .map(|p| {
+            Ok(PageSummaryDto {
+                chosen_layer: page_layer_id(&p.chosen_layer)?,
+                chosen_by: p.chosen_by.as_str().to_owned(),
+                holders: page_holders_dto(p.holders)?,
+                page_key: p.page_key,
+                title: p.title,
+                source_url: p.source_url,
+                section_count: p.section_count,
+                probably_stale_count: p.probably_stale_count,
+                hidden_decree_count: p.hidden_decree_count,
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    Ok(PageListResponse {
+        pages,
+        next_after: listing.next_after,
+        unparseable_ids: listing.unparseable_ids,
+    })
+}
+
+/// Lists pages, one row per page. A thin adapter over the page service.
+async fn page_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageListRequest>,
+) -> ApiResult<PageListResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+    };
+    let listing = crate::page_service::page_list(
+        &ctx,
+        request.layer_id.as_ref().map(LayerId::as_str),
+        request.after.as_deref(),
+        request.limit,
+    )
+    .map_err(map_page_error)?;
+    Ok(Json(page_list_dto(listing)?))
+}
+
+/// Reads a whole page, or one section of it. A thin adapter over the page service.
+///
+/// A whole-page response over [`PAGE_GET_MAX_BYTES`] is refused with 413. A read by anchor, or by section ID, is
+/// never refused for size.
+async fn page_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageGetRequest>,
+) -> ApiResult<PageGetResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+    };
+    let view = crate::page_service::page_get(
+        &ctx,
+        &request.target,
+        request.anchor.as_deref(),
+        request.layer_id.as_ref().map(LayerId::as_str),
+    )
+    .map_err(map_page_error)?;
+    let anchors: Vec<String> = view.sections.iter().map(|s| s.anchor.clone()).collect();
+    let response = page_get_dto(view)?;
+
+    // The limit is on the size of the response on the wire, which only this adapter knows. The service reads any size.
+    let whole_page = request.anchor.is_none() && elastane_core::parse_section_id(&request.target).is_none();
+    if whole_page {
+        let size = serde_json::to_vec(&response)
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("page could not be serialized: {e}"),
+                )
+            })?
+            .len();
+        if size > PAGE_GET_MAX_BYTES {
+            const LISTED_ANCHORS: usize = 50;
+            let listed = anchors
+                .iter()
+                .take(LISTED_ANCHORS)
+                .map(|a| format!("`{a}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = anchors.len().saturating_sub(LISTED_ANCHORS);
+            let tail = if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            };
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "page {} is {size} bytes, over the {PAGE_GET_MAX_BYTES} byte limit. \
+                     Read one section at a time by passing `anchor`. Its sections: {listed}{tail}",
+                    response.page_key
+                ),
+            ));
+        }
+    }
+    Ok(Json(response))
+}
+
 /// Reads a string property off a node's exported properties, if present.
 fn prop_string(props: &HashMap<String, grafeo::Value>, key: &str) -> Option<String> {
     match props.get(key) {
@@ -9981,6 +10179,8 @@ mod tests {
                     .route("/memory/certify", post(memory_certify))
                     .route("/memory/revoke-certification", post(memory_revoke_certification))
                     .route("/memory/list", post(memory_list))
+                    .route("/page/list", post(page_list))
+                    .route("/page/get", post(page_get))
                     .route("/memory/history", post(memory_history))
                     .route("/ingest/runs/list", post(ingestion_run_list))
                     .route("/memory/config", post(memory_config))
@@ -10513,6 +10713,239 @@ mod tests {
             vec!["plain-note"],
             "alice's page section loses to the shared version"
         );
+    }
+
+    // ── page routes ─────────────────────────────────────────────────
+
+    /// Inserts one unsplit section chunk of a page, with the keys ingest writes for it.
+    fn insert_page_chunk(layer: &dyn Layer, canonical_id: &str, ordinal: u32, text: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(text.into()));
+        props.insert("ordinal".to_owned(), Value::String(ordinal.to_string().into()));
+        props.insert("sub_chunk_index".to_owned(), Value::String("0".into()));
+        props.insert("body_offset".to_owned(), Value::String("0".into()));
+        props.insert("heading_path".to_owned(), Value::String("Guide".into()));
+        props.insert("title".to_owned(), Value::String("The Guide".into()));
+        props.insert(
+            "source_url".to_owned(),
+            Value::String("https://wiki.example/guide".into()),
+        );
+        props.insert("last_ingested_at".to_owned(), Value::Int64(100));
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    fn post_page(server: &TestServer, route: &str, body: serde_json::Value) -> reqwest::blocking::Response {
+        reqwest::blocking::Client::new()
+            .post(format!("{}{route}", server.base_url))
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    #[test]
+    fn page_list_sorts_by_key_pages_by_cursor_and_names_every_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            for page in ["a.md", "b.md", "c.md"] {
+                insert_page_chunk(layer, &format!("ingest:doc:docs:{page}:intro"), 0, "shared text");
+            }
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:usage", 1, "more shared text");
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:intro", 0, "alice text");
+            insert_page_chunk(layer, "ingest:doc:docs:z.md:intro", 0, "alice only");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "limit": 2 }));
+        assert_eq!(resp.status(), 200);
+        let first: PageListResponse = resp.json().unwrap();
+        let keys: Vec<&str> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md", "ingest:doc:docs:b.md"]);
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:b.md"));
+        let b = &first.pages[1];
+        assert_eq!(b.chosen_layer.as_str(), "shared");
+        assert_eq!(b.chosen_by, "priority");
+        assert_eq!(b.title.as_deref(), Some("The Guide"));
+        assert_eq!(b.source_url.as_deref(), Some("https://wiki.example/guide"));
+        assert_eq!(b.section_count, 2);
+        let holders: Vec<(&str, usize)> = b.holders.iter().map(|h| (h.layer.as_str(), h.live_sections)).collect();
+        assert_eq!(holders, vec![("shared", 2), ("alice", 1)]);
+
+        let resp = post_page(
+            &server,
+            "/page/list",
+            serde_json::json!({ "limit": 2, "after": first.next_after }),
+        );
+        let second: PageListResponse = resp.json().unwrap();
+        let keys: Vec<&str> = second.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:c.md", "ingest:doc:docs:z.md"]);
+        assert_eq!(second.next_after, None);
+
+        // A named layer lists the pages it holds, each read from it.
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "alice" }));
+        let alice: PageListResponse = resp.json().unwrap();
+        let rows: Vec<(&str, &str, &str)> = alice
+            .pages
+            .iter()
+            .map(|p| (p.page_key.as_str(), p.chosen_layer.as_str(), p.chosen_by.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("ingest:doc:docs:b.md", "alice", "explicit"),
+                ("ingest:doc:docs:z.md", "alice", "explicit"),
+            ]
+        );
+    }
+
+    #[test]
+    fn page_routes_refuse_an_unknown_layer_and_an_unknown_request_field() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:a.md:intro", 0, "text");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "nowhere" }));
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "layer_id": "nowhere" }),
+        );
+        assert_eq!(resp.status(), 404);
+        // A visible layer that does not hold the page is a miss, not a refusal.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "layer_id": "alice" }),
+        );
+        assert_eq!(resp.status(), 404);
+        assert!(resp.text().unwrap().contains("shared"));
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "future": 1 }));
+        assert!(resp.status().is_client_error());
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:a.md", "future": 1 }),
+        );
+        assert!(resp.status().is_client_error());
+    }
+
+    #[test]
+    fn page_get_takes_a_page_key_or_a_section_id_and_reads_by_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Intro text.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:usage", 1, "Usage text.");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.page_key, "ingest:doc:docs:guide.md");
+        assert_eq!(page.chosen_layer.as_str(), "shared");
+        let anchors: Vec<&str> = page.sections.iter().map(|s| s.anchor.as_str()).collect();
+        assert_eq!(anchors, vec!["intro", "usage"]);
+        assert_eq!(page.sections[0].text, "Intro text.");
+        assert_eq!(page.sections[0].heading_path, vec!["Guide".to_owned()]);
+        assert_eq!(
+            page.sections[0].chunks[0].canonical_id,
+            "ingest:doc:docs:guide.md:intro"
+        );
+        assert!(page.sections[0].chunks[0].index_known);
+        assert_eq!(page.section_count, 2);
+
+        // A section ID reads that section, with the page's holders and counts.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md:usage" }),
+        );
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections.len(), 1);
+        assert_eq!(section.sections[0].anchor, "usage");
+        assert_eq!(section.section_count, 2);
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "anchor": "intro" }),
+        );
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections.len(), 1);
+        assert_eq!(section.sections[0].text, "Intro text.");
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "anchor": "missing" }),
+        );
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:nope.md" }),
+        );
+        assert_eq!(resp.status(), 404);
+        // Neither a page key nor a section ID.
+        let resp = post_page(&server, "/page/get", serde_json::json!({ "target": "notes:plain" }));
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[test]
+    fn page_get_refuses_a_whole_page_over_the_size_limit_and_points_to_the_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let big = "x".repeat(PAGE_GET_MAX_BYTES + 1024);
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:big.md:intro", 0, &big);
+            insert_page_chunk(layer, "ingest:doc:docs:big.md:usage", 1, "small");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md" }),
+        );
+        assert_eq!(resp.status(), 413);
+        let message = resp.text().unwrap();
+        assert!(message.contains("anchor"), "{message}");
+        assert!(message.contains("`intro`") && message.contains("`usage`"), "{message}");
+
+        // Reads by anchor, or by section ID, are never refused for size.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md", "anchor": "intro" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let section: PageGetResponse = resp.json().unwrap();
+        assert_eq!(section.sections[0].text.len(), big.len());
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md:intro" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:big.md", "anchor": "usage" }),
+        );
+        assert_eq!(resp.status(), 200);
     }
 
     #[test]
@@ -18751,11 +19184,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 27, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 29, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            34,
-            "total data-plane endpoint count drifted from audited surface (34)"
+            36,
+            "total data-plane endpoint count drifted from audited surface (36)"
         );
     }
 

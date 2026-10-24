@@ -10,8 +10,9 @@ use elastane_protocol::{
     MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PerLayerFusionDto, RankedHitDto,
-    SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageGetRequest, PageGetResponse, PageHolderDto,
+    PageListRequest, PageListResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest,
+    TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
@@ -315,6 +316,55 @@ fn memory_list_tool_definition() -> serde_json::Value {
     })
 }
 
+fn page_list_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_list",
+        "description": "List the pages built from ingested documents, one row per page, sorted by page key. Each row shows the page key, title, source URL, the layer the page is read from, its section count, and every layer that holds it. Pass the `next_after` value back as `after` for the next page. Use page_get to read a page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layer": {
+                    "type": "string",
+                    "description": "Optional layer ID. Lists the pages that layer holds, each read from that layer."
+                },
+                "after": {
+                    "type": "string",
+                    "description": "The `next_after` cursor from the previous page."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Rows per page. Defaults to 50. At most 200."
+                }
+            }
+        }
+    })
+}
+
+fn page_get_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_get",
+        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A page over 1 MiB is refused. Read it one section at a time with `anchor`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "A page key such as `ingest:doc:wiki:123`, or the ID of one of its sections. A section ID reads that section."
+                },
+                "anchor": {
+                    "type": "string",
+                    "description": "Read only the section with this anchor."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "Read this layer's version of the page."
+                }
+            },
+            "required": ["target"]
+        }
+    })
+}
+
 fn memory_add_batch_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_add_batch",
@@ -459,12 +509,26 @@ fn format_hit(hit: &RankedHitDto) -> String {
         .unwrap_or("<unnamed>");
 
     let canonical_id = hit.canonical_id.as_deref().unwrap_or("?");
-    format!(
+    let mut text = format!(
         "[{canonical_id}] (score: {:.3}, layer: {}, priority: {}) {name}",
         hit.score,
         hit.source_layer.as_str(),
         hit.source_priority
-    )
+    );
+    // The page key and anchor come from the ID by the one parse that the mint shares. A stored property could
+    // name any page, so none is read.
+    if let Some(parsed) = hit.canonical_id.as_deref().and_then(elastane_core::parse_section_id) {
+        text.push_str(&format!(
+            "\n  page: {}, section: {} (read the page with page_get)",
+            parsed.page_key, parsed.anchor
+        ));
+        // The title goes last, on its own line, so its own punctuation cannot run into the hint.
+        let title = hit.properties.get("title").map(plain_property);
+        if let Some(title) = title.as_ref().and_then(|v| v.as_str()) {
+            text.push_str(&format!("\n  title: {title}"));
+        }
+    }
+    text
 }
 
 async fn handle_memory_search(
@@ -1103,6 +1167,196 @@ async fn handle_memory_list(
     Ok(serde_json::json!({ "content": content }))
 }
 
+/// Renders the layers that hold a page, with their live section counts.
+fn page_holders_text(holders: &[PageHolderDto]) -> String {
+    holders
+        .iter()
+        .map(|h| format!("{} ({} sections)", h.layer.as_str(), h.live_sections))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn page_flags_text(section: &PageSectionDto) -> Vec<String> {
+    let mut flags = Vec::new();
+    if section.order_unknown {
+        flags.push("order unknown: the chunks do not all store their position".to_owned());
+    }
+    if section.probably_stale {
+        flags.push("probably stale: an older chunk sits beside newer ones".to_owned());
+    }
+    if !section.unstripped.is_empty() {
+        flags.push(format!(
+            "unstripped: a chunk came back with its enrichment prefix ({})",
+            section.unstripped.join(", ")
+        ));
+    }
+    if section.non_contiguous {
+        flags.push("non-contiguous: chunk positions skip a number".to_owned());
+    }
+    if section.heading_path_ambiguous {
+        flags.push("heading path ambiguous: a title may hold ` > `".to_owned());
+    }
+    flags
+}
+
+/// Renders a page: where it was read from, what else holds it, what it hides, and its sections.
+fn format_page_get(response: &PageGetResponse) -> String {
+    let mut text = format!("Page {}", response.page_key);
+    if let Some(title) = &response.title {
+        text.push_str(&format!(": {title}"));
+    }
+    if let Some(url) = &response.source_url {
+        text.push_str(&format!("\nSource: {url}"));
+    }
+    text.push_str(&format!(
+        "\nRead from layer {} (chosen by {}). Held by: {}",
+        response.chosen_layer.as_str(),
+        response.chosen_by,
+        page_holders_text(&response.holders)
+    ));
+    text.push_str(&format!(
+        "\nSections: {} live, {} probably stale. Returned: {}",
+        response.section_count,
+        response.probably_stale_count,
+        response.sections.len()
+    ));
+    if response.unparseable_ids > 0 {
+        text.push_str(&format!(
+            "\n{} ingested IDs form no page and are left out",
+            response.unparseable_ids
+        ));
+    }
+    for hidden in &response.hidden_decrees {
+        text.push_str(&format!(
+            "\nHidden decree: {} in layer {} ({}) is not in this version",
+            hidden.canonical_id,
+            hidden.layer.as_str(),
+            hidden.strength
+        ));
+    }
+    for section in &response.sections {
+        text.push_str(&format!("\n\n--- section `{}` ---", section.anchor));
+        let path = serde_json::to_string(&section.heading_path).unwrap_or_default();
+        text.push_str(&format!("\nHeading path: {path}"));
+        for flag in page_flags_text(section) {
+            text.push_str(&format!("\nFlag, {flag}"));
+        }
+        let chunks: Vec<String> = section
+            .chunks
+            .iter()
+            .map(|c| {
+                if c.index_known {
+                    c.canonical_id.clone()
+                } else {
+                    format!("{} (position unknown)", c.canonical_id)
+                }
+            })
+            .collect();
+        text.push_str(&format!("\nChunks: {}", chunks.join(", ")));
+        text.push_str(&format!("\n\n{}", section.text));
+    }
+    text
+}
+
+/// Renders a page listing, one block per page, then the cursor.
+fn format_page_list(response: &PageListResponse) -> String {
+    if response.pages.is_empty() {
+        return "No pages found".to_owned();
+    }
+    let mut blocks: Vec<String> = response
+        .pages
+        .iter()
+        .map(|p| {
+            let mut text = format!("[{}]", p.page_key);
+            if let Some(title) = &p.title {
+                text.push_str(&format!(" {title}"));
+            }
+            if let Some(url) = &p.source_url {
+                text.push_str(&format!("\n  Source: {url}"));
+            }
+            text.push_str(&format!(
+                "\n  Read from layer {} (chosen by {}). Held by: {}",
+                p.chosen_layer.as_str(),
+                p.chosen_by,
+                page_holders_text(&p.holders)
+            ));
+            text.push_str(&format!(
+                "\n  Sections: {} live, {} probably stale. Hidden decrees: {}",
+                p.section_count, p.probably_stale_count, p.hidden_decree_count
+            ));
+            text
+        })
+        .collect();
+    let mut footer = Vec::new();
+    if response.unparseable_ids > 0 {
+        footer.push(format!(
+            "{} ingested IDs form no page and are not listed",
+            response.unparseable_ids
+        ));
+    }
+    match &response.next_after {
+        Some(cursor) => footer.push(format!("More pages. Pass `after`: {cursor}")),
+        None => footer.push("End of the list".to_owned()),
+    }
+    blocks.push(footer.join("\n"));
+    blocks.join("\n\n")
+}
+
+async fn handle_page_list(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let limit = match arguments.get("limit") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| invalid_params("`limit` must be a non-negative integer".to_owned()))?,
+        ),
+    };
+    let request = PageListRequest {
+        layer_id: optional_layer(arguments)?,
+        after: optional_string(arguments, "after")?,
+        limit,
+    };
+
+    let response_bytes = post_json(transport, "/page/list", &request, session_id)
+        .await
+        .map_err(internal_error)?;
+    let response: PageListResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page list response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_list(&response) }]
+    }))
+}
+
+async fn handle_page_get(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let target = optional_string(arguments, "target")?
+        .ok_or_else(|| invalid_params("missing required parameter `target`".to_owned()))?;
+    let request = PageGetRequest {
+        target,
+        anchor: optional_string(arguments, "anchor")?,
+        layer_id: optional_layer(arguments)?,
+    };
+
+    let response_bytes = post_json(transport, "/page/get", &request, session_id)
+        .await
+        .map_err(internal_error)?;
+    let response: PageGetResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_get(&response) }]
+    }))
+}
+
 /// Builds the batch request for `memory_add_batch` arguments.
 ///
 /// Every item needs a string `content`. A missing or non-string `content` is an error that names
@@ -1527,6 +1781,8 @@ async fn handle_tools_call(
         "memory_delete" => handle_memory_delete(transport, session_id, arguments).await,
         "memory_delete_all" => handle_memory_delete_all(transport, session_id, arguments).await,
         "memory_list" => handle_memory_list(transport, session_id, arguments).await,
+        "page_list" => handle_page_list(transport, session_id, arguments).await,
+        "page_get" => handle_page_get(transport, session_id, arguments).await,
         "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
         "memory_history" => handle_memory_history(transport, session_id, arguments).await,
         "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
@@ -1730,6 +1986,8 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     memory_delete_tool_definition(),
                     memory_delete_all_tool_definition(),
                     memory_list_tool_definition(),
+                    page_list_tool_definition(),
+                    page_get_tool_definition(),
                     memory_history_tool_definition(),
                     memory_stats_tool_definition(),
                     memory_summarize_tool_definition(),
@@ -1898,7 +2156,7 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 17);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_related"));
@@ -1909,6 +2167,8 @@ mod tests {
         assert!(names.contains(&"memory_delete"));
         assert!(names.contains(&"memory_delete_all"));
         assert!(names.contains(&"memory_list"));
+        assert!(names.contains(&"page_list"));
+        assert!(names.contains(&"page_get"));
         assert!(names.contains(&"memory_history"));
         assert!(names.contains(&"memory_stats"));
         assert!(names.contains(&"elastane_internalize"));
@@ -2391,6 +2651,356 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.message.contains("memory not found"), "{}", err.message);
+    }
+
+    /// Creates a layer and writes a two-section page into it. The manager is dropped before the server opens the
+    /// directory.
+    fn seed_page(dir: &Path) {
+        let hierarchy = crate::serve::load_locked_hierarchy(dir).unwrap();
+        let tier = hierarchy.tiers()[0].clone();
+        let mut manager = elastane_engine::DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
+        manager
+            .create_layer(
+                &elastane_core::LayerId::new("docs").unwrap(),
+                "docs",
+                &tier,
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("docs").unwrap();
+        for (anchor, ordinal, text) in [("intro", 0, "Intro text."), ("usage", 1, "Usage text.")] {
+            let string = |s: &str| grafeo::Value::String(s.into());
+            let props = std::collections::HashMap::from([
+                (
+                    "canonical_id".to_owned(),
+                    string(&format!("ingest:doc:docs:guide.md:{anchor}")),
+                ),
+                ("body".to_owned(), string(text)),
+                ("ordinal".to_owned(), string(&ordinal.to_string())),
+                ("sub_chunk_index".to_owned(), string("0")),
+                ("body_offset".to_owned(), string("0")),
+                ("heading_path".to_owned(), string("Guide")),
+                ("title".to_owned(), string("The Guide")),
+                ("source_url".to_owned(), string("https://wiki.example/guide")),
+            ]);
+            layer.insert_node("Memory", props).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_tools_list_and_read_a_page_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        seed_page(dir.path());
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), None);
+
+        let listed = tool_text(
+            &handle_page_list(&transport, None, &serde_json::json!({}))
+                .await
+                .unwrap(),
+        );
+        assert!(listed.contains("[ingest:doc:docs:guide.md] The Guide"), "{listed}");
+        assert!(listed.contains("Source: https://wiki.example/guide"), "{listed}");
+        assert!(listed.contains("Sections: 2 live, 0 probably stale"), "{listed}");
+        assert!(listed.contains("End of the list"), "{listed}");
+
+        let page = tool_text(
+            &handle_page_get(
+                &transport,
+                None,
+                &serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(page.starts_with("Page ingest:doc:docs:guide.md: The Guide"), "{page}");
+        assert!(page.contains("chosen by priority"), "{page}");
+        assert!(page.contains("--- section `intro` ---"), "{page}");
+        assert!(page.contains("Heading path: [\"Guide\"]"), "{page}");
+        assert!(page.contains("Intro text.") && page.contains("Usage text."), "{page}");
+        assert!(page.find("Intro text.").unwrap() < page.find("Usage text.").unwrap());
+
+        let section = tool_text(
+            &handle_page_get(
+                &transport,
+                None,
+                &serde_json::json!({ "target": "ingest:doc:docs:guide.md", "anchor": "usage" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            section.contains("Usage text.") && !section.contains("Intro text."),
+            "{section}"
+        );
+        assert!(section.contains("Returned: 1"), "{section}");
+
+        let err = handle_page_get(&transport, None, &serde_json::json!({ "target": "notes:plain" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("neither a page key"), "{}", err.message);
+        let err = handle_page_get(
+            &transport,
+            None,
+            &serde_json::json!({ "target": "ingest:doc:docs:nope.md" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("page not found"), "{}", err.message);
+        let err = handle_page_list(&transport, None, &serde_json::json!({ "layer": "nowhere" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("nowhere"), "{}", err.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_tools_refuse_bad_arguments_before_any_request() {
+        let transport = Transport::remote_static("http://127.0.0.1:1".to_owned(), None);
+        let err = handle_page_get(&transport, None, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        let err = handle_page_get(&transport, None, &serde_json::json!({ "target": 5 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        let err = handle_page_list(&transport, None, &serde_json::json!({ "limit": "ten" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+        let err = handle_page_list(&transport, None, &serde_json::json!({ "after": 3 }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, -32602);
+    }
+
+    fn page_section_dto(anchor: &str) -> PageSectionDto {
+        PageSectionDto {
+            anchor: anchor.to_owned(),
+            heading_path: vec!["A".to_owned(), "B".to_owned()],
+            text: "section text".to_owned(),
+            order_unknown: false,
+            probably_stale: false,
+            unstripped: Vec::new(),
+            non_contiguous: false,
+            heading_path_ambiguous: false,
+            chunks: vec![elastane_protocol::PageChunkDto {
+                canonical_id: format!("ingest:doc:wiki:1:{anchor}"),
+                index_known: true,
+            }],
+        }
+    }
+
+    fn page_get_response(sections: Vec<PageSectionDto>) -> PageGetResponse {
+        PageGetResponse {
+            page_key: "ingest:doc:wiki:1".to_owned(),
+            title: None,
+            source_url: None,
+            chosen_layer: elastane_core::LayerId::new("alice").unwrap(),
+            chosen_by: "decree".to_owned(),
+            holders: vec![
+                PageHolderDto {
+                    layer: elastane_core::LayerId::new("alice").unwrap(),
+                    live_sections: 2,
+                },
+                PageHolderDto {
+                    layer: elastane_core::LayerId::new("shared").unwrap(),
+                    live_sections: 5,
+                },
+            ],
+            section_count: sections.len(),
+            sections,
+            probably_stale_count: 1,
+            hidden_decrees: vec![elastane_protocol::PageHiddenDecreeDto {
+                layer: elastane_core::LayerId::new("shared").unwrap(),
+                strength: "binding".to_owned(),
+                canonical_id: "ingest:doc:wiki:1:rules".to_owned(),
+            }],
+            unparseable_ids: 4,
+        }
+    }
+
+    #[test]
+    fn a_page_shows_its_layer_holders_hidden_decrees_and_counts() {
+        let text = format_page_get(&page_get_response(vec![page_section_dto("intro")]));
+        assert!(text.starts_with("Page ingest:doc:wiki:1\n"), "{text}");
+        assert!(text.contains("Read from layer alice (chosen by decree)"), "{text}");
+        assert!(
+            text.contains("Held by: alice (2 sections), shared (5 sections)"),
+            "{text}"
+        );
+        assert!(text.contains("Sections: 1 live, 1 probably stale"), "{text}");
+        assert!(text.contains("4 ingested IDs form no page"), "{text}");
+        assert!(
+            text.contains("Hidden decree: ingest:doc:wiki:1:rules in layer shared (binding)"),
+            "{text}"
+        );
+        assert!(!text.contains("Flag"), "{text}");
+    }
+
+    #[test]
+    fn a_page_shows_every_section_flag() {
+        let mut section = page_section_dto("intro");
+        section.order_unknown = true;
+        section.probably_stale = true;
+        section.unstripped = vec!["prefix_shape".to_owned()];
+        section.non_contiguous = true;
+        section.heading_path_ambiguous = true;
+        section.chunks[0].index_known = false;
+        let text = format_page_get(&page_get_response(vec![section]));
+        for flag in [
+            "order unknown",
+            "probably stale",
+            "unstripped: a chunk came back with its enrichment prefix (prefix_shape)",
+            "non-contiguous",
+            "heading path ambiguous",
+            "ingest:doc:wiki:1:intro (position unknown)",
+        ] {
+            assert!(text.contains(flag), "missing {flag}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_page_listing_shows_the_cursor_or_the_end() {
+        let row = |key: &str| elastane_protocol::PageSummaryDto {
+            page_key: key.to_owned(),
+            title: Some("T".to_owned()),
+            source_url: None,
+            chosen_layer: elastane_core::LayerId::new("alice").unwrap(),
+            chosen_by: "priority".to_owned(),
+            holders: vec![PageHolderDto {
+                layer: elastane_core::LayerId::new("alice").unwrap(),
+                live_sections: 3,
+            }],
+            section_count: 3,
+            probably_stale_count: 1,
+            hidden_decree_count: 2,
+        };
+        let more = format_page_list(&PageListResponse {
+            pages: vec![row("ingest:doc:wiki:1")],
+            next_after: Some("ingest:doc:wiki:1".to_owned()),
+            unparseable_ids: 2,
+        });
+        assert!(more.contains("[ingest:doc:wiki:1] T"), "{more}");
+        assert!(
+            more.contains("Sections: 3 live, 1 probably stale. Hidden decrees: 2"),
+            "{more}"
+        );
+        assert!(more.contains("More pages. Pass `after`: ingest:doc:wiki:1"), "{more}");
+        assert!(more.contains("2 ingested IDs form no page"), "{more}");
+        let last = format_page_list(&PageListResponse {
+            pages: vec![row("ingest:doc:wiki:1")],
+            next_after: None,
+            unparseable_ids: 0,
+        });
+        assert!(
+            last.contains("End of the list") && !last.contains("More pages"),
+            "{last}"
+        );
+        let none = format_page_list(&PageListResponse {
+            pages: Vec::new(),
+            next_after: None,
+            unparseable_ids: 0,
+        });
+        assert_eq!(none, "No pages found");
+    }
+
+    #[test]
+    fn page_tool_schemas_declare_their_arguments() {
+        let get = page_get_tool_definition();
+        assert_eq!(get["inputSchema"]["required"], serde_json::json!(["target"]));
+        for name in ["target", "anchor", "layer"] {
+            assert!(get["inputSchema"]["properties"][name].is_object(), "{name}");
+        }
+        let list = page_list_tool_definition();
+        for name in ["layer", "after", "limit"] {
+            assert!(list["inputSchema"]["properties"][name].is_object(), "{name}");
+        }
+    }
+
+    // ── hits that come from a page ──────────────────────────────────
+
+    fn hit_with(canonical_id: Option<&str>, properties: serde_json::Value) -> RankedHitDto {
+        RankedHitDto {
+            canonical_id: canonical_id.map(str::to_owned),
+            node_id: 1,
+            score: 0.5,
+            label: "Memory".to_owned(),
+            properties: serde_json::from_value(properties).unwrap(),
+            source_layer: elastane_core::LayerId::new("alice").unwrap(),
+            source_priority: 1,
+            explain: None,
+            certification: None,
+        }
+    }
+
+    #[test]
+    fn a_hit_from_a_page_shows_the_page_key_the_anchor_and_the_title() {
+        let hit = hit_with(
+            Some("ingest:doc:wiki:123:setup#0a1b2c3d"),
+            serde_json::json!({ "body": "install it", "title": "Setup Guide" }),
+        );
+        let text = format_hit(&hit);
+        assert!(
+            text.starts_with("[ingest:doc:wiki:123:setup#0a1b2c3d] (score: 0.500"),
+            "{text}"
+        );
+        assert!(text.contains("page: ingest:doc:wiki:123, section: setup"), "{text}");
+        assert!(text.contains("\n  title: Setup Guide"), "{text}");
+        assert!(text.contains("(read the page with page_get)"), "{text}");
+        assert!(text.ends_with("title: Setup Guide"), "{text}");
+
+        // Tagged property values read the same way.
+        let tagged = hit_with(
+            Some("ingest:doc:docs:guide.md:intro"),
+            serde_json::json!({ "body": { "String": "x" }, "title": { "String": "Guide" } }),
+        );
+        let text = format_hit(&tagged);
+        assert!(
+            text.contains(
+                "page: ingest:doc:docs:guide.md, section: intro (read the page with page_get)\n  title: Guide"
+            ),
+            "{text}"
+        );
+
+        // A title that ends in a period stays apart from the hint.
+        let dotted = hit_with(
+            Some("ingest:doc:docs:guide.md:intro"),
+            serde_json::json!({ "body": "x", "title": "Setup v1." }),
+        );
+        let text = format_hit(&dotted);
+        assert!(text.ends_with("\n  title: Setup v1."), "{text}");
+
+        // No title property, no title shown.
+        let untitled = hit_with(Some("ingest:doc:wiki:123:setup"), serde_json::json!({ "body": "x" }));
+        let text = format_hit(&untitled);
+        assert!(
+            text.contains("page: ingest:doc:wiki:123, section: setup (read the page with page_get)"),
+            "{text}"
+        );
+        assert!(!text.contains("title:"), "{text}");
+    }
+
+    #[test]
+    fn a_hit_that_forms_no_page_shows_no_page_line() {
+        for id in [
+            Some("notes:mcp:one"),
+            Some("ingest:commit:repo:abc123"),
+            Some("ingest:doc:only-one-segment"),
+            Some("fact:shared:0123"),
+            None,
+        ] {
+            // A stored page-like property never makes a page. Only the ID does.
+            let hit = hit_with(
+                id,
+                serde_json::json!({ "body": "x", "title": "T", "source_system": "wiki", "source_page_id": "123" }),
+            );
+            let text = format_hit(&hit);
+            assert!(!text.contains("page:") && !text.contains('\n'), "{id:?}: {text}");
+        }
     }
 
     #[test]

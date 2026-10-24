@@ -232,6 +232,144 @@ pub struct MemoryExtractResponse {
 }
 
 // ---------------------------------------------------------------------------
+// Page protocol DTOs
+// ---------------------------------------------------------------------------
+
+/// A visible layer that holds a live section of a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageHolderDto {
+    pub layer: LayerId,
+    /// Distinct live anchors the layer holds for the page.
+    pub live_sections: usize,
+}
+
+/// A decree section that the chosen version of a page hides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageHiddenDecreeDto {
+    pub layer: LayerId,
+    /// `advisory` or `binding`.
+    pub strength: String,
+    pub canonical_id: String,
+}
+
+/// One chunk of a page section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageChunkDto {
+    pub canonical_id: String,
+    /// Whether the chunk stores its position within the section.
+    pub index_known: bool,
+}
+
+/// One section of a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSectionDto {
+    pub anchor: String,
+    pub heading_path: Vec<String>,
+    /// The section's raw text, without the enrichment prefixes, chunks joined by a blank line.
+    pub text: String,
+    /// The section has several chunks and not all of them store their position.
+    #[serde(default)]
+    pub order_unknown: bool,
+    /// A chunk is older than the newest of the version, or two chunks claim one index.
+    #[serde(default)]
+    pub probably_stale: bool,
+    /// Why chunks came back whole, once each. Empty when every chunk was cut.
+    /// Values: `unknown_offset`, `offset_out_of_range`, `offset_not_on_boundary`, `prefix_shape`, `legacy_mismatch`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstripped: Vec<String>,
+    /// The known chunk indexes are not 0, 1, 2 and so on.
+    #[serde(default)]
+    pub non_contiguous: bool,
+    /// The heading path came from splitting a joined string, and the split may be wrong.
+    #[serde(default)]
+    pub heading_path_ambiguous: bool,
+    pub chunks: Vec<PageChunkDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageListRequest {
+    /// List the pages this layer holds, each read from this layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// Cursor: the `next_after` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Rows per page. Defaults to 50 and is capped at 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One row of a page listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageSummaryDto {
+    pub page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    pub chosen_layer: LayerId,
+    /// `explicit`, `decree` or `priority`.
+    pub chosen_by: String,
+    pub holders: Vec<PageHolderDto>,
+    /// Live sections of the chosen version, probably-stale ones included.
+    pub section_count: usize,
+    #[serde(default)]
+    pub probably_stale_count: usize,
+    #[serde(default)]
+    pub hidden_decree_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageListResponse {
+    pub pages: Vec<PageSummaryDto>,
+    /// Pass as `after` for the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    /// Live `ingest:doc:` IDs in the visible layers that form no page.
+    #[serde(default)]
+    pub unparseable_ids: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageGetRequest {
+    /// A page key or a section `canonical_id`.
+    pub target: String,
+    /// Return only the section with this anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
+    /// Read this layer's version of the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageGetResponse {
+    pub page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    pub chosen_layer: LayerId,
+    /// `explicit`, `decree` or `priority`.
+    pub chosen_by: String,
+    /// Every visible layer with a live section, most authoritative first.
+    pub holders: Vec<PageHolderDto>,
+    /// The sections in order. Only the one asked for, when the read named an anchor.
+    pub sections: Vec<PageSectionDto>,
+    /// Live sections of the chosen version, whether or not they are returned.
+    pub section_count: usize,
+    #[serde(default)]
+    pub probably_stale_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_decrees: Vec<PageHiddenDecreeDto>,
+    /// Live `ingest:doc:` IDs in the visible layers that form no page.
+    #[serde(default)]
+    pub unparseable_ids: usize,
+}
+
+// ---------------------------------------------------------------------------
 // Memory CRUD protocol DTOs
 // ---------------------------------------------------------------------------
 
@@ -3436,6 +3574,83 @@ mod tests {
         assert!(
             serde_json::from_str::<MemoryUpdateRequest>(r#"{"canonical_id":"a","actor":"me","future":1}"#).is_err()
         );
+    }
+
+    #[test]
+    fn search_responses_ignore_fields_they_do_not_know() {
+        // A later release may add a hit field. A bridge from this release reads past it.
+        let hit = r#"{"canonical_id":"a","node_id":1,"score":0.5,"label":"Memory","properties":{},
+            "source_layer":"s","source_priority":1,"future":true}"#;
+        let ranked: RankedHitDto = serde_json::from_str(hit).unwrap();
+        assert_eq!(ranked.canonical_id.as_deref(), Some("a"));
+        let body = format!(r#"{{"hits":[{hit}],"future":[1]}}"#);
+        let response: MemorySearchResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(response.hits.len(), 1);
+    }
+
+    #[test]
+    fn page_requests_refuse_unknown_fields_and_responses_accept_them() {
+        assert!(serde_json::from_str::<PageListRequest>(r#"{"future":1}"#).is_err());
+        assert!(serde_json::from_str::<PageGetRequest>(r#"{"target":"t","future":1}"#).is_err());
+        let list: PageListRequest = serde_json::from_str(r#"{"layer_id":"shared","after":"k","limit":5}"#).unwrap();
+        assert_eq!(list.limit, Some(5));
+        let get: PageGetRequest = serde_json::from_str(r#"{"target":"t","anchor":"a"}"#).unwrap();
+        assert_eq!(get.anchor.as_deref(), Some("a"));
+
+        let listing: PageListResponse = serde_json::from_str(
+            r#"{"pages":[{"page_key":"k","chosen_layer":"s","chosen_by":"priority","holders":[],
+                "section_count":1,"future":1}],"future":2}"#,
+        )
+        .unwrap();
+        assert_eq!(listing.pages[0].section_count, 1);
+        assert_eq!(listing.next_after, None);
+        let view: PageGetResponse = serde_json::from_str(
+            r#"{"page_key":"k","chosen_layer":"s","chosen_by":"decree","holders":[{"layer":"s","live_sections":1}],
+                "sections":[{"anchor":"a","heading_path":["A"],"text":"t","chunks":[],"future":1}],
+                "section_count":1,"future":2}"#,
+        )
+        .unwrap();
+        assert_eq!(view.sections[0].heading_path, vec!["A".to_owned()]);
+        assert!(view.hidden_decrees.is_empty());
+    }
+
+    #[test]
+    fn a_page_view_round_trips() {
+        let view = PageGetResponse {
+            page_key: "ingest:doc:wiki:1".to_owned(),
+            title: Some("T".to_owned()),
+            source_url: None,
+            chosen_layer: LayerId::new("shared").unwrap(),
+            chosen_by: "priority".to_owned(),
+            holders: vec![PageHolderDto {
+                layer: LayerId::new("shared").unwrap(),
+                live_sections: 2,
+            }],
+            sections: vec![PageSectionDto {
+                anchor: "a".to_owned(),
+                heading_path: vec!["A".to_owned(), "B".to_owned()],
+                text: "body".to_owned(),
+                order_unknown: true,
+                probably_stale: true,
+                unstripped: vec!["prefix_shape".to_owned()],
+                non_contiguous: true,
+                heading_path_ambiguous: true,
+                chunks: vec![PageChunkDto {
+                    canonical_id: "ingest:doc:wiki:1:a".to_owned(),
+                    index_known: false,
+                }],
+            }],
+            section_count: 2,
+            probably_stale_count: 1,
+            hidden_decrees: vec![PageHiddenDecreeDto {
+                layer: LayerId::new("other").unwrap(),
+                strength: "binding".to_owned(),
+                canonical_id: "ingest:doc:wiki:1:b".to_owned(),
+            }],
+            unparseable_ids: 3,
+        };
+        let json = serde_json::to_string(&view).unwrap();
+        assert_eq!(serde_json::from_str::<PageGetResponse>(&json).unwrap(), view);
     }
 
     #[test]

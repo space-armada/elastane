@@ -258,6 +258,8 @@ Your agent now has the following MCP tools available:
 - `memory_delete` — delete a single memory by ID
 - `memory_delete_all` — delete all memories in scope (requires explicit confirm)
 - `memory_list` — paginated list of memories
+- `page_list` — list the pages built from ingested documents
+- `page_get` — read a whole page, or one section, from a single layer
 - `memory_history` — timeline entries for a memory
 - `memory_stats` — per-layer counts
 - `memory_summarize` — LLM-driven memory compaction
