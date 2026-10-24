@@ -1260,7 +1260,7 @@ fn format_page_get(response: &PageGetResponse) -> String {
 
 /// Renders a page listing, one block per page, then the cursor.
 fn format_page_list(response: &PageListResponse) -> String {
-    if response.pages.is_empty() {
+    if response.pages.is_empty() && response.undecidable.is_empty() {
         return "No pages found".to_owned();
     }
     let mut blocks: Vec<String> = response
@@ -1292,6 +1292,12 @@ fn format_page_list(response: &PageListResponse) -> String {
         footer.push(format!(
             "{} ingested IDs form no page and are not listed",
             response.unparseable_ids
+        ));
+    }
+    for page in &response.undecidable {
+        footer.push(format!(
+            "Not listed, cannot be read: {} ({})",
+            page.page_key, page.reason
         ));
     }
     match &response.next_after {
@@ -2883,6 +2889,7 @@ mod tests {
             pages: vec![row("ingest:doc:wiki:1")],
             next_after: Some("ingest:doc:wiki:1".to_owned()),
             unparseable_ids: 2,
+            undecidable: Vec::new(),
         });
         assert!(more.contains("[ingest:doc:wiki:1] T"), "{more}");
         assert!(
@@ -2895,6 +2902,7 @@ mod tests {
             pages: vec![row("ingest:doc:wiki:1")],
             next_after: None,
             unparseable_ids: 0,
+            undecidable: Vec::new(),
         });
         assert!(
             last.contains("End of the list") && !last.contains("More pages"),
@@ -2904,8 +2912,23 @@ mod tests {
             pages: Vec::new(),
             next_after: None,
             unparseable_ids: 0,
+            undecidable: Vec::new(),
         });
         assert_eq!(none, "No pages found");
+        // A page that cannot be read is named, even when it is the only one.
+        let bad = format_page_list(&PageListResponse {
+            pages: Vec::new(),
+            next_after: None,
+            unparseable_ids: 0,
+            undecidable: vec![elastane_protocol::PageUndecidableDto {
+                page_key: "ingest:doc:wiki:2".to_owned(),
+                reason: "bad decree".to_owned(),
+            }],
+        });
+        assert!(
+            bad.contains("Not listed, cannot be read: ingest:doc:wiki:2 (bad decree)"),
+            "{bad}"
+        );
     }
 
     #[test]

@@ -725,6 +725,8 @@ pub(crate) struct PageView {
     pub hidden_decrees: Vec<HiddenDecree>,
     /// Live `ingest:doc:` IDs in the visible layers that form no page.
     pub unparseable_ids: usize,
+    /// The read named a page key and no anchor, so every section is returned.
+    pub whole_page: bool,
 }
 
 /// One row of a page listing.
@@ -746,9 +748,19 @@ pub(crate) struct PageSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageListing {
     pub pages: Vec<PageSummary>,
-    /// Pass this as `after` for the next page. `None` on the last page.
+    /// Pass this as `after` for the next page. `None` on the last page. It is the last key the call passed, so a page
+    /// in `undecidable` is never reported twice.
     pub next_after: Option<String>,
     pub unparseable_ids: usize,
+    /// Pages the call passed over because their version cannot be decided. Not counted against the limit.
+    pub undecidable: Vec<UndecidablePage>,
+}
+
+/// A page that a listing could not read, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndecidablePage {
+    pub page_key: String,
+    pub reason: String,
 }
 
 fn holders_of(versions: &[Version<'_>]) -> Vec<Holder> {
@@ -794,6 +806,9 @@ fn hidden_decrees(versions: &[Version<'_>], chosen: usize) -> Vec<HiddenDecree> 
 /// Without `layer`, each row reads the version that `page_get` would read. With `layer`, the listing holds the pages
 /// that layer holds, each read from that layer. `after` is the last page key of the previous page. Every call scans
 /// every visible layer, since no page key is stored.
+///
+/// A page whose version cannot be decided is left out of `pages` and named in `undecidable`, with the reason. It never
+/// fails the call and never counts against the limit. `page_get` still fails for that page.
 pub(crate) fn page_list(
     ctx: &PageContext<'_>,
     layer: Option<&str>,
@@ -814,19 +829,28 @@ pub(crate) fn page_list(
         None => Bound::Unbounded,
     };
     let mut pages = Vec::new();
+    let mut undecidable = Vec::new();
+    let mut last_seen: Option<&str> = None;
     let mut more = false;
     for key in keys.range::<str, _>((start, Bound::Unbounded)) {
         let versions = scan.versions(key);
         let Some((chosen, chosen_by)) = choose(&versions, layer) else {
+            last_seen = Some(key);
             continue;
         };
         if let Some(why) = scan.undecidable(key) {
-            return Err(PageError::Storage(format!("page {key} cannot be read: {why}")));
+            undecidable.push(UndecidablePage {
+                page_key: (*key).to_owned(),
+                reason: why.to_owned(),
+            });
+            last_seen = Some(key);
+            continue;
         }
         if pages.len() == limit {
             more = true;
             break;
         }
+        last_seen = Some(key);
         let plans = plan_sections(versions[chosen].rows);
         let (title, source_url) = page_title_and_url(&plans);
         pages.push(PageSummary {
@@ -841,11 +865,12 @@ pub(crate) fn page_list(
             hidden_decree_count: hidden_decrees(&versions, chosen).len(),
         });
     }
-    let next_after = more.then(|| pages.last().map(|p| p.page_key.clone())).flatten();
+    let next_after = more.then(|| last_seen.map(str::to_owned)).flatten();
     Ok(PageListing {
         pages,
         next_after,
         unparseable_ids: scan.unparseable(),
+        undecidable,
     })
 }
 
@@ -887,6 +912,7 @@ pub(crate) fn page_get(
         require_visible_layer(ctx.visible, layer)?;
     }
     let (page_key, target_anchor) = resolve_target(target)?;
+    let whole_page = anchor.is_none() && target_anchor.is_none();
     let anchor = anchor.map(str::to_owned).or(target_anchor);
     debug!(actor = ctx.actor, page_key, ?anchor, layer, "page get");
 
@@ -947,6 +973,7 @@ pub(crate) fn page_get(
         probably_stale_count,
         hidden_decrees: hidden_decrees(&versions, chosen),
         unparseable_ids: scan.unparseable(),
+        whole_page,
     })
 }
 
@@ -1883,11 +1910,59 @@ mod tests {
             stack: &stack,
             visible: &visible,
         };
-        assert!(page_list(&ctx, None, None, None).is_err());
-        assert!(
-            page_list(&ctx, None, Some(bad), None).is_ok(),
-            "the cursor starts past the bad page"
+        // The listing names the bad page and keeps the good one.
+        let listing = page_list(&ctx, None, None, None).unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(listing.undecidable.len(), 1);
+        assert_eq!(listing.undecidable[0].page_key, bad);
+        assert!(listing.undecidable[0].reason.contains("mandatory"));
+        let past = page_list(&ctx, None, Some(bad), None).unwrap();
+        assert!(past.undecidable.is_empty(), "the cursor starts past the bad page");
+    }
+
+    #[test]
+    fn an_undecidable_page_right_after_the_limit_does_not_fail_the_listing() {
+        let stack = stack();
+        put_md(&stack, "shared", "ingest:doc:docs:a.md:one", 0, 0, "A.", 5);
+        put(
+            &stack,
+            "shared",
+            "ingest:doc:docs:b.md:one",
+            "Bad.",
+            &[("_decree_strength", s("mandatory"))],
         );
+        let first = list(&stack, None, None, Some(1));
+        let keys: Vec<&str> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md"]);
+        assert_eq!(first.next_after, None);
+        let bad: Vec<&str> = first.undecidable.iter().map(|u| u.page_key.as_str()).collect();
+        assert_eq!(bad, vec!["ingest:doc:docs:b.md"]);
+    }
+
+    #[test]
+    fn an_undecidable_page_inside_the_range_is_named_once_and_the_cursor_passes_it() {
+        let stack = stack();
+        put_md(&stack, "shared", "ingest:doc:docs:a.md:one", 0, 0, "A.", 5);
+        put(
+            &stack,
+            "shared",
+            "ingest:doc:docs:b.md:one",
+            "Bad.",
+            &[("_decree_strength", s("mandatory"))],
+        );
+        put_md(&stack, "shared", "ingest:doc:docs:c.md:one", 0, 0, "C.", 5);
+        put_md(&stack, "shared", "ingest:doc:docs:d.md:one", 0, 0, "D.", 5);
+
+        let first = list(&stack, None, None, Some(2));
+        let keys: Vec<&str> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md", "ingest:doc:docs:c.md"]);
+        assert_eq!(first.undecidable.len(), 1);
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:c.md"));
+
+        let second = list(&stack, None, first.next_after.as_deref(), Some(2));
+        let keys: Vec<&str> = second.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:d.md"]);
+        assert!(second.undecidable.is_empty());
     }
 
     #[test]

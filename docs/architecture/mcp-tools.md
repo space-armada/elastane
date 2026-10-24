@@ -110,6 +110,10 @@ section count, and the number of decree sections the chosen version hides. The
 reply ends with a cursor or the end of the list, and the count of ingested IDs
 that form no page.
 
+A page whose version cannot be decided, because a section has a malformed decree
+strength, is not listed. The reply names it with the reason, and it does not
+count against the limit. `page_get` fails for that page.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `layer` | no | Restrict to the pages this layer holds, each read from it. An unknown or invisible layer is refused by name |
@@ -119,7 +123,7 @@ that form no page.
 Every call scans the live memories of every visible layer, whatever the cursor.
 
 Over HTTP this is `POST /page/list`, with `layer_id` in place of `layer`. The
-response carries `next_after` and `unparseable_ids`.
+response carries `next_after`, `unparseable_ids` and `undecidable`.
 
 #### `page_get`
 

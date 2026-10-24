@@ -329,6 +329,16 @@ pub struct PageListResponse {
     /// Live `ingest:doc:` IDs in the visible layers that form no page.
     #[serde(default)]
     pub unparseable_ids: usize,
+    /// Pages the listing passed over because their version cannot be decided. `page_get` fails for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecidable: Vec<PageUndecidableDto>,
+}
+
+/// A page that a listing could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageUndecidableDto {
+    pub page_key: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

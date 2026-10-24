@@ -68,10 +68,10 @@ use elastane_protocol::{
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
     PageChunkDto, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest,
-    PageListResponse, PageSectionDto, PageSummaryDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    PageListResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto,
+    RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest,
+    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -5526,8 +5526,7 @@ async fn memory_search(
     Ok((response_headers, Json(MemorySearchResponse { hits })))
 }
 
-/// Shared search core, called by the JSON handler and the operator UI's search
-/// page so a rendered search cannot diverge from the equivalent JSON search.
+/// The operator UI's search entry. It drops the shadowed-hit count.
 #[cfg(feature = "ui")]
 pub(crate) async fn run_search(
     state: &AppState,
@@ -5537,7 +5536,10 @@ pub(crate) async fn run_search(
     Ok(run_search_counted(state, headers, request).await?.0)
 }
 
-/// As [`run_search`], and the number of hits dropped because they came from a page version the reader cannot see.
+/// Shared search core, called by the JSON handler and the operator UI's search page so a rendered search cannot
+/// diverge from the equivalent JSON search.
+///
+/// Also returns the number of hits dropped because they came from a page version the reader cannot see.
 async fn run_search_counted(
     state: &AppState,
     headers: &HeaderMap,
@@ -6954,10 +6956,19 @@ fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
             })
         })
         .collect::<HandlerResult<Vec<_>>>()?;
+    let undecidable = listing
+        .undecidable
+        .into_iter()
+        .map(|u| PageUndecidableDto {
+            page_key: u.page_key,
+            reason: u.reason,
+        })
+        .collect();
     Ok(PageListResponse {
         pages,
         next_after: listing.next_after,
         unparseable_ids: listing.unparseable_ids,
+        undecidable,
     })
 }
 
@@ -7014,10 +7025,10 @@ async fn page_get(
     )
     .map_err(map_page_error)?;
     let anchors: Vec<String> = view.sections.iter().map(|s| s.anchor.clone()).collect();
+    let whole_page = view.whole_page;
     let response = page_get_dto(view)?;
 
     // The limit is on the size of the response on the wire, which only this adapter knows. The service reads any size.
-    let whole_page = request.anchor.is_none() && elastane_core::parse_section_id(&request.target).is_none();
     if whole_page {
         let size = serde_json::to_vec(&response)
             .map_err(|e| {
@@ -10735,6 +10746,15 @@ mod tests {
         layer.insert_node("Memory", props).unwrap();
     }
 
+    /// Inserts a chunk with exactly the string properties given.
+    fn insert_raw_chunk(layer: &dyn Layer, props: &[(&str, &str)]) {
+        let props = props
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), Value::String((*v).into())))
+            .collect();
+        layer.insert_node("Memory", props).unwrap();
+    }
+
     fn post_page(server: &TestServer, route: &str, body: serde_json::Value) -> reqwest::blocking::Response {
         reqwest::blocking::Client::new()
             .post(format!("{}{route}", server.base_url))
@@ -10799,6 +10819,151 @@ mod tests {
                 ("ingest:doc:docs:z.md", "alice", "explicit"),
             ]
         );
+    }
+
+    #[test]
+    fn page_routes_report_hidden_decrees_the_reason_for_the_choice_and_stale_legacy_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:g.md:intro", 0, "Intro text.");
+            // A legacy chunk: no stored offset or index, a body without the document header, and an older write.
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:g.md:old"),
+                    ("body", "Old text."),
+                    ("source_file", "g.md"),
+                    ("ordinal", "1"),
+                    ("last_ingested_at", "50"),
+                ],
+            );
+        });
+        with_layer(dir.path(), "alice", |layer| {
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:g.md:intro"),
+                    ("body", "Alice decree."),
+                    ("_decree_strength", "binding"),
+                ],
+            );
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        // The decree version wins, and it hides nothing.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:g.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.chosen_layer.as_str(), "alice");
+        assert_eq!(page.chosen_by, "decree");
+        assert!(page.hidden_decrees.is_empty());
+        assert_eq!(page.holders.len(), 2);
+
+        // Naming the layer reads the plain version. The decree it hides is named.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:g.md", "layer_id": "shared" }),
+        );
+        let page: PageGetResponse = resp.json().unwrap();
+        assert_eq!(page.chosen_layer.as_str(), "shared");
+        assert_eq!(page.chosen_by, "explicit");
+        assert_eq!(page.hidden_decrees.len(), 1);
+        let hidden = &page.hidden_decrees[0];
+        assert_eq!(hidden.layer.as_str(), "alice");
+        assert_eq!(hidden.strength, "binding");
+        assert_eq!(hidden.canonical_id, "ingest:doc:docs:g.md:intro");
+        assert_eq!(page.probably_stale_count, 1);
+        let old = page.sections.iter().find(|s| s.anchor == "old").unwrap();
+        assert!(old.probably_stale);
+        assert_eq!(old.unstripped, vec!["legacy_mismatch".to_owned()]);
+        assert_eq!(old.text, "Old text.");
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({}));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(listing.pages[0].chosen_by, "decree");
+        assert_eq!(listing.pages[0].hidden_decree_count, 0);
+        assert_eq!(listing.pages[0].holders.len(), 2);
+        assert!(listing.undecidable.is_empty());
+
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "shared" }));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages[0].chosen_by, "explicit");
+        assert_eq!(listing.pages[0].hidden_decree_count, 1);
+        assert_eq!(listing.pages[0].probably_stale_count, 1);
+        let holders: Vec<(&str, usize)> = listing.pages[0]
+            .holders
+            .iter()
+            .map(|h| (h.layer.as_str(), h.live_sections))
+            .collect();
+        assert_eq!(holders, vec![("shared", 2), ("alice", 1)]);
+    }
+
+    #[test]
+    fn page_list_names_an_undecidable_page_and_still_lists_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:a.md:intro", 0, "A.");
+            insert_raw_chunk(
+                layer,
+                &[
+                    ("canonical_id", "ingest:doc:docs:b.md:intro"),
+                    ("body", "Bad."),
+                    ("_decree_strength", "mandatory"),
+                ],
+            );
+            insert_page_chunk(layer, "ingest:doc:docs:c.md:intro", 0, "C.");
+            insert_page_chunk(layer, "ingest:doc:docs:d.md:intro", 0, "D.");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let keys =
+            |listing: &PageListResponse| -> Vec<String> { listing.pages.iter().map(|p| p.page_key.clone()).collect() };
+
+        // The bad page sits right after the limit. It is named, and the cursor moves past it.
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "limit": 1 }));
+        assert_eq!(resp.status(), 200);
+        let first: PageListResponse = resp.json().unwrap();
+        assert_eq!(keys(&first), vec!["ingest:doc:docs:a.md"]);
+        assert_eq!(first.undecidable.len(), 1);
+        assert_eq!(first.undecidable[0].page_key, "ingest:doc:docs:b.md");
+        assert!(first.undecidable[0].reason.contains("mandatory"));
+        assert_eq!(first.next_after.as_deref(), Some("ingest:doc:docs:b.md"));
+
+        // The next page does not name it again.
+        let resp = post_page(
+            &server,
+            "/page/list",
+            serde_json::json!({ "limit": 1, "after": first.next_after }),
+        );
+        assert_eq!(resp.status(), 200);
+        let second: PageListResponse = resp.json().unwrap();
+        assert_eq!(keys(&second), vec!["ingest:doc:docs:c.md"]);
+        assert!(second.undecidable.is_empty());
+        assert_eq!(second.next_after.as_deref(), Some("ingest:doc:docs:c.md"));
+
+        // The bad page sits inside the range.
+        let resp = post_page(&server, "/page/list", serde_json::json!({}));
+        let all: PageListResponse = resp.json().unwrap();
+        assert_eq!(
+            keys(&all),
+            vec!["ingest:doc:docs:a.md", "ingest:doc:docs:c.md", "ingest:doc:docs:d.md"]
+        );
+        assert_eq!(all.undecidable.len(), 1);
+
+        // A read of the bad page still fails.
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:b.md" }),
+        );
+        assert_eq!(resp.status(), 500);
     }
 
     #[test]
