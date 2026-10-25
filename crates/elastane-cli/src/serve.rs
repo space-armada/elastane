@@ -4634,7 +4634,18 @@ fn pending_own_layer_tier(
     user: &AuthenticatedUser,
     target_layer_id: &str,
 ) -> Option<TierName> {
-    let (own_id, tier, _) = request_writable_layer_target(manager, Some(user)).ok()?;
+    pending_own_layer(manager, Some(user), target_layer_id)
+}
+
+/// [`pending_own_layer_tier`] for a request with or without a verified user.
+///
+/// A layer registered by another process is registered, so it is not pending even when this server has not opened it.
+fn pending_own_layer(
+    manager: &DatabaseManager,
+    auth: Option<&AuthenticatedUser>,
+    target_layer_id: &str,
+) -> Option<TierName> {
+    let (own_id, tier, _) = request_writable_layer_target(manager, auth).ok()?;
     if own_id.as_str() != target_layer_id {
         return None;
     }
@@ -4642,6 +4653,19 @@ fn pending_own_layer_tier(
         Ok(None) => Some(tier),
         _ => None,
     }
+}
+
+/// The priority the caller's own layer will have once its first write creates it.
+fn pending_layer_priority(manager: &DatabaseManager, tier: &TierName) -> HandlerResult<elastane_core::Priority> {
+    manager
+        .hierarchy()
+        .and_then(|hierarchy| hierarchy.priority_of(tier))
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("tier `{}` is not in the hierarchy", tier.as_str()),
+            )
+        })
 }
 
 /// Checks whether a write to `target_layer_id` is authorized for the current request.
@@ -7345,26 +7369,16 @@ fn page_delete_response(layer: LayerId, outcome: PageDeleteOutcome, holding: Wri
     }
 }
 
-/// Creates the caller's own writable layer, the one `layer_id` names, right before its first write. The caller holds the
-/// manager lock and has made every refusal the write can make.
+/// Creates the caller's own writable layer right before its first write. The caller holds the manager lock, has found
+/// the layer pending with [`pending_own_layer`], and has made every refusal the write can make. That is why the layer
+/// created is the one the write names.
 fn provision_own_layer(
     state: &AppState,
     manager: &mut DatabaseManager,
     auth: Option<&AuthenticatedUser>,
-    layer_id: &LayerId,
 ) -> HandlerResult<()> {
     let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
-    let ensured = ensure_request_writable_layer(manager, auth, true, embedding_dims)?;
-    if ensured.layer_id() != layer_id {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "the writable layer is `{}`, not `{}`. Retry the call",
-                ensured.layer_id().as_str(),
-                layer_id.as_str()
-            ),
-        ));
-    }
+    ensure_request_writable_layer(manager, auth, true, embedding_dims)?;
     Ok(())
 }
 
@@ -7407,13 +7421,24 @@ async fn page_put(
     .map_err(map_page_write_error)?;
 
     let mut manager = lock_manager(&state)?;
-    if manager.get_layer(&layer_id).is_none() {
-        check_put_into_absent_layer(layer_id.as_str(), &prepared, &request.expected_version)
-            .map_err(map_page_write_error)?;
-        provision_own_layer(&state, &mut manager, auth, &layer_id)?;
-    }
     // The audit actor is always server-derived from the verified identity.
     let actor = resolve_operator_identity(auth).identity;
+    if let Some(tier) = pending_own_layer(&manager, auth, layer_id.as_str()) {
+        let priority = pending_layer_priority(&manager, &tier)?;
+        let (stack, _) = visible_stack(&headers, &state, &manager)?;
+        check_put_into_absent_layer(
+            &PageWriteTarget {
+                stack: &stack,
+                layer_id: layer_id.as_str(),
+                actor: &actor,
+            },
+            priority,
+            &prepared,
+            &request.expected_version,
+        )
+        .map_err(map_page_write_error)?;
+        provision_own_layer(&state, &mut manager, auth)?;
+    }
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7809,7 +7834,10 @@ async fn page_publish(
     };
     let (layer_id, allowlist_records) =
         resolve_publish_target(&headers, &state, auth, &request.to_layer, own_layer.as_deref())?;
-    let pending = lock_manager(&state)?.get_layer(&layer_id).is_none();
+    let pending = {
+        let manager = lock_manager(&state)?;
+        pending_own_layer(&manager, auth, layer_id.as_str()).is_some()
+    };
 
     let (write_provenance, sections) = scan_moved_sections(
         &state,
@@ -7840,8 +7868,9 @@ async fn page_publish(
     let mut manager = lock_manager(&state)?;
     let actor = resolve_operator_identity(auth).identity;
 
-    if manager.get_layer(&layer_id).is_none() {
-        // Make every refusal against the source before the layer exists.
+    if let Some(tier) = pending_own_layer(&manager, auth, layer_id.as_str()) {
+        // Make every refusal against the source and the decrees before the layer exists.
+        let priority = pending_layer_priority(&manager, &tier)?;
         let (stack, visible) = visible_stack(&headers, &state, &manager)?;
         check_publish_into_absent_layer(
             &PageWriteTarget {
@@ -7849,6 +7878,7 @@ async fn page_publish(
                 layer_id: layer_id.as_str(),
                 actor: &actor,
             },
+            priority,
             &PublishRequest {
                 slug: &request.slug,
                 source: PublishSource {
@@ -7861,7 +7891,7 @@ async fn page_publish(
             &sections,
         )
         .map_err(map_page_write_error)?;
-        provision_own_layer(&state, &mut manager, auth, &layer_id)?;
+        provision_own_layer(&state, &mut manager, auth)?;
     }
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;

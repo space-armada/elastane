@@ -436,7 +436,15 @@ impl LayerStack {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
         })?;
-        match self.binding_decree_above(canonical_id, layer.priority())? {
+        self.check_binding_decree_at(layer_id, layer.priority(), canonical_id)
+    }
+
+    /// Like [`Self::check_binding_decree`], for a layer that is not in the stack yet.
+    ///
+    /// `priority` is the priority the layer will have once created. `layer_id` only names it in the error. Nothing is
+    /// written.
+    pub fn check_binding_decree_at(&self, layer_id: &str, priority: Priority, canonical_id: &str) -> Result<()> {
+        match self.binding_decree_above(canonical_id, priority)? {
             Some(decree_layer) => Err(Error::DecreeBlocksWrite {
                 canonical_id: canonical_id.to_owned(),
                 decree_layer: decree_layer.as_str().to_owned(),

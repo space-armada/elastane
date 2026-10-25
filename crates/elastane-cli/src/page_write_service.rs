@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use elastane_core::{
-    DOC_CANONICAL_ID_BYTE_CAP, INGESTION_STAMP_KEYS, Layer, NodeInstance, PageNamespace, ServerKeyClass,
+    DOC_CANONICAL_ID_BYTE_CAP, INGESTION_STAMP_KEYS, Layer, NodeInstance, PageNamespace, Priority, ServerKeyClass,
     WIKI_PAGE_ID_PREFIX, assemble_wiki_section_id, is_server_written_key, json_to_grafeo, mint_wiki_page_key,
     now_epoch_millis, parse_section_id, server_key_class, wiki_section_anchor,
 };
@@ -1123,14 +1123,49 @@ pub(crate) fn commit_page_put(
 /// created nothing.
 ///
 /// A layer that does not exist holds no page, so its token is [`ABSENT_VERSION`]. A put that names any other token is
-/// refused, as it would be against the layer once created. Past this check the caller creates the layer and commits.
+/// refused, as it would be against the layer once created. A binding decree in a layer above `priority`, the priority the
+/// new layer will have, refuses the put too. `target.stack` holds the layers that exist, and `target.layer_id` names the
+/// new one. Past this check the caller creates the layer and commits.
 pub(crate) fn check_put_into_absent_layer(
-    layer_id: &str,
+    target: &PageWriteTarget<'_>,
+    priority: Priority,
     page: &PreparedPage,
     expected_version: &str,
 ) -> Result<(), PageWriteError> {
     check_expected_version("writing", &page.page_key, expected_version, true)?;
-    check_absent_token(layer_id, &page.page_key, expected_version)
+    check_absent_token(target.layer_id, &page.page_key, expected_version)?;
+    check_decrees_for_new_layer(
+        target,
+        priority,
+        &page.page_key,
+        page.sections.iter().map(|s| s.canonical_id.as_str()),
+    )
+}
+
+/// [`check_section_decrees`] for a layer that is not in the stack yet. A layer with no page has no copies to be
+/// ambiguous, so nothing else of the commit's pre-write checks applies.
+fn check_decrees_for_new_layer<'a>(
+    target: &PageWriteTarget<'_>,
+    priority: Priority,
+    page_key: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), PageWriteError> {
+    for id in ids {
+        target
+            .stack
+            .check_binding_decree_at(target.layer_id, priority, id)
+            .map_err(|e| decree_refusal(page_key, e))?;
+    }
+    Ok(())
+}
+
+fn decree_refusal(page_key: &str, error: elastane_engine::Error) -> PageWriteError {
+    match error {
+        elastane_engine::Error::DecreeBlocksWrite { .. } => PageWriteError::DecreeBlocked(format!(
+            "page {page_key} cannot be written: {error}. Nothing was written"
+        )),
+        other => storage(other),
+    }
 }
 
 /// Refuses a token other than [`ABSENT_VERSION`] for a layer that holds no page.
@@ -1592,12 +1627,7 @@ fn check_section_decrees<'a>(
         target
             .stack
             .check_binding_decree(target.layer_id, id)
-            .map_err(|e| match e {
-                elastane_engine::Error::DecreeBlocksWrite { .. } => PageWriteError::DecreeBlocked(format!(
-                    "page {page_key} cannot be written: {e}. Nothing was written"
-                )),
-                other => storage(other),
-            })?;
+            .map_err(|e| decree_refusal(page_key, e))?;
     }
     Ok(())
 }
@@ -1938,11 +1968,18 @@ pub(crate) fn commit_page_publish(
 /// rescan. A layer that does not exist holds no page, so its token is [`ABSENT_VERSION`].
 pub(crate) fn check_publish_into_absent_layer(
     target: &PageWriteTarget<'_>,
+    priority: Priority,
     request: &PublishRequest<'_>,
     scanned: &[PreparedSection],
 ) -> Result<(), PageWriteError> {
     let page = prepare_publish(target, request, scanned)?;
-    check_absent_token(target.layer_id, &page.page_key, request.expected_version)
+    check_absent_token(target.layer_id, &page.page_key, request.expected_version)?;
+    check_decrees_for_new_layer(
+        target,
+        priority,
+        &page.page_key,
+        page.sections.iter().map(|s| s.canonical_id.as_str()),
+    )
 }
 
 /// Checks a publish and builds the page it writes. Reads the source layer only.
@@ -5469,9 +5506,12 @@ mod tests {
     #[tokio::test]
     async fn a_put_into_a_layer_that_does_not_exist_yet_expects_the_page_absent() {
         let page = prepare("p", SIMPLE).await.unwrap();
+        let stack = stack();
+        let nowhere = nowhere_target(&stack);
+        let check = |expected: &str| check_put_into_absent_layer(&nowhere, NEW_LAYER_PRIORITY, &page, expected);
 
-        assert!(check_put_into_absent_layer("nowhere", &page, ABSENT_VERSION).is_ok());
-        match check_put_into_absent_layer("nowhere", &page, "v1:stale") {
+        assert!(check(ABSENT_VERSION).is_ok());
+        match check("v1:stale") {
             Err(PageWriteError::VersionMismatch {
                 layer_id,
                 expected,
@@ -5484,9 +5524,48 @@ mod tests {
             }
             other => panic!("expected a version mismatch, got {other:?}"),
         }
+        assert!(matches!(check(""), Err(PageWriteError::Invalid(_))));
+    }
+
+    const NEW_LAYER_PRIORITY: Priority = Priority::new(20);
+
+    /// The target for a layer that is not in the stack and would rank below every layer in it.
+    fn nowhere_target(stack: &LayerStack) -> PageWriteTarget<'_> {
+        PageWriteTarget {
+            stack,
+            layer_id: "nowhere",
+            actor: PUBLISHER,
+        }
+    }
+
+    fn decree_shared_section(stack: &LayerStack, id: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(id.into()));
+        props.insert("body".to_owned(), Value::String("decreed".into()));
+        props.insert(
+            "_decree_strength".to_owned(),
+            Value::String(DecreeStrength::Binding.as_str().into()),
+        );
+        stack.get_layer("shared").unwrap().insert_node("Memory", props).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_binding_decree_refuses_a_put_into_a_layer_that_does_not_exist_yet() {
+        let stack = stack();
+        decree_shared_section(&stack, "wiki:page:p:guide/setup");
+        let page = prepare("p", SIMPLE).await.unwrap();
+
+        let err = check_put_into_absent_layer(&nowhere_target(&stack), NEW_LAYER_PRIORITY, &page, ABSENT_VERSION)
+            .unwrap_err();
+
+        match &err {
+            PageWriteError::DecreeBlocked(message) => assert!(message.contains("Nothing was written"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        // The check is the commit's: a layer below the decree's is refused the same way once created.
         assert!(matches!(
-            check_put_into_absent_layer("nowhere", &page, ""),
-            Err(PageWriteError::Invalid(_))
+            put(&stack, "p", SIMPLE, ABSENT_VERSION).await,
+            Err(PageWriteError::DecreeBlocked(_))
         ));
     }
 
@@ -5516,6 +5595,7 @@ mod tests {
         let check = |expected: &str, expected_source: &str| {
             check_publish_into_absent_layer(
                 &to_target,
+                NEW_LAYER_PRIORITY,
                 &PublishRequest {
                     slug: "p",
                     source,
@@ -5539,6 +5619,13 @@ mod tests {
                 if layer_id == "nowhere" && current == ABSENT_VERSION
         ));
         assert!(matches!(check("", &v1.version), Err(PageWriteError::Invalid(_))));
+
+        // A binding decree on a section the publish writes refuses it before the layer exists.
+        decree_shared_section(&stack, "wiki:page:p:guide/setup");
+        assert!(matches!(
+            check(ABSENT_VERSION, &v1.version),
+            Err(PageWriteError::DecreeBlocked(_))
+        ));
     }
 
     fn futures_block<T>(future: impl std::future::Future<Output = T>) -> T {
