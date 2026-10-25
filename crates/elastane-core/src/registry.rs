@@ -2466,8 +2466,15 @@ impl LayerRegistry {
         Ok(grant)
     }
 
-    /// Loads every write grant attached to a layer.
+    /// Loads every grant attached to a layer whose capability this build knows.
+    ///
+    /// A row with an unknown capability is skipped with a warning. It is never treated as authority.
     pub fn load_layer_grants(&self, layer_id: &LayerId) -> Result<Vec<LayerGrant>> {
+        Ok(self.load_layer_grant_rows(layer_id)?.into_iter().flatten().collect())
+    }
+
+    /// Loads one entry per grant row on a layer, `None` for a row with an unknown capability.
+    fn load_layer_grant_rows(&self, layer_id: &LayerId) -> Result<Vec<Option<LayerGrant>>> {
         let session = self.db.session();
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
@@ -2513,7 +2520,9 @@ impl LayerRegistry {
         )?;
 
         for row in result.rows() {
-            let grant = layer_grant_from_row(row)?;
+            let Some(grant) = layer_grant_from_row(row)? else {
+                continue;
+            };
             if grant.capability == capability {
                 return Ok(Some(grant));
             }
@@ -2548,11 +2557,11 @@ impl LayerRegistry {
         Ok(Some(existing))
     }
 
-    /// Removes every write grant attached to a layer and returns the count
+    /// Removes every grant attached to a layer and returns the count
     /// removed. Used to keep authorization records from orphaning when a layer
-    /// is deleted.
+    /// is deleted. A row with an unknown capability is removed and counted too.
     pub fn delete_layer_grants(&self, layer_id: &LayerId) -> Result<usize> {
-        let count = self.load_layer_grants(layer_id)?.len();
+        let count = self.load_layer_grant_rows(layer_id)?.len();
         if count == 0 {
             return Ok(0);
         }
@@ -2958,7 +2967,12 @@ fn tier_policy_from_row(row: &[Value]) -> Result<TierPolicy> {
 /// Reconstructs a [`LayerGrant`] from a query result row.
 ///
 /// Expects columns in the order defined by [`LAYER_GRANT_RETURN_COLUMNS`].
-fn layer_grant_from_row(row: &[Value]) -> Result<LayerGrant> {
+///
+/// Returns `None` for a row whose capability this build does not know, after a
+/// warning. A newer build can write such a row, and a rollback must not fail
+/// every grant read on the layer. The row is never authority. Any other
+/// malformed column is still an error.
+fn layer_grant_from_row(row: &[Value]) -> Result<Option<LayerGrant>> {
     let grant_id = value_as_str(&row[0]).unwrap_or_default().to_string();
     let layer_id = LayerId::new(value_as_str(&row[1]).unwrap_or_default())?;
     let grantee_kind: GranteeKind = value_as_str(&row[2]).unwrap_or_default().parse()?;
@@ -2972,11 +2986,22 @@ fn layer_grant_from_row(row: &[Value]) -> Result<LayerGrant> {
     // A grant row written before the capability column existed reads as a
     // `Write` grant, preserving its original meaning.
     let capability = match value_as_str(&row[7]) {
-        Some(s) if !s.is_empty() => s.parse()?,
+        Some(s) if !s.is_empty() => match s.parse() {
+            Ok(capability) => capability,
+            Err(_) => {
+                tracing::warn!(
+                    grant_id = %grant_id,
+                    layer_id = %layer_id,
+                    capability = s,
+                    "skipping a layer grant with an unknown capability; it confers no authority",
+                );
+                return Ok(None);
+            }
+        },
         _ => GrantCapability::Write,
     };
 
-    Ok(LayerGrant {
+    Ok(Some(LayerGrant {
         grant_id,
         layer_id,
         capability,
@@ -2985,7 +3010,7 @@ fn layer_grant_from_row(row: &[Value]) -> Result<LayerGrant> {
         grantee_value,
         created_at,
         created_by,
-    })
+    }))
 }
 
 /// Parses a JSON-array column into a `Vec`, treating an empty/missing column as
@@ -6039,6 +6064,98 @@ mod tests {
     fn delete_layer_grants_returns_zero_when_none() {
         let reg = LayerRegistry::in_memory().unwrap();
         let layer = LayerId::new("infra-policy").unwrap();
+        assert_eq!(reg.delete_layer_grants(&layer).unwrap(), 0);
+    }
+
+    /// Writes a grant row by hand, as a newer build with another capability would.
+    fn insert_foreign_grant_row(reg: &LayerRegistry, layer: &LayerId, capability: &str) {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String("foreign-grant".into()));
+        params.insert("p1".to_owned(), Value::String(layer.as_str().into()));
+        params.insert("p2".to_owned(), Value::String("identity".into()));
+        params.insert("p3".to_owned(), Value::String("identity".into()));
+        params.insert("p4".to_owned(), Value::String("alice@corp.com".into()));
+        params.insert("p5".to_owned(), Value::Int64(1));
+        params.insert("p6".to_owned(), Value::String("admin@corp.com".into()));
+        params.insert("p7".to_owned(), Value::String(capability.into()));
+        reg.db
+            .session()
+            .execute_with_params(
+                "INSERT (:_LayerGrantEntry {\
+                    grant_id: $p0, layer_id: $p1, grantee_kind: $p2, \
+                    grantee_key: $p3, grantee_value: $p4, created_at: $p5, created_by: $p6, \
+                    capability: $p7\
+                 })",
+                params,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn unknown_capability_row_is_skipped_not_fatal() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+        let known = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        insert_foreign_grant_row(&reg, &layer, "page_publish_from_the_future");
+
+        // The unknown row is never authority, and the known grant still loads.
+        assert_eq!(reg.load_layer_grants(&layer).unwrap(), vec![known.clone()]);
+
+        // The same grantee tuple under a known capability resolves despite the foreign row.
+        let found = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        assert_eq!(found, known);
+
+        // Another capability for that grantee is not satisfied by the foreign row.
+        let certify = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Certify,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        assert_eq!(certify.capability, GrantCapability::Certify);
+        assert!(
+            reg.delete_layer_grant(
+                &layer,
+                GrantCapability::Certify,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn delete_layer_grants_removes_and_counts_an_unknown_capability_row() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+        insert_foreign_grant_row(&reg, &layer, "page_publish_from_the_future");
+
+        assert!(reg.load_layer_grants(&layer).unwrap().is_empty());
+        assert_eq!(reg.delete_layer_grants(&layer).unwrap(), 1);
         assert_eq!(reg.delete_layer_grants(&layer).unwrap(), 0);
     }
 

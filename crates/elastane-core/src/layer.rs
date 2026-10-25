@@ -16,6 +16,25 @@ pub struct NodeMatch {
     pub canonical_id: Option<String>,
 }
 
+/// One stored copy of a node, named by its `canonical_id` and the `inserted_at` stamp of that copy.
+///
+/// Every update leaves a retired copy under the same `canonical_id`. The stamp tells the copies apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeInstance<'a> {
+    /// The node's `canonical_id`.
+    pub canonical_id: &'a str,
+    /// The copy's `inserted_at` stamp, in epoch milliseconds.
+    pub inserted_at: i64,
+}
+
+/// The current time in epoch milliseconds, the unit of `inserted_at` and `retired_at`.
+pub fn now_epoch_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before Unix epoch")
+        .as_millis() as i64
+}
+
 /// A knowledge layer backed by a Grafeo named graph.
 ///
 /// Each layer maps to a Grafeo named graph. Implementations create a fresh
@@ -58,12 +77,27 @@ pub trait Layer: Send + Sync {
     /// Excludes soft-deleted nodes.
     fn node_count(&self) -> Result<u64>;
 
-    /// Inserts a node with the given label and properties.
+    /// Inserts a node with the given label and properties, stamped with the current time.
     ///
     /// The `properties` map must contain a `canonical_id` key with a
     /// [`Value::String`] value. Returns the canonical ID of the inserted
-    /// node.
-    fn insert_node(&self, label: &str, properties: HashMap<String, Value>) -> Result<String>;
+    /// node. See [`Self::insert_node_at`].
+    fn insert_node(&self, label: &str, properties: HashMap<String, Value>) -> Result<String> {
+        self.insert_node_at(label, properties, None)
+    }
+
+    /// As [`Self::insert_node`], stamping the copy with `inserted_at`.
+    ///
+    /// `write_time` is the stamp in epoch milliseconds, or `None` for the current time. A caller that writes several
+    /// copies as one operation passes one time for all of them. The layer overwrites any `inserted_at` in
+    /// `properties`, since a copy takes its own insertion time and never a carried one. The layer stamps what it is
+    /// given. Keeping the copies of one ID apart is the caller's job, using [`Self::latest_write_time`].
+    fn insert_node_at(
+        &self,
+        label: &str,
+        properties: HashMap<String, Value>,
+        write_time: Option<i64>,
+    ) -> Result<String>;
 
     /// Inserts a directed edge between two nodes identified by canonical ID.
     ///
@@ -86,18 +120,19 @@ pub trait Layer: Send + Sync {
     /// intentionally point at soft-marked targets.
     fn remove_edge(&self, from_canonical_id: &str, to_canonical_id: &str, edge_type: &str) -> Result<u64>;
 
-    /// Soft-deletes a node by setting a `retired_at` timestamp property.
+    /// Soft-deletes the live copy of a node by setting a `retired_at` timestamp property.
     ///
-    /// Returns `Ok(true)` if the node was found and retired, `Ok(false)` if
-    /// no node with the given canonical ID exists.
-    fn remove_node(&self, canonical_id: &str) -> Result<bool>;
+    /// Only the live copy is stamped. An upsert that changes content leaves the old copy retired beside the new
+    /// one, and that copy keeps its own retire time. Returns `Ok(true)` if a live copy was found and retired,
+    /// `Ok(false)` if the ID has none. See [`Self::remove_node_at`].
+    fn remove_node(&self, canonical_id: &str) -> Result<bool> {
+        self.remove_node_at(canonical_id, None)
+    }
 
-    /// Soft-deletes only the live copy of a node, leaving every retired copy's own `retired_at` alone.
+    /// As [`Self::remove_node`], stamping `retired_at` with `write_time`.
     ///
-    /// [`Self::remove_node`] stamps every copy with the ID. An upsert that changes content leaves the old copy
-    /// retired beside the new one, so stamping them all overwrites the earlier retire times. Returns `Ok(true)` if a
-    /// live copy was found and retired, `Ok(false)` if none exists.
-    fn retire_live_node(&self, canonical_id: &str) -> Result<bool>;
+    /// `write_time` is epoch milliseconds, or `None` for the current time.
+    fn remove_node_at(&self, canonical_id: &str, write_time: Option<i64>) -> Result<bool>;
 
     /// Inserts a directed edge between the live copies of two nodes, matched by canonical ID.
     ///
@@ -112,12 +147,32 @@ pub trait Layer: Send + Sync {
         properties: HashMap<String, Value>,
     ) -> Result<bool>;
 
-    /// Inverse of [`Self::remove_node`]: clears the `retired_at` property on a
-    /// soft-deleted node so it becomes visible to default queries again.
+    /// Inserts a directed edge between two node instances, each named by `(canonical_id, inserted_at)`.
     ///
-    /// Returns `Ok(true)` if a retired node existed and was un-retired,
-    /// `Ok(false)` if no node with the given canonical ID exists or the node
-    /// was not retired.
+    /// Each end is one copy, live or retired. An older copy of either ID gains no edge. Returns `Ok(true)` if the
+    /// edge was written and `Ok(false)` if either end names no copy. An end that names several copies is an error,
+    /// since the edge would attach to more than one instance.
+    fn insert_edge_between_instances(
+        &self,
+        from: &NodeInstance<'_>,
+        to: &NodeInstance<'_>,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+    ) -> Result<bool>;
+
+    /// Returns the latest `inserted_at` or `retired_at` stamp on any copy of the ID, live or retired.
+    ///
+    /// `None` when the ID has no stamped copy. A caller that rewrites the ID picks a write time above this, so the
+    /// copies of one ID never share a stamp.
+    fn latest_write_time(&self, canonical_id: &str) -> Result<Option<i64>>;
+
+    /// Inverse of [`Self::remove_node`]: clears the `retired_at` property on the newest retired copy so it becomes
+    /// visible to default queries again.
+    ///
+    /// Returns `Ok(true)` if a retired copy was un-retired, `Ok(false)` if no node with the given canonical ID exists
+    /// or no copy is retired. Fails with [`crate::Error::ReviveBlockedByLiveCopy`] when a live copy exists beside the
+    /// retired ones, and with [`crate::Error::ReviveTiedRetiredCopies`] when several retired copies share the newest
+    /// `retired_at`.
     fn unretire_node(&self, canonical_id: &str) -> Result<bool>;
 
     /// Exports a node and its immediate outgoing edges as a portable [`Subgraph`].

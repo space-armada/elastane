@@ -677,7 +677,7 @@ pub(crate) struct MemoryDraft {
 /// then the server-written keys the write carries forward:
 ///
 /// - Identity, body-derived keys and the scanner's keys follow the draft and are never carried.
-/// - `retired_at` is never carried.
+/// - `retired_at` and `inserted_at` are never carried.
 /// - `last_ingested_at`, `memory_type`, `created_at`, `extraction_group`, `summarized`,
 ///   `_decree_*`, `_certification_*`, unknown `_` keys and origin `_provenance_*` keys are carried.
 ///   A value the draft names wins.
@@ -801,6 +801,7 @@ mod tests {
             "updated_at",
             "last_ingested_at",
             "retired_at",
+            "inserted_at",
             "extraction_group",
             "summarized",
             "canonical_id",
@@ -1002,6 +1003,7 @@ mod tests {
         m.insert("secret_scan_hits_json".into(), s("[]"));
         m.insert("source_file".into(), s("old.md"));
         m.insert("retired_at".into(), Value::Int64(9));
+        m.insert("inserted_at".into(), Value::Int64(4));
         m
     }
 
@@ -1048,6 +1050,7 @@ mod tests {
         // Never carried, or recomputed from the draft.
         for key in [
             "retired_at",
+            "inserted_at",
             "embedding_config_id",
             "secret_scan_action",
             "secret_scan_hits_json",
@@ -1523,6 +1526,7 @@ mod tests {
             "created_at",
             "_decree_strength",
             "retired_at",
+            "inserted_at",
             "secret_scan_action",
         ] {
             assert!(!merged.contains_key(key), "{key}");

@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use grafeo::Value;
 
 use elastane_core::{
-    ConsensusConfig, ConsensusDecision, Layer, LayerId, Priority, RankingPolicy, SearchRequest, TextQuery, VectorQuery,
+    ConsensusCandidate, ConsensusConfig, ConsensusDecision, Layer, LayerId, Priority, RankingPolicy, SearchRequest,
+    TextQuery, VectorQuery,
 };
 use elastane_engine::LayerStack;
 use elastane_engine::lineage::{
@@ -304,9 +305,18 @@ fn consensus_scan_unchanged_by_supersedes_edges() {
         );
     }
 
+    // Each copy is stamped with the clock when it is inserted, so two builds never match on that key.
+    fn without_insertion_stamp(mut candidates: Vec<ConsensusCandidate>) -> Vec<ConsensusCandidate> {
+        for candidate in &mut candidates {
+            candidate.properties.remove("inserted_at");
+        }
+        candidates
+    }
+
     let baseline_stack = build_consensus_stack();
     seed_consensus_corpus(&baseline_stack);
-    let baseline_candidates = baseline_stack.scan_consensus_candidates("cons-q1", "shared").unwrap();
+    let baseline_candidates =
+        without_insertion_stamp(baseline_stack.scan_consensus_candidates("cons-q1", "shared").unwrap());
     let baseline_decision = baseline_stack
         .evaluate_consensus("cons-q1", "shared", ConsensusConfig::default())
         .unwrap();
@@ -314,7 +324,8 @@ fn consensus_scan_unchanged_by_supersedes_edges() {
     let with_edges_stack = build_consensus_stack();
     seed_consensus_corpus(&with_edges_stack);
     insert_supersedes(&with_edges_stack, "team", "cons-q1", "cons-q1-old");
-    let with_edges_candidates = with_edges_stack.scan_consensus_candidates("cons-q1", "shared").unwrap();
+    let with_edges_candidates =
+        without_insertion_stamp(with_edges_stack.scan_consensus_candidates("cons-q1", "shared").unwrap());
     let with_edges_decision = with_edges_stack
         .evaluate_consensus("cons-q1", "shared", ConsensusConfig::default())
         .unwrap();

@@ -15,7 +15,10 @@ pub const BODY_DERIVED_KEYS: &[&str] = &["body", "embedding", "embedding_config_
 pub const INGESTION_STAMP_KEYS: &[&str] = &["last_ingested_at"];
 
 /// Keys no write carries. A retired node is gone, not edited.
-pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at"];
+///
+/// `inserted_at` stamps when a copy was inserted. A rewrite inserts a new copy, which takes its own stamp. A copy's
+/// live span runs from `inserted_at` to `retired_at`.
+pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at", "inserted_at"];
 
 /// Other server-written keys. A write carries them unless the request names a
 /// value.
@@ -111,6 +114,13 @@ mod tests {
         for key in OTHER_SERVER_KEYS {
             assert_eq!(server_key_class(key), Some(ServerKeyClass::Other));
         }
+    }
+
+    #[test]
+    fn inserted_at_is_a_server_written_key_no_write_carries() {
+        assert_eq!(server_key_class("inserted_at"), Some(ServerKeyClass::NeverCarried));
+        assert!(is_server_written_key("inserted_at"));
+        assert!(!is_recomputed_key("inserted_at"));
     }
 
     #[test]

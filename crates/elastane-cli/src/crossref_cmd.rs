@@ -966,7 +966,7 @@ mod tests {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             let l = stack.get_layer("alice").unwrap();
-            assert!(l.retire_live_node(doc).unwrap());
+            assert!(l.remove_node(doc).unwrap());
             insert_doc_node(l, doc, "Still builds on FOO-51.");
         }
 

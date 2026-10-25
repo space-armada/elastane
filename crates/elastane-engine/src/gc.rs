@@ -194,9 +194,12 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
     })
 }
 
-/// Clears the orphan soft-mark on `canonical_id` in `layer_id`, recording a
+/// Clears the orphan soft-mark on the newest retired copy of `canonical_id` in `layer_id`, recording a
 /// `ChangeAction::Update` timeline entry under [`GC_REVIVE_ACTOR`]. Returns
-/// `true` iff a retired node was found and un-retired.
+/// `true` iff a retired copy was found and un-retired.
+///
+/// Fails loudly, and revives nothing, when a live copy of the ID exists or when several retired copies tie on the
+/// newest retire time.
 pub fn revive_orphan(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> Result<bool> {
     stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)
 }

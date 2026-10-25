@@ -418,6 +418,97 @@ fn revive_orphan_records_update_timeline_entry_with_revive_actor() {
     assert_eq!(revive_entry.action, ChangeAction::Update);
 }
 
+/// Writes `bodies` in turn through the stack's upsert, so each one retires the copy before it.
+fn upsert_versions(stack: &LayerStack, layer_id: &str, canonical_id: &str, bodies: &[&str]) {
+    for (i, body) in bodies.iter().enumerate() {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String((*body).into()));
+        // Distinct write times keep the copies' retire times apart.
+        let at = 1_000 * (i as i64 + 1);
+        stack
+            .upsert_node_at(layer_id, "Memory", props, &[], "test", Some(at))
+            .unwrap();
+    }
+}
+
+#[test]
+fn revive_orphan_restores_one_copy_after_several_edits() {
+    let (stack, _timeline) = stack_with_timeline("gc_revive_edits");
+    let cid = "ingest:doc:docs:guide.md:setup";
+    upsert_versions(&stack, "gc_revive_edits", cid, &["v1", "v2", "v3"]);
+    assert!(stack.remove_node("gc_revive_edits", cid, "test").unwrap());
+
+    assert!(revive_orphan(&stack, "gc_revive_edits", cid).unwrap());
+
+    let l = stack.get_layer("gc_revive_edits").unwrap();
+    assert_eq!(count_live(l, cid), 1, "one live copy, not three");
+    let result = l
+        .execute_query("MATCH (n:Memory {canonical_id: 'ingest:doc:docs:guide.md:setup'}) WHERE n.retired_at IS NULL RETURN n.body")
+        .unwrap();
+    assert_eq!(
+        result.rows()[0][0],
+        Value::String("v3".into()),
+        "the newest copy returns"
+    );
+}
+
+#[test]
+fn revive_orphan_refuses_when_a_live_copy_exists() {
+    let (stack, timeline) = stack_with_timeline("gc_revive_live");
+    let cid = "ingest:doc:docs:guide.md:setup";
+    upsert_versions(&stack, "gc_revive_live", cid, &["v1", "v2"]);
+    let entries_before = timeline.query_entity(cid).unwrap().len();
+
+    let err = revive_orphan(&stack, "gc_revive_live", cid).unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            elastane_engine::Error::Core(elastane_core::Error::ReviveBlockedByLiveCopy { canonical_id })
+                if canonical_id == cid
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        timeline.query_entity(cid).unwrap().len(),
+        entries_before,
+        "a refusal records nothing"
+    );
+}
+
+#[test]
+fn revive_orphan_refuses_a_tie_on_the_newest_retire_time() {
+    let (stack, timeline) = stack_with_timeline("gc_revive_tie");
+    let l = stack.get_layer("gc_revive_tie").unwrap();
+    let cid = "ingest:doc:docs:guide.md:setup";
+    // Legacy copies: every retired copy carries the one time the old retire stamped on all of them.
+    for body in ["v1", "v2"] {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        props.insert("retired_at".to_owned(), Value::Int64(500));
+        l.insert_node("Memory", props).unwrap();
+    }
+
+    let err = revive_orphan(&stack, "gc_revive_tie", cid).unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            elastane_engine::Error::Core(elastane_core::Error::ReviveTiedRetiredCopies {
+                retired_at: 500,
+                copies: 2,
+                ..
+            })
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("tie"), "the message names the tie: {err}");
+    assert_eq!(count_live(l, cid), 0);
+    assert!(timeline.query_entity(cid).unwrap().is_empty());
+}
+
 #[test]
 fn revive_orphan_is_noop_on_never_retired_node() {
     let (stack, timeline) = stack_with_timeline("gc_revive_noop");

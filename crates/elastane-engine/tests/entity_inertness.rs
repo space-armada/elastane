@@ -27,7 +27,9 @@ use std::collections::HashMap;
 
 use grafeo::Value;
 
-use elastane_core::{ConsensusConfig, Layer, LayerId, Priority, RankingPolicy, SearchRequest, TextQuery, VectorQuery};
+use elastane_core::{
+    ConsensusCandidate, ConsensusConfig, Layer, LayerId, Priority, RankingPolicy, SearchRequest, TextQuery, VectorQuery,
+};
 use elastane_engine::LayerStack;
 use elastane_layer::SeparateDbLayer;
 
@@ -245,9 +247,18 @@ fn consensus_scan_unchanged_by_entity_graph() {
         }
     }
 
+    // Each copy is stamped with the clock when it is inserted, so two builds never match on that key.
+    fn without_insertion_stamp(mut candidates: Vec<ConsensusCandidate>) -> Vec<ConsensusCandidate> {
+        for candidate in &mut candidates {
+            candidate.properties.remove("inserted_at");
+        }
+        candidates
+    }
+
     let baseline_stack = build_consensus_stack();
     seed_consensus_corpus(&baseline_stack);
-    let baseline_candidates = baseline_stack.scan_consensus_candidates("cons-1", "shared").unwrap();
+    let baseline_candidates =
+        without_insertion_stamp(baseline_stack.scan_consensus_candidates("cons-1", "shared").unwrap());
     let baseline_decision = baseline_stack
         .evaluate_consensus("cons-1", "shared", ConsensusConfig::default())
         .unwrap();
@@ -258,7 +269,8 @@ fn consensus_scan_unchanged_by_entity_graph() {
     for layer_id in ["team", "alice", "bob"] {
         overlay_entity_graph(&with_graph_stack, layer_id, &["cons-1"]);
     }
-    let with_graph_candidates = with_graph_stack.scan_consensus_candidates("cons-1", "shared").unwrap();
+    let with_graph_candidates =
+        without_insertion_stamp(with_graph_stack.scan_consensus_candidates("cons-1", "shared").unwrap());
     let with_graph_decision = with_graph_stack
         .evaluate_consensus("cons-1", "shared", ConsensusConfig::default())
         .unwrap();

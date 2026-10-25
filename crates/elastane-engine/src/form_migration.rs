@@ -179,7 +179,7 @@ pub fn migrate_forms(
                     }
                 }
             }
-            if stack.retire_live_node(layer_id, &legacy.canonical_id, FORM_MIGRATION_ACTOR)? {
+            if stack.remove_node(layer_id, &legacy.canonical_id, FORM_MIGRATION_ACTOR)? {
                 report.retired_nodes += 1;
             }
         }

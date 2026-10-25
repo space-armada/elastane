@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use elastane_core::{ImportMetadata, Layer, LayerId, PerLayerFusion, Priority, Provenance, Subgraph, SubgraphEdge};
+use elastane_core::{
+    ImportMetadata, Layer, LayerId, NodeInstance, PerLayerFusion, Priority, Provenance, Subgraph, SubgraphEdge,
+};
 use elastane_layer::SeparateDbLayer;
 
 fn layer(name: &str, priority: i32) -> SeparateDbLayer {
@@ -321,16 +323,103 @@ fn removed_node_excluded_from_counts_and_lists() {
     assert_eq!(result.row_count(), 1);
 }
 
-// ── retire_live_node (per-copy retire) ─────────────────────────
+// ── per-copy retire ─────────────────────────────────────────────
+
+/// A property map for one copy of `canonical_id`, tagged with `gen` so a test can tell the copies apart.
+fn copy_props(canonical_id: &str, gen_no: i64) -> HashMap<String, grafeo::Value> {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+    props.insert("gen".to_owned(), grafeo::Value::Int64(gen_no));
+    props
+}
+
+/// Reads one stored property of the copy of `canonical_id` tagged `gen_no`.
+fn copy_property(l: &SeparateDbLayer, canonical_id: &str, gen_no: i64, key: &str) -> grafeo::Value {
+    let result = l
+        .execute_query(&format!(
+            "MATCH (n {{canonical_id: '{canonical_id}'}}) WHERE n.gen = {gen_no} RETURN n.{key}"
+        ))
+        .unwrap();
+    assert_eq!(result.row_count(), 1, "one copy of {canonical_id} has gen {gen_no}");
+    result.rows()[0][0].clone()
+}
+
+/// Inserts copies of `canonical_id` that were each inserted and retired in turn: copy `n` spans
+/// `(10 * n, 10 * (n + 1))`, and the last copy stays live when `leave_live` is set.
+fn insert_edited_copies(l: &SeparateDbLayer, canonical_id: &str, copies: i64, leave_live: bool) {
+    for gen_no in 1..=copies {
+        l.insert_node_at("Item", copy_props(canonical_id, gen_no), Some(10 * gen_no))
+            .unwrap();
+        if gen_no < copies || !leave_live {
+            assert!(l.remove_node_at(canonical_id, Some(10 * (gen_no + 1))).unwrap());
+        }
+    }
+}
 
 #[test]
-fn retire_live_node_leaves_earlier_retired_copies_alone() {
+fn retire_does_not_restamp_earlier_copies() {
+    let l = layer("retire_restamp", 0);
+    insert_edited_copies(&l, "c", 3, false);
+
+    // Each copy keeps the time at which it, and only it, was retired.
+    for gen_no in 1..=3 {
+        assert_eq!(
+            copy_property(&l, "c", gen_no, "inserted_at"),
+            grafeo::Value::Int64(10 * gen_no)
+        );
+        assert_eq!(
+            copy_property(&l, "c", gen_no, "retired_at"),
+            grafeo::Value::Int64(10 * (gen_no + 1))
+        );
+    }
+}
+
+#[test]
+fn insert_node_stamps_inserted_at_over_a_carried_value() {
+    let l = layer("insert_stamp", 0);
+
+    let mut carried = copy_props("a", 1);
+    carried.insert("inserted_at".to_owned(), grafeo::Value::Int64(1));
+    l.insert_node_at("Item", carried, Some(500)).unwrap();
+    assert_eq!(copy_property(&l, "a", 1, "inserted_at"), grafeo::Value::Int64(500));
+
+    let mut carried = copy_props("b", 1);
+    carried.insert("inserted_at".to_owned(), grafeo::Value::Int64(1));
+    l.insert_node("Item", carried).unwrap();
+    match copy_property(&l, "b", 1, "inserted_at") {
+        grafeo::Value::Int64(at) => assert!(at > 1_000_000_000_000, "stamped with the clock, got {at}"),
+        other => panic!("expected an integer stamp, got {other:?}"),
+    }
+}
+
+#[test]
+fn import_subgraph_stamps_inserted_at_over_an_exported_value() {
+    let source = layer("stamp_source", 0);
+    source.insert_node_at("Item", copy_props("n", 1), Some(7)).unwrap();
+    let exported = source.export_subgraph("n").unwrap();
+    assert_eq!(
+        exported.properties.get("inserted_at"),
+        Some(&grafeo::Value::Int64(7)),
+        "an export carries the source copy's stamp"
+    );
+
+    let target = layer("stamp_target", 0);
+    target.import_subgraph(&exported, &ImportMetadata::empty()).unwrap();
+
+    match copy_property(&target, "n", 1, "inserted_at") {
+        grafeo::Value::Int64(at) => assert!(at > 1_000_000_000_000, "the target stamps its own copy, got {at}"),
+        other => panic!("expected an integer stamp, got {other:?}"),
+    }
+}
+
+#[test]
+fn remove_node_leaves_earlier_retired_copies_alone() {
     let l = layer("retire_live", 0);
     l.insert("INSERT (:Item {canonical_id: 'c', gen: 1, retired_at: 100})")
         .unwrap();
     l.insert("INSERT (:Item {canonical_id: 'c', gen: 2})").unwrap();
 
-    assert!(l.retire_live_node("c").unwrap());
+    assert!(l.remove_node("c").unwrap());
 
     assert!(l.node_by_canonical_id("c").unwrap().is_none(), "no live copy remains");
     let first = l
@@ -347,8 +436,190 @@ fn retire_live_node_leaves_earlier_retired_copies_alone() {
     assert_ne!(second.rows()[0][0], grafeo::Value::Int64(100));
     assert_ne!(second.rows()[0][0], grafeo::Value::Null, "the live copy is retired now");
 
-    assert!(!l.retire_live_node("c").unwrap(), "a second retire finds no live copy");
-    assert!(!l.retire_live_node("missing").unwrap());
+    assert!(!l.remove_node("c").unwrap(), "a second retire finds no live copy");
+    assert!(!l.remove_node("missing").unwrap());
+}
+
+// ── revive (unretire_node) ──────────────────────────────────────
+
+#[test]
+fn revive_restores_only_the_newest_retired_copy() {
+    let l = layer("revive_newest", 0);
+    insert_edited_copies(&l, "c", 4, false);
+
+    assert!(l.unretire_node("c").unwrap());
+
+    assert_eq!(l.node_count().unwrap(), 1, "one live copy, not four");
+    assert_eq!(copy_property(&l, "c", 4, "retired_at"), grafeo::Value::Null);
+    for gen_no in 1..=3 {
+        assert_eq!(
+            copy_property(&l, "c", gen_no, "retired_at"),
+            grafeo::Value::Int64(10 * (gen_no + 1)),
+            "copy {gen_no} stays retired"
+        );
+    }
+}
+
+#[test]
+fn revive_refuses_when_a_live_copy_exists() {
+    let l = layer("revive_live", 0);
+    insert_edited_copies(&l, "c", 3, true);
+
+    let err = l.unretire_node("c").unwrap_err();
+    assert!(
+        matches!(&err, elastane_core::Error::ReviveBlockedByLiveCopy { canonical_id } if canonical_id == "c"),
+        "{err:?}"
+    );
+    assert_eq!(l.node_count().unwrap(), 1, "nothing was revived");
+    assert_eq!(copy_property(&l, "c", 2, "retired_at"), grafeo::Value::Int64(30));
+}
+
+#[test]
+fn revive_refuses_a_tie_on_the_newest_retire_time() {
+    let l = layer("revive_tie", 0);
+    // Copies stored before per-copy retire times all carry one retire time.
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 1, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 2, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 3, retired_at: 100})")
+        .unwrap();
+
+    let err = l.unretire_node("c").unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            elastane_core::Error::ReviveTiedRetiredCopies { canonical_id, retired_at: 100, copies: 3 }
+                if canonical_id == "c"
+        ),
+        "{err:?}"
+    );
+    assert_eq!(l.node_count().unwrap(), 0, "no copy was guessed");
+}
+
+#[test]
+fn revive_with_an_older_tie_still_restores_the_unique_newest() {
+    let l = layer("revive_old_tie", 0);
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 1, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 2, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'c', gen: 3, retired_at: 200})")
+        .unwrap();
+
+    assert!(l.unretire_node("c").unwrap());
+    assert_eq!(copy_property(&l, "c", 3, "retired_at"), grafeo::Value::Null);
+    assert_eq!(copy_property(&l, "c", 1, "retired_at"), grafeo::Value::Int64(100));
+}
+
+// ── insert_edge_between_instances ───────────────────────────────
+
+fn instance(canonical_id: &str, inserted_at: i64) -> NodeInstance<'_> {
+    NodeInstance {
+        canonical_id,
+        inserted_at,
+    }
+}
+
+#[test]
+fn insert_edge_between_instances_pins_each_end_to_one_copy() {
+    let l = layer("edge_instances", 0);
+    // `x` has a retired copy (inserted 10) and a live one (inserted 20). So does `y`.
+    insert_edited_copies(&l, "x", 2, true);
+    insert_edited_copies(&l, "y", 2, true);
+
+    // From the live `x` to the retired `y`: the shape of a successor pointing at what it replaced.
+    let from = NodeInstance {
+        canonical_id: "x",
+        inserted_at: 20,
+    };
+    let to = NodeInstance {
+        canonical_id: "y",
+        inserted_at: 10,
+    };
+    assert!(
+        l.insert_edge_between_instances(&from, &to, "SUPERSEDES", HashMap::new())
+            .unwrap()
+    );
+
+    let all = l
+        .execute_query("MATCH (a)-[r:SUPERSEDES]->(b) RETURN a.canonical_id, a.gen, b.canonical_id, b.gen")
+        .unwrap();
+    assert_eq!(all.row_count(), 1, "one edge, not one per copy pair");
+    assert_eq!(
+        all.rows()[0],
+        vec![
+            grafeo::Value::String("x".into()),
+            grafeo::Value::Int64(2),
+            grafeo::Value::String("y".into()),
+            grafeo::Value::Int64(1),
+        ]
+    );
+}
+
+#[test]
+fn insert_edge_between_instances_carries_edge_properties() {
+    let l = layer("edge_instance_props", 0);
+    insert_edited_copies(&l, "x", 1, true);
+    insert_edited_copies(&l, "y", 1, true);
+
+    let mut props = HashMap::new();
+    props.insert("detection_method".to_owned(), grafeo::Value::String("test".into()));
+    assert!(
+        l.insert_edge_between_instances(&instance("x", 10), &instance("y", 10), "SUPERSEDES", props)
+            .unwrap()
+    );
+
+    let edges = l
+        .execute_query("MATCH (:Item)-[r:SUPERSEDES]->(:Item) RETURN r.detection_method")
+        .unwrap();
+    assert_eq!(edges.row_count(), 1);
+    assert_eq!(edges.rows()[0][0], grafeo::Value::String("test".into()));
+}
+
+#[test]
+fn insert_edge_between_instances_writes_nothing_for_a_missing_end() {
+    let l = layer("edge_instances_missing", 0);
+    insert_edited_copies(&l, "x", 1, true);
+
+    let known = NodeInstance {
+        canonical_id: "x",
+        inserted_at: 10,
+    };
+    let wrong_stamp = NodeInstance {
+        canonical_id: "x",
+        inserted_at: 11,
+    };
+    let absent = NodeInstance {
+        canonical_id: "nobody",
+        inserted_at: 10,
+    };
+    assert!(
+        !l.insert_edge_between_instances(&known, &wrong_stamp, "SUPERSEDES", HashMap::new())
+            .unwrap()
+    );
+    assert!(
+        !l.insert_edge_between_instances(&absent, &known, "SUPERSEDES", HashMap::new())
+            .unwrap()
+    );
+    let edges = l.execute_query("MATCH ()-[r:SUPERSEDES]->() RETURN r").unwrap();
+    assert_eq!(edges.row_count(), 0);
+}
+
+#[test]
+fn insert_edge_between_instances_refuses_an_end_that_names_two_copies() {
+    let l = layer("edge_instances_ambiguous", 0);
+    l.insert_node_at("Item", copy_props("x", 1), Some(10)).unwrap();
+    l.insert_node_at("Item", copy_props("x", 2), Some(10)).unwrap();
+    l.insert_node_at("Item", copy_props("y", 1), Some(10)).unwrap();
+
+    let err = l
+        .insert_edge_between_instances(&instance("x", 10), &instance("y", 10), "SUPERSEDES", HashMap::new())
+        .unwrap_err();
+    assert!(
+        matches!(&err, elastane_core::Error::AmbiguousNodeInstance { copies: 2, .. }),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -368,7 +639,7 @@ fn insert_edge_between_live_pins_both_ends_to_the_live_copy() {
     assert_eq!(edges.rows()[0][0], grafeo::Value::Int64(2));
 
     // An end with no live copy writes nothing.
-    l.retire_live_node("y").unwrap();
+    l.remove_node("y").unwrap();
     assert!(!l.insert_edge_between_live("x", "y", "LINK", HashMap::new()).unwrap());
     assert!(
         !l.insert_edge_between_live("nobody", "x", "LINK", HashMap::new())

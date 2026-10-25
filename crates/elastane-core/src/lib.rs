@@ -36,7 +36,7 @@ pub use id_prefix::{
     PAGE_ID_PREFIX, PAGE_OWNED_ID_PREFIXES, RESERVED_CANONICAL_ID_PREFIXES, has_reserved_id_prefix, is_page_owned_id,
 };
 pub use json_value::json_to_grafeo;
-pub use layer::{ContentSynthesizer, Layer, NodeMatch};
+pub use layer::{ContentSynthesizer, Layer, NodeInstance, NodeMatch, now_epoch_millis};
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
     DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, PageKeyError, PageNamespace, ROOT_SECTION_ANCHOR,

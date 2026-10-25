@@ -25,6 +25,33 @@ pub enum Error {
     #[error("{}: {canonical_id}", NODE_ALREADY_EXISTS_MESSAGE)]
     NodeAlreadyExists { canonical_id: String },
 
+    /// A revive found a live copy under the canonical ID, so reviving a retired copy would make two live nodes.
+    #[error("cannot revive `{canonical_id}`: a live copy already exists, and reviving would leave two live nodes")]
+    ReviveBlockedByLiveCopy { canonical_id: String },
+
+    /// A revive found several retired copies sharing the newest retire time, so it cannot tell which one is newest.
+    ///
+    /// Copies retired before per-copy retire times shared one time. The operator picks a copy by hand.
+    #[error(
+        "cannot revive `{canonical_id}`: {copies} retired copies tie on the newest retired_at ({retired_at}), \
+         so the newest copy is unknown. Pick the copy by hand"
+    )]
+    ReviveTiedRetiredCopies {
+        canonical_id: String,
+        retired_at: i64,
+        copies: usize,
+    },
+
+    /// An edge end named by `(canonical_id, inserted_at)` matched several stored copies.
+    #[error(
+        "node instance `{canonical_id}` inserted at {inserted_at} matches {copies} copies, so an edge cannot pin one"
+    )]
+    AmbiguousNodeInstance {
+        canonical_id: String,
+        inserted_at: i64,
+        copies: usize,
+    },
+
     /// A tier name failed validation.
     #[error("invalid tier name `{name}`: {reason}")]
     InvalidTierName { name: String, reason: String },
@@ -220,6 +247,43 @@ mod tests {
             canonical_id: "note:a".to_string(),
         };
         assert_eq!(err.to_string(), "node already exists: note:a");
+    }
+
+    #[test]
+    fn revive_blocked_by_live_copy_display() {
+        let err = Error::ReviveBlockedByLiveCopy {
+            canonical_id: "note:a".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "cannot revive `note:a`: a live copy already exists, and reviving would leave two live nodes"
+        );
+    }
+
+    #[test]
+    fn revive_tied_retired_copies_display() {
+        let err = Error::ReviveTiedRetiredCopies {
+            canonical_id: "note:a".to_string(),
+            retired_at: 1700,
+            copies: 3,
+        };
+        assert_eq!(
+            err.to_string(),
+            "cannot revive `note:a`: 3 retired copies tie on the newest retired_at (1700), so the newest copy is unknown. Pick the copy by hand"
+        );
+    }
+
+    #[test]
+    fn ambiguous_node_instance_display() {
+        let err = Error::AmbiguousNodeInstance {
+            canonical_id: "note:a".to_string(),
+            inserted_at: 1700,
+            copies: 2,
+        };
+        assert_eq!(
+            err.to_string(),
+            "node instance `note:a` inserted at 1700 matches 2 copies, so an edge cannot pin one"
+        );
     }
 
     #[test]

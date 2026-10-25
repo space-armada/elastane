@@ -1390,6 +1390,245 @@ fn upsert_node_records_update_timeline_entry_on_real_change() {
     assert_eq!(after_obj.get("body"), Some(&serde_json::json!({"String": "new"})));
 }
 
+/// Reads a stored property from every copy of `canonical_id` in `layer`, ordered by `inserted_at`.
+fn copies_property(layer: &dyn Layer, canonical_id: &str, key: &str) -> Vec<Value> {
+    let result = layer
+        .execute_query(&format!(
+            "MATCH (n {{canonical_id: '{canonical_id}'}}) RETURN n.inserted_at, n.{key} ORDER BY n.inserted_at"
+        ))
+        .unwrap();
+    result.rows().iter().map(|row| row[1].clone()).collect()
+}
+
+#[test]
+fn upsert_node_at_stamps_the_new_copy_and_retires_the_old_one_at_one_time() {
+    let stack = build_stack();
+    let private = stack.get_layer("private").unwrap();
+
+    stack
+        .upsert_node_at("private", "Memory", upsert_props("wt-1", "v1"), &[], "alice", Some(100))
+        .unwrap();
+    stack
+        .upsert_node_at("private", "Memory", upsert_props("wt-1", "v2"), &[], "alice", Some(200))
+        .unwrap();
+    stack
+        .upsert_node_at("private", "Memory", upsert_props("wt-1", "v3"), &[], "alice", Some(300))
+        .unwrap();
+
+    // Each copy is retired when its successor is inserted, and the live copy has no retire time.
+    assert_eq!(
+        copies_property(private, "wt-1", "retired_at"),
+        vec![Value::Int64(200), Value::Int64(300), Value::Null]
+    );
+    assert_eq!(
+        copies_property(private, "wt-1", "inserted_at"),
+        vec![Value::Int64(100), Value::Int64(200), Value::Int64(300)]
+    );
+}
+
+#[test]
+fn upsert_node_without_a_write_time_uses_one_clock_reading_for_both_stamps() {
+    let stack = build_stack();
+    let private = stack.get_layer("private").unwrap();
+
+    stack
+        .upsert_node("private", "Memory", upsert_props("wt-2", "v1"), &[], "alice")
+        .unwrap();
+    stack
+        .upsert_node("private", "Memory", upsert_props("wt-2", "v2"), &[], "alice")
+        .unwrap();
+
+    let retired = copies_property(private, "wt-2", "retired_at");
+    let inserted = copies_property(private, "wt-2", "inserted_at");
+    assert_eq!(
+        retired[0], inserted[1],
+        "the old copy's span ends where the new one's begins"
+    );
+    assert_eq!(retired[1], Value::Null);
+}
+
+#[test]
+fn an_unchanged_upsert_adds_no_copy_and_keeps_inserted_at() {
+    let stack = build_stack();
+    let private = stack.get_layer("private").unwrap();
+
+    stack
+        .upsert_node_at(
+            "private",
+            "Memory",
+            upsert_props("wt-3", "same"),
+            &[],
+            "alice",
+            Some(100),
+        )
+        .unwrap();
+    let (_, outcome) = stack
+        .upsert_node_at(
+            "private",
+            "Memory",
+            upsert_props("wt-3", "same"),
+            &[],
+            "alice",
+            Some(200),
+        )
+        .unwrap();
+
+    assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
+    assert_eq!(copies_property(private, "wt-3", "inserted_at"), vec![Value::Int64(100)]);
+}
+
+#[test]
+fn insert_node_at_and_remove_node_at_take_the_callers_write_time() {
+    let stack = build_stack();
+    let private = stack.get_layer("private").unwrap();
+
+    stack
+        .insert_node_at("private", "Memory", upsert_props("wt-4", "v1"), "alice", Some(100))
+        .unwrap();
+    assert!(stack.remove_node_at("private", "wt-4", "alice", Some(250)).unwrap());
+
+    assert_eq!(copies_property(private, "wt-4", "inserted_at"), vec![Value::Int64(100)]);
+    assert_eq!(copies_property(private, "wt-4", "retired_at"), vec![Value::Int64(250)]);
+}
+
+#[test]
+fn two_rewrites_at_one_requested_time_still_get_distinct_stamps() {
+    let stack = build_stack();
+    let private = stack.get_layer("private").unwrap();
+
+    for version in ["v1", "v2", "v3"] {
+        stack
+            .upsert_node_at(
+                "private",
+                "Memory",
+                upsert_props("wt-5", version),
+                &[],
+                "alice",
+                Some(100),
+            )
+            .unwrap();
+    }
+
+    // The requested time is honored for the first copy and raised for each later rewrite.
+    assert_eq!(
+        copies_property(private, "wt-5", "inserted_at"),
+        vec![Value::Int64(100), Value::Int64(101), Value::Int64(102)]
+    );
+    assert_eq!(
+        copies_property(private, "wt-5", "retired_at"),
+        vec![Value::Int64(101), Value::Int64(102), Value::Null]
+    );
+    assert!(stack.remove_node("private", "wt-5", "alice").unwrap());
+    assert!(
+        stack.unretire_node("private", "wt-5", "alice").unwrap(),
+        "the copies are told apart, so a revive does not meet a tie"
+    );
+}
+
+#[test]
+fn rewrites_stamp_above_a_copy_inserted_in_the_future() {
+    let ahead = elastane_core::now_epoch_millis() + 3_600_000;
+    let stack = build_stack();
+    let shared = stack.get_layer("shared").unwrap();
+
+    shared
+        .insert_node_at("Memory", upsert_props("wt-6", "v1"), Some(ahead))
+        .unwrap();
+    stack.certify("wt-6", "shared", "alice", None).unwrap();
+    stack.revoke_certification("wt-6", "shared", "alice").unwrap();
+
+    // Each rewrite lands above everything stamped before it, whatever the clock reads.
+    let inserted: Vec<i64> = copies_property(shared, "wt-6", "inserted_at")
+        .into_iter()
+        .map(|v| match v {
+            Value::Int64(at) => at,
+            other => panic!("unexpected stamp {other:?}"),
+        })
+        .collect();
+    assert_eq!(inserted, vec![ahead, ahead + 1, ahead + 2]);
+    assert_eq!(
+        copies_property(shared, "wt-6", "retired_at"),
+        vec![Value::Int64(ahead + 1), Value::Int64(ahead + 2), Value::Null]
+    );
+}
+
+#[test]
+fn clear_decree_stamps_above_a_copy_inserted_in_the_future() {
+    let ahead = elastane_core::now_epoch_millis() + 3_600_000;
+    let stack = build_stack();
+    let shared = stack.get_layer("shared").unwrap();
+
+    let mut properties = upsert_props("wt-7", "v1");
+    properties.insert("_decree_strength".to_owned(), Value::String("binding".into()));
+    shared.insert_node_at("Memory", properties, Some(ahead)).unwrap();
+    stack.clear_decree("wt-7", "shared", "alice").unwrap();
+
+    assert_eq!(
+        copies_property(shared, "wt-7", "inserted_at"),
+        vec![Value::Int64(ahead), Value::Int64(ahead + 1)]
+    );
+    assert_eq!(
+        copies_property(shared, "wt-7", "retired_at"),
+        vec![Value::Int64(ahead + 1), Value::Null]
+    );
+}
+
+#[test]
+fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::new();
+    stack.add_layer(Box::new(cdc_layer("private", 10)));
+    stack.set_timeline(Arc::clone(&timeline));
+
+    for (version, at) in [("old", 100), ("new", 200)] {
+        stack
+            .upsert_node_at(
+                "private",
+                "Memory",
+                upsert_props("sec", version),
+                &[],
+                "alice",
+                Some(at),
+            )
+            .unwrap();
+    }
+    stack
+        .upsert_node_at("private", "Memory", upsert_props("gone", "v1"), &[], "alice", Some(100))
+        .unwrap();
+    stack.remove_node_at("private", "gone", "alice", Some(150)).unwrap();
+
+    let from = elastane_core::NodeInstance {
+        canonical_id: "sec",
+        inserted_at: 200,
+    };
+    let to = elastane_core::NodeInstance {
+        canonical_id: "gone",
+        inserted_at: 100,
+    };
+    assert!(
+        stack
+            .insert_edge_between_instances("private", &from, &to, "SUPERSEDES", HashMap::new(), "alice")
+            .unwrap()
+    );
+    let stale = elastane_core::NodeInstance {
+        canonical_id: "gone",
+        inserted_at: 101,
+    };
+    assert!(
+        !stack
+            .insert_edge_between_instances("private", &from, &stale, "SUPERSEDES", HashMap::new(), "alice")
+            .unwrap()
+    );
+
+    let private = stack.get_layer("private").unwrap();
+    let edges = private
+        .execute_query("MATCH (a)-[r:SUPERSEDES]->(b) RETURN a.body, b.canonical_id")
+        .unwrap();
+    assert_eq!(edges.row_count(), 1, "the edge leaves only the instance it names");
+    assert_eq!(edges.rows()[0][0], Value::String("new".into()));
+    assert_eq!(edges.rows()[0][1], Value::String("gone".into()));
+}
+
 // ── Transaction safety tests ────────────────────────────────────
 
 #[test]

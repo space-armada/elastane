@@ -755,7 +755,10 @@ pub const CERTIFICATION_RECOVERY_ACTOR: &str = "system:certification:recover";
 /// earlier fingerprint.
 fn is_legacy_fingerprint_excluded(key: &str, value: &Value) -> bool {
     key.starts_with('_')
-        || matches!(key, "canonical_id" | "created_at" | "updated_at" | "retired_at")
+        || matches!(
+            key,
+            "canonical_id" | "created_at" | "updated_at" | "retired_at" | "inserted_at"
+        )
         || matches!(value, Value::Vector(_))
 }
 
@@ -2544,6 +2547,7 @@ mod tests {
         decorated.insert("canonical_id".to_owned(), Value::String("fact-1".into()));
         decorated.insert("created_at".to_owned(), Value::Int64(10));
         decorated.insert("updated_at".to_owned(), Value::Int64(20));
+        decorated.insert("inserted_at".to_owned(), Value::Int64(15));
         decorated.insert("_provenance_origin_layer".to_owned(), Value::String("alice".into()));
         decorated.insert("_decree_strength".to_owned(), Value::String("binding".into()));
         decorated.insert(CERTIFICATION_FINGERPRINT.to_owned(), Value::String("stamp".into()));
