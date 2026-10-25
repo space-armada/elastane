@@ -486,6 +486,68 @@ pub struct PageDeleteResponse {
     pub holders_error: Option<String>,
 }
 
+/// Moves every live section of a page to a new slug in the caller's own writable layer.
+///
+/// There is no target layer and no actor. The server derives both from the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageRenameRequest {
+    /// The page's current name.
+    pub old_slug: String,
+    /// The page's new name, in the same normalized form as any slug.
+    pub new_slug: String,
+    /// The version token of the caller's layer copy of the old slug, as `page_get` returned it.
+    pub expected_version: String,
+}
+
+/// What a rename did, and where a read of the renamed page now goes. The holder fields describe the new slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageRenameResponse {
+    /// The page key under the new slug.
+    pub page_key: String,
+    /// The page key under the old slug. The layer's old sections are retired.
+    pub old_page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The layer written.
+    pub layer: LayerId,
+    /// The version token of the new slug's copy in the layer. Pass it as `expected_version` to the next write.
+    pub version: String,
+    /// `renamed` or `already_applied`. The last means the rename had landed already, and nothing was written now.
+    pub status: String,
+    /// Sections moved to the new slug.
+    #[serde(default)]
+    pub sections_moved: usize,
+    /// The layer a default read of the new slug chooses now. Absent when the choice cannot be made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_layer: Option<LayerId>,
+    /// `explicit`, `decree` or `priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_by: Option<String>,
+    /// Every visible layer with a live section of the new slug, most authoritative first, the written layer included.
+    pub holders: Vec<PageHolderDto>,
+    /// Set when the rename landed and the holders could not be read afterwards. `holders` and `chosen_layer` are then
+    /// empty and mean nothing. The version and the status are still true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders_error: Option<String>,
+}
+
+/// Writes a past version of a page again, in the caller's own writable layer.
+///
+/// There is no target layer and no actor. The server derives both from the caller.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageRestoreRequest {
+    pub slug: String,
+    /// The version token of a past version of the caller's layer copy, such as one an earlier write returned.
+    pub to_version: String,
+    /// The version token of the caller's layer copy now, or `absent` after a delete.
+    pub expected_version: String,
+}
+
+/// What a restore did. It has the shape of a put, since a restore is written as one.
+pub type PageRestoreResponse = PagePutResponse;
+
 // ---------------------------------------------------------------------------
 // Memory CRUD protocol DTOs
 // ---------------------------------------------------------------------------
@@ -3795,6 +3857,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reply.sections_retired, 0);
+    }
+
+    #[test]
+    fn rename_and_restore_requests_refuse_unknown_fields_and_the_reply_accepts_them() {
+        let rename: PageRenameRequest =
+            serde_json::from_str(r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a"}"#).unwrap();
+        assert_eq!(rename.new_slug, "b");
+        for body in [
+            r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a","layer_id":"shared"}"#,
+            r#"{"old_slug":"a","new_slug":"b"}"#,
+            r#"{"old_slug":"a","expected_version":"v1:a"}"#,
+        ] {
+            assert!(serde_json::from_str::<PageRenameRequest>(body).is_err(), "{body}");
+        }
+        let restore: PageRestoreRequest =
+            serde_json::from_str(r#"{"slug":"a","to_version":"v1:a","expected_version":"absent"}"#).unwrap();
+        assert_eq!(restore.to_version, "v1:a");
+        for body in [
+            r#"{"slug":"a","to_version":"v1:a","expected_version":"absent","actor":"me"}"#,
+            r#"{"slug":"a","expected_version":"absent"}"#,
+            r#"{"slug":"a","to_version":"v1:a"}"#,
+        ] {
+            assert!(serde_json::from_str::<PageRestoreRequest>(body).is_err(), "{body}");
+        }
+        let reply: PageRenameResponse = serde_json::from_str(
+            r#"{"page_key":"wiki:page:b","old_page_key":"wiki:page:a","layer":"alice","version":"v1:a",
+                "status":"renamed","holders":[],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.sections_moved, 0);
+        let reply: PageRestoreResponse = serde_json::from_str(
+            r#"{"page_key":"wiki:page:a","layer":"alice","version":"v1:a","status":"written","holders":[],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.sections_created, 0);
     }
 
     #[test]

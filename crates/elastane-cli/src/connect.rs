@@ -12,7 +12,8 @@ use elastane_protocol::{
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
     MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageDeleteRequest, PageDeleteResponse,
     PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse, PagePutRequest, PagePutResponse,
-    PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
+    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PerLayerFusionDto,
+    RankedHitDto, SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
@@ -407,6 +408,56 @@ fn page_delete_tool_definition() -> serde_json::Value {
                 }
             },
             "required": ["slug", "expected_version"]
+        }
+    })
+}
+
+fn page_rename_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_rename",
+        "description": "Rename a page in your own writable layer. Every live section moves to the same heading under the new slug, with its text unchanged, and the old sections are retired, not erased. Each new section is linked to the old section it replaces. The tool takes no target layer, and never renames another layer's copy: a shared layer that holds the old slug keeps it. `expected_version` is required: the `Version` that page_get or page_list shows for the OLD slug in your own layer. A stale version is refused with the current one. The rename is refused when your layer holds no live section of the old slug, when your layer already holds the new slug, and when either slug is not normalized. A repeat of a rename that already landed reports it as already applied. To change the text as well, rename first and then page_put the new slug with the version this tool returns. The reply gives the new slug's page key and version, the layer written, the layer that a read of the new slug chooses now, and every layer that holds the new slug.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_slug": {
+                    "type": "string",
+                    "description": "The page's current name, as in page_put."
+                },
+                "new_slug": {
+                    "type": "string",
+                    "description": "The page's new name, already normalized: lowercase letters and digits joined by `-`, at most 256 bytes."
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "The `Version` of your own layer's copy of the old slug, as page_get returned it."
+                }
+            },
+            "required": ["old_slug", "new_slug", "expected_version"]
+        }
+    })
+}
+
+fn page_restore_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_restore",
+        "description": "Write a past version of a page in your own writable layer again. Use it to undo a bad edit or a delete. `to_version` is the `Version` of the version to bring back: a version that page_get, page_list or an earlier page_put, page_rename or page_restore returned for your own layer's copy. `expected_version` is the version your layer holds now, or `absent` after a page_delete. The past version is written as one new version, as a page_put of that text would be: sections it lacks are retired, nothing retired is revived, and the text, keys and vectors are the ones that version held. A `to_version` your layer never held is refused, and the refusal lists the latest versions it did hold. The tool takes no target layer. A stale `expected_version` is refused with the current one. A repeat of a restore that already landed reports it as already applied. The reply gives the new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page. It cannot restore the page to `absent`: use page_delete for that.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "description": "The page's name, as in page_put."
+                },
+                "to_version": {
+                    "type": "string",
+                    "description": "The `Version` of the past version to write again."
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "The `Version` of your own layer's copy now, or `absent` after a page_delete."
+                }
+            },
+            "required": ["slug", "to_version", "expected_version"]
         }
     })
 }
@@ -1571,6 +1622,114 @@ async fn handle_page_delete(
     }))
 }
 
+fn format_page_rename(response: &PageRenameResponse) -> String {
+    let headline = match response.status.as_str() {
+        "already_applied" => format!(
+            "Page {} was already renamed to {} in layer {}. Nothing was written.",
+            response.old_page_key,
+            response.page_key,
+            response.layer.as_str()
+        ),
+        _ => format!(
+            "Renamed page {} to {} in layer {}: {} sections moved. The old sections are retired.",
+            response.old_page_key,
+            response.page_key,
+            response.layer.as_str(),
+            response.sections_moved
+        ),
+    };
+    let mut text = format!("{headline}\nVersion: {}\n", response.version);
+    text.push_str(&page_write_holding_text(
+        &response.layer,
+        response.chosen_layer.as_ref(),
+        response.chosen_by.as_deref(),
+        &response.holders,
+        response.holders_error.as_deref(),
+    ));
+    text
+}
+
+fn format_page_restore(response: &PageRestoreResponse) -> String {
+    let headline = match response.status.as_str() {
+        "already_applied" => format!(
+            "Page {} was already restored to this version in layer {}. Nothing was written.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+        "unchanged" => format!(
+            "Page {} in layer {} already held that version. Nothing changed.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+        _ => format!(
+            "Restored page {} in layer {}.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+    };
+    let mut text = format!("{headline}\nVersion: {}", response.version);
+    text.push_str(&format!(
+        "\nSections: {} created, {} updated, {} unchanged, {} retired\n",
+        response.sections_created, response.sections_updated, response.sections_unchanged, response.sections_retired
+    ));
+    text.push_str(&page_write_holding_text(
+        &response.layer,
+        response.chosen_layer.as_ref(),
+        response.chosen_by.as_deref(),
+        &response.holders,
+        response.holders_error.as_deref(),
+    ));
+    text
+}
+
+async fn handle_page_rename(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let request = PageRenameRequest {
+        old_slug: required_string(arguments, "old_slug", "It names the page to rename")?,
+        new_slug: required_string(arguments, "new_slug", "It is the page's new name")?,
+        expected_version: required_string(arguments, "expected_version", EXPECTED_VERSION_HINT)?,
+    };
+
+    let response_bytes = post_json(transport, "/page/rename", &request, session_id)
+        .await
+        .map_err(internal_error)?;
+    let response: PageRenameResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page rename response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_rename(&response) }]
+    }))
+}
+
+async fn handle_page_restore(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let request = PageRestoreRequest {
+        slug: required_string(arguments, "slug", "It names the page")?,
+        to_version: required_string(
+            arguments,
+            "to_version",
+            "It is the `Version` of the past version to write again",
+        )?,
+        expected_version: required_string(arguments, "expected_version", EXPECTED_VERSION_HINT)?,
+    };
+
+    let response_bytes = post_json(transport, "/page/restore", &request, session_id)
+        .await
+        .map_err(internal_error)?;
+    let response: PageRestoreResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page restore response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_restore(&response) }]
+    }))
+}
+
 /// Builds the batch request for `memory_add_batch` arguments.
 ///
 /// Every item needs a string `content`. A missing or non-string `content` is an error that names
@@ -2023,6 +2182,8 @@ async fn handle_tools_call(
         "page_get" => handle_page_get(transport, session_id, arguments).await,
         "page_put" => handle_page_put(transport, session_id, arguments).await,
         "page_delete" => handle_page_delete(transport, session_id, arguments).await,
+        "page_rename" => handle_page_rename(transport, session_id, arguments).await,
+        "page_restore" => handle_page_restore(transport, session_id, arguments).await,
         "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
         "memory_history" => handle_memory_history(transport, session_id, arguments).await,
         "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
@@ -2231,6 +2392,8 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     page_get_tool_definition(),
                     page_put_tool_definition(),
                     page_delete_tool_definition(),
+                    page_rename_tool_definition(),
+                    page_restore_tool_definition(),
                     memory_history_tool_definition(),
                     memory_stats_tool_definition(),
                     memory_summarize_tool_definition(),
@@ -2399,7 +2562,7 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 21);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_related"));
@@ -2414,6 +2577,8 @@ mod tests {
         assert!(names.contains(&"page_get"));
         assert!(names.contains(&"page_put"));
         assert!(names.contains(&"page_delete"));
+        assert!(names.contains(&"page_rename"));
+        assert!(names.contains(&"page_restore"));
         assert!(names.contains(&"memory_history"));
         assert!(names.contains(&"memory_stats"));
         assert!(names.contains(&"elastane_internalize"));
@@ -3168,6 +3333,138 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn page_tools_rename_and_restore_a_page_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        let token = seed_token(dir.path(), "agent@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), Some(token));
+        let notes = "# Notes\n\nIntro text.\n\n## Setup\n\nSetup text.\n";
+        let put = |slug: &'static str, markdown: &'static str, expected: String| {
+            let transport = &transport;
+            async move {
+                tool_text(
+                    &handle_page_put(
+                        transport,
+                        None,
+                        &serde_json::json!({ "slug": slug, "markdown": markdown, "expected_version": expected }),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            }
+        };
+
+        let v1 = version_in(&put("notes", notes, "absent".to_owned()).await);
+
+        // The rename moves the page, and the reply is about the new slug.
+        let renamed = tool_text(
+            &handle_page_rename(
+                &transport,
+                None,
+                &serde_json::json!({ "old_slug": "notes", "new_slug": "field-notes", "expected_version": v1 }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            renamed.starts_with(
+                "Renamed page wiki:page:notes to wiki:page:field-notes in layer agent@test: 2 sections moved."
+            ),
+            "{renamed}"
+        );
+        assert!(
+            renamed.contains("chooses layer agent@test, the layer you wrote"),
+            "{renamed}"
+        );
+        let v2 = version_in(&renamed);
+        assert_ne!(v1, v2, "the sections moved, so the token changed");
+        let page = tool_text(
+            &handle_page_get(
+                &transport,
+                None,
+                &serde_json::json!({ "target": "wiki:page:field-notes" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(version_in(&page), v2, "{page}");
+        assert!(page.contains("Intro text.") && page.contains("Setup text."), "{page}");
+        let err = handle_page_get(&transport, None, &serde_json::json!({ "target": "wiki:page:notes" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("page not found"), "{}", err.message);
+
+        // A repeat reports it as applied. Other refusals name what to do.
+        let again = tool_text(
+            &handle_page_rename(
+                &transport,
+                None,
+                &serde_json::json!({ "old_slug": "notes", "new_slug": "field-notes", "expected_version": v1 }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(again.contains("was already renamed"), "{again}");
+        assert_eq!(version_in(&again), v2);
+        let err = handle_page_rename(
+            &transport,
+            None,
+            &serde_json::json!({ "old_slug": "field-notes", "new_slug": "Not Normal", "expected_version": v2 }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("not normalized"), "{}", err.message);
+        let err = handle_page_rename(
+            &transport,
+            None,
+            &serde_json::json!({ "old_slug": "never-written", "new_slug": "x", "expected_version": "absent" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("nothing to rename"), "{}", err.message);
+
+        // An edit, then a restore of the renamed page's first version.
+        let v3 = version_in(&put("field-notes", "# Notes\n\nIntro, edited.\n", v2.clone()).await);
+        let restore = |to: String, expected: String| {
+            let transport = &transport;
+            async move {
+                handle_page_restore(
+                    transport,
+                    None,
+                    &serde_json::json!({ "slug": "field-notes", "to_version": to, "expected_version": expected }),
+                )
+                .await
+            }
+        };
+        let restored = tool_text(&restore(v2.clone(), v3.clone()).await.unwrap());
+        assert!(
+            restored.starts_with("Restored page wiki:page:field-notes in layer agent@test."),
+            "{restored}"
+        );
+        assert_eq!(version_in(&restored), v2, "the restored text makes the version it was");
+        let again = tool_text(&restore(v2.clone(), v3.clone()).await.unwrap());
+        assert!(again.contains("was already restored"), "{again}");
+        let err = restore("v1:never-held".to_owned(), v2.clone()).await.unwrap_err();
+        assert!(
+            err.message.contains("no past version") && err.message.contains(&v3),
+            "{}",
+            err.message
+        );
+
+        // After a delete the token is `absent`, and a restore accepts it.
+        handle_page_delete(
+            &transport,
+            None,
+            &serde_json::json!({ "slug": "field-notes", "expected_version": v2 }),
+        )
+        .await
+        .unwrap();
+        let restored = tool_text(&restore(v3.clone(), "absent".to_owned()).await.unwrap());
+        assert_eq!(version_in(&restored), v3, "{restored}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn page_write_tools_refuse_missing_arguments_before_any_request() {
         let transport = Transport::remote_static("http://127.0.0.1:1".to_owned(), None);
         for arguments in [
@@ -3187,6 +3484,84 @@ mod tests {
             let err = handle_page_delete(&transport, None, &arguments).await.unwrap_err();
             assert_eq!(err.code, -32602, "{arguments}");
         }
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({ "old_slug": "a" }),
+            serde_json::json!({ "old_slug": "a", "new_slug": "b" }),
+            serde_json::json!({ "new_slug": "b", "expected_version": "absent" }),
+        ] {
+            let err = handle_page_rename(&transport, None, &arguments).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{arguments}");
+        }
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({ "slug": "a" }),
+            serde_json::json!({ "slug": "a", "to_version": "v1:a" }),
+            serde_json::json!({ "slug": "a", "expected_version": "absent" }),
+        ] {
+            let err = handle_page_restore(&transport, None, &arguments).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{arguments}");
+        }
+    }
+
+    #[test]
+    fn a_page_rename_reply_names_the_new_page_and_a_restore_reply_reads_like_a_put() {
+        let renamed = PageRenameResponse {
+            page_key: "wiki:page:new".to_owned(),
+            old_page_key: "wiki:page:old".to_owned(),
+            title: Some("New".to_owned()),
+            layer: elastane_core::LayerId::new("alice").unwrap(),
+            version: "v1:aaa".to_owned(),
+            status: "renamed".to_owned(),
+            sections_moved: 3,
+            chosen_layer: Some(elastane_core::LayerId::new("shared").unwrap()),
+            chosen_by: Some("priority".to_owned()),
+            holders: vec![
+                holder("shared", 1, Some("v1:bbb"), false),
+                holder("alice", 3, Some("v1:aaa"), true),
+            ],
+            holders_error: None,
+        };
+        let text = format_page_rename(&renamed);
+        assert!(
+            text.starts_with(
+                "Renamed page wiki:page:old to wiki:page:new in layer alice: 3 sections moved. The old sections are retired."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Version: v1:aaa"), "{text}");
+        assert!(text.contains("chooses layer shared (chosen by priority)"), "{text}");
+        let mut applied = renamed;
+        applied.status = "already_applied".to_owned();
+        assert!(format_page_rename(&applied).contains("was already renamed to wiki:page:new"));
+
+        let restored = PageRestoreResponse {
+            page_key: "wiki:page:new".to_owned(),
+            title: None,
+            layer: elastane_core::LayerId::new("alice").unwrap(),
+            version: "v1:ccc".to_owned(),
+            status: "written".to_owned(),
+            sections_created: 1,
+            sections_updated: 1,
+            sections_unchanged: 0,
+            sections_retired: 2,
+            chosen_layer: Some(elastane_core::LayerId::new("alice").unwrap()),
+            chosen_by: Some("priority".to_owned()),
+            holders: vec![holder("alice", 2, Some("v1:ccc"), true)],
+            holders_error: None,
+        };
+        let text = format_page_restore(&restored);
+        assert!(
+            text.starts_with("Restored page wiki:page:new in layer alice."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Sections: 1 created, 1 updated, 0 unchanged, 2 retired"),
+            "{text}"
+        );
+        let mut unchanged = restored;
+        unchanged.status = "unchanged".to_owned();
+        assert!(format_page_restore(&unchanged).contains("already held that version"));
     }
 
     #[test]
@@ -3480,8 +3855,18 @@ mod tests {
             delete["inputSchema"]["required"],
             serde_json::json!(["slug", "expected_version"])
         );
-        // Neither write tool takes a target layer or an actor.
-        for definition in [&put, &delete] {
+        let rename = page_rename_tool_definition();
+        assert_eq!(
+            rename["inputSchema"]["required"],
+            serde_json::json!(["old_slug", "new_slug", "expected_version"])
+        );
+        let restore = page_restore_tool_definition();
+        assert_eq!(
+            restore["inputSchema"]["required"],
+            serde_json::json!(["slug", "to_version", "expected_version"])
+        );
+        // No write tool takes a target layer or an actor.
+        for definition in [&put, &delete, &rename, &restore] {
             let properties = definition["inputSchema"]["properties"].as_object().unwrap();
             assert!(!properties.contains_key("layer") && !properties.contains_key("actor"));
         }

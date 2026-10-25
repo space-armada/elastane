@@ -12,13 +12,13 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The nineteen tools fall into four categories that map onto the operation
+The twenty-one tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
 | **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
-| **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete` |
+| **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete`, `page_rename`, `page_restore` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
 | **Engine-driven cascade** | Issued by the user as a write, but may trigger system-autonomous follow-on writes (consensus materialization). The user-visible write is checked normally; the engine-actor follow-ons are exempt. | `memory_add`, `memory_update`, `memory_delete` (when consensus crosses a threshold) |
 
@@ -452,6 +452,89 @@ with `page_get` to see the holders.
 Over HTTP this is `POST /page/delete`. Unlike `POST /page/put`, it needs a
 credential even when the server runs with `--insecure`, as `POST /memory/delete`
 does.
+
+#### `page_rename`
+
+Move a page to a new slug in your own writable layer. The tool takes no target
+layer, and never renames another layer's copy: a shared layer that holds the old
+slug keeps it.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `old_slug` | yes | The page's current name |
+| `new_slug` | yes | The page's new name, normalized as for `page_put` |
+| `expected_version` | yes | The version token of your own layer's copy of the **old** slug, as `page_get` returned it |
+
+Every live section moves to the same anchor under the new slug. The new copies
+carry the old text, keys and vectors unchanged, so nothing is embedded again.
+Only the `source_page_id` key follows the slug, and so does the `title` key when
+it came from the slug: it equals the old slug and the page has no frontmatter
+`title`. The old sections are retired, not erased. A `SUPERSEDES` edge runs from
+each new section to the exact node it retired. One write time stamps every insert,
+retire and edge of the call. The new copies keep the creation time and the origin
+provenance of the old ones. To change the text as well, rename first and then
+`page_put` the new slug with the version the rename returned.
+
+The text is scanned for secrets again under the policy in force now. A page
+stored under a more permissive policy is refused when it holds a secret the
+policy rejects, and also when it holds one the policy would redact, because a
+rename writes the stored text unchanged. The error says to write the text again
+with `page_put`. The same holds for `page_restore`.
+
+A rename is refused, and nothing is written, when:
+
+- your layer holds no live section of the old slug. The 404 names the visible
+  layers that hold it;
+- your layer already holds a live section of the new slug (a 409);
+- either slug is missing, over length or not normalized;
+- the token is stale. The 409 names the current version;
+- a binding decree in another layer blocks a new section.
+
+A repeat of a rename that already landed reports status `already_applied` and
+writes nothing. That holds only when the old slug's sections are retired with
+edges to the new slug, the new slug holds what the request would have produced,
+the old slug's previous version had the version named, and no other visible layer
+holds a live version of the old slug. A token does not depend on the layer, so
+the last check keeps a rename from reporting success while a shared copy of the
+old slug stays live.
+
+The reply describes the new slug: `page_key`, `old_page_key`, `title`, `layer`,
+`version`, `status` (`renamed` or `already_applied`), `sections_moved`,
+`chosen_layer`, `chosen_by` and `holders`, with `holders_error` as for
+`page_put`. Over HTTP this is `POST /page/rename` with `old_slug`, `new_slug` and
+`expected_version`. It is on the opt-out list beside `POST /page/put`.
+
+#### `page_restore`
+
+Write a past version of a page again in your own writable layer. Use it to undo
+a bad edit or a delete. The tool takes no target layer.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `slug` | yes | The page's name |
+| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get`, `page_list` or an earlier write reply for your own layer's copy |
+| `expected_version` | yes | The version token of your own layer's copy now, or `absent` after a `page_delete` |
+
+The server rebuilds the versions of the page in your layer from the
+`inserted_at` and `retired_at` spans of its copies, and picks the latest one
+whose token is `to_version`. It writes that version as one new write, as a
+`page_put` of that text would: new copies, one write time, sections it lacks
+retired, and lineage written in the same call. No retired node is revived, so the
+history stays. The restored sections keep the stored text, keys and vectors of
+that version, so a body stays byte for byte what it was and nothing is embedded
+again.
+
+A `to_version` that your layer never held is refused with a 400 that lists the
+latest versions it did hold. `absent` is not a version to restore: use
+`page_delete`. A stale `expected_version` is a 409 that names the current
+version. A repeat of a restore that already landed reports status
+`already_applied` and writes nothing. A restore to the version the layer already
+holds reports `unchanged`. An operator cannot revive a single section of a page
+with `gc revive`, which refuses `wiki:page:` IDs and names this tool.
+
+The reply has the shape of a `page_put` reply. Over HTTP this is
+`POST /page/restore` with `slug`, `to_version` and `expected_version`. It is on
+the opt-out list beside `POST /page/put`.
 
 ### Cross-layer copy
 

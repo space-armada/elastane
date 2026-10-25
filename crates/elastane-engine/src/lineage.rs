@@ -105,6 +105,10 @@ pub const METHOD_EMBEDDING: &str = "embedding";
 /// section it replaces. See [`crate::form_migration`].
 pub const METHOD_FORM_MIGRATION: &str = "form-migration";
 
+/// Method string recorded on edges a page rename writes, from a section under the new slug to the section of the old
+/// slug it replaces. The anchor mapping is exact, so no heuristic ran.
+pub const METHOD_PAGE_RENAME: &str = "page-rename";
+
 /// Reserved actor recorded on the `ChangeAction::Update` timeline entry that
 /// the heuristic lineage pass produces on each successor node. Operators
 /// wanting "show me lineage edges added by the heuristic pass" join the

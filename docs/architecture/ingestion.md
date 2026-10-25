@@ -563,7 +563,7 @@ The scan reads `ingest:doc:` nodes only. A page that an agent wrote
 version drops in the same call. Enrichment skips those sections as well, so no
 fact is extracted from an agent-written page. `revive` refuses a `wiki:page:` ID:
 reviving one section builds a version of the page that never existed, so a page
-is restored as a whole.
+is restored as a whole with the `page_restore` tool.
 
 ## Hooks and cron
 

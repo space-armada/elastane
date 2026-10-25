@@ -24,12 +24,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use elastane_core::{
-    INGESTION_STAMP_KEYS, Layer, NodeInstance, PageNamespace, WIKI_PAGE_ID_PREFIX, assemble_wiki_section_id,
-    is_server_written_key, json_to_grafeo, mint_wiki_page_key, now_epoch_millis, parse_section_id, wiki_section_anchor,
+    DOC_CANONICAL_ID_BYTE_CAP, INGESTION_STAMP_KEYS, Layer, NodeInstance, PageNamespace, ServerKeyClass,
+    WIKI_PAGE_ID_PREFIX, assemble_wiki_section_id, is_server_written_key, json_to_grafeo, mint_wiki_page_key,
+    now_epoch_millis, parse_section_id, server_key_class, wiki_section_anchor,
 };
 use elastane_engine::lineage::{
-    LineageHeuristicConfig, PageSectionText, SUPERSEDES_EDGE_TYPE, build_heuristic_edge_properties,
-    classify_page_successors,
+    EDGE_PROP_DETECTED_AT, EDGE_PROP_DETECTION_METHOD, LineageHeuristicConfig, METHOD_PAGE_RENAME, PageSectionText,
+    SUPERSEDES_EDGE_TYPE, build_heuristic_edge_properties, classify_page_successors,
 };
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
@@ -91,12 +92,19 @@ pub(crate) enum PageWriteError {
         expected: String,
         current: String,
     },
-    /// A delete found no live section in the caller's layer. `holders` are the other visible layers that hold the page.
+    /// A delete or a rename found no live section in the caller's layer. `holders` are the other visible layers that hold
+    /// the page.
     NotHeld {
+        /// `delete` or `rename`.
+        action: &'static str,
         page_key: String,
         layer_id: String,
         holders: Vec<String>,
     },
+    /// A rename found the new slug already live in the caller's layer.
+    Occupied { page_key: String, layer_id: String },
+    /// The page changed between the check of its text and the write. Nothing was written.
+    Changed { page_key: String },
     /// A binding decree in a higher-authority layer blocks a section. Nothing was written.
     DecreeBlocked(String),
     /// The embedding provider failed. Nothing was written.
@@ -123,6 +131,7 @@ impl PageWriteError {
                 Read the page again and make the edit on that version"
             ),
             Self::NotHeld {
+                action,
                 page_key,
                 layer_id,
                 holders,
@@ -130,16 +139,28 @@ impl PageWriteError {
                 let held = if holders.is_empty() {
                     "No visible layer holds the page, so check the slug".to_owned()
                 } else {
+                    let (gerund, effect) = match *action {
+                        "rename" => ("Renaming", "move"),
+                        _ => ("Deleting", "remove"),
+                    };
                     format!(
-                        "The page is held by {}. Deleting acts on your own layer only, and cannot remove another \
+                        "The page is held by {}. {gerund} acts on your own layer only, and cannot {effect} another \
                         layer's copy",
                         quoted_layers(holders)
                     )
                 };
                 format!(
-                    "page {page_key} has no live section in your layer `{layer_id}`, so there is nothing to delete. {held}"
+                    "page {page_key} has no live section in your layer `{layer_id}`, so there is nothing to {action}. {held}"
                 )
             }
+            Self::Changed { page_key } => format!(
+                "page {page_key} changed while the request was checked. Nothing was written. Read the page again and \
+                retry"
+            ),
+            Self::Occupied { page_key, layer_id } => format!(
+                "page {page_key} already has live sections in your layer `{layer_id}`, so the rename would overwrite it. \
+                Pick a slug your layer does not hold, or delete that page first"
+            ),
         }
     }
 }
@@ -200,8 +221,13 @@ pub(crate) struct PreparedSection {
     /// The caller keys: source coordinates, title, frontmatter, citations. No key the server writes.
     pub caller_keys: HashMap<String, Value>,
     pub embedding: Option<Vec<f32>>,
+    /// The embedding config the vector came from. `None` without a vector.
+    pub embedding_config_id: Option<i64>,
     /// The scanner's `(action, hits_json)` pair, over the body and the metadata.
     scan: Option<(&'static str, String)>,
+    /// The server-written keys a copy under another ID carries, as if it were the same node. `None` for a section that
+    /// a put writes.
+    carry: Option<HashMap<String, Value>>,
 }
 
 /// A page that passed every check that needs only its text, with its sections embedded.
@@ -213,7 +239,6 @@ pub(crate) struct PreparedPage {
     pub sections: Vec<PreparedSection>,
     /// The version token the layer holds once this page is written. It lets a retry be told from a conflict.
     pub token: String,
-    embedding_config_id: Option<i64>,
 }
 
 /// Validates, chunks, scans and embeds a page. Takes no lock and writes nothing.
@@ -343,7 +368,9 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
             canonical_id: chunk.canonical_id,
             body: chunk.body,
             caller_keys: chunk.metadata,
+            embedding_config_id: embedding.as_ref().and(input.embedding_config_id),
             embedding,
+            carry: None,
         });
     }
 
@@ -360,7 +387,6 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
         title,
         sections: prepared,
         token,
-        embedding_config_id: input.embedding_config_id,
     })
 }
 
@@ -638,6 +664,22 @@ pub(crate) struct PageCopy {
     pub body: String,
     /// The caller keys as canonical JSON, the form the token hashes.
     caller_keys_json: String,
+    /// What a rewrite of the copy under another ID, or in another version, needs. Read only on request, since the
+    /// vectors of a long history are large.
+    payload: Option<CopyPayload>,
+}
+
+/// The stored values of a copy that a rename or a restore writes again unchanged.
+#[derive(Debug, Clone)]
+struct CopyPayload {
+    caller_keys: HashMap<String, Value>,
+    embedding: Option<Vec<f32>>,
+    embedding_config_id: Option<i64>,
+    scan: Option<(&'static str, String)>,
+    /// The server-written keys a write carries to the next copy: `created_at`, origin `_provenance_*` keys and unknown
+    /// `_` keys. A decree or a certification is not carried across IDs, and no write carries `retired_at` or
+    /// `inserted_at`.
+    carry: HashMap<String, Value>,
 }
 
 impl PageCopy {
@@ -671,6 +713,16 @@ impl PageCopies {
 
 /// Reads the copies of `page_key` in `layer`, retired ones included.
 pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<PageCopies, PageWriteError> {
+    load_copies(layer, page_key, false)
+}
+
+/// Reads the copies of `page_key` as [`load_page_copies`] does, and keeps the stored values a rename or a restore
+/// writes again.
+fn load_page_copies_with_payload(layer: &dyn Layer, page_key: &str) -> Result<PageCopies, PageWriteError> {
+    load_copies(layer, page_key, true)
+}
+
+fn load_copies(layer: &dyn Layer, page_key: &str, with_payload: bool) -> Result<PageCopies, PageWriteError> {
     // Only `wiki:page:` copies are read. The range is every string from the prefix up to the one after it, since `;`
     // follows `:`. The parse below keeps the filter exact.
     let mut params = HashMap::new();
@@ -717,7 +769,11 @@ pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<Page
             .map_err(storage)?;
         for row in result.rows() {
             if let Some(Value::Map(properties)) = row.first() {
-                copies.push(page_copy_from_properties(&id, properties));
+                let mut copy = page_copy_from_properties(&id, properties);
+                if with_payload {
+                    copy.payload = Some(copy_payload(properties));
+                }
+                copies.push(copy);
             }
         }
     }
@@ -751,6 +807,56 @@ fn page_copy_from_properties(
         retired_at: int("retired_at"),
         body,
         caller_keys_json: caller_keys_json(&caller_keys),
+        payload: None,
+    }
+}
+
+/// Reads the values of a stored copy that a rewrite carries: the caller keys, the vector and the scanner's pair.
+fn copy_payload(properties: &std::collections::BTreeMap<grafeo_common::types::PropertyKey, Value>) -> CopyPayload {
+    let get = |key: &str| properties.get(&grafeo_common::types::PropertyKey::from(key));
+    let caller_keys: HashMap<String, Value> = properties
+        .iter()
+        .filter(|(key, _)| !is_server_written_key(key.as_ref()))
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect();
+    let embedding = match get("embedding") {
+        Some(Value::Vector(v)) => Some(v.to_vec()),
+        _ => None,
+    };
+    let embedding_config_id = match get("embedding_config_id") {
+        Some(Value::Int64(id)) => Some(*id),
+        _ => None,
+    };
+    let scan = match (
+        get(secret_scan::SECRET_SCAN_ACTION_PROPERTY),
+        get(secret_scan::SECRET_SCAN_HITS_PROPERTY),
+    ) {
+        (Some(Value::String(action)), Some(Value::String(hits))) => match action.as_str() {
+            "redacted" => Some(("redacted", hits.to_string())),
+            "flagged" => Some(("flagged", hits.to_string())),
+            _ => None,
+        },
+        _ => None,
+    };
+    // A write to the same node carries `created_at`, origin provenance and unknown `_` keys. A copy under another ID is
+    // the same node moved, so it carries them too. A decree or a certification belongs to the ID it was set on.
+    let carry: HashMap<String, Value> = properties
+        .iter()
+        .filter(|(key, _)| {
+            matches!(
+                server_key_class(key.as_ref()),
+                Some(ServerKeyClass::Other | ServerKeyClass::IngestionStamp)
+            ) && !key.as_ref().starts_with("_decree_")
+                && !key.as_ref().starts_with("_certification_")
+        })
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect();
+    CopyPayload {
+        caller_keys,
+        embedding,
+        embedding_config_id,
+        scan,
+        carry,
     }
 }
 
@@ -979,18 +1085,40 @@ pub(crate) fn commit_page_put(
     expected_version: &str,
     page: &PreparedPage,
 ) -> Result<PagePutOutcome, PageWriteError> {
+    check_expected_version(&page.page_key, expected_version)?;
+    let layer = target_layer(target)?;
+    let before = load_page_copies(layer, &page.page_key)?;
+    commit_prepared_page(target, expected_version, page, before)
+}
+
+fn check_expected_version(page_key: &str, expected_version: &str) -> Result<(), PageWriteError> {
     if expected_version.is_empty() {
         return Err(invalid(format!(
-            "page {} needs `expected_version`. Pass the version you read, or `{ABSENT_VERSION}` for a page \
-            that does not exist yet",
-            page.page_key
+            "page {page_key} needs `expected_version`. Pass the version you read, or `{ABSENT_VERSION}` for a page \
+            that does not exist yet"
         )));
     }
-    let layer = target
+    Ok(())
+}
+
+fn target_layer<'a>(target: &PageWriteTarget<'a>) -> Result<&'a dyn Layer, PageWriteError> {
+    target
         .stack
         .get_layer(target.layer_id)
-        .ok_or_else(|| PageWriteError::Storage(format!("layer not found: {}", target.layer_id)))?;
-    let before = load_page_copies(layer, &page.page_key)?;
+        .ok_or_else(|| PageWriteError::Storage(format!("layer not found: {}", target.layer_id)))
+}
+
+/// Writes a prepared page over the copies read under the lock.
+///
+/// A restore builds its page from those same copies, so the version it picks and the version it compares against come
+/// from one read.
+fn commit_prepared_page(
+    target: &PageWriteTarget<'_>,
+    expected_version: &str,
+    page: &PreparedPage,
+    before: PageCopies,
+) -> Result<PagePutOutcome, PageWriteError> {
+    let layer = target_layer(target)?;
     let current = before.current_token();
 
     let outcome_base = |status: PutStatus, version: String| PagePutOutcome {
@@ -1021,18 +1149,11 @@ pub(crate) fn commit_page_put(
     }
 
     // Everything that can refuse runs before the first write, so a refusal leaves no partial page.
-    for section in &page.sections {
-        target
-            .stack
-            .check_binding_decree(target.layer_id, &section.canonical_id)
-            .map_err(|e| match e {
-                elastane_engine::Error::DecreeBlocksWrite { .. } => PageWriteError::DecreeBlocked(format!(
-                    "page {} cannot be written: {e}. Nothing was written",
-                    page.page_key
-                )),
-                other => storage(other),
-            })?;
-    }
+    check_section_decrees(
+        target,
+        &page.page_key,
+        page.sections.iter().map(|s| s.canonical_id.as_str()),
+    )?;
     check_instances_unambiguous(&page.page_key, &before.copies)?;
 
     let new_ids: BTreeSet<&str> = page.sections.iter().map(|s| s.canonical_id.as_str()).collect();
@@ -1061,63 +1182,11 @@ pub(crate) fn commit_page_put(
 
     let mut outcome = outcome_base(PutStatus::Unchanged, current);
     for section in &page.sections {
-        let existing = if layer
-            .node_by_canonical_id(&section.canonical_id)
-            .map_err(storage)?
-            .is_some()
-        {
-            Some(
-                layer
-                    .export_subgraph(&section.canonical_id)
-                    .map_err(storage)?
-                    .properties,
-            )
-        } else {
-            None
-        };
-        let properties = compose_properties(
-            MemoryDraft {
-                canonical_id: section.canonical_id.clone(),
-                body: section.body.clone(),
-                memory_type: Some(SECTION_MEMORY_TYPE.to_owned()),
-                caller_keys: section.caller_keys.clone(),
-                embedding: section.embedding.clone(),
-                embedding_config_id: section.embedding.as_ref().and(page.embedding_config_id),
-                scan: section.scan.clone(),
-                decree_strength: None,
-                extraction_group: None,
-                created_at: Some(now_ms),
-                last_ingested_at: Some(now_ms),
-            },
-            existing.as_ref(),
-        );
-        let (id, upserted) = target
-            .stack
-            .upsert_node_at(
-                target.layer_id,
-                "Memory",
-                properties,
-                &non_diffable,
-                target.actor,
-                Some(write_time),
-            )
-            .map_err(storage)?;
+        let (id, upserted) = upsert_section(target, layer, section, write_time, now_ms, &non_diffable)?;
         match upserted {
             UpsertOutcome::Created => outcome.created.push(id),
             UpsertOutcome::Updated => outcome.updated.push(id),
-            UpsertOutcome::Unchanged => {
-                // The primitive writes nothing for an unchanged node, so the stamp is touched directly.
-                let mut params = HashMap::new();
-                params.insert("cid".to_owned(), Value::String(id.clone().into()));
-                params.insert("now".to_owned(), Value::Int64(now_ms));
-                layer
-                    .execute_query_with_params(
-                        "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.last_ingested_at = $now",
-                        params,
-                    )
-                    .map_err(storage)?;
-                outcome.unchanged.push(id);
-            }
+            UpsertOutcome::Unchanged => outcome.unchanged.push(id),
         }
     }
 
@@ -1222,11 +1291,81 @@ pub(crate) fn commit_page_put(
                 retired_at: None,
                 body: section.body.clone(),
                 caller_keys_json: caller_keys_json(&section.caller_keys),
+                payload: None,
             });
         }
     }
     outcome.version = after.current_token();
     Ok(outcome)
+}
+
+/// Upserts one section at the call's write time. An unchanged section only has its `last_ingested_at` touched.
+fn upsert_section(
+    target: &PageWriteTarget<'_>,
+    layer: &dyn Layer,
+    section: &PreparedSection,
+    write_time: i64,
+    now_ms: i64,
+    non_diffable: &[&str],
+) -> Result<(String, UpsertOutcome), PageWriteError> {
+    // A section moved from another copy carries that copy's keys. Any other section carries those of the live node it
+    // replaces.
+    let existing = if let Some(carry) = &section.carry {
+        Some(carry.clone())
+    } else if layer
+        .node_by_canonical_id(&section.canonical_id)
+        .map_err(storage)?
+        .is_some()
+    {
+        Some(
+            layer
+                .export_subgraph(&section.canonical_id)
+                .map_err(storage)?
+                .properties,
+        )
+    } else {
+        None
+    };
+    let properties = compose_properties(
+        MemoryDraft {
+            canonical_id: section.canonical_id.clone(),
+            body: section.body.clone(),
+            memory_type: Some(SECTION_MEMORY_TYPE.to_owned()),
+            caller_keys: section.caller_keys.clone(),
+            embedding: section.embedding.clone(),
+            embedding_config_id: section.embedding.as_ref().and(section.embedding_config_id),
+            scan: section.scan.clone(),
+            decree_strength: None,
+            extraction_group: None,
+            created_at: Some(now_ms),
+            last_ingested_at: Some(now_ms),
+        },
+        existing.as_ref(),
+    );
+    let (id, upserted) = target
+        .stack
+        .upsert_node_at(
+            target.layer_id,
+            "Memory",
+            properties,
+            non_diffable,
+            target.actor,
+            Some(write_time),
+        )
+        .map_err(storage)?;
+    if matches!(upserted, UpsertOutcome::Unchanged) {
+        // The primitive writes nothing for an unchanged node, so the stamp is touched directly.
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(id.clone().into()));
+        params.insert("now".to_owned(), Value::Int64(now_ms));
+        layer
+            .execute_query_with_params(
+                "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.last_ingested_at = $now",
+                params,
+            )
+            .map_err(storage)?;
+    }
+    Ok((id, upserted))
 }
 
 /// What a delete did.
@@ -1299,6 +1438,7 @@ pub(crate) fn commit_page_delete(
             return Ok(outcome(DeleteStatus::AlreadyApplied, None, Vec::new()));
         }
         return Err(PageWriteError::NotHeld {
+            action: "delete",
             page_key,
             layer_id: target.layer_id.to_owned(),
             holders: other_holders,
@@ -1355,6 +1495,642 @@ fn other_holders(
         }
     }
     Ok(holders)
+}
+
+/// Refuses the call when a binding decree in a higher layer blocks any of the sections. Nothing has been written yet.
+fn check_section_decrees<'a>(
+    target: &PageWriteTarget<'_>,
+    page_key: &str,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<(), PageWriteError> {
+    for id in ids {
+        target
+            .stack
+            .check_binding_decree(target.layer_id, id)
+            .map_err(|e| match e {
+                elastane_engine::Error::DecreeBlocksWrite { .. } => PageWriteError::DecreeBlocked(format!(
+                    "page {page_key} cannot be written: {e}. Nothing was written"
+                )),
+                other => storage(other),
+            })?;
+    }
+    Ok(())
+}
+
+/// A section that holds exactly what a stored copy holds: its body, caller keys, vector and scanner pair.
+///
+/// A rename and a restore write these values again and re-embed nothing, so a body stays byte for byte what it was.
+fn stored_section(copy: &PageCopy) -> Result<PreparedSection, PageWriteError> {
+    let payload = copy.payload.as_ref().ok_or_else(|| {
+        PageWriteError::Storage(format!(
+            "section `{}` was read without its stored values",
+            copy.canonical_id
+        ))
+    })?;
+    Ok(PreparedSection {
+        canonical_id: copy.canonical_id.clone(),
+        body: copy.body.clone(),
+        caller_keys: payload.caller_keys.clone(),
+        embedding: payload.embedding.clone(),
+        embedding_config_id: payload.embedding_config_id,
+        scan: payload.scan.clone(),
+        carry: Some(payload.carry.clone()),
+    })
+}
+
+/// The `title` key of the first section that has one, else the slug.
+fn title_of_sections(sections: &[PreparedSection], slug: &str) -> String {
+    sections
+        .iter()
+        .find_map(|s| match s.caller_keys.get("title") {
+            Some(Value::String(title)) => Some(title.to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| slug.to_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Restore
+// ---------------------------------------------------------------------------
+
+/// How many past versions the refusal of an unknown version lists.
+const LISTED_VERSIONS: usize = 10;
+
+/// The sections of the version a restore writes again, and the copies they were read from.
+struct RestorePlan {
+    page_key: String,
+    before: PageCopies,
+    sections: Vec<PreparedSection>,
+    token: String,
+}
+
+/// Reads the version to restore: the latest one in the target layer whose token is `to_version`.
+///
+/// The versions of the page are rebuilt from the `inserted_at` and `retired_at` spans of its copies. The sections hold
+/// the bodies, caller keys, vectors and carried keys of that version, with the scanner's pair as it was stored.
+fn restore_plan(target: &PageWriteTarget<'_>, slug: &str, to_version: &str) -> Result<RestorePlan, PageWriteError> {
+    let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
+    if to_version.is_empty() {
+        return Err(invalid(format!(
+            "restoring page {page_key} needs `to_version`. Pass a version of the page that you held, such as one a \
+            write returned"
+        )));
+    }
+    if to_version == ABSENT_VERSION {
+        return Err(invalid(format!(
+            "`{ABSENT_VERSION}` is the page with no text, not a version to restore. Use the delete tool to remove \
+            page {page_key}"
+        )));
+    }
+    let layer = target_layer(target)?;
+    let before = load_page_copies_with_payload(layer, &page_key)?;
+    let versions = page_versions(&before.copies);
+    let chosen = versions
+        .iter()
+        .rev()
+        .find(|version| version.token == to_version)
+        .ok_or_else(|| unknown_version(&page_key, target.layer_id, to_version, &versions))?;
+    let sections = chosen
+        .members
+        .iter()
+        .map(|n| stored_section(&before.copies[*n]))
+        .collect::<Result<Vec<_>, _>>()?;
+    let token = chosen.token.clone();
+    Ok(RestorePlan {
+        page_key,
+        before,
+        sections,
+        token,
+    })
+}
+
+/// The sections a restore of `to_version` would write, before they are rescanned. Takes no lock and writes nothing.
+pub(crate) fn plan_page_restore(
+    target: &PageWriteTarget<'_>,
+    slug: &str,
+    to_version: &str,
+) -> Result<Vec<PreparedSection>, PageWriteError> {
+    Ok(restore_plan(target, slug, to_version)?.sections)
+}
+
+/// Writes a past version of a page again, as one write. The caller holds the write lock.
+///
+/// The latest version whose token is `to_version` is written through the page write path, as a `page_put` of that text
+/// would be: new copies, one write time, the sections it lacks retired, and lineage written in the same call. No node is
+/// unretired. The sections keep the bodies, caller keys and vectors of the chosen version, so nothing is embedded again
+/// and a body stays what it was. They carry the server-written keys of the copies they come from.
+///
+/// `scanned` is the plan of [`plan_page_restore`] after [`rescan_moved_sections`]. A page that changed since the plan
+/// was made is refused. `expected_version` follows the same rule as a put. After a delete the layer's token is
+/// [`ABSENT_VERSION`], which a restore accepts.
+pub(crate) fn commit_page_restore(
+    target: &PageWriteTarget<'_>,
+    slug: &str,
+    to_version: &str,
+    expected_version: &str,
+    scanned: &[PreparedSection],
+) -> Result<PagePutOutcome, PageWriteError> {
+    let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
+    check_expected_version(&page_key, expected_version)?;
+    let mut plan = restore_plan(target, slug, to_version)?;
+    apply_scans(&plan.page_key, &mut plan.sections, scanned)?;
+    let page = PreparedPage {
+        slug: slug.to_owned(),
+        page_key: plan.page_key,
+        title: title_of_sections(&plan.sections, slug),
+        sections: plan.sections,
+        token: plan.token,
+    };
+    commit_prepared_page(target, expected_version, &page, plan.before)
+}
+
+/// Rescans the sections a rename or a restore writes again, under the policy in force now.
+///
+/// A moved section keeps its stored body. Stored hits stand only when the stored action is the action of the current
+/// policy, and then only a redaction's hits are kept, since a flagged body is scanned again and finds its own hits. In
+/// every other case the body is scanned again. The caller metadata is scanned again on every write, and the action is
+/// recomputed from the hits.
+///
+/// A secret the policy rejects is refused. A secret the policy would redact is refused too, because a redaction
+/// rewrites the body, and a rename or restore writes stored text unchanged. Redacting would also move `body_offset`,
+/// change the citations and need a new vector, which only a put derives. The error says to write the text again with
+/// `page_put`.
+pub(crate) async fn rescan_moved_sections(
+    label: &str,
+    sections: &mut [PreparedSection],
+    scan: &ScanSettings<'_>,
+) -> Result<(), PageWriteError> {
+    let current_action = secret_scan::policy_action_name(scan.policy);
+    for section in sections.iter_mut() {
+        let result = scan_write(
+            section.body.clone(),
+            section.caller_keys.clone(),
+            scan.allowlist,
+            scan.policy,
+            scan.context_chars,
+            label,
+        )
+        .await
+        .map_err(|e| match e {
+            IngestError::Invalid(message) => invalid(format!(
+                "{label}, section `{}` cannot be written again under the current secret scan policy: {message}. \
+                Take the secret out of the page with page_put",
+                section.canonical_id
+            )),
+            other => PageWriteError::from(other),
+        })?;
+        if result.content != section.body || result.metadata != section.caller_keys {
+            return Err(invalid(format!(
+                "{label}, section `{}` holds a secret that the current secret scan policy redacts. A rename or a \
+                restore writes the stored text unchanged, so it cannot redact it. Read the page and write it again \
+                with page_put",
+                section.canonical_id
+            )));
+        }
+        let mut hits = Vec::new();
+        if let Some((action, json)) = &section.scan {
+            if *action == "redacted" && Some(*action) == current_action {
+                hits = secret_scan::parse_persisted_hits(json).ok_or_else(|| {
+                    PageWriteError::Storage(format!(
+                        "section `{}` of {label} holds scan hits that cannot be read",
+                        section.canonical_id
+                    ))
+                })?;
+            }
+        }
+        hits.extend(result.hits);
+        section.scan = secret_scan::persisted_scan_properties(&hits, scan.policy);
+    }
+    Ok(())
+}
+
+/// Takes the rescanned scanner pair of each planned section onto the section read under the lock.
+///
+/// The text and keys must be the ones that were scanned. A page that changed in between is refused, and nothing is
+/// written.
+fn apply_scans(
+    page_key: &str,
+    fresh: &mut [PreparedSection],
+    scanned: &[PreparedSection],
+) -> Result<(), PageWriteError> {
+    let changed = || PageWriteError::Changed {
+        page_key: page_key.to_owned(),
+    };
+    if fresh.len() != scanned.len() {
+        return Err(changed());
+    }
+    let by_id: HashMap<&str, &PreparedSection> = scanned.iter().map(|s| (s.canonical_id.as_str(), s)).collect();
+    for section in fresh.iter_mut() {
+        let Some(done) = by_id.get(section.canonical_id.as_str()) else {
+            return Err(changed());
+        };
+        if done.body != section.body || caller_keys_json(&done.caller_keys) != caller_keys_json(&section.caller_keys) {
+            return Err(changed());
+        }
+        section.scan = done.scan.clone();
+    }
+    Ok(())
+}
+
+/// The refusal of a `to_version` that no past version of the page has. It lists the latest versions, newest first.
+fn unknown_version(page_key: &str, layer_id: &str, to_version: &str, versions: &[PageVersion]) -> PageWriteError {
+    let mut listed: Vec<&str> = Vec::new();
+    for version in versions.iter().rev() {
+        if version.token != ABSENT_VERSION && !listed.contains(&version.token.as_str()) {
+            listed.push(&version.token);
+        }
+        if listed.len() == LISTED_VERSIONS {
+            break;
+        }
+    }
+    let held = if listed.is_empty() {
+        format!("Your layer `{layer_id}` has held no version of the page")
+    } else {
+        format!(
+            "Versions your layer `{layer_id}` has held, newest first: {}",
+            listed
+                .iter()
+                .map(|token| format!("`{token}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    invalid(format!(
+        "page {page_key} has no past version `{to_version}` in your layer. Pass a version that a read or a write of \
+        your own layer's copy returned. {held}"
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Rename
+// ---------------------------------------------------------------------------
+
+/// What a rename did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RenameStatus {
+    /// Every live section of the old slug moved to the new slug.
+    Renamed,
+    /// The rename had landed already. Nothing was written.
+    AlreadyApplied,
+}
+
+/// The result of a page rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageRenameOutcome {
+    pub old_page_key: String,
+    /// The page key under the new slug.
+    pub page_key: String,
+    pub layer_id: String,
+    /// The version token of the new slug's page in the layer after the call.
+    pub version: String,
+    pub status: RenameStatus,
+    /// The one write time of the call. `None` when nothing was written.
+    pub write_time: Option<i64>,
+    pub title: String,
+    /// `(old ID, new ID)` of each section the rename moved. A retry that was already applied lists the same pairs.
+    pub moved: Vec<(String, String)>,
+}
+
+/// The sections a rename of `old_slug` would write, before they are rescanned. Empty when the old slug has no live
+/// section. Takes no lock and writes nothing.
+pub(crate) fn plan_page_rename(
+    target: &PageWriteTarget<'_>,
+    old_slug: &str,
+    new_slug: &str,
+) -> Result<Vec<PreparedSection>, PageWriteError> {
+    let old_key = mint_wiki_page_key(old_slug).map_err(|e| invalid(e.reason()))?;
+    let new_key = mint_wiki_page_key(new_slug).map_err(|e| invalid(e.reason()))?;
+    if old_key == new_key {
+        return Err(invalid(format!(
+            "renaming page {old_key} to itself changes nothing. Pass a different new slug"
+        )));
+    }
+    let old = load_page_copies_with_payload(target_layer(target)?, &old_key)?;
+    let names = RenameNames {
+        old_slug,
+        new_slug,
+        old_key: &old_key,
+        new_key: &new_key,
+    };
+    old.live().map(|copy| renamed_section(copy, &names)).collect()
+}
+
+/// Moves every live section of a page to a new slug in the target layer. The caller holds the write lock.
+///
+/// Each section keeps its anchor under the new slug, so no classifier runs. The new copies carry the old bodies, caller
+/// keys, vectors and carried server-written keys, with `source_page_id` set to the new slug. The old sections are
+/// retired, and `SUPERSEDES` runs from each new section to the exact node it retired. One write time stamps every
+/// insert, retire and edge of the call.
+///
+/// The `title` key follows the slug only when it came from the slug: it equals the old slug and the page has no
+/// non-blank frontmatter `title`. A page whose first heading reads the same as its slug cannot be told apart, and keeps
+/// the new slug as its title until the next put.
+///
+/// `scanned` is the plan of [`plan_page_rename`] after [`rescan_moved_sections`]. A page that changed since the plan was
+/// made is refused.
+///
+/// `visible` decides the retry rule. A rename whose old slug has no live section is already applied only when the old
+/// slug's sections were retired with `SUPERSEDES` edges to the new slug, the new slug holds exactly what the request
+/// would have produced, the old slug's previous version had `expected_version` as its token, and no other visible layer
+/// holds the old slug. Otherwise it is refused, and nothing is written.
+pub(crate) fn commit_page_rename(
+    target: &PageWriteTarget<'_>,
+    visible: &[String],
+    old_slug: &str,
+    new_slug: &str,
+    expected_version: &str,
+    scanned: &[PreparedSection],
+) -> Result<PageRenameOutcome, PageWriteError> {
+    let old_key = mint_wiki_page_key(old_slug).map_err(|e| invalid(e.reason()))?;
+    let new_key = mint_wiki_page_key(new_slug).map_err(|e| invalid(e.reason()))?;
+    if old_key == new_key {
+        return Err(invalid(format!(
+            "renaming page {old_key} to itself changes nothing. Pass a different new slug"
+        )));
+    }
+    if expected_version.is_empty() {
+        return Err(invalid(format!(
+            "renaming page {old_key} needs `expected_version`. Pass the version you read with the page"
+        )));
+    }
+    let layer = target_layer(target)?;
+    let old = load_page_copies_with_payload(layer, &old_key)?;
+    let new = load_page_copies(layer, &new_key)?;
+    let names = RenameNames {
+        old_slug,
+        new_slug,
+        old_key: &old_key,
+        new_key: &new_key,
+    };
+
+    let live_old: Vec<&PageCopy> = old.live().collect();
+    if live_old.is_empty() {
+        let holders = other_holders(target, visible, &old_key)?;
+        if holders.is_empty() {
+            if let Some(applied) = applied_rename(layer, target, &names, &old, &new, expected_version)? {
+                return Ok(applied);
+            }
+        }
+        return Err(PageWriteError::NotHeld {
+            action: "rename",
+            page_key: old_key,
+            layer_id: target.layer_id.to_owned(),
+            holders,
+        });
+    }
+
+    let current = old.current_token();
+    if expected_version != current {
+        return Err(PageWriteError::VersionMismatch {
+            page_key: old_key,
+            layer_id: target.layer_id.to_owned(),
+            expected: expected_version.to_owned(),
+            current,
+        });
+    }
+    if new.live().next().is_some() {
+        return Err(PageWriteError::Occupied {
+            page_key: new_key,
+            layer_id: target.layer_id.to_owned(),
+        });
+    }
+
+    // Everything that can refuse runs before the first write, so a refusal leaves the old page as it was.
+    check_instances_unambiguous(&old_key, &old.copies)?;
+    let mut sections = live_old
+        .iter()
+        .map(|copy| renamed_section(copy, &names))
+        .collect::<Result<Vec<_>, _>>()?;
+    apply_scans(&new_key, &mut sections, scanned)?;
+    check_section_decrees(target, &new_key, sections.iter().map(|s| s.canonical_id.as_str()))?;
+    let mut retired_at_insert = Vec::with_capacity(live_old.len());
+    for copy in &live_old {
+        retired_at_insert.push(copy.inserted_at.ok_or_else(|| {
+            PageWriteError::Storage(format!(
+                "section `{}` of page {old_key} is live and has no `inserted_at` stamp, so no lineage edge can pin it",
+                copy.canonical_id
+            ))
+        })?);
+    }
+
+    let write_time = old
+        .layer_last_write
+        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let now_ms = now_epoch_millis();
+    let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
+
+    for section in &sections {
+        let (id, upserted) = upsert_section(target, layer, section, write_time, now_ms, &non_diffable)?;
+        if !matches!(upserted, UpsertOutcome::Created) {
+            return Err(PageWriteError::Storage(format!(
+                "section `{id}` of page {new_key} was not new, though the page held no live section"
+            )));
+        }
+    }
+    for copy in &live_old {
+        let removed = target
+            .stack
+            .remove_node_at(target.layer_id, &copy.canonical_id, target.actor, Some(write_time))
+            .map_err(storage)?;
+        if !removed {
+            return Err(PageWriteError::Storage(format!(
+                "section `{}` of page {old_key} was live under the lock and could not be retired",
+                copy.canonical_id
+            )));
+        }
+    }
+    for ((copy, section), inserted_at) in live_old.iter().zip(&sections).zip(retired_at_insert) {
+        let linked = target
+            .stack
+            .insert_edge_between_instances(
+                target.layer_id,
+                &NodeInstance {
+                    canonical_id: &section.canonical_id,
+                    inserted_at: write_time,
+                },
+                &NodeInstance {
+                    canonical_id: &copy.canonical_id,
+                    inserted_at,
+                },
+                SUPERSEDES_EDGE_TYPE,
+                rename_edge_properties(now_ms),
+                target.actor,
+            )
+            .map_err(storage)?;
+        if !linked {
+            return Err(PageWriteError::Storage(format!(
+                "no lineage edge could be written from `{}` to `{}`",
+                section.canonical_id, copy.canonical_id
+            )));
+        }
+    }
+
+    Ok(PageRenameOutcome {
+        old_page_key: old_key,
+        page_key: new_key,
+        layer_id: target.layer_id.to_owned(),
+        version: section_token(&sections),
+        status: RenameStatus::Renamed,
+        write_time: Some(write_time),
+        title: title_of_sections(&sections, new_slug),
+        moved: live_old
+            .iter()
+            .zip(&sections)
+            .map(|(copy, section)| (copy.canonical_id.clone(), section.canonical_id.clone()))
+            .collect(),
+    })
+}
+
+/// The two slugs of a rename and their page keys.
+struct RenameNames<'a> {
+    old_slug: &'a str,
+    new_slug: &'a str,
+    old_key: &'a str,
+    new_key: &'a str,
+}
+
+/// The section a rename writes for one live section of the old slug: the same anchor under the new slug, with the
+/// stored body, vector and caller keys. `source_page_id` follows the slug, and so does a `title` that came from it.
+fn renamed_section(copy: &PageCopy, names: &RenameNames<'_>) -> Result<PreparedSection, PageWriteError> {
+    let parsed = parse_section_id(&copy.canonical_id)
+        .filter(|parsed| parsed.page_key == names.old_key)
+        .ok_or_else(|| {
+            PageWriteError::Storage(format!(
+                "section `{}` is not a section of page {}",
+                copy.canonical_id, names.old_key
+            ))
+        })?;
+    // The sub-chunk hash comes from the text alone, so the suffix moves with the anchor unchanged.
+    let new_id = format!("{}:{}", names.new_key, parsed.anchor_with_suffix);
+    if new_id.len() > DOC_CANONICAL_ID_BYTE_CAP {
+        return Err(invalid(format!(
+            "renaming page {} to {} makes the section ID `{new_id}` {} bytes, over the {DOC_CANONICAL_ID_BYTE_CAP}-byte \
+            cap. Pick a shorter slug",
+            names.old_key,
+            names.new_key,
+            new_id.len()
+        )));
+    }
+    let mut section = stored_section(copy)?;
+    section.canonical_id = new_id;
+    if section.caller_keys.contains_key("source_page_id") {
+        section.caller_keys.insert(
+            "source_page_id".to_owned(),
+            Value::String(names.new_slug.to_owned().into()),
+        );
+    }
+    // A blank frontmatter title is no title, as `page_title` reads it, though the typed key is stored.
+    let has_frontmatter_title = match section.caller_keys.get("frontmatter.title") {
+        Some(Value::String(title)) => !title.trim().is_empty(),
+        Some(_) => true,
+        None => false,
+    };
+    let title_is_the_slug = matches!(
+        section.caller_keys.get("title"),
+        Some(Value::String(title)) if title.as_str() == names.old_slug
+    ) && !has_frontmatter_title;
+    if title_is_the_slug {
+        section
+            .caller_keys
+            .insert("title".to_owned(), Value::String(names.new_slug.to_owned().into()));
+    }
+    Ok(section)
+}
+
+fn section_token(sections: &[PreparedSection]) -> String {
+    token_of(sections.iter().map(|s| {
+        (
+            s.canonical_id.as_str(),
+            s.body.as_str(),
+            caller_keys_json(&s.caller_keys),
+        )
+    }))
+}
+
+fn rename_edge_properties(now_ms: i64) -> HashMap<String, Value> {
+    HashMap::from([
+        (
+            EDGE_PROP_DETECTION_METHOD.to_owned(),
+            Value::String(METHOD_PAGE_RENAME.into()),
+        ),
+        (EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms)),
+    ])
+}
+
+/// Reports a rename as already applied when the layer holds the result of exactly this request, and nothing else
+/// could have produced it.
+///
+/// The old slug's previous version must have `expected_version` as its token. The new slug must hold what that version
+/// becomes under the rename. Each section of that version must have a `SUPERSEDES` edge from its renamed section to the
+/// very node that was retired.
+fn applied_rename(
+    layer: &dyn Layer,
+    target: &PageWriteTarget<'_>,
+    names: &RenameNames<'_>,
+    old: &PageCopies,
+    new: &PageCopies,
+    expected_version: &str,
+) -> Result<Option<PageRenameOutcome>, PageWriteError> {
+    let versions = page_versions(&old.copies);
+    let Some(previous) = versions.len().checked_sub(2).map(|n| &versions[n]) else {
+        return Ok(None);
+    };
+    if previous.token != expected_version || previous.members.is_empty() {
+        return Ok(None);
+    }
+    let retired: Vec<&PageCopy> = previous.members.iter().map(|n| &old.copies[*n]).collect();
+    let sections = retired
+        .iter()
+        .map(|copy| renamed_section(copy, names))
+        .collect::<Result<Vec<_>, _>>()?;
+    let version = section_token(&sections);
+    if version != new.current_token() {
+        return Ok(None);
+    }
+    for (copy, section) in retired.iter().zip(&sections) {
+        if !has_supersedes_edge(layer, &section.canonical_id, &copy.canonical_id, copy.inserted_at)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(PageRenameOutcome {
+        old_page_key: names.old_key.to_owned(),
+        page_key: names.new_key.to_owned(),
+        layer_id: target.layer_id.to_owned(),
+        version,
+        status: RenameStatus::AlreadyApplied,
+        write_time: None,
+        title: title_of_sections(&sections, names.new_slug),
+        moved: retired
+            .iter()
+            .zip(&sections)
+            .map(|(copy, section)| (copy.canonical_id.clone(), section.canonical_id.clone()))
+            .collect(),
+    }))
+}
+
+/// Whether a `SUPERSEDES` edge runs from a node with ID `from` to the node with ID `to` stamped `to_inserted_at`.
+fn has_supersedes_edge(
+    layer: &dyn Layer,
+    from: &str,
+    to: &str,
+    to_inserted_at: Option<i64>,
+) -> Result<bool, PageWriteError> {
+    let Some(to_inserted_at) = to_inserted_at else {
+        return Ok(false);
+    };
+    let mut params = HashMap::new();
+    params.insert("from".to_owned(), Value::String(from.into()));
+    params.insert("to".to_owned(), Value::String(to.into()));
+    let result = layer
+        .execute_query_with_params(
+            "MATCH (a {canonical_id: $from})-[:SUPERSEDES]->(b {canonical_id: $to}) RETURN b.inserted_at",
+            params,
+        )
+        .map_err(storage)?;
+    Ok(result
+        .rows()
+        .iter()
+        .any(|row| matches!(row.first(), Some(Value::Int64(at)) if *at == to_inserted_at)))
 }
 
 /// Refuses a page that holds two copies of one section with one `inserted_at`. A lineage edge could not pin either.
@@ -2742,6 +3518,1036 @@ mod tests {
 
         assert_eq!(token_of_page(&stack, "two"), two.version);
         assert_eq!(live_ids(&stack, "two"), ["wiki:page:two:a"]);
+    }
+
+    // ── Rename ──────────────────────────────────────────────────────
+
+    fn scan_settings(allowlist: &Allowlist, policy: SecretScanPolicy) -> ScanSettings<'_> {
+        ScanSettings {
+            allowlist,
+            policy,
+            context_chars: 32,
+        }
+    }
+
+    /// Plans, rescans under `policy` and commits a rename, as the handler does.
+    async fn rename_with_policy(
+        stack: &LayerStack,
+        old: &str,
+        new: &str,
+        expected: &str,
+        policy: SecretScanPolicy,
+    ) -> Result<PageRenameOutcome, PageWriteError> {
+        let allowlist = Allowlist::empty();
+        let mut sections = plan_page_rename(&target(stack), old, new)?;
+        rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
+        commit_page_rename(&target(stack), &visible(), old, new, expected, &sections)
+    }
+
+    /// Plans, rescans under `policy` and commits a restore, as the handler does.
+    async fn restore_with_policy(
+        stack: &LayerStack,
+        slug: &str,
+        to_version: &str,
+        expected: &str,
+        policy: SecretScanPolicy,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        let allowlist = Allowlist::empty();
+        let mut sections = plan_page_restore(&target(stack), slug, to_version)?;
+        rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
+        commit_page_restore(&target(stack), slug, to_version, expected, &sections)
+    }
+
+    /// A rename under the reject policy. It runs on its own thread, since the tests that call it are async already.
+    fn rename(stack: &LayerStack, old: &str, new: &str, expected: &str) -> Result<PageRenameOutcome, PageWriteError> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| futures_block(rename_with_policy(stack, old, new, expected, SecretScanPolicy::Reject)))
+                .join()
+                .unwrap()
+        })
+    }
+
+    /// Prepares with the test embedder and commits.
+    async fn put_embedded(
+        stack: &LayerStack,
+        slug: &str,
+        markdown: &str,
+        expected: &str,
+        embedder: &TestEmbedder,
+    ) -> PagePutOutcome {
+        let page = prepare_with(slug, markdown, SecretScanPolicy::Reject, Some(embedder))
+            .await
+            .unwrap();
+        commit_page_put(&target(stack), expected, &page).unwrap()
+    }
+
+    /// `(ID, inserted_at, retired_at)` of every copy of the page, retired ones included.
+    fn stamps(stack: &LayerStack, slug: &str) -> Vec<(String, Option<i64>, Option<i64>)> {
+        let mut stamps: Vec<_> = copies_of(stack, slug)
+            .copies
+            .iter()
+            .map(|c| (c.canonical_id.clone(), c.inserted_at, c.retired_at))
+            .collect();
+        stamps.sort();
+        stamps
+    }
+
+    #[tokio::test]
+    async fn a_rename_moves_every_section_unchanged_and_pins_each_edge_to_the_copy_it_retired() {
+        let stack = stack();
+        let embedder = TestEmbedder::default();
+        let paragraph = words("word");
+        let other = words("other");
+        let markdown = format!("# Big\n\n{paragraph}\n\n{other}\n\n## Tail\n\nTail text.\n");
+        let v1 = put_embedded(&stack, "old", &markdown, ABSENT_VERSION, &embedder).await;
+        assert_eq!(live_ids(&stack, "old").len(), 3, "a split section and a tail");
+        // An edit leaves an older retired copy of the tail's ID, which the edge must not pin.
+        let edited = markdown.replace("Tail text.", "Tail text, edited.");
+        let v2 = put_embedded(&stack, "old", &edited, &v1.version, &embedder).await;
+        assert_eq!(copies_of(&stack, "old").copies.len(), 4);
+
+        let before: BTreeMap<String, (String, Option<Value>)> = live_ids(&stack, "old")
+            .into_iter()
+            .map(|id| {
+                let props = node_properties(&stack, &id);
+                (
+                    id.replacen("wiki:page:old:", "wiki:page:new:", 1),
+                    (text_prop(&stack, &id, "body"), props.get("embedding").cloned()),
+                )
+            })
+            .collect();
+        let live_before: Vec<(String, i64)> = copies_of(&stack, "old")
+            .live()
+            .map(|c| (c.canonical_id.clone(), c.inserted_at.unwrap()))
+            .collect();
+
+        let outcome = rename(&stack, "old", "new", &v2.version).unwrap();
+
+        assert_eq!(outcome.status, RenameStatus::Renamed);
+        assert_eq!(outcome.old_page_key, "wiki:page:old");
+        assert_eq!(outcome.page_key, "wiki:page:new");
+        assert_eq!(outcome.layer_id, LAYER);
+        assert_eq!(outcome.moved.len(), 3);
+        let write_time = outcome.write_time.unwrap();
+        assert!(write_time > v2.write_time.unwrap());
+        // The same anchors and hash suffixes under the new slug, with the old bodies and vectors.
+        assert_eq!(live_ids(&stack, "new"), before.keys().cloned().collect::<Vec<_>>());
+        assert!(live_ids(&stack, "old").is_empty());
+        for (id, (body, embedding)) in &before {
+            assert_eq!(&text_prop(&stack, id, "body"), body, "{id}");
+            let props = node_properties(&stack, id);
+            assert!(embedding.is_some(), "{id} was embedded");
+            assert_eq!(props.get("embedding"), embedding.as_ref(), "{id} is not embedded again");
+            assert_eq!(props.get("embedding_config_id"), Some(&Value::Int64(7)));
+            assert_eq!(text_prop(&stack, id, "source_page_id"), "new");
+            assert_eq!(text_prop(&stack, id, "title"), "Big");
+        }
+        assert_eq!(*embedder.calls.lock().unwrap(), 2, "the rename embedded nothing");
+        // The token is the token of the new page as it is stored.
+        assert_eq!(outcome.version, token_of_page(&stack, "new"));
+        assert_eq!(token_of_page(&stack, "old"), ABSENT_VERSION);
+
+        // One write time stamps every insert, retire and edge of the call.
+        assert!(
+            copies_of(&stack, "new")
+                .copies
+                .iter()
+                .all(|c| c.inserted_at == Some(write_time) && c.is_live())
+        );
+        for (id, inserted_at) in &live_before {
+            let copy = copies_of(&stack, "old")
+                .copies
+                .into_iter()
+                .find(|c| &c.canonical_id == id && c.inserted_at == Some(*inserted_at))
+                .unwrap();
+            assert_eq!(copy.retired_at, Some(write_time), "{id}");
+        }
+        // Each edge runs from the new section to the exact node the rename retired, never an older copy.
+        let mut expected: Vec<_> = live_before
+            .iter()
+            .map(|(id, inserted_at)| {
+                (
+                    id.replacen("wiki:page:old:", "wiki:page:new:", 1),
+                    write_time,
+                    id.clone(),
+                    *inserted_at,
+                    Some(write_time),
+                )
+            })
+            .collect();
+        expected.sort();
+        assert_eq!(supersedes_edges(&stack), expected);
+        let tail = "wiki:page:old:big/tail";
+        let tail_copies: Vec<_> = copies_of(&stack, "old")
+            .copies
+            .into_iter()
+            .filter(|c| c.canonical_id == tail)
+            .collect();
+        assert_eq!(tail_copies.len(), 2, "the older retired copy exists and is not pinned");
+        // The edge carries the method that wrote it.
+        let methods = stack
+            .get_layer(LAYER)
+            .unwrap()
+            .execute_query("MATCH (a)-[r:SUPERSEDES]->(b) RETURN r.detection_method")
+            .unwrap();
+        assert!(
+            methods
+                .rows()
+                .iter()
+                .all(|row| row[0] == Value::String("page-rename".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rename_follows_a_title_that_came_from_the_slug_and_keeps_any_other() {
+        let stack = stack();
+        // No frontmatter title and no H1: the title is the slug.
+        let v = put(&stack, "old", "Plain text.\n", ABSENT_VERSION).await.unwrap();
+        assert_eq!(v.title, "old");
+        let renamed = rename(&stack, "old", "new", &v.version).unwrap();
+        assert_eq!(renamed.title, "new");
+        assert_eq!(text_prop(&stack, "wiki:page:new:_root", "title"), "new");
+
+        // A frontmatter title that happens to equal the slug is the author's, and stays.
+        let v = put(&stack, "same", "---\ntitle: same\n---\n\nPlain text.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let renamed = rename(&stack, "same", "other", &v.version).unwrap();
+        assert_eq!(renamed.title, "same");
+
+        // A heading title is kept.
+        let v = put(&stack, "headed", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let renamed = rename(&stack, "headed", "renamed", &v.version).unwrap();
+        assert_eq!(renamed.title, "Guide");
+    }
+
+    #[tokio::test]
+    async fn a_renamed_page_is_the_page_a_put_of_the_same_text_would_write() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let renamed = rename(&stack, "old", "new", &v1.version).unwrap();
+        // The text under the new slug has the token the rename returned, so the next put is not a conflict.
+        assert_eq!(renamed.version, prepare("new", SIMPLE).await.unwrap().token);
+        let again = put(&stack, "new", SIMPLE, &renamed.version).await.unwrap();
+        assert_eq!(again.status, PutStatus::Unchanged);
+        let edited = put(&stack, "new", "# Guide\n\nIntro text, edited.\n", &renamed.version)
+            .await
+            .unwrap();
+        assert_eq!(edited.status, PutStatus::Written);
+    }
+
+    #[tokio::test]
+    async fn a_rename_is_refused_loudly_and_changes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let taken = put(&stack, "taken", "# Other\n\nOther text.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let snapshot = (stamps(&stack, "old"), stamps(&stack, "taken"));
+
+        // The old slug has no live section: nothing to rename, and a typo is not silently accepted.
+        let err = rename(&stack, "typo", "new", ABSENT_VERSION).unwrap_err();
+        match &err {
+            PageWriteError::NotHeld {
+                action,
+                page_key,
+                holders,
+                ..
+            } => {
+                assert_eq!(*action, "rename");
+                assert_eq!(page_key, "wiki:page:typo");
+                assert!(holders.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.message().contains("nothing to rename"), "{}", err.message());
+
+        // The new slug already has a live section.
+        let err = rename(&stack, "old", "taken", &v1.version).unwrap_err();
+        match &err {
+            PageWriteError::Occupied { page_key, layer_id } => {
+                assert_eq!(page_key, "wiki:page:taken");
+                assert_eq!(layer_id, LAYER);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.message().contains("wiki:page:taken"), "{}", err.message());
+
+        // A stale token is a conflict that names the current one. The token of another page is stale too.
+        for stale in ["v1:stale", ABSENT_VERSION, &taken.version] {
+            match rename(&stack, "old", "new", stale).unwrap_err() {
+                PageWriteError::VersionMismatch {
+                    page_key,
+                    current,
+                    expected,
+                    ..
+                } => {
+                    assert_eq!(page_key, "wiki:page:old");
+                    assert_eq!(current, v1.version);
+                    assert_eq!(expected, stale);
+                }
+                other => panic!("{stale}: {other:?}"),
+            }
+        }
+
+        // Both slugs must be normalized. The error names the page key as given.
+        for (old, new, fragment) in [
+            ("Old", "new", "wiki:page:Old"),
+            ("old", "New Page", "wiki:page:New Page"),
+            ("old", "n:ew", "wiki:page:n:ew"),
+            ("old", "", "no slug"),
+        ] {
+            let message = expect_invalid(rename(&stack, old, new, &v1.version).unwrap_err());
+            assert!(message.contains(fragment), "{old} -> {new}: {message}");
+        }
+        let message = expect_invalid(rename(&stack, "old", "old", &v1.version).unwrap_err());
+        assert!(message.contains("itself"), "{message}");
+        let message = expect_invalid(rename(&stack, "old", "new", "").unwrap_err());
+        assert!(message.contains("expected_version"), "{message}");
+
+        assert_eq!((stamps(&stack, "old"), stamps(&stack, "taken")), snapshot);
+        assert!(copies_of(&stack, "new").copies.is_empty());
+        assert!(supersedes_edges(&stack).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rename_never_reaches_a_copy_in_another_layer() {
+        let stack = stack();
+        // Only the shared layer holds the page. The writer's layer has nothing to rename.
+        let shared = put_shared(&stack, "old", SIMPLE).await;
+        let err = rename(&stack, "old", "new", &shared.version).unwrap_err();
+        match &err {
+            PageWriteError::NotHeld { holders, action, .. } => {
+                assert_eq!(holders, &["shared".to_owned()]);
+                assert_eq!(*action, "rename");
+            }
+            other => panic!("{other:?}"),
+        }
+        let message = err.message();
+        assert!(
+            message.contains("`shared`") && message.contains("your own layer only"),
+            "{message}"
+        );
+
+        // When the writer's layer holds a copy too, the rename moves that copy only.
+        let own = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        rename(&stack, "old", "new", &own.version).unwrap();
+        assert!(
+            copies_of_layer(&stack, "shared", "old")
+                .copies
+                .iter()
+                .all(PageCopy::is_live)
+        );
+        assert!(copies_of_layer(&stack, "shared", "new").copies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_can_be_renamed_back() {
+        let stack = stack();
+        let v1 = put(&stack, "a", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let there = rename(&stack, "a", "b", &v1.version).unwrap();
+        let back = rename(&stack, "b", "a", &there.version).unwrap();
+        assert_eq!(back.status, RenameStatus::Renamed);
+        assert_eq!(live_ids(&stack, "a").len(), 2);
+        assert_eq!(back.version, v1.version, "the text and keys are what they were");
+        // Four edges, each pinned to the copy its own rename retired.
+        let edges = supersedes_edges(&stack);
+        assert_eq!(edges.len(), 4);
+        for (_, _, to, to_inserted_at, to_retired_at) in &edges {
+            let copy = copies_of(&stack, if to.starts_with("wiki:page:a:") { "a" } else { "b" })
+                .copies
+                .into_iter()
+                .find(|c| &c.canonical_id == to && Some(c.inserted_at.unwrap()) == Some(*to_inserted_at))
+                .unwrap();
+            assert_eq!(copy.retired_at, *to_retired_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_landed_rename_is_reported_as_applied_and_writes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let landed = rename(&stack, "old", "new", &v1.version).unwrap();
+        let before = (stamps(&stack, "old"), stamps(&stack, "new"), supersedes_edges(&stack));
+
+        let retry = rename(&stack, "old", "new", &v1.version).unwrap();
+
+        assert_eq!(retry.status, RenameStatus::AlreadyApplied);
+        assert_eq!(retry.page_key, "wiki:page:new");
+        assert_eq!(retry.version, landed.version);
+        assert_eq!(retry.write_time, None);
+        assert_eq!(retry.moved, landed.moved);
+        assert_eq!(
+            (stamps(&stack, "old"), stamps(&stack, "new"), supersedes_edges(&stack)),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_rename_is_refused_unless_every_condition_holds() {
+        // The new page was edited after the rename: it is no longer what the request would produce.
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let landed = rename(&stack, "old", "new", &v1.version).unwrap();
+        put(&stack, "new", "# Guide\n\nIntro, edited.\n", &landed.version)
+            .await
+            .unwrap();
+        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+
+        // The token is not the one the old page had before the rename.
+        let stack = self::stack();
+        let v1 = put(&stack, "old", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "old", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        rename(&stack, "old", "new", &v2.version).unwrap();
+        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+        let err = rename(&stack, "old", "new", ABSENT_VERSION).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+        assert_eq!(
+            rename(&stack, "old", "new", &v2.version).unwrap().status,
+            RenameStatus::AlreadyApplied
+        );
+
+        // The new page holds the text by a put, and the old page was deleted: no lineage edge links them.
+        let stack = self::stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&stack, "old", &v1.version).unwrap();
+        put(&stack, "new", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert!(supersedes_edges(&stack).is_empty());
+        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+
+        // Another visible layer holds a live version of the old slug.
+        let stack = self::stack();
+        let shared = put_shared(&stack, "old", SIMPLE).await;
+        let own = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(own.version, shared.version, "a token does not depend on the layer");
+        rename(&stack, "old", "new", &own.version).unwrap();
+        let err = rename(&stack, "old", "new", &own.version).unwrap_err();
+        match err {
+            PageWriteError::NotHeld { holders, .. } => assert_eq!(holders, ["shared"]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_whose_section_ids_would_pass_the_length_cap_is_refused() {
+        let stack = stack();
+        let heading = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP - 40);
+        let v1 = put(&stack, "a", &format!("# {heading}\n\nText.\n"), ABSENT_VERSION)
+            .await
+            .unwrap();
+        let long = "b".repeat(100);
+        let message = expect_invalid(rename(&stack, "a", &long, &v1.version).unwrap_err());
+        assert!(
+            message.contains("byte") && message.contains("shorter slug"),
+            "{message}"
+        );
+        assert_eq!(live_ids(&stack, "a").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_binding_decree_on_a_new_section_refuses_the_whole_rename() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut props = HashMap::new();
+        props.insert(
+            "canonical_id".to_owned(),
+            Value::String("wiki:page:new:guide/setup".into()),
+        );
+        props.insert("body".to_owned(), Value::String("decreed".into()));
+        props.insert(
+            "_decree_strength".to_owned(),
+            Value::String(DecreeStrength::Binding.as_str().into()),
+        );
+        stack.get_layer("shared").unwrap().insert_node("Memory", props).unwrap();
+
+        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::DecreeBlocked(_)), "{err:?}");
+        assert_eq!(token_of_page(&stack, "old"), v1.version, "the old page is as it was");
+        assert!(copies_of(&stack, "new").copies.is_empty());
+    }
+
+    // ── Restore ─────────────────────────────────────────────────────
+
+    fn restore(
+        stack: &LayerStack,
+        slug: &str,
+        to_version: &str,
+        expected: &str,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    futures_block(restore_with_policy(
+                        stack,
+                        slug,
+                        to_version,
+                        expected,
+                        SecretScanPolicy::Reject,
+                    ))
+                })
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_restore_writes_a_past_version_as_one_new_write_and_never_unretires_a_node() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let intro_body = text_prop(&stack, "wiki:page:p:guide", "body");
+        // The second version edits one section and drops the other.
+        let v2 = put(&stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
+            .await
+            .unwrap();
+        let before = stamps(&stack, "p");
+
+        let outcome = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+
+        assert_eq!(outcome.status, PutStatus::Written);
+        assert_eq!(
+            outcome.version, v1.version,
+            "the restored text makes the version it was"
+        );
+        assert_eq!(token_of_page(&stack, "p"), v1.version);
+        assert_eq!(outcome.updated, ["wiki:page:p:guide"]);
+        assert_eq!(outcome.created, ["wiki:page:p:guide/setup"]);
+        assert!(outcome.retired.is_empty());
+        let write_time = outcome.write_time.unwrap();
+        assert!(write_time > v2.write_time.unwrap());
+        assert_eq!(text_prop(&stack, "wiki:page:p:guide", "body"), intro_body);
+
+        // Every copy that was retired before keeps its own retire time. New copies were added beside them.
+        let after = stamps(&stack, "p");
+        for (id, inserted_at, retired_at) in &before {
+            if retired_at.is_some() {
+                assert!(
+                    after.contains(&(id.clone(), *inserted_at, *retired_at)),
+                    "{id} was changed: {after:?}"
+                );
+            }
+        }
+        // The copy the restore replaced is retired at the restore's write time. Every new copy starts there.
+        assert_eq!(after.len(), before.len() + 2);
+        let fresh: Vec<_> = after.iter().filter(|(_, ins, _)| *ins == Some(write_time)).collect();
+        assert_eq!(fresh.len(), 2);
+        assert!(fresh.iter().all(|(_, _, retired)| retired.is_none()));
+        let replaced = after
+            .iter()
+            .find(|(id, ins, _)| id == "wiki:page:p:guide" && *ins == v2.write_time)
+            .unwrap();
+        assert_eq!(replaced.2, Some(write_time));
+    }
+
+    #[tokio::test]
+    async fn a_restore_reaches_a_version_from_before_a_section_was_dropped_and_put_again() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v3 = put(
+            &stack,
+            "p",
+            "# A\n\nOne.\n\n# B\n\nTwo, again, differently.\n",
+            &v2.version,
+        )
+        .await
+        .unwrap();
+        assert_eq!(copies_of(&stack, "p").copies.len(), 3, "b has two copies, a one");
+
+        let outcome = restore(&stack, "p", &v1.version, &v3.version).unwrap();
+
+        assert_eq!(outcome.version, v1.version);
+        assert_eq!(outcome.updated, ["wiki:page:p:b"]);
+        assert_eq!(outcome.unchanged, ["wiki:page:p:a"]);
+        assert!(text_prop(&stack, "wiki:page:p:b", "body").contains("Two."));
+        // `b` now has three copies. The first and the second keep the retire times they had.
+        let b: Vec<_> = stamps(&stack, "p")
+            .into_iter()
+            .filter(|(id, _, _)| id == "wiki:page:p:b")
+            .collect();
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.iter().filter(|(_, _, retired)| retired.is_none()).count(), 1);
+        // The version between them is reachable too: it holds `a` alone.
+        let back = restore(&stack, "p", &v2.version, &v1.version).unwrap();
+        assert_eq!(back.version, v2.version);
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:a"]);
+        assert_eq!(back.retired, ["wiki:page:p:b"]);
+    }
+
+    #[tokio::test]
+    async fn a_restore_after_a_delete_expects_the_absent_version() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&stack, "p", &v1.version).unwrap();
+        assert_eq!(token_of_page(&stack, "p"), ABSENT_VERSION);
+
+        // The token of the deleted page is `absent`, not the version before the delete.
+        match restore(&stack, "p", &v1.version, &v1.version).unwrap_err() {
+            PageWriteError::VersionMismatch { current, expected, .. } => {
+                assert_eq!(current, ABSENT_VERSION);
+                assert_eq!(expected, v1.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(live_ids(&stack, "p").is_empty());
+
+        let outcome = restore(&stack, "p", &v1.version, ABSENT_VERSION).unwrap();
+        assert_eq!(outcome.status, PutStatus::Written);
+        assert_eq!(outcome.created.len(), 2);
+        assert_eq!(outcome.version, v1.version);
+        assert_eq!(live_ids(&stack, "p").len(), 2);
+        // The nodes the delete retired are still retired. The restore inserted new ones.
+        assert_eq!(copies_of(&stack, "p").copies.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_restore_keeps_the_stored_bodies_keys_and_vectors() {
+        let stack = stack();
+        let embedder = TestEmbedder::default();
+        let secret_text =
+            format!("---\ntitle: Kept\ntags: [a, b]\n---\n\n# Guide\n\nIntro text.\n\n## Setup\n\nKey {SECRET}.\n");
+        let page = prepare_with("p", &secret_text, SecretScanPolicy::Redact, Some(&embedder))
+            .await
+            .unwrap();
+        let v1 = commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let original: BTreeMap<String, HashMap<String, Value>> = live_ids(&stack, "p")
+            .into_iter()
+            .map(|id| {
+                let props = node_properties(&stack, &id);
+                (id, props)
+            })
+            .collect();
+        assert!(original["wiki:page:p:guide/setup"].contains_key("secret_scan_action"));
+        let v2 = put_embedded(&stack, "p", "# Guide\n\nOther.\n", &v1.version, &embedder).await;
+        assert_eq!(*embedder.calls.lock().unwrap(), 2);
+
+        // The page was written under the redact policy, and the policy has not changed, so its hits stand.
+        let outcome = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+            .await
+            .unwrap();
+
+        assert_eq!(*embedder.calls.lock().unwrap(), 2, "a restore embeds nothing");
+        assert_eq!(outcome.version, v1.version);
+        for (id, was) in &original {
+            let now = node_properties(&stack, id);
+            for key in [
+                "body",
+                "embedding",
+                "embedding_config_id",
+                PAGE_FRONTMATTER_KEY,
+                "frontmatter.title",
+                "frontmatter.tags",
+                "title",
+                "cites",
+                "heading_path",
+                "section_anchor",
+                "secret_scan_action",
+                "secret_scan_hits_json",
+            ] {
+                assert_eq!(now.get(key), was.get(key), "{id}.{key}");
+            }
+        }
+        assert!(!text_prop(&stack, "wiki:page:p:guide/setup", "body").contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_version_is_refused_loudly_and_lists_the_versions_the_layer_held() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let before = stamps(&stack, "p");
+
+        let message = expect_invalid(restore(&stack, "p", "v1:never-held", &v2.version).unwrap_err());
+        assert!(
+            message.contains("wiki:page:p") && message.contains("v1:never-held"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&v1.version) && message.contains(&v2.version),
+            "{message}"
+        );
+        assert!(
+            message.find(&v2.version).unwrap() < message.find(&v1.version).unwrap(),
+            "newest first: {message}"
+        );
+
+        // The version of another page is not a version of this one.
+        let other = put(&stack, "q", "# A\n\nOther.\n", ABSENT_VERSION).await.unwrap();
+        let message = expect_invalid(restore(&stack, "p", &other.version, &v2.version).unwrap_err());
+        assert!(message.contains("no past version"), "{message}");
+
+        // `absent` is a delete, an empty version is a missing argument, and a page the layer never held has no history.
+        let message = expect_invalid(restore(&stack, "p", ABSENT_VERSION, &v2.version).unwrap_err());
+        assert!(message.contains("delete"), "{message}");
+        let message = expect_invalid(restore(&stack, "p", "", &v2.version).unwrap_err());
+        assert!(message.contains("to_version"), "{message}");
+        let message = expect_invalid(restore(&stack, "p", &v1.version, "").unwrap_err());
+        assert!(message.contains("expected_version"), "{message}");
+        let message = expect_invalid(restore(&stack, "never", &v1.version, ABSENT_VERSION).unwrap_err());
+        assert!(message.contains("held no version"), "{message}");
+        let message = expect_invalid(restore(&stack, "C++", &v1.version, &v2.version).unwrap_err());
+        assert!(message.contains("wiki:page:C++"), "{message}");
+
+        assert_eq!(stamps(&stack, "p"), before, "no refusal wrote anything");
+    }
+
+    #[tokio::test]
+    async fn a_restore_with_a_stale_token_is_a_conflict_that_names_the_current_one() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let v3 = put(&stack, "p", "# A\n\nThree.\n", &v2.version).await.unwrap();
+        match restore(&stack, "p", &v1.version, &v1.version).unwrap_err() {
+            PageWriteError::VersionMismatch { current, expected, .. } => {
+                assert_eq!(current, v3.version);
+                assert_eq!(expected, v1.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(token_of_page(&stack, "p"), v3.version);
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_landed_restore_is_reported_as_applied_and_writes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let landed = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        assert_eq!(landed.status, PutStatus::Written);
+        let before = stamps(&stack, "p");
+
+        let retry = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+
+        assert_eq!(retry.status, PutStatus::AlreadyApplied);
+        assert_eq!(retry.version, landed.version);
+        assert_eq!(retry.write_time, None);
+        assert_eq!(stamps(&stack, "p"), before);
+        // A restore to another version from a token that is not the one before the current is a conflict.
+        let err = restore(&stack, "p", &v2.version, "v1:stale").unwrap_err();
+        assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_restore_to_the_version_the_layer_holds_changes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let before = stamps(&stack, "p");
+        let outcome = restore(&stack, "p", &v1.version, &v1.version).unwrap();
+        assert_eq!(outcome.status, PutStatus::Unchanged);
+        assert_eq!(outcome.write_time, None);
+        assert_eq!(outcome.version, v1.version);
+        assert_eq!(stamps(&stack, "p"), before);
+    }
+
+    #[tokio::test]
+    async fn a_restore_stamps_one_write_time_and_writes_lineage_for_what_it_replaced() {
+        let stack = stack();
+        let v1 = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe old second section.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+        // The second version re-anchors the second section, so the restore drops the new anchor again.
+        let v2 = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
+            &v1.version,
+        )
+        .await
+        .unwrap();
+
+        let outcome = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+
+        let write_time = outcome.write_time.unwrap();
+        assert_eq!(outcome.created, ["wiki:page:p:intro/b"]);
+        assert_eq!(outcome.retired, ["wiki:page:p:intro/c"]);
+        let stamped: BTreeSet<Option<i64>> = copies_of(&stack, "p")
+            .copies
+            .iter()
+            .filter(|c| c.inserted_at == Some(write_time) || c.retired_at == Some(write_time))
+            .flat_map(|c| {
+                [
+                    c.inserted_at.filter(|t| *t == write_time),
+                    c.retired_at.filter(|t| *t == write_time),
+                ]
+            })
+            .collect();
+        assert_eq!(stamped, BTreeSet::from([None, Some(write_time)]));
+        // The edge runs from the section the restore created to the node it retired.
+        let edges = supersedes_edges(&stack);
+        assert!(
+            edges.iter().any(|(from, from_inserted, to, _, to_retired)| {
+                from == "wiki:page:p:intro/b"
+                    && *from_inserted == write_time
+                    && to == "wiki:page:p:intro/c"
+                    && *to_retired == Some(write_time)
+            }),
+            "{edges:?}"
+        );
+    }
+
+    // ── Rescan and carried keys ─────────────────────────────────────
+
+    /// Writes a page whose one section holds a secret, under `policy`.
+    async fn put_with_secret(stack: &LayerStack, slug: &str, policy: SecretScanPolicy) -> PagePutOutcome {
+        let markdown = format!("# Guide\n\nKey {SECRET} here.\n");
+        let page = prepare_with(slug, &markdown, policy, None).await.unwrap();
+        commit_page_put(&target(stack), ABSENT_VERSION, &page).unwrap()
+    }
+
+    fn scan_pair(stack: &LayerStack, id: &str) -> (Option<Value>, Option<Value>) {
+        let props = node_properties(stack, id);
+        (
+            props.get("secret_scan_action").cloned(),
+            props.get("secret_scan_hits_json").cloned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rename_rescans_stored_text_under_the_policy_in_force_now() {
+        // A body flagged under the flag policy keeps its secret and its hits while the policy is still flag.
+        let stack = stack();
+        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Flag).await;
+        let flagged = scan_pair(&stack, "wiki:page:old:guide");
+        assert_eq!(flagged.0, Some(Value::String("flagged".into())));
+        let renamed = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Flag)
+            .await
+            .unwrap();
+        assert_eq!(renamed.status, RenameStatus::Renamed);
+        assert_eq!(scan_pair(&stack, "wiki:page:new:guide"), flagged);
+        assert!(text_prop(&stack, "wiki:page:new:guide", "body").contains(SECRET));
+
+        // The policy turned to reject. A put of this text is refused, and so is moving it.
+        let stack = self::stack();
+        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Flag).await;
+        let err = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
+            .await
+            .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(
+            message.contains("current secret scan policy") && !message.contains(SECRET),
+            "{message}"
+        );
+        assert_eq!(token_of_page(&stack, "old"), v1.version, "nothing moved");
+        assert!(copies_of(&stack, "new").copies.is_empty());
+
+        // The policy turned to redact. Redacting rewrites the body, so the rename refuses and names the remedy.
+        let err = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
+            .await
+            .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(message.contains("page_put") && message.contains("redacts"), "{message}");
+        assert!(!message.contains(SECRET));
+        assert!(copies_of(&stack, "new").copies.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rename_keeps_the_hits_of_a_redaction_while_the_policy_is_still_redact() {
+        let stack = stack();
+        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Redact).await;
+        let redacted = scan_pair(&stack, "wiki:page:old:guide");
+        assert_eq!(redacted.0, Some(Value::String("redacted".into())));
+        rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
+            .await
+            .unwrap();
+        assert_eq!(scan_pair(&stack, "wiki:page:new:guide"), redacted);
+        assert!(!text_prop(&stack, "wiki:page:new:guide", "body").contains(SECRET));
+
+        // Under another policy the stored action no longer matches, so the hits do not stand. The body is clean.
+        let stack = self::stack();
+        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Redact).await;
+        rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
+            .await
+            .unwrap();
+        assert_eq!(scan_pair(&stack, "wiki:page:new:guide"), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_restore_rescans_stored_text_under_the_policy_in_force_now() {
+        // Version one holds a flagged secret. Version two is clean.
+        let stack = stack();
+        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        let flagged = scan_pair(&stack, "wiki:page:p:guide");
+        let v2 = put(&stack, "p", "# Guide\n\nClean text.\n", &v1.version).await.unwrap();
+
+        // Under reject, a put of the stored text is refused, and so is the restore.
+        let err = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Reject)
+            .await
+            .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(
+            message.contains("current secret scan policy") && !message.contains(SECRET),
+            "{message}"
+        );
+        assert_eq!(token_of_page(&stack, "p"), v2.version, "nothing was written");
+
+        // Under redact, the rewrite is the put's job.
+        let err = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+            .await
+            .unwrap_err();
+        assert!(expect_invalid(err).contains("page_put"));
+        assert_eq!(token_of_page(&stack, "p"), v2.version);
+
+        // Under flag, the stored action matches and the hits stand.
+        restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Flag)
+            .await
+            .unwrap();
+        assert_eq!(scan_pair(&stack, "wiki:page:p:guide"), flagged);
+        assert!(text_prop(&stack, "wiki:page:p:guide", "body").contains(SECRET));
+    }
+
+    #[tokio::test]
+    async fn a_restore_keeps_a_redactions_hits_under_redact_and_rescans_the_metadata_always() {
+        let stack = stack();
+        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Redact).await;
+        let redacted = scan_pair(&stack, "wiki:page:p:guide");
+        let v2 = put(&stack, "p", "# Guide\n\nClean text.\n", &v1.version).await.unwrap();
+        restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+            .await
+            .unwrap();
+        assert_eq!(scan_pair(&stack, "wiki:page:p:guide"), redacted);
+
+        // A stored caller key that now holds a secret is found though the body is clean. The test plants it directly.
+        let stack = self::stack();
+        let v1 = put(&stack, "p", "# Guide\n\nClean text.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let v2 = put(&stack, "p", "# Guide\n\nOther text.\n", &v1.version).await.unwrap();
+        let mut params = HashMap::new();
+        params.insert("v".to_owned(), Value::String(format!("key {SECRET}").into()));
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .execute_query_with_params(
+                "MATCH (n {canonical_id: 'wiki:page:p:guide'}) WHERE n.retired_at IS NOT NULL SET n.note = $v",
+                params,
+            )
+            .unwrap();
+        // The planted key is part of the stored version, so the version token moved with it.
+        let planted = previous_token(&page_versions(&copies_of(&stack, "p").copies));
+        assert_ne!(planted, v1.version);
+        let err = restore_with_policy(&stack, "p", &planted, &v2.version, SecretScanPolicy::Reject)
+            .await
+            .unwrap_err();
+        assert!(expect_invalid(err).contains("secret"), "the metadata is scanned too");
+    }
+
+    /// Sets a property on the live copy of a section.
+    fn set_live(stack: &LayerStack, id: &str, key: &str, value: Value) {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(id.into()));
+        params.insert("v".to_owned(), value);
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .execute_query_with_params(
+                &format!("MATCH (n {{canonical_id: $cid}}) WHERE n.retired_at IS NULL SET n.{key} = $v"),
+                params,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rename_carries_the_server_written_keys_of_the_node_it_moves() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        set_live(&stack, "wiki:page:old:guide", "created_at", Value::Int64(1000));
+        set_live(
+            &stack,
+            "wiki:page:old:guide",
+            "_provenance_origin_layer",
+            Value::String("source".into()),
+        );
+        set_live(
+            &stack,
+            "wiki:page:old:guide",
+            "_future_key",
+            Value::String("kept".into()),
+        );
+
+        let renamed = rename(&stack, "old", "new", &v1.version).unwrap();
+
+        let moved = node_properties(&stack, "wiki:page:new:guide");
+        assert_eq!(moved.get("created_at"), Some(&Value::Int64(1000)));
+        assert_eq!(
+            moved.get("_provenance_origin_layer"),
+            Some(&Value::String("source".into()))
+        );
+        assert_eq!(moved.get("_future_key"), Some(&Value::String("kept".into())));
+        // The other section had none of them, and gets only the stamps of a new node.
+        let other = node_properties(&stack, "wiki:page:new:guide/setup");
+        assert!(!other.contains_key("_provenance_origin_layer"));
+        // The stamps of the old copy are not carried.
+        let new_copy = &copies_of(&stack, "new").copies[0];
+        assert_eq!(new_copy.inserted_at, renamed.write_time);
+        assert_eq!(new_copy.retired_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_restore_carries_the_server_written_keys_of_the_chosen_versions_copy() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        set_live(&stack, "wiki:page:p:guide", "created_at", Value::Int64(1000));
+        set_live(
+            &stack,
+            "wiki:page:p:guide",
+            "_provenance_origin_layer",
+            Value::String("v1".into()),
+        );
+        let v2 = put(&stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
+            .await
+            .unwrap();
+        // The edit carried the keys onto the live copy. The live copy now says something else.
+        set_live(
+            &stack,
+            "wiki:page:p:guide",
+            "_provenance_origin_layer",
+            Value::String("live".into()),
+        );
+
+        restore(&stack, "p", &v1.version, &v2.version).unwrap();
+
+        let restored = node_properties(&stack, "wiki:page:p:guide");
+        assert_eq!(restored.get("created_at"), Some(&Value::Int64(1000)));
+        assert_eq!(
+            restored.get("_provenance_origin_layer"),
+            Some(&Value::String("v1".into())),
+            "from the chosen version's copy, not the live one"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_blank_frontmatter_title_is_no_title_when_a_page_is_renamed() {
+        let stack = stack();
+        for (slug, front) in [("blank", "title: \"\""), ("spaces", "title: \"   \"")] {
+            let v = put(
+                &stack,
+                slug,
+                &format!("---\n{front}\n---\n\nPlain text.\n"),
+                ABSENT_VERSION,
+            )
+            .await
+            .unwrap();
+            assert_eq!(v.title, slug, "a blank title falls back to the slug");
+            // The typed key is stored, and blank.
+            assert!(matches!(
+                node_properties(&stack, &format!("wiki:page:{slug}:_root")).get("frontmatter.title"),
+                Some(Value::String(s)) if s.trim().is_empty()
+            ));
+            let new = format!("{slug}-moved");
+            let renamed = rename(&stack, slug, &new, &v.version).unwrap();
+            assert_eq!(renamed.title, new, "{slug}");
+            assert_eq!(text_prop(&stack, &format!("wiki:page:{new}:_root"), "title"), new);
+        }
     }
 
     // ── Versions ────────────────────────────────────────────────────
