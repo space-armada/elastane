@@ -782,6 +782,16 @@ pub struct MemoryDeleteAllRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryDeleteAllResponse {
     pub deleted_count: usize,
+    /// Nodes the call left alone because a page owns them, per ID prefix. Absent when none were left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub excluded_by_prefix: BTreeMap<String, usize>,
+}
+
+impl MemoryDeleteAllResponse {
+    /// Total nodes left alone because a page owns them.
+    pub fn excluded_count(&self) -> usize {
+        self.excluded_by_prefix.values().sum()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1432,6 +1442,16 @@ pub struct MemorySummarizeResponse {
     pub original_count: usize,
     pub summarized_count: usize,
     pub layer_id: LayerId,
+    /// Nodes the call left alone because a page owns them, per ID prefix. Absent when none were left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub excluded_by_prefix: BTreeMap<String, usize>,
+}
+
+impl MemorySummarizeResponse {
+    /// Total nodes left alone because a page owns them.
+    pub fn excluded_count(&self) -> usize {
+        self.excluded_by_prefix.values().sum()
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1555,6 +1555,13 @@ async fn cmd_delete(
     Ok(())
 }
 
+/// Says how many nodes a layer-wide call left alone because a page owns them.
+fn print_excluded(excluded_by_prefix: &std::collections::BTreeMap<String, usize>) {
+    for (prefix, count) in excluded_by_prefix {
+        println!("Left alone:       {count} under {prefix} (remove a page with `page_delete`)");
+    }
+}
+
 async fn cmd_delete_all(
     transport: &Transport,
     session_id: Option<&str>,
@@ -1577,7 +1584,13 @@ async fn cmd_delete_all(
         let bytes = post_json(transport, "/memory/list", &request, session_id)
             .await
             .map_err(|msg| CliError::Server { reason: msg })?;
-        let response: MemoryListResponse = parse_response(&bytes)?;
+        let mut response: MemoryListResponse = parse_response(&bytes)?;
+        // The delete leaves wiki page sections alone, so the preview must not list them.
+        let listed = response.memories.len();
+        response
+            .memories
+            .retain(|m| !m.canonical_id.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX));
+        let left_alone = listed - response.memories.len();
 
         match output {
             OutputFormat::Json => print_json(&response),
@@ -1606,6 +1619,12 @@ async fn cmd_delete_all(
                     response.memories.len(),
                     response.total_count,
                 );
+                if left_alone > 0 {
+                    eprintln!(
+                        "{left_alone} wiki page sections are not listed. Memory delete-all leaves them alone. \
+                        Remove a page with `page_delete`."
+                    );
+                }
             }
         }
         return Ok(());
@@ -1622,6 +1641,7 @@ async fn cmd_delete_all(
         OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
         OutputFormat::Table => {
             println!("Deleted {} memories", response.deleted_count);
+            print_excluded(&response.excluded_by_prefix);
         }
     }
     Ok(())
@@ -1820,6 +1840,7 @@ async fn cmd_summarize(
             println!("Layer:            {}", response.layer_id.as_str());
             println!("Original count:   {}", response.original_count);
             println!("Summarized count: {}", response.summarized_count);
+            print_excluded(&response.excluded_by_prefix);
         }
     }
     Ok(())

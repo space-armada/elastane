@@ -542,15 +542,27 @@ pub const SUCCESSOR_WALK_MAX_STEPS: usize = 8;
 /// The most distinct nodes a successor walk looks at. It bounds a graph that fans out.
 pub const SUCCESSOR_WALK_MAX_NODES: usize = 64;
 
+/// The live node that supersedes a retired one, and how many other live nodes the same step also found.
+///
+/// Several live successors happen when one retired ID is replaced twice, for example by a rename and then by a later
+/// edit after a restore. The walk still names one. `others` is how many it set aside, so a caller can say so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSuccessor {
+    /// The smallest live candidate of the step.
+    pub canonical_id: String,
+    /// The other live candidates of the same step.
+    pub others: usize,
+}
+
 /// Finds the live node that supersedes a retired one, following `SUPERSEDES` edges from successor to predecessor.
 ///
 /// `retired` holds the canonical IDs to start from. At each step the walk reads the edges that end at any copy of
 /// each ID, retired copies included, because a successor edited later leaves its outgoing edge on a retired copy of
-/// itself. It reads the source of each edge by ID, and stops at the first ID that has a live copy. A step sorts its
-/// candidates before it admits any, so the smallest IDs are admitted first and the smallest live one wins. The result
-/// is the same whatever order the edge rows come back in. The walk gives up after [`SUCCESSOR_WALK_MAX_STEPS`] steps or
-/// [`SUCCESSOR_WALK_MAX_NODES`] nodes, and then reports no successor.
-pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Option<String>> {
+/// itself. It reads the source of each edge by ID, and stops at the first step that has a live copy. A step sorts its
+/// candidates before it admits any, so the smallest live one wins. The result is the same whatever order the edge rows
+/// come back in. The other live candidates of that step are counted, not dropped without a trace. The walk gives up
+/// after [`SUCCESSOR_WALK_MAX_STEPS`] steps or [`SUCCESSOR_WALK_MAX_NODES`] nodes, and then reports no successor.
+pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Option<LiveSuccessor>> {
     let mut seen: HashSet<String> = retired.iter().cloned().collect();
     let mut frontier: Vec<String> = retired.to_vec();
     frontier.sort();
@@ -578,10 +590,16 @@ pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Opti
                 next.push(source);
             }
         }
+        let mut live = Vec::new();
         for candidate in &next {
             if has_live_copy(layer, candidate)? {
-                return Ok(Some(candidate.clone()));
+                live.push(candidate.clone());
             }
+        }
+        if !live.is_empty() {
+            let others = live.len() - 1;
+            let canonical_id = live.swap_remove(0);
+            return Ok(Some(LiveSuccessor { canonical_id, others }));
         }
         if next.is_empty() {
             return Ok(None);
@@ -1529,6 +1547,13 @@ mod tests {
             .unwrap();
     }
 
+    fn successor(canonical_id: &str, others: usize) -> LiveSuccessor {
+        LiveSuccessor {
+            canonical_id: canonical_id.to_owned(),
+            others,
+        }
+    }
+
     fn with_layer(check: impl FnOnce(&dyn Layer)) {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
@@ -1544,7 +1569,23 @@ mod tests {
             insert_memory(layer, "wiki:page:p:new", "y", None);
             link(layer, "wiki:page:p:new", "wiki:page:p:old");
             let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
-            assert_eq!(found.as_deref(), Some("wiki:page:p:new"));
+            assert_eq!(found, Some(successor("wiki:page:p:new", 0)));
+        });
+    }
+
+    #[test]
+    fn several_live_successors_of_one_step_are_counted_and_the_smallest_is_named() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:z", "y", None);
+            insert_memory(layer, "wiki:page:p:a", "y", None);
+            insert_memory(layer, "wiki:page:p:m", "y", None);
+            insert_memory(layer, "wiki:page:p:retired", "y", Some(200));
+            for source in ["wiki:page:p:z", "wiki:page:p:a", "wiki:page:p:m", "wiki:page:p:retired"] {
+                link(layer, source, "wiki:page:p:old");
+            }
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found, Some(successor("wiki:page:p:a", 2)));
         });
     }
 
@@ -1557,7 +1598,7 @@ mod tests {
             link(layer, "wiki:page:p:b", "wiki:page:p:a");
             link(layer, "wiki:page:p:c", "wiki:page:p:b");
             let found = find_live_successor(layer, &["wiki:page:p:a".to_owned()]).unwrap();
-            assert_eq!(found.as_deref(), Some("wiki:page:p:c"));
+            assert_eq!(found, Some(successor("wiki:page:p:c", 0)));
         });
     }
 
@@ -1570,7 +1611,7 @@ mod tests {
             // The successor was edited later: its live copy has no edges.
             insert_memory(layer, "wiki:page:p:new", "y2", None);
             let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
-            assert_eq!(found.as_deref(), Some("wiki:page:p:new"));
+            assert_eq!(found, Some(successor("wiki:page:p:new", 0)));
         });
     }
 
@@ -1608,7 +1649,10 @@ mod tests {
             assert_eq!(find_live_successor(layer, &ids[..1]).unwrap(), None);
             // From the node before it, the walk reaches it in one step.
             let near = &ids[SUCCESSOR_WALK_MAX_STEPS..=SUCCESSOR_WALK_MAX_STEPS];
-            assert_eq!(find_live_successor(layer, near).unwrap(), ids.last().cloned());
+            assert_eq!(
+                find_live_successor(layer, near).unwrap(),
+                ids.last().map(|id| successor(id, 0))
+            );
         });
     }
 }

@@ -177,8 +177,10 @@ of these statuses:
 - **retired:** the chosen copy no longer holds the section, and a retired copy
   does. The line names the live node that superseded it, when the lineage walk
   finds one. The walk follows at most 8 links, and it reads the retired copies
-  of each step. A source that was ingested has a successor only after
-  `gc lineage` has run, so "no live successor found" is common.
+  of each step. When one step finds several live successors, the line names the
+  smallest ID and its note says how many were found. A source that was ingested
+  has a successor only after `gc lineage` has run, so "no live successor found"
+  is common.
 - **missing:** no visible layer holds the section, live or retired. A copy of
   the page in a less authoritative layer does not count, since that copy is
   hidden as a unit.
@@ -190,13 +192,17 @@ of these statuses:
 Links of other kinds are not resolved here and are not listed. Their text stays
 in the section.
 
-A whole-page reply over 1 MiB is refused, and the error lists the section
-anchors. Read such a page with `anchor`. A read by anchor or by section ID is
-never refused for size.
+A whole-page reply over 1 MiB, or over 1000 chunks, is refused, and the error
+lists the section anchors. The chunk bound applies to every page, whoever wrote
+it. Read such a page with `anchor`. A read by anchor or by section ID is never
+refused for size.
 
 A page that an agent wrote also shows its version token, as `Version`, and each
-holder's token in the holder list. Pass the token of the layer you will write as
-`expected_version` to `page_put` or `page_delete`. The reply also shows the
+holder's token in the holder list. Pass the token of the copy you act on as
+`expected_version` to `page_put`, `page_delete`, `page_rename` or
+`page_restore`. `page_publish` takes the token of the copy it writes as
+`expected_version`, and the token of the copy it reads from as
+`expected_source_version`. The reply also shows the
 page's frontmatter block as stored, without the `---` fences. Put it back at the
 top of the markdown, between fences, to keep it. The holder that is your own
 writable layer is marked. That copy can be a draft that a more authoritative
@@ -371,6 +377,10 @@ copy. Pass `layer` to delete a copy elsewhere.
 Delete every memory in scope. Defaults to the user's writable layer; an
 explicit `layer` override is checked the same way as a single delete.
 
+Sections of wiki pages written with `page_put` (IDs that start with `wiki:page:`)
+are left alone. The reply counts them per prefix, so a caller sees what stayed.
+Remove a page with `page_delete`.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `layer` | no | Override the target layer |
@@ -379,7 +389,8 @@ explicit `layer` override is checked the same way as a single delete.
 
 LLM-driven compaction of a single layer. Reads every memory in the target
 layer, extracts key facts, and replaces the originals with summarized
-versions.
+versions. Sections of wiki pages written with `page_put` are neither read nor
+replaced, and the reply counts them per prefix.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -442,6 +453,15 @@ layer is marked.
   pages into.
 
 A refusal leaves no partial page.
+
+**During an upgrade.** A server replica from before the page tools takes writes
+to `wiki:page:` IDs that the page tools were meant to own: `memory_update`,
+`memory_delete`, `memory_delete_all`, sync and `gc revive`. A section that such a
+replica saved has no `inserted_at` stamp. A put that would retire it, or a
+rename that would move it, is refused with a 409 that names the section. Finish
+the upgrade so that no older replica takes writes. Then change that section's
+text and put the page, which rewrites the section with a stamp, and repeat the
+call.
 
 Over HTTP this is `POST /page/put` with `slug`, `markdown` and
 `expected_version`. The request takes no other field. A bad request is a 400, an

@@ -106,6 +106,14 @@ pub(crate) enum PageWriteError {
     Occupied { page_key: String, layer_id: String },
     /// The page changed between the check of its text and the write. Nothing was written.
     Changed { page_key: String },
+    /// A live section has no `inserted_at` stamp, so the write cannot retire it as one version of the page. A server
+    /// that predates the stamp wrote it. Nothing was written.
+    Unstamped {
+        page_key: String,
+        canonical_id: String,
+        /// What the call needed the stamp for.
+        needed_for: &'static str,
+    },
     /// A binding decree in a higher-authority layer blocks a section. Nothing was written.
     DecreeBlocked(String),
     /// The embedding provider failed. Nothing was written.
@@ -158,6 +166,16 @@ impl PageWriteError {
             Self::Changed { page_key } => format!(
                 "page {page_key} changed while the request was checked. Nothing was written. Read the page again and \
                 retry"
+            ),
+            Self::Unstamped {
+                page_key,
+                canonical_id,
+                needed_for,
+            } => format!(
+                "section `{canonical_id}` of page {page_key} is live and has no `inserted_at` stamp, so it cannot be \
+                {needed_for}. A server that predates page writes saved it, for example a replica that has not been \
+                upgraded yet. Finish the rollout so that no older replica takes writes. Then change that section's \
+                text and put the page, so the section is rewritten with a stamp, and repeat this call"
             ),
             Self::Occupied { page_key, layer_id } => format!(
                 "page {page_key} already has live sections in layer `{layer_id}`, so the rename would overwrite it. \
@@ -714,6 +732,13 @@ impl PageCopies {
     pub(crate) fn current_token(&self) -> String {
         version_token(self.live())
     }
+
+    /// The write time of the next page write in the layer: the clock, or one past the layer's last write when the clock
+    /// is not past it. Write times are strictly increasing per layer, so a page version is the set live at one of them.
+    fn next_write_time(&self) -> i64 {
+        self.layer_last_write
+            .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1))
+    }
 }
 
 /// Reads the copies of `page_key` in `layer`, retired ones included.
@@ -1090,17 +1115,30 @@ pub(crate) fn commit_page_put(
     expected_version: &str,
     page: &PreparedPage,
 ) -> Result<PagePutOutcome, PageWriteError> {
-    check_expected_version(&page.page_key, expected_version)?;
+    check_expected_version("writing", &page.page_key, expected_version, true)?;
     let layer = target_layer(target)?;
     let before = load_page_copies(layer, &page.page_key)?;
     commit_prepared_page(target, expected_version, page, before)
 }
 
-fn check_expected_version(page_key: &str, expected_version: &str) -> Result<(), PageWriteError> {
+/// Refuses a request that names no `expected_version`. `action` is the gerund that opens the message.
+///
+/// `absent_ok` adds the hint for a page the layer does not hold. A delete and a rename act on a live page, so for them
+/// `absent` is no answer.
+fn check_expected_version(
+    action: &str,
+    page_key: &str,
+    expected_version: &str,
+    absent_ok: bool,
+) -> Result<(), PageWriteError> {
     if expected_version.is_empty() {
+        let hint = if absent_ok {
+            format!(", or `{ABSENT_VERSION}` for a page that does not exist yet")
+        } else {
+            " with the page".to_owned()
+        };
         return Err(invalid(format!(
-            "page {page_key} needs `expected_version`. Pass the version you read, or `{ABSENT_VERSION}` for a page \
-            that does not exist yet"
+            "{action} page {page_key} needs `expected_version`. Pass the version you read{hint}"
         )));
     }
     Ok(())
@@ -1172,16 +1210,15 @@ fn commit_prepared_page(
         .collect();
     for copy in &absent {
         if copy.inserted_at.is_none() {
-            return Err(PageWriteError::Storage(format!(
-                "section `{}` of page {} is live and has no `inserted_at` stamp, so it cannot be retired as one version",
-                copy.canonical_id, page.page_key
-            )));
+            return Err(PageWriteError::Unstamped {
+                page_key: page.page_key.clone(),
+                canonical_id: copy.canonical_id.clone(),
+                needed_for: "retired as one version",
+            });
         }
     }
 
-    let write_time = before
-        .layer_last_write
-        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let write_time = before.next_write_time();
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
 
@@ -1436,11 +1473,7 @@ pub(crate) fn commit_page_delete(
     expected_version: &str,
 ) -> Result<PageDeleteOutcome, PageWriteError> {
     let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
-    if expected_version.is_empty() {
-        return Err(invalid(format!(
-            "deleting page {page_key} needs `expected_version`. Pass the version you read with the page"
-        )));
-    }
+    check_expected_version("deleting", &page_key, expected_version, false)?;
     let before = match target.stack.get_layer(target.layer_id) {
         Some(layer) => load_page_copies(layer, &page_key)?,
         None => PageCopies {
@@ -1485,9 +1518,7 @@ pub(crate) fn commit_page_delete(
     }
     check_instances_unambiguous(&page_key, &before.copies)?;
 
-    let write_time = before
-        .layer_last_write
-        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let write_time = before.next_write_time();
     let mut retired = Vec::with_capacity(live.len());
     for copy in &live {
         let removed = target
@@ -1661,7 +1692,7 @@ pub(crate) fn commit_page_restore(
     scanned: &[PreparedSection],
 ) -> Result<PagePutOutcome, PageWriteError> {
     let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
-    check_expected_version(&page_key, expected_version)?;
+    check_expected_version("restoring", &page_key, expected_version, true)?;
     let mut plan = restore_plan(target, slug, to_version)?;
     apply_scans(&plan.page_key, &mut plan.sections, scanned)?;
     let page = PreparedPage {
@@ -1871,7 +1902,7 @@ pub(crate) fn commit_page_publish(
     scanned: &[PreparedSection],
 ) -> Result<PagePutOutcome, PageWriteError> {
     let page_key = mint_wiki_page_key(request.slug).map_err(|e| invalid(e.reason()))?;
-    check_expected_version(&page_key, request.expected_version)?;
+    check_expected_version("publishing", &page_key, request.expected_version, true)?;
     if request.expected_source_version.is_empty() {
         return Err(invalid(format!(
             "publishing page {page_key} needs `expected_source_version`. Pass the version you read in layer `{}`",
@@ -2010,11 +2041,7 @@ pub(crate) fn commit_page_rename(
             "renaming page {old_key} to itself changes nothing. Pass a different new slug"
         )));
     }
-    if expected_version.is_empty() {
-        return Err(invalid(format!(
-            "renaming page {old_key} needs `expected_version`. Pass the version you read with the page"
-        )));
-    }
+    check_expected_version("renaming", &old_key, expected_version, false)?;
     let layer = target_layer(target)?;
     let old = load_page_copies_with_payload(layer, &old_key)?;
     let new = load_page_copies(layer, &new_key)?;
@@ -2067,17 +2094,14 @@ pub(crate) fn commit_page_rename(
     check_section_decrees(target, &new_key, sections.iter().map(|s| s.canonical_id.as_str()))?;
     let mut retired_at_insert = Vec::with_capacity(live_old.len());
     for copy in &live_old {
-        retired_at_insert.push(copy.inserted_at.ok_or_else(|| {
-            PageWriteError::Storage(format!(
-                "section `{}` of page {old_key} is live and has no `inserted_at` stamp, so no lineage edge can pin it",
-                copy.canonical_id
-            ))
+        retired_at_insert.push(copy.inserted_at.ok_or_else(|| PageWriteError::Unstamped {
+            page_key: old_key.clone(),
+            canonical_id: copy.canonical_id.clone(),
+            needed_for: "pinned by a lineage edge",
         })?);
     }
 
-    let write_time = old
-        .layer_last_write
-        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let write_time = old.next_write_time();
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
 
@@ -4616,6 +4640,35 @@ mod tests {
                 params,
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_live_section_an_older_server_saved_without_a_stamp_is_refused_with_a_remedy() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        // An older replica rewrote the section, and its copy has no `inserted_at`. The stamp is not part of the token.
+        set_live(
+            &stack,
+            "wiki:page:old:guide/setup",
+            "inserted_at",
+            Value::String("legacy".into()),
+        );
+        let snapshot = stamps(&stack, "old");
+
+        // A put that drops the section would retire it, and a rename would pin it with an edge.
+        let err = put(&stack, "old", "# Guide\n\nIntro text.\n", &v1.version)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
+        let message = err.message();
+        assert!(message.contains("wiki:page:old:guide/setup"), "{message}");
+        assert!(message.contains("rollout"), "{message}");
+        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
+        assert!(err.message().contains("pinned by a lineage edge"), "{}", err.message());
+
+        assert_eq!(stamps(&stack, "old"), snapshot);
+        assert!(copies_of(&stack, "new").copies.is_empty());
     }
 
     #[tokio::test]

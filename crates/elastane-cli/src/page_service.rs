@@ -39,8 +39,9 @@ pub(crate) const PAGE_GET_MAX_BYTES: usize = 1024 * 1024;
 
 /// The most chunks a page may hold to be read whole.
 ///
-/// The page write service refuses a page over it, and the server refuses a whole-page read over it, so every page a
-/// write accepts can be read whole. Chunk count is the shared quantity, since the work a write does under the lock is
+/// The page write service refuses a page over it, and the server refuses a whole-page read over it, so the bound holds
+/// by chunk count: a write never accepts a page that this count alone would make unreadable whole. A page near
+/// [`PAGE_GET_MAX_BYTES`] can still be refused whole. Chunk count is the shared quantity, since the work a write does under the lock is
 /// one upsert or retire per chunk, and redaction can change a body's length but not the chunk count. One heading per
 /// line packs this many chunks into a few kilobytes, so a byte bound alone would not stop it.
 pub(crate) const PAGE_MAX_CHUNKS: usize = 1000;
@@ -1625,10 +1626,18 @@ impl<'a, 'c> CitationResolver<'a, 'c> {
             if retired.is_empty() {
                 continue;
             }
-            let successor = find_live_successor(layer, &retired).map_err(|e| e.to_string())?;
+            let found = find_live_successor(layer, &retired).map_err(|e| e.to_string())?;
+            // The walk names one successor. Say so when it set others aside, so a pick is never silent.
+            let note = found.as_ref().filter(|f| f.others > 0).map(|f| {
+                format!(
+                    "{} live successors were found, and the smallest ID is named",
+                    f.others + 1
+                )
+            });
             return Ok(Resolution {
                 layer: Some(layer_id),
-                successor,
+                successor: found.map(|f| f.canonical_id),
+                note,
                 ..Resolution::of(CitationStatus::Retired)
             });
         }
@@ -2753,6 +2762,26 @@ mod tests {
         let found = citations(&stack);
         assert_eq!(found[0].status, CitationStatus::Retired);
         assert_eq!(found[0].successor.as_deref(), Some(mid.as_str()));
+        assert_eq!(found[0].note, None);
+    }
+
+    #[test]
+    fn a_retired_section_with_several_live_successors_says_so() {
+        let stack = stack();
+        let layer = stack.get_layer("shared").unwrap();
+        let (old, first, second) = (format!("{PAGE}:old"), format!("{PAGE}:first"), format!("{PAGE}:second"));
+        for (n, cid) in [&old, &first, &second].into_iter().enumerate() {
+            put_md(&stack, "shared", cid, n as u64, 0, "Text.", 5);
+        }
+        layer.insert_edge(&second, &old, "SUPERSEDES", HashMap::new()).unwrap();
+        layer.insert_edge(&first, &old, "SUPERSEDES", HashMap::new()).unwrap();
+        retire(&stack, "shared", &old);
+        put_citing(&stack, vec![cite_entry(PAGE, "old")]);
+        let found = citations(&stack);
+        assert_eq!(found[0].status, CitationStatus::Retired);
+        assert_eq!(found[0].successor.as_deref(), Some(first.as_str()));
+        let note = found[0].note.as_deref().unwrap();
+        assert!(note.contains("2 live successors"), "{note}");
     }
 
     #[test]

@@ -1581,6 +1581,12 @@ what would be deleted.
 elastane memory delete-all [--layer ID] [--actor NAME] [--confirm]
 ```
 
+Sections of wiki pages written with `page_put` (IDs that start with `wiki:page:`)
+are left alone, and the dry-run does not list them. The reply counts them per
+prefix, as `excluded_by_prefix`. Remove a page with `page_delete`. Other page
+sections, such as `ingest:doc:`, are still deleted until the page model covers
+them.
+
 #### memory internalize
 
 Copy a memory across layers, optionally rewriting the text in the destination.
@@ -1611,6 +1617,9 @@ target layer and writes a derived summary memory.
 ```
 elastane memory summarize [--layer ID]
 ```
+
+Sections of wiki pages written with `page_put` are neither summarized nor
+retired. The reply counts them per prefix, as `excluded_by_prefix`.
 
 #### memory export
 

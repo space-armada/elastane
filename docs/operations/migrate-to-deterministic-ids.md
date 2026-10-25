@@ -191,7 +191,8 @@ the ID.
 Use this only when `LAYER` is dedicated to ingest content (the new-ID
 file from step 3 plus the legacy file together account for every memory
 in the layer). It is faster but destroys any non-ingest content in the
-layer.
+layer. Sections of wiki pages written with `page_put` are the exception: the
+call leaves them alone and counts them in its reply.
 
 Dry-run:
 

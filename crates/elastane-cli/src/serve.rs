@@ -6856,17 +6856,31 @@ async fn memory_delete_all(
     // Collect Memory node canonical IDs, then delete each.
     let all_ids = layer.list_canonical_ids().map_err(map_core_error)?;
     let mut deleted_count = 0usize;
+    let mut excluded_by_prefix = BTreeMap::new();
     for cid in &all_ids {
         // Only delete nodes with label "Memory".
         if let Some(_qr) = layer.node_by_canonical_id(cid).map_err(map_core_error)? {
             let subgraph = layer.export_subgraph(cid).map_err(map_core_error)?;
-            if subgraph.label == "Memory" && stack.remove_node(&target_layer_id, cid, &actor).map_err(map_error)? {
+            if subgraph.label != "Memory" {
+                continue;
+            }
+            // A page changes only through the page tools. The count tells the caller what was left.
+            if cid.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
+                *excluded_by_prefix
+                    .entry(elastane_core::WIKI_PAGE_ID_PREFIX.to_owned())
+                    .or_insert(0usize) += 1;
+                continue;
+            }
+            if stack.remove_node(&target_layer_id, cid, &actor).map_err(map_error)? {
                 deleted_count += 1;
             }
         }
     }
 
-    Ok(Json(MemoryDeleteAllResponse { deleted_count }))
+    Ok(Json(MemoryDeleteAllResponse {
+        deleted_count,
+        excluded_by_prefix,
+    }))
 }
 
 async fn memory_list(
@@ -7112,8 +7126,8 @@ async fn page_list(
 
 /// Reads a whole page, or one section of it. A thin adapter over the page service.
 ///
-/// A whole-page read over [`crate::page_service::PAGE_MAX_CHUNKS`] chunks, or a whole-page response over [`PAGE_GET_MAX_BYTES`], is refused
-/// with 413. A read by anchor, or by section ID, is never refused for size.
+/// A whole-page read over [`crate::page_service::PAGE_MAX_CHUNKS`] chunks, or a whole-page response over
+/// [`PAGE_GET_MAX_BYTES`], is refused with 413. A read by anchor, or by section ID, is never refused for size.
 async fn page_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7174,6 +7188,7 @@ fn map_page_write_error(error: PageWriteError) -> (StatusCode, String) {
         PageWriteError::VersionMismatch { .. }
         | PageWriteError::Occupied { .. }
         | PageWriteError::Changed { .. }
+        | PageWriteError::Unstamped { .. }
         | PageWriteError::DecreeBlocked(_) => StatusCode::CONFLICT,
         PageWriteError::NotHeld { .. } => StatusCode::NOT_FOUND,
         PageWriteError::Embedding(_) | PageWriteError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -8542,7 +8557,7 @@ async fn memory_summarize(
     })?;
 
     // Step 1: Read existing memories (under lock), then release lock.
-    let (layer_id, memory_entries, allowlist_records) = {
+    let (layer_id, memory_entries, excluded_by_prefix, allowlist_records) = {
         let mut manager = lock_manager(&state)?;
         let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
         let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
@@ -8564,10 +8579,18 @@ async fn memory_summarize(
 
         let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
         let mut entries: Vec<(String, String)> = Vec::new();
+        let mut excluded_by_prefix = BTreeMap::new();
         for cid in canonical_ids {
             if let Some(_qr) = layer.node_by_canonical_id(&cid).map_err(map_core_error)? {
                 let subgraph = layer.export_subgraph(&cid).map_err(map_core_error)?;
                 if subgraph.label != "Memory" {
+                    continue;
+                }
+                // A page's text is neither summarized nor retired. The count tells the caller what was left.
+                if cid.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
+                    *excluded_by_prefix
+                        .entry(elastane_core::WIKI_PAGE_ID_PREFIX.to_owned())
+                        .or_insert(0usize) += 1;
                     continue;
                 }
                 let body = subgraph
@@ -8581,7 +8604,7 @@ async fn memory_summarize(
                 entries.push((cid, body));
             }
         }
-        (layer_id, entries, allowlist_records)
+        (layer_id, entries, excluded_by_prefix, allowlist_records)
     };
 
     let original_count = memory_entries.len();
@@ -8590,6 +8613,7 @@ async fn memory_summarize(
             original_count,
             summarized_count: original_count,
             layer_id,
+            excluded_by_prefix,
         }));
     }
 
@@ -8700,6 +8724,7 @@ async fn memory_summarize(
         original_count,
         summarized_count,
         layer_id,
+        excluded_by_prefix,
     }))
 }
 
@@ -12253,6 +12278,79 @@ mod tests {
         );
         assert_eq!(status, 409, "{text}");
         assert!(!text.contains("page_put"), "{text}");
+    }
+
+    #[test]
+    fn layer_wide_tools_leave_wiki_pages_alone_and_count_them() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "alice", |layer| {
+            insert_page_chunk(layer, "note-1", 0, "Plain one.");
+            insert_page_chunk(layer, "note-2", 0, "Plain two.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let provider = Arc::new(StubExtractionProvider {
+            response: elastane_inference::ExtractionResult {
+                facts: vec![elastane_inference::Fact {
+                    text: "Consolidated.".to_owned(),
+                }],
+                ..elastane_inference::ExtractionResult::default()
+            },
+        });
+        let server = spawn_server_with_extraction(dir.path().to_path_buf(), provider);
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let post = |path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", &session)
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text)),
+            )
+        };
+        let (status, put) = post("/page/put", page_put_body("notes", NOTES, "absent"));
+        assert_eq!(status, 200, "{put}");
+
+        // Summarize reads only the plain memories, and the page keeps both sections.
+        let (status, summary) = post("/memory/summarize", serde_json::json!({ "layer_id": "alice" }));
+        assert_eq!(status, 200, "{summary}");
+        assert_eq!(summary["original_count"], 2, "{summary}");
+        assert_eq!(summary["excluded_by_prefix"]["wiki:page:"], 2, "{summary}");
+        let (status, page) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 200, "{page}");
+        assert!(page.to_string().contains("Setup text."), "{page}");
+
+        // Delete-all retires the summarized fact and leaves the page, and says how many it left.
+        let (status, deleted) = post(
+            "/memory/delete-all",
+            serde_json::json!({ "actor": "a", "layer_id": "alice" }),
+        );
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["deleted_count"], 1, "{deleted}");
+        assert_eq!(deleted["excluded_by_prefix"]["wiki:page:"], 2, "{deleted}");
+        let (status, page) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 200, "{page}");
+        assert!(page.to_string().contains("Setup text."), "{page}");
+
+        // Once the page is deleted, a call excludes nothing.
+        let (status, text) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": put["version"] }),
+        );
+        assert_eq!(status, 200, "{text}");
+        let (status, empty) = post(
+            "/memory/delete-all",
+            serde_json::json!({ "actor": "a", "layer_id": "alice" }),
+        );
+        assert_eq!(status, 200, "{empty}");
+        assert!(empty.get("excluded_by_prefix").is_none(), "{empty}");
     }
 
     #[test]

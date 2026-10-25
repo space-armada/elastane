@@ -285,7 +285,7 @@ fn memory_delete_tool_definition() -> serde_json::Value {
 fn memory_delete_all_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_delete_all",
-        "description": "Delete all memories. Scoped to your personal layer by default.",
+        "description": "Delete all memories. Scoped to your personal layer by default. Wiki pages written with page_put are left alone, and the reply counts them. Remove a page with page_delete.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -345,7 +345,7 @@ fn page_list_tool_definition() -> serde_json::Value {
 fn page_get_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_get",
-        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links also shows one `Citation` line each: resolved, with the layer that answers, retired, with the live successor when one is found, missing, or unchecked. A page over 1 MiB is refused. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the layer you will write as `expected_version` to page_put or page_delete. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
+        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links also shows one `Citation` line each: resolved, with the layer that answers, retired, with the live successor when one is found, missing, or unchecked. A page over 1000 chunks or 1 MiB is refused, whoever wrote it. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the copy you act on as `expected_version` to page_put, page_delete, page_rename or page_restore. page_publish takes the version of the copy it writes as `expected_version` and the version of the copy it reads from as `expected_source_version`. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -579,7 +579,7 @@ fn memory_stats_tool_definition() -> serde_json::Value {
 fn memory_summarize_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_summarize",
-        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions.",
+        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions. Wiki pages written with page_put are neither read nor replaced, and the reply counts them.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1248,10 +1248,13 @@ async fn handle_memory_delete_all(
         message: format!("failed to parse delete-all response: {e}"),
     })?;
 
+    let mut text = format!("Deleted {} memories", response.deleted_count);
+    text.push_str(&excluded_note(&response.excluded_by_prefix));
+
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!("Deleted {} memories", response.deleted_count)
+            "text": text
         }]
     }))
 }
@@ -1561,14 +1564,18 @@ fn required_string(arguments: &serde_json::Value, name: &str, hint: &str) -> Res
         .ok_or_else(|| invalid_params(format!("missing required parameter `{name}`. {hint}")))
 }
 
-const EXPECTED_VERSION_HINT: &str = "Pass the `Version` that page_get shows for your own layer's copy, or `absent` for a page your layer does not hold yet";
+const EXPECTED_VERSION_HINT: &str = "Pass the `Version` that page_get shows for the copy in the layer you act on (your own layer unless you pass `layer`), or `absent` for a page that layer does not hold yet";
 
 /// Says where a read of a page goes after a write, and which layers hold the page.
 ///
 /// A default read picks the most authoritative holder, and the writer's layer is the least authoritative one. A writer
 /// whose page is shadowed would otherwise read another layer's copy and conclude the write failed.
+///
+/// `written_layer_holds_page` is false after a delete. The layer written no longer holds the page, so there is no copy
+/// of it to read there.
 fn page_write_holding_text(
     written: &elastane_core::LayerId,
+    written_layer_holds_page: bool,
     chosen: Option<&elastane_core::LayerId>,
     chosen_by: Option<&str>,
     holders: &[PageHolderDto],
@@ -1579,6 +1586,12 @@ fn page_write_holding_text(
         return format!("Warning: {error}");
     }
     let read = match (chosen, chosen_by) {
+        (Some(layer), by) if !written_layer_holds_page => format!(
+            "A read of the page chooses layer {} (chosen by {}). Layer {} no longer holds the page.",
+            layer.as_str(),
+            by.unwrap_or("priority"),
+            written.as_str()
+        ),
         (Some(layer), _) if layer == written => {
             format!(
                 "A read of the page chooses layer {}, the layer you wrote.",
@@ -1619,6 +1632,7 @@ fn format_page_put(response: &PagePutResponse) -> String {
     text.push('\n');
     text.push_str(&page_write_holding_text(
         &response.layer,
+        true,
         response.chosen_layer.as_ref(),
         response.chosen_by.as_deref(),
         &response.holders,
@@ -1644,6 +1658,7 @@ fn format_page_delete(response: &PageDeleteResponse) -> String {
     let mut text = format!("{headline}\nVersion: {}\n", response.version);
     text.push_str(&page_write_holding_text(
         &response.layer,
+        false,
         response.chosen_layer.as_ref(),
         response.chosen_by.as_deref(),
         &response.holders,
@@ -1712,9 +1727,11 @@ fn format_page_rename(response: &PageRenameResponse) -> String {
             response.sections_moved
         ),
     };
+    // The reply describes the new slug. The layer written holds it, and the old slug is retired there.
     let mut text = format!("{headline}\nVersion: {}\n", response.version);
     text.push_str(&page_write_holding_text(
         &response.layer,
+        true,
         response.chosen_layer.as_ref(),
         response.chosen_by.as_deref(),
         &response.holders,
@@ -1748,6 +1765,7 @@ fn format_page_restore(response: &PageRestoreResponse) -> String {
     ));
     text.push_str(&page_write_holding_text(
         &response.layer,
+        true,
         response.chosen_layer.as_ref(),
         response.chosen_by.as_deref(),
         &response.holders,
@@ -1831,6 +1849,7 @@ fn format_page_publish(response: &PagePublishResponse) -> String {
     ));
     text.push_str(&page_write_holding_text(
         &response.layer,
+        true,
         response.chosen_layer.as_ref(),
         response.chosen_by.as_deref(),
         &response.holders,
@@ -2111,17 +2130,35 @@ async fn handle_memory_summarize(
         message: format!("failed to parse summarize response: {e}"),
     })?;
 
+    let mut text = format!(
+        "Summarized {} memories into {} in layer {}",
+        response.original_count,
+        response.summarized_count,
+        response.layer_id.as_str()
+    );
+    text.push_str(&excluded_note(&response.excluded_by_prefix));
+
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!(
-                "Summarized {} memories into {} in layer {}",
-                response.original_count,
-                response.summarized_count,
-                response.layer_id.as_str()
-            )
+            "text": text
         }]
     }))
+}
+
+/// The sentence that tells a caller a layer-wide call left page nodes alone. It is empty when none were left.
+fn excluded_note(excluded_by_prefix: &std::collections::BTreeMap<String, usize>) -> String {
+    if excluded_by_prefix.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = excluded_by_prefix
+        .iter()
+        .map(|(prefix, count)| format!("{count} under `{prefix}`"))
+        .collect();
+    format!(
+        ". Left alone because a page owns them: {}. Rewrite a page with `page_put`, or remove it with `page_delete`",
+        parts.join(", ")
+    )
 }
 
 async fn handle_elastane_internalize(
@@ -3856,7 +3893,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("chooses layer shared (chosen by priority)"), "{text}");
+        assert!(text.contains("Layer alice no longer holds the page."), "{text}");
+        assert!(!text.contains("Read your own copy"), "{text}");
         assert!(text.contains("Held by: shared (3 sections, version v1:bbb)"), "{text}");
+    }
+
+    #[test]
+    fn a_layer_wide_reply_counts_the_pages_it_left_alone() {
+        assert_eq!(excluded_note(&std::collections::BTreeMap::new()), "");
+        let note = excluded_note(&std::collections::BTreeMap::from([("wiki:page:".to_owned(), 3)]));
+        assert!(note.contains("3 under `wiki:page:`"), "{note}");
+        assert!(note.contains("page_delete"), "{note}");
     }
 
     #[test]
