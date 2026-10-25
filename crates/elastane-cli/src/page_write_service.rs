@@ -891,7 +891,9 @@ fn copy_payload(properties: &std::collections::BTreeMap<grafeo_common::types::Pr
 /// The version token of a layer's live version of `page_key`. [`ABSENT_VERSION`] when the layer holds none.
 ///
 /// The read side calls this to report a token with a page. It reads only the live sections of the one page, through
-/// the ID range of the page key, so its cost does not grow with the layer or with the retired copies.
+/// the ID range of the page key. Grafeo indexes equality on a property and not a range, so the range query still visits
+/// every node of the layer. Each call costs one scan of the layer. A caller that needs many pages of one layer uses
+/// [`LayerPageTokens`] to pay for one scan.
 pub(crate) fn layer_page_token(layer: &dyn Layer, page_key: &str) -> Result<String, PageWriteError> {
     let mut params = HashMap::new();
     params.insert("lo".to_owned(), Value::String(format!("{page_key}:").into()));
@@ -914,6 +916,50 @@ pub(crate) fn layer_page_token(layer: &dyn Layer, page_key: &str) -> Result<Stri
         }
     }
     Ok(version_token(live.iter()))
+}
+
+/// The live sections of every `wiki:page:` page in one layer, read in one scan.
+///
+/// [`layer_page_token`] visits every node of the layer for each page. This reads the layer once and answers for any
+/// page. A token it returns is byte-identical to the one `layer_page_token` returns for the same page.
+pub(crate) struct LayerPageTokens {
+    live: HashMap<String, Vec<PageCopy>>,
+}
+
+impl LayerPageTokens {
+    /// Scans the layer's live `wiki:page:` sections once.
+    pub(crate) fn scan(layer: &dyn Layer) -> Result<Self, PageWriteError> {
+        let mut params = HashMap::new();
+        params.insert("lo".to_owned(), Value::String(WIKI_PAGE_ID_PREFIX.into()));
+        params.insert(
+            "hi".to_owned(),
+            Value::String(format!("{}{}", &WIKI_PAGE_ID_PREFIX[..WIKI_PAGE_ID_PREFIX.len() - 1], ";").into()),
+        );
+        let result = layer
+            .execute_query_with_params(
+                "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NULL \
+                 RETURN n.canonical_id, properties(n)",
+                params,
+            )
+            .map_err(storage)?;
+        let mut live: HashMap<String, Vec<PageCopy>> = HashMap::new();
+        for row in result.rows() {
+            let (Some(Value::String(id)), Some(Value::Map(properties))) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            if let Some(parsed) = parse_section_id(id) {
+                live.entry(parsed.page_key.to_owned())
+                    .or_default()
+                    .push(page_copy_from_properties(id, properties));
+            }
+        }
+        Ok(Self { live })
+    }
+
+    /// The token of the layer's live version of `page_key`. [`ABSENT_VERSION`] when the layer holds none.
+    pub(crate) fn token(&self, page_key: &str) -> String {
+        version_token(self.live.get(page_key).into_iter().flatten())
+    }
 }
 
 /// One past write of a page: the copies live at its write time, and their token.
@@ -3288,6 +3334,29 @@ mod tests {
         let bare = prepare("p", SIMPLE).await.unwrap();
         assert_eq!(bare.token, outcome.version);
         assert_eq!(page.token, outcome.version);
+    }
+
+    /// The token of `SIMPLE` as a literal. A change to how a token is read or hashed breaks stored tokens, so it must
+    /// break this test too.
+    const SIMPLE_TOKEN: &str = "v1:cb2a61bda2878462ed4538fd0d05fad2ed29da782973acc3d24342ef3ae7bd96";
+
+    #[tokio::test]
+    async fn a_known_page_has_a_pinned_token_by_either_read() {
+        let stack = stack();
+        let written = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+        assert_eq!(written, SIMPLE_TOKEN);
+        assert_eq!(token_of_page(&stack, "p"), SIMPLE_TOKEN);
+
+        // Another page and a retired copy sit in the same layer. The batch read gives each page its own token.
+        let other = put(&stack, "q", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+        let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
+        let moved = put(&stack, "p", &edited, SIMPLE_TOKEN).await.unwrap().version;
+        let tokens = LayerPageTokens::scan(stack.get_layer(LAYER).unwrap()).unwrap();
+        assert_eq!(tokens.token("wiki:page:p"), moved);
+        assert_eq!(tokens.token("wiki:page:p"), token_of_page(&stack, "p"));
+        assert_eq!(tokens.token("wiki:page:q"), other);
+        assert_eq!(tokens.token("wiki:page:q"), token_of_page(&stack, "q"));
+        assert_eq!(tokens.token("wiki:page:absent"), ABSENT_VERSION);
     }
 
     #[tokio::test]

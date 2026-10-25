@@ -25,7 +25,7 @@ use tracing::debug;
 
 use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
 use crate::page_links::{CITES_KEY, LinkKind};
-use crate::page_write_service::{PAGE_FRONTMATTER_KEY, layer_page_token};
+use crate::page_write_service::{LayerPageTokens, PAGE_FRONTMATTER_KEY, layer_page_token};
 
 /// Rows a `page_list` call returns when the caller names no limit.
 pub(crate) const PAGE_LIST_DEFAULT_LIMIT: usize = 50;
@@ -880,14 +880,54 @@ fn copy_version(stack: &LayerStack, layer_id: &str, page_key: &str) -> Result<Op
         .map_err(|e| PageError::Storage(e.message()))
 }
 
-fn holders_of(ctx: &PageContext<'_>, page_key: &str, versions: &[Version<'_>]) -> Result<Vec<Holder>, PageError> {
+/// The tokens of whole layers, each read in one scan the first time a page of the layer asks.
+///
+/// A listing asks for many pages of each layer. One scan per layer replaces one scan per page and layer.
+#[derive(Default)]
+struct TokenCache {
+    layers: HashMap<String, LayerPageTokens>,
+}
+
+impl TokenCache {
+    fn copy_version(
+        &mut self,
+        stack: &LayerStack,
+        layer_id: &str,
+        page_key: &str,
+    ) -> Result<Option<String>, PageError> {
+        if !page_key.starts_with(WIKI_PAGE_ID_PREFIX) {
+            return Ok(None);
+        }
+        if !self.layers.contains_key(layer_id) {
+            let layer = stack
+                .get_layer(layer_id)
+                .ok_or_else(|| PageError::Storage(format!("layer not found: {layer_id}")))?;
+            let tokens = LayerPageTokens::scan(layer).map_err(|e| PageError::Storage(e.message()))?;
+            self.layers.insert(layer_id.to_owned(), tokens);
+        }
+        Ok(Some(self.layers[layer_id].token(page_key)))
+    }
+}
+
+/// The holders of a page. With a `cache`, tokens come from one scan per layer. Without one, each holder costs a scan of
+/// its layer.
+fn holders_of(
+    ctx: &PageContext<'_>,
+    page_key: &str,
+    versions: &[Version<'_>],
+    mut cache: Option<&mut TokenCache>,
+) -> Result<Vec<Holder>, PageError> {
     versions
         .iter()
         .map(|v| {
+            let version = match cache.as_deref_mut() {
+                Some(cache) => cache.copy_version(ctx.stack, v.layer, page_key)?,
+                None => copy_version(ctx.stack, v.layer, page_key)?,
+            };
             Ok(Holder {
                 layer: v.layer.to_owned(),
                 live_sections: v.live_sections(),
-                version: copy_version(ctx.stack, v.layer, page_key)?,
+                version,
                 writable: ctx.writable_layer == Some(v.layer),
             })
         })
@@ -907,7 +947,8 @@ pub(crate) struct PageHolding {
 /// Reports who holds one page, and which holder a default read picks.
 ///
 /// A page write calls this after it writes, to tell the writer where a read goes now. It reads the live sections of
-/// this one page in each visible layer, through the ID range of the page key, so the cost does not grow with the layers.
+/// this one page in each visible layer, through the ID range of the page key. The range query still visits every node of
+/// a layer, so the cost grows with the layer and with the layer count.
 pub(crate) fn page_holding(ctx: &PageContext<'_>, page_key: &str) -> Result<PageHolding, PageError> {
     let ordered = order_visible_layers(ctx.stack, ctx.visible).map_err(PageError::Storage)?;
     let mut layers = Vec::with_capacity(ordered.len());
@@ -930,7 +971,7 @@ pub(crate) fn page_holding(ctx: &PageContext<'_>, page_key: &str) -> Result<Page
     };
     Ok(PageHolding {
         chosen,
-        holders: holders_of(ctx, page_key, &versions)?,
+        holders: holders_of(ctx, page_key, &versions, None)?,
     })
 }
 
@@ -1056,6 +1097,7 @@ pub(crate) fn page_list(
         Some(after) => Bound::Excluded(after),
         None => Bound::Unbounded,
     };
+    let mut tokens = TokenCache::default();
     let mut pages = Vec::new();
     let mut undecidable = Vec::new();
     let mut last_seen: Option<&str> = None;
@@ -1081,7 +1123,7 @@ pub(crate) fn page_list(
         last_seen = Some(key);
         let plans = plan_sections(versions[chosen].rows);
         let (title, source_url) = page_title_and_url(&plans);
-        let holders = holders_of(ctx, key, &versions)?;
+        let holders = holders_of(ctx, key, &versions, Some(&mut tokens))?;
         let version = holders[chosen].version.clone();
         pages.push(PageSummary {
             page_key: (*key).to_owned(),
@@ -1206,7 +1248,7 @@ pub(crate) fn page_get(
         )));
     }
 
-    let holders = holders_of(ctx, &page_key, &versions)?;
+    let holders = holders_of(ctx, &page_key, &versions, None)?;
     let chosen_version = holders[chosen].version.clone();
     let frontmatter = if chosen_version.is_some() {
         stored_frontmatter(layer_ref, version.rows)?
