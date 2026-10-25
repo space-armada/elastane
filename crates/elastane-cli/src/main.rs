@@ -42,6 +42,9 @@ mod oidc;
 mod otlp;
 mod page_links;
 mod page_service;
+// No route calls the write service yet, so the compiler sees none of it used outside its tests.
+#[allow(dead_code)]
+mod page_write_service;
 mod policy_cmd;
 mod project_config;
 mod repo_identity;

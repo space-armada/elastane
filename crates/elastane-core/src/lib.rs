@@ -14,6 +14,7 @@ mod json_value;
 mod layer;
 mod metadata_filter;
 mod page_key;
+mod page_slug;
 mod policy;
 mod registry;
 mod routing;
@@ -40,9 +41,11 @@ pub use layer::{ContentSynthesizer, Layer, NodeInstance, NodeMatch, now_epoch_mi
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
     DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, PageKeyError, PageNamespace, ROOT_SECTION_ANCHOR,
-    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, assemble_doc_canonical_id, mint_doc_page_key,
-    normalize_relative_path, page_key_of, parse_section_id, strip_sub_chunk_suffix, sub_chunk_hash,
+    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP, assemble_doc_canonical_id,
+    assemble_wiki_section_id, mint_doc_page_key, mint_wiki_page_key, normalize_relative_path, page_key_of,
+    parse_section_id, salted_sub_chunk_hash, strip_sub_chunk_suffix, sub_chunk_hash, wiki_section_anchor,
 };
+pub use page_slug::{UNICODE_TABLE_VERSIONS, UnicodeTableVersions, slug_segment};
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,
     filter_layers_by_read_scope, resolve_effective_policy,

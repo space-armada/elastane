@@ -17,6 +17,10 @@ serde_json.workspace = true
 sha2 = "0.10"
 thiserror.workspace = true
 tracing.workspace = true
+# The page slug and anchor recipe stores IDs, so its Unicode tables are pinned exactly. A bump changes stored anchors.
+unicode-case-mapping = "=1.0.0"
+unicode-general-category = "=1.1.0"
+unicode-normalization = "=0.1.24"
 uuid.workspace = true
 
 [dev-dependencies]

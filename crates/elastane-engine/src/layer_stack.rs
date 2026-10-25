@@ -428,6 +428,24 @@ impl LayerStack {
         Ok((canonical_id, UpsertOutcome::Updated))
     }
 
+    /// Refuses a write of `canonical_id` to `layer_id` that a binding decree in a higher-authority layer blocks.
+    ///
+    /// This is the check `insert_node` and `upsert_node` make before they write. A caller that writes a set of nodes as
+    /// one unit runs it for every ID first, so a refusal leaves nothing written.
+    pub fn check_binding_decree(&self, layer_id: &str, canonical_id: &str) -> Result<()> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+        match self.binding_decree_above(canonical_id, layer.priority())? {
+            Some(decree_layer) => Err(Error::DecreeBlocksWrite {
+                canonical_id: canonical_id.to_owned(),
+                decree_layer: decree_layer.as_str().to_owned(),
+                target_layer: layer_id.to_owned(),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Predicts the [`UpsertOutcome`] of a hypothetical [`Self::upsert_node`]
     /// call against `(layer_id, canonical_id)` without writing anything.
     ///

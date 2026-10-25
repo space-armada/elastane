@@ -84,6 +84,7 @@ use crate::oidc::{
 };
 use crate::page_service::{
     Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection, PageVersionFilter, PageView,
+    whole_page_refusal,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -6870,6 +6871,7 @@ fn map_page_error(error: PageError) -> (StatusCode, String) {
         PageError::Refused(_) | PageError::NotFound(_) => StatusCode::NOT_FOUND,
         PageError::InvalidTarget(_) => StatusCode::BAD_REQUEST,
         PageError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PageError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
     };
     (status, error.message())
 }
@@ -7000,8 +7002,8 @@ async fn page_list(
 
 /// Reads a whole page, or one section of it. A thin adapter over the page service.
 ///
-/// A whole-page response over [`PAGE_GET_MAX_BYTES`] is refused with 413. A read by anchor, or by section ID, is
-/// never refused for size.
+/// A whole-page read over [`crate::page_service::PAGE_MAX_CHUNKS`] chunks, or a whole-page response over [`PAGE_GET_MAX_BYTES`], is refused
+/// with 413. A read by anchor, or by section ID, is never refused for size.
 async fn page_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -7028,7 +7030,8 @@ async fn page_get(
     let whole_page = view.whole_page;
     let response = page_get_dto(view)?;
 
-    // The limit is on the size of the response on the wire, which only this adapter knows. The service reads any size.
+    // The chunk limit is checked by the service, before it reads a body. The size limit is on the response on the
+    // wire, which only this adapter knows.
     if whole_page {
         let size = serde_json::to_vec(&response)
             .map_err(|e| {
@@ -7039,25 +7042,12 @@ async fn page_get(
             })?
             .len();
         if size > PAGE_GET_MAX_BYTES {
-            const LISTED_ANCHORS: usize = 50;
-            let listed = anchors
-                .iter()
-                .take(LISTED_ANCHORS)
-                .map(|a| format!("`{a}`"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = anchors.len().saturating_sub(LISTED_ANCHORS);
-            let tail = if more > 0 {
-                format!(", and {more} more")
-            } else {
-                String::new()
-            };
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "page {} is {size} bytes, over the {PAGE_GET_MAX_BYTES} byte limit. \
-                     Read one section at a time by passing `anchor`. Its sections: {listed}{tail}",
-                    response.page_key
+                whole_page_refusal(
+                    &response.page_key,
+                    &format!("{size} bytes, over the {PAGE_GET_MAX_BYTES} byte limit"),
+                    &anchors,
                 ),
             ));
         }
@@ -11109,6 +11099,43 @@ mod tests {
             &server,
             "/page/get",
             serde_json::json!({ "target": "ingest:doc:docs:big.md", "anchor": "usage" }),
+        );
+        assert_eq!(resp.status(), 200);
+    }
+
+    #[test]
+    fn page_get_refuses_a_whole_page_over_the_chunk_limit_and_points_to_the_anchor() {
+        use crate::page_service::PAGE_MAX_CHUNKS;
+
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            for n in 0..=PAGE_MAX_CHUNKS {
+                insert_page_chunk(layer, &format!("ingest:doc:docs:many.md:s{n}"), n as u32, "x");
+            }
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:many.md" }),
+        );
+        assert_eq!(resp.status(), 413);
+        let message = resp.text().unwrap();
+        assert!(
+            message.contains(&format!("{} chunks", PAGE_MAX_CHUNKS + 1)),
+            "{message}"
+        );
+        assert!(
+            message.contains("chunk limit") && message.contains("anchor"),
+            "{message}"
+        );
+
+        let resp = post_page(
+            &server,
+            "/page/get",
+            serde_json::json!({ "target": "ingest:doc:docs:many.md", "anchor": "s0" }),
         );
         assert_eq!(resp.status(), 200);
     }

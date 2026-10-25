@@ -13,6 +13,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::page_slug::slug_segment;
+
 /// Static prefix shared by every ingested document canonical ID.
 pub const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
 
@@ -30,6 +32,9 @@ pub const SUB_CHUNK_HASH_LEN: usize = 8;
 
 /// Maximum byte length of an assembled document canonical ID.
 pub const DOC_CANONICAL_ID_BYTE_CAP: usize = 2048;
+
+/// Maximum byte length of an agent-written page slug.
+pub const WIKI_SLUG_BYTE_CAP: usize = 256;
 
 /// A canonical ID that cannot be minted.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -55,6 +60,111 @@ pub fn sub_chunk_hash(text: &str) -> String {
     hasher.update(text.as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     digest[..SUB_CHUNK_HASH_LEN].to_string()
+}
+
+/// The sub-chunk hash of the `occurrence`-th copy of identical text within one section.
+///
+/// The first copy (`occurrence` 0) keeps [`sub_chunk_hash`]. A later copy adds its ordinal to the hash input, so
+/// identical sub-chunks mint distinct IDs and the first copy's ID does not move when a twin appears or goes.
+pub fn salted_sub_chunk_hash(text: &str, occurrence: usize) -> String {
+    if occurrence == 0 {
+        return sub_chunk_hash(text);
+    }
+    sub_chunk_hash(&format!("{text}\u{0}{occurrence}"))
+}
+
+/// Checks that `slug` can key an agent-written page, and returns the page key `wiki:page:{slug}`.
+///
+/// The slug must be non-empty, within [`WIKI_SLUG_BYTE_CAP`] bytes, and equal to its own normalization. A slug that
+/// normalizes to something else is refused and not rewritten, so `C++` cannot stand for the page `c`. Every error
+/// names the page key as given.
+pub fn mint_wiki_page_key(slug: &str) -> Result<String, PageKeyError> {
+    let key = format!("{WIKI_PAGE_ID_PREFIX}{slug}");
+    if slug.is_empty() {
+        return Err(PageKeyError::new(format!(
+            "page key `{key}` has no slug: a page needs a non-empty slug"
+        )));
+    }
+    if slug.len() > WIKI_SLUG_BYTE_CAP {
+        return Err(PageKeyError::new(format!(
+            "page key `{key}` has a {}-byte slug, over the {WIKI_SLUG_BYTE_CAP}-byte cap",
+            slug.len()
+        )));
+    }
+    let normalized = slug_segment(slug);
+    if normalized.is_empty() {
+        return Err(PageKeyError::new(format!(
+            "page key `{key}` has a slug with no letters or digits"
+        )));
+    }
+    if normalized != slug {
+        return Err(PageKeyError::new(format!(
+            "page key `{key}` is not normalized: the slug must already be `{normalized}`. \
+            A slug is lowercase letters and digits in any script, joined by single `-`. Pass the normalized slug"
+        )));
+    }
+    Ok(key)
+}
+
+/// The section anchor of a heading path: each heading's [`slug_segment`], joined by `/`.
+///
+/// An empty path is content before the first heading, and takes [`ROOT_SECTION_ANCHOR`]. A heading with no letters or
+/// digits slugs to nothing and is refused, naming that heading. The result never holds `:` or `#`.
+pub fn wiki_section_anchor(heading_path: &[String]) -> Result<String, PageKeyError> {
+    if heading_path.is_empty() {
+        return Ok(ROOT_SECTION_ANCHOR.to_owned());
+    }
+    let mut segments = Vec::with_capacity(heading_path.len());
+    for heading in heading_path {
+        let segment = slug_segment(heading);
+        if segment.is_empty() {
+            return Err(PageKeyError::new(format!(
+                "heading {heading:?} has no letters or digits, so it makes no section anchor. \
+                Give the heading a word or a number"
+            )));
+        }
+        segments.push(segment);
+    }
+    Ok(segments.join("/"))
+}
+
+/// Assemble and validate a section ID of the shape `wiki:page:{slug}:{section_anchor}`, with a `#hash` suffix when the
+/// parent section was split into two or more sub-chunks.
+///
+/// `occurrence` is the 0-based count of earlier sub-chunks with identical text in the same section. It salts the
+/// suffix per [`salted_sub_chunk_hash`]. The slug must pass [`mint_wiki_page_key`], the anchor must have no empty
+/// segment, and the whole ID must fit [`DOC_CANONICAL_ID_BYTE_CAP`] bytes.
+pub fn assemble_wiki_section_id(
+    slug: &str,
+    section_anchor: &str,
+    sub_chunk_total: usize,
+    content: &str,
+    occurrence: usize,
+) -> Result<String, PageKeyError> {
+    let key = mint_wiki_page_key(slug)?;
+    if section_anchor != ROOT_SECTION_ANCHOR && section_anchor.split('/').any(|seg| seg.is_empty()) {
+        return Err(PageKeyError::new(format!(
+            "section anchor {section_anchor:?} of `{key}` has an empty segment"
+        )));
+    }
+    if section_anchor.contains([':', '#']) {
+        return Err(PageKeyError::new(format!(
+            "section anchor {section_anchor:?} of `{key}` holds a `:` or `#`, which the ID grammar reserves"
+        )));
+    }
+    let mut id = format!("{key}:{section_anchor}");
+    if sub_chunk_total >= 2 {
+        id.push('#');
+        id.push_str(&salted_sub_chunk_hash(content, occurrence));
+    }
+    if id.len() > DOC_CANONICAL_ID_BYTE_CAP {
+        return Err(PageKeyError::new(format!(
+            "section ID of `{key}` is {} bytes, exceeds the {DOC_CANONICAL_ID_BYTE_CAP}-byte cap. \
+            Shorten the section's heading path",
+            id.len()
+        )));
+    }
+    Ok(id)
 }
 
 /// Assemble and validate a document canonical ID of the shape `ingest:doc:{seg_a}:{seg_b}:{section_anchor}`, with a
@@ -513,6 +623,154 @@ mod tests {
             assert_eq!(parse_section_id(id), None, "{id:?}");
             assert_eq!(page_key_of(id), None, "{id:?}");
         }
+    }
+
+    fn wiki(slug: &str, anchor: &str, total: usize, content: &str, occurrence: usize) -> String {
+        assemble_wiki_section_id(slug, anchor, total, content, occurrence).unwrap()
+    }
+
+    fn headings(titles: &[&str]) -> Vec<String> {
+        titles.iter().map(|t| (*t).to_owned()).collect()
+    }
+
+    #[test]
+    fn no_ingest_doc_id_changes() {
+        // sha256("abc") starts with ba7816bf. The occurrence salt is for `wiki:page:` only.
+        assert_eq!(
+            mint("docs", "guide.md", "big", 3, "abc"),
+            "ingest:doc:docs:guide.md:big#ba7816bf"
+        );
+        assert_eq!(
+            mint("docs", "guide.md", "big", 1, "abc"),
+            "ingest:doc:docs:guide.md:big"
+        );
+        assert_eq!(sub_chunk_hash("abc"), "ba7816bf");
+        assert_eq!(salted_sub_chunk_hash("abc", 0), "ba7816bf");
+    }
+
+    #[test]
+    fn wiki_section_ids_round_trip_through_the_parse() {
+        let id = wiki("my-page", "setup/db", 1, "x", 0);
+        assert_eq!(id, "wiki:page:my-page:setup/db");
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.namespace, PageNamespace::WikiPage);
+        assert_eq!(parsed.page_key, "wiki:page:my-page");
+        assert_eq!(parsed.first_segment, "my-page");
+        assert_eq!(parsed.anchor, "setup/db");
+        assert_eq!(parsed.sub_chunk_hash, None);
+        assert_eq!(page_key_of(&id), Some(mint_wiki_page_key("my-page").unwrap().as_str()));
+
+        let split = wiki("my-page", "setup/db", 2, "some text", 0);
+        let parsed = parse_section_id(&split).unwrap();
+        assert_eq!(parsed.anchor, "setup/db");
+        assert_eq!(parsed.sub_chunk_hash, Some(sub_chunk_hash("some text").as_str()));
+
+        let root = wiki("my-page", ROOT_SECTION_ANCHOR, 1, "x", 0);
+        assert_eq!(parse_section_id(&root).unwrap().anchor, ROOT_SECTION_ANCHOR);
+    }
+
+    #[test]
+    fn wiki_section_ids_round_trip_in_any_script() {
+        let slug = slug_segment("日本語 ガイド");
+        let anchor = wiki_section_anchor(&headings(&["Привет Мир", "Ελληνικά"])).unwrap();
+        assert_eq!(anchor, "привет-мир/ελληνικά");
+        let id = wiki(&slug, &anchor, 2, "text", 0);
+        let parsed = parse_section_id(&id).unwrap();
+        assert_eq!(parsed.first_segment, slug);
+        assert_eq!(parsed.anchor, anchor);
+        assert!(parsed.sub_chunk_hash.is_some());
+    }
+
+    #[test]
+    fn a_slug_must_already_be_normalized() {
+        assert_eq!(mint_wiki_page_key("c").unwrap(), "wiki:page:c");
+        assert_eq!(mint_wiki_page_key("日本語-ガイド").unwrap(), "wiki:page:日本語-ガイド");
+        assert_eq!(mint_wiki_page_key("हिन्दी").unwrap(), "wiki:page:हिन्दी");
+        assert_eq!(mint_wiki_page_key("สวัสดี").unwrap(), "wiki:page:สวัสดี");
+        for bad in [
+            "C++",
+            "My Page",
+            "a:b",
+            "a/b",
+            "a#b",
+            "-a",
+            "a-",
+            "a--b",
+            "Café",
+            "cafe\u{0301}",
+        ] {
+            let error = mint_wiki_page_key(bad).unwrap_err();
+            assert!(
+                error.reason().contains(&format!("wiki:page:{bad}")),
+                "{bad}: {}",
+                error.reason()
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_or_over_long_or_symbol_only_slug_is_refused() {
+        let empty = mint_wiki_page_key("").unwrap_err();
+        assert!(empty.reason().contains("wiki:page:"), "{}", empty.reason());
+        let long = "a".repeat(WIKI_SLUG_BYTE_CAP + 1);
+        let over = mint_wiki_page_key(&long).unwrap_err();
+        assert!(over.reason().contains("cap"), "{}", over.reason());
+        mint_wiki_page_key(&"a".repeat(WIKI_SLUG_BYTE_CAP)).unwrap();
+        let symbols = mint_wiki_page_key("---").unwrap_err();
+        assert!(
+            symbols.reason().contains("no letters or digits"),
+            "{}",
+            symbols.reason()
+        );
+    }
+
+    #[test]
+    fn anchors_join_heading_segments_and_name_an_empty_one() {
+        assert_eq!(wiki_section_anchor(&[]).unwrap(), ROOT_SECTION_ANCHOR);
+        assert_eq!(
+            wiki_section_anchor(&headings(&["Setup Guide", "Step 2: DB"])).unwrap(),
+            "setup-guide/step-2-db"
+        );
+        let error = wiki_section_anchor(&headings(&["Setup", "!!!"])).unwrap_err();
+        assert!(error.reason().contains("\"!!!\""), "{}", error.reason());
+        // `C++` is a heading with a letter, so it is not empty. It slugs to `c`.
+        assert_eq!(wiki_section_anchor(&headings(&["C++"])).unwrap(), "c");
+    }
+
+    #[test]
+    fn identical_sub_chunks_get_distinct_ids_and_the_first_keeps_the_plain_hash() {
+        let first = wiki("p", "a", 3, "same text", 0);
+        let second = wiki("p", "a", 3, "same text", 1);
+        let third = wiki("p", "a", 3, "same text", 2);
+        assert_eq!(first, format!("wiki:page:p:a#{}", sub_chunk_hash("same text")));
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(first, third);
+        // The suffix is still a sub-chunk suffix, so the parse strips it.
+        for id in [&first, &second, &third] {
+            assert_eq!(parse_section_id(id).unwrap().anchor, "a");
+            assert!(parse_section_id(id).unwrap().sub_chunk_hash.is_some());
+        }
+    }
+
+    #[test]
+    fn the_salt_is_deterministic_and_keeps_the_first_copy_stable() {
+        assert_eq!(salted_sub_chunk_hash("t", 1), salted_sub_chunk_hash("t", 1));
+        assert_ne!(salted_sub_chunk_hash("t", 1), salted_sub_chunk_hash("t", 2));
+        assert_ne!(salted_sub_chunk_hash("t", 1), salted_sub_chunk_hash("t", 0));
+        // A twin appearing or going does not move the first copy.
+        assert_eq!(wiki("p", "a", 2, "t", 0), wiki("p", "a", 5, "t", 0));
+    }
+
+    #[test]
+    fn a_wiki_section_id_keeps_its_checks() {
+        assert!(assemble_wiki_section_id("C++", "a", 1, "t", 0).is_err());
+        assert!(assemble_wiki_section_id("p", "a//b", 1, "t", 0).is_err());
+        assert!(assemble_wiki_section_id("p", "a:b", 1, "t", 0).is_err());
+        assert!(assemble_wiki_section_id("p", "a#b", 1, "t", 0).is_err());
+        let long_anchor = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP);
+        let over = assemble_wiki_section_id("p", &long_anchor, 1, "t", 0).unwrap_err();
+        assert!(over.reason().contains("exceeds"), "{}", over.reason());
     }
 
     #[test]

@@ -167,7 +167,7 @@ fn fold_label(label: &str) -> String {
 ///
 /// `defs` resolves reference-style links whose definition sits outside `raw`. Pass [`RefDefs::none`] when `raw` is the
 /// whole text. An error comes back only in [`Mode::Strict`], for the first malformed `elastane:` address.
-// The page write service calls this on one page's text. Ingest reads sections through `extract_links_in_slices`.
+// Both writers read per chunk through `extract_links_in_slices`. This is the entry point for one whole text.
 #[allow(dead_code)]
 pub(crate) fn extract_links(
     raw: &str,

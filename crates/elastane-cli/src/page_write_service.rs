@@ -1,0 +1,2522 @@
+//! Writing whole pages: the `wiki:page:` write service.
+//!
+//! An agent writes a page as one markdown text. The text goes through the same section and chunk path as an ingested
+//! document, under the `wiki:page:` namespace. Section IDs come from the shared mint, so the page key and the lineage
+//! readers parse what this service writes.
+//!
+//! The service takes plain facts: a slug, the markdown, a scan policy, an embedding provider, and the stack and layer
+//! to write. It holds no session and no HTTP type. The server maps its results and refusals onto responses.
+//!
+//! A write has two steps, because a database lock must not span an embedding call.
+//!
+//! - [`prepare_page_put`] needs no lock. It validates the text, splits the frontmatter, chunks the body, scans for
+//!   secrets, checks the size bounds, extracts the citations and embeds the sections. Every refusal that depends on the
+//!   text alone happens here, before any embedding is paid for.
+//! - [`commit_page_put`] runs under the write lock. It compares the version token, finds the sections the new version
+//!   drops, stamps every insert and retire with one write time, and links a dropped section to the section that
+//!   replaces it.
+//!
+//! A page version is a set of copies live at one write time. Its token is a hash over the live section IDs, their
+//! bodies and their caller keys. The token ignores `last_ingested_at` and every other key the server writes, so a put
+//! that changes nothing leaves it alone, and a put that only retires a section moves it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
+
+use elastane_core::{
+    INGESTION_STAMP_KEYS, Layer, NodeInstance, PageNamespace, WIKI_PAGE_ID_PREFIX, assemble_wiki_section_id,
+    is_server_written_key, json_to_grafeo, mint_wiki_page_key, now_epoch_millis, parse_section_id, wiki_section_anchor,
+};
+use elastane_engine::lineage::{
+    LineageHeuristicConfig, PageSectionText, SUPERSEDES_EDGE_TYPE, build_heuristic_edge_properties,
+    classify_page_successors,
+};
+use elastane_engine::{LayerStack, UpsertOutcome};
+use elastane_inference::{EmbedKind, EmbeddingProvider};
+use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
+use grafeo::Value;
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use sha2::{Digest, Sha256};
+
+use crate::CliError;
+use crate::ingest_docs::{
+    DEFAULT_CHUNK_MAX_TOKENS, Frontmatter, SectionEnds, chunk_markdown_body_with, parse_frontmatter_block,
+    split_frontmatter_block, string_props,
+};
+use crate::memory_ingest::IngestError;
+use crate::memory_write::{MemoryDraft, compose_properties, gate_metadata_keys, scan_write};
+use crate::page_links::{self, CITES_KEY, Citer, Mode, RefDefs};
+use crate::page_service::{PAGE_GET_MAX_BYTES, PAGE_MAX_CHUNKS};
+use crate::secret_scan::{self, PersistedScanHit};
+use crate::source_document::{SourceChunk, SourceDocument, SourceSection, chunk_metadata_with_alias};
+
+/// The reserved `expected_version` of a page that does not exist in the layer.
+pub(crate) const ABSENT_VERSION: &str = "absent";
+
+/// The form of every version token that is not [`ABSENT_VERSION`]. It names the token algorithm.
+pub(crate) const VERSION_TOKEN_PREFIX: &str = "v1:";
+
+/// The caller key holding a page's frontmatter block, verbatim, on every chunk.
+///
+/// It sits outside the `frontmatter.` and `meta.` prefixes, so it cannot collide with a typed frontmatter key.
+pub(crate) const PAGE_FRONTMATTER_KEY: &str = "page_frontmatter";
+
+/// The `source_system` of every agent-written page.
+pub(crate) const WIKI_SOURCE_SYSTEM: &str = "agent-wiki";
+
+/// The most bytes a page may hold, measured over the stored section bodies after redaction.
+///
+/// It is the byte limit of a whole-page read. The server's request body limit is above it, so this is the refusal a
+/// caller sees.
+pub(crate) const PAGE_PUT_MAX_BYTES: usize = PAGE_GET_MAX_BYTES;
+
+/// The `memory_type` of a page section, as for an ingested chunk.
+const SECTION_MEMORY_TYPE: &str = "semantic";
+
+/// The prefix of a typed frontmatter property.
+const FRONTMATTER_PROPERTY_PREFIX: &str = "frontmatter.";
+
+/// What a page write could not do, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PageWriteError {
+    /// The request is wrong: a bad slug, an unusable text, a duplicate heading, a secret the policy rejects.
+    Invalid(String),
+    /// The page is over a size bound. The message names the bound and the measured value.
+    TooLarge(String),
+    /// The layer holds another version of the page than the caller expected.
+    VersionMismatch {
+        page_key: String,
+        layer_id: String,
+        expected: String,
+        current: String,
+    },
+    /// A binding decree in a higher-authority layer blocks a section. Nothing was written.
+    DecreeBlocked(String),
+    /// The embedding provider failed. Nothing was written.
+    Embedding(String),
+    /// A layer could not be read or written.
+    Storage(String),
+}
+
+impl PageWriteError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::Invalid(message)
+            | Self::TooLarge(message)
+            | Self::DecreeBlocked(message)
+            | Self::Embedding(message)
+            | Self::Storage(message) => message.clone(),
+            Self::VersionMismatch {
+                page_key,
+                layer_id,
+                expected,
+                current,
+            } => format!(
+                "page {page_key} in layer `{layer_id}` is at version `{current}`, not `{expected}`. \
+                Read the page again and make the edit on that version"
+            ),
+        }
+    }
+}
+
+fn invalid(message: impl Into<String>) -> PageWriteError {
+    PageWriteError::Invalid(message.into())
+}
+
+fn storage(error: impl std::fmt::Display) -> PageWriteError {
+    PageWriteError::Storage(error.to_string())
+}
+
+impl From<IngestError> for PageWriteError {
+    fn from(error: IngestError) -> Self {
+        match error {
+            IngestError::Invalid(message) => Self::Invalid(message),
+            other => Self::Storage(other.to_string()),
+        }
+    }
+}
+
+/// The reason inside a frontmatter parse error, without the ingest command's wrapper.
+fn frontmatter_reason(error: CliError) -> String {
+    match error {
+        CliError::IngestDocs { reason } => reason,
+        other => other.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prepare: no lock
+// ---------------------------------------------------------------------------
+
+/// How to scan a page for secrets.
+#[derive(Clone, Copy)]
+pub(crate) struct ScanSettings<'a> {
+    pub allowlist: &'a Allowlist,
+    pub policy: SecretScanPolicy,
+    pub context_chars: usize,
+}
+
+/// A page to write.
+pub(crate) struct PagePutInput<'a> {
+    pub slug: &'a str,
+    pub markdown: &'a str,
+    pub scan: ScanSettings<'a>,
+    /// `None` writes sections with no vector, as a server with no embedding provider does.
+    pub embedder: Option<&'a dyn EmbeddingProvider>,
+    pub embedding_config_id: Option<i64>,
+}
+
+/// One section of a prepared page, ready to write.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedSection {
+    pub canonical_id: String,
+    /// The anchor of the section, without any sub-chunk suffix.
+    pub anchor: String,
+    /// The stored body: redacted, and with no prefix.
+    pub body: String,
+    /// The caller keys: source coordinates, title, frontmatter, citations. No key the server writes.
+    pub caller_keys: HashMap<String, Value>,
+    pub embedding: Option<Vec<f32>>,
+    /// The scanner's `(action, hits_json)` pair, over the body and the metadata.
+    scan: Option<(&'static str, String)>,
+}
+
+/// A page that passed every check that needs only its text, with its sections embedded.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedPage {
+    pub slug: String,
+    pub page_key: String,
+    pub title: String,
+    pub sections: Vec<PreparedSection>,
+    /// The version token the layer holds once this page is written. It lets a retry be told from a conflict.
+    pub token: String,
+    embedding_config_id: Option<i64>,
+}
+
+/// Validates, chunks, scans and embeds a page. Takes no lock and writes nothing.
+///
+/// Every refusal that depends on the text alone is made here, before an embedding is paid for. They are, in order: the
+/// slug, an empty text, the frontmatter, the chunk count, the headings, the secret scan, the byte bound, and the
+/// citations.
+pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<PreparedPage, PageWriteError> {
+    let page_key = mint_wiki_page_key(input.slug).map_err(|e| invalid(e.reason()))?;
+    if input.markdown.trim().is_empty() {
+        return Err(invalid(format!(
+            "page {page_key} has an empty text. A page with no text is not a page: use the delete tool to remove one"
+        )));
+    }
+
+    let (raw_block, body) = match split_frontmatter_block(input.markdown) {
+        Some((block, body)) => (Some(block), body),
+        None => (None, input.markdown),
+    };
+    // The block is parsed before anything else is spent on it, so malformed YAML is refused up front.
+    if let Some(block) = &raw_block {
+        parse_frontmatter_block(block).map_err(|e| {
+            invalid(format!(
+                "page {page_key} has frontmatter that is not valid: {}",
+                frontmatter_reason(e)
+            ))
+        })?;
+    }
+    if body.trim().is_empty() {
+        return Err(invalid(format!(
+            "page {page_key} has frontmatter and no body. A page with no body is not a page: \
+            use the delete tool to remove one"
+        )));
+    }
+
+    let (frontmatter, raw_block, frontmatter_hits) = redacted_frontmatter(&page_key, raw_block, &input.scan).await?;
+    let typed_frontmatter = typed_frontmatter(&page_key, &frontmatter)?;
+    let title = page_title(&frontmatter, body, input.slug);
+
+    // Sections end at the next heading line, so a page reads back as it was written.
+    let sections = chunk_markdown_body_with(body, DEFAULT_CHUNK_MAX_TOKENS, SectionEnds::Exact, |_, sub| {
+        sub.to_owned()
+    });
+    if sections.is_empty() {
+        return Err(invalid(format!(
+            "page {page_key} has headings and no text under them. Write some text under a heading"
+        )));
+    }
+    let chunk_count: usize = sections.iter().map(|s| s.chunks.len()).sum();
+    if chunk_count > PAGE_MAX_CHUNKS {
+        return Err(PageWriteError::TooLarge(format!(
+            "page {page_key} has {chunk_count} chunks, over the {PAGE_MAX_CHUNKS} chunk limit. \
+            Split it into several pages"
+        )));
+    }
+
+    let anchors = section_anchors(&page_key, &sections)?;
+    let mut doc = SourceDocument {
+        source_system: WIKI_SOURCE_SYSTEM.to_owned(),
+        source_collection: String::new(),
+        source_page_id: Some(input.slug.to_owned()),
+        source_url: None,
+        title: Some(title.clone()),
+        source_dir: String::new(),
+        relative_path: String::new(),
+        updated_at: None,
+        revision_id: None,
+        content_hash: String::new(),
+        frontmatter: BTreeMap::new(),
+        sections,
+    };
+    for (section, anchor) in doc.sections.iter_mut().zip(&anchors) {
+        // The section anchor of the stored keys is this recipe's, not the ingest recipe's.
+        section.source_section_id = Some(anchor.clone());
+        mint_chunk_ids(input.slug, anchor, section)?;
+    }
+
+    // Scan every chunk. The metadata rides the scan with the body, as for any write, so the stored keys and the
+    // stored body agree.
+    let mut scanned: Vec<ScannedChunk> = Vec::with_capacity(chunk_count);
+    for section in &doc.sections {
+        for chunk in &section.chunks {
+            let mut metadata = chunk_caller_keys(&doc, section, chunk);
+            if let Some(block) = &raw_block {
+                metadata.insert(PAGE_FRONTMATTER_KEY.to_owned(), Value::String(block.clone().into()));
+            }
+            for (key, value) in &typed_frontmatter {
+                metadata.insert(key.clone(), json_to_grafeo(value.clone()));
+            }
+            gate_metadata_keys(metadata.keys()).map_err(PageWriteError::from)?;
+            let result = scan_write(
+                chunk.body.clone(),
+                metadata,
+                input.scan.allowlist,
+                input.scan.policy,
+                input.scan.context_chars,
+                &page_key,
+            )
+            .await?;
+            let mut hits = frontmatter_hits.clone();
+            hits.extend(result.hits);
+            scanned.push(ScannedChunk {
+                canonical_id: chunk.canonical_id.clone(),
+                body: result.content,
+                metadata: result.metadata,
+                hits,
+            });
+        }
+    }
+
+    let stored_bytes: usize = scanned.iter().map(|c| c.body.len()).sum();
+    if stored_bytes > PAGE_PUT_MAX_BYTES {
+        return Err(PageWriteError::TooLarge(format!(
+            "page {page_key} is {stored_bytes} bytes after redaction, over the {PAGE_PUT_MAX_BYTES} byte limit. \
+            Split it into several pages"
+        )));
+    }
+
+    add_citations(&page_key, &doc, &anchors, &mut scanned)?;
+
+    let embeddings = embed_sections(input.embedder, &page_key, &scanned).await?;
+
+    let mut prepared = Vec::with_capacity(scanned.len());
+    let ids_and_anchors = doc
+        .sections
+        .iter()
+        .zip(&anchors)
+        .flat_map(|(section, anchor)| section.chunks.iter().map(move |_| anchor));
+    for ((chunk, anchor), embedding) in scanned.into_iter().zip(ids_and_anchors).zip(embeddings) {
+        prepared.push(PreparedSection {
+            scan: secret_scan::persisted_scan_properties(&chunk.hits, input.scan.policy),
+            canonical_id: chunk.canonical_id,
+            anchor: anchor.clone(),
+            body: chunk.body,
+            caller_keys: chunk.metadata,
+            embedding,
+        });
+    }
+
+    let token = token_of(prepared.iter().map(|s| {
+        (
+            s.canonical_id.as_str(),
+            s.body.as_str(),
+            caller_keys_json(&s.caller_keys),
+        )
+    }));
+    Ok(PreparedPage {
+        slug: input.slug.to_owned(),
+        page_key,
+        title,
+        sections: prepared,
+        token,
+        embedding_config_id: input.embedding_config_id,
+    })
+}
+
+/// A chunk after the secret scan.
+struct ScannedChunk {
+    canonical_id: String,
+    body: String,
+    metadata: HashMap<String, Value>,
+    hits: Vec<PersistedScanHit>,
+}
+
+/// Scans the frontmatter block, and parses the redacted block.
+///
+/// The typed `frontmatter.<key>` properties are read from the returned frontmatter, so they never disagree with the
+/// stored raw block. Returns the frontmatter, the block as it will be stored, and the scan hits.
+async fn redacted_frontmatter(
+    page_key: &str,
+    raw_block: Option<String>,
+    scan: &ScanSettings<'_>,
+) -> Result<(Frontmatter, Option<String>, Vec<PersistedScanHit>), PageWriteError> {
+    let Some(block) = raw_block else {
+        return Ok((Frontmatter::default(), None, Vec::new()));
+    };
+    let scanned = scan_write(
+        block,
+        HashMap::new(),
+        scan.allowlist,
+        scan.policy,
+        scan.context_chars,
+        page_key,
+    )
+    .await?;
+    let frontmatter = parse_frontmatter_block(&scanned.content).map_err(|e| {
+        invalid(format!(
+            "page {page_key} has frontmatter that is not valid once secrets are redacted: {}",
+            frontmatter_reason(e)
+        ))
+    })?;
+    Ok((frontmatter, Some(scanned.content), scanned.hits))
+}
+
+/// Every frontmatter key as a typed `frontmatter.<key>` property. Nothing is consumed as identity.
+///
+/// A key that differs from another only in case is refused, since both would take one property name. A `_decree_` key
+/// is refused, since no page tool sets a decree.
+fn typed_frontmatter(
+    page_key: &str,
+    frontmatter: &Frontmatter,
+) -> Result<BTreeMap<String, serde_json::Value>, PageWriteError> {
+    let mut typed: BTreeMap<String, (String, serde_json::Value)> = BTreeMap::new();
+    for (key, value) in frontmatter.entries() {
+        let lowered = key.to_lowercase();
+        if lowered.starts_with("_decree_") {
+            return Err(invalid(format!(
+                "page {page_key} has the frontmatter key `{key}`. A page takes no decree, so a `_decree_` key is refused"
+            )));
+        }
+        if let Some((first, _)) = typed.get(&lowered) {
+            return Err(invalid(format!(
+                "page {page_key} has the frontmatter keys `{first}` and `{key}`, which differ only in case. \
+                Keep one"
+            )));
+        }
+        typed.insert(lowered, (key.to_owned(), value.clone()));
+    }
+    Ok(typed
+        .into_iter()
+        .map(|(lowered, (_, value))| (format!("{FRONTMATTER_PROPERTY_PREFIX}{lowered}"), value))
+        .collect())
+}
+
+/// The title of a page: frontmatter `title`, else the first level-1 heading, else the slug.
+fn page_title(frontmatter: &Frontmatter, body: &str, slug: &str) -> String {
+    if let Some(title) = frontmatter.get_ci("title") {
+        let title = title.trim();
+        if !title.is_empty() {
+            return title.to_owned();
+        }
+    }
+    first_h1(body).unwrap_or_else(|| slug.to_owned())
+}
+
+fn first_h1(body: &str) -> Option<String> {
+    let mut title = String::new();
+    let mut in_h1 = false;
+    for event in Parser::new_ext(body, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H1,
+                ..
+            }) => {
+                in_h1 = true;
+                title.clear();
+            }
+            Event::End(TagEnd::Heading(_)) if in_h1 => {
+                in_h1 = false;
+                let trimmed = title.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            Event::Text(text) | Event::Code(text) if in_h1 => title.push_str(&text),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The anchor of each section, in order. A heading that makes no anchor, or two sections that make one, are refused.
+fn section_anchors(page_key: &str, sections: &[SourceSection]) -> Result<Vec<String>, PageWriteError> {
+    let mut anchors = Vec::with_capacity(sections.len());
+    for section in sections {
+        let anchor = wiki_section_anchor(&section.heading_path)
+            .map_err(|e| invalid(format!("page {page_key}: {}", e.reason())))?;
+        anchors.push(anchor);
+    }
+    let mut by_anchor: BTreeMap<&str, Vec<&SourceSection>> = BTreeMap::new();
+    for (section, anchor) in sections.iter().zip(&anchors) {
+        by_anchor.entry(anchor.as_str()).or_default().push(section);
+    }
+    let collisions: Vec<String> = by_anchor
+        .iter()
+        .filter(|(_, group)| group.len() > 1)
+        .map(|(anchor, group)| {
+            let headings = group
+                .iter()
+                .map(|s| format!("`{}`", s.heading_path.join(" > ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("the headings {headings} make the anchor `{anchor}`")
+        })
+        .collect();
+    if !collisions.is_empty() {
+        return Err(invalid(format!(
+            "page {page_key} has sections with one anchor: {}. Rename the headings so each is unique among its siblings",
+            collisions.join("; ")
+        )));
+    }
+    Ok(anchors)
+}
+
+/// Fills the canonical ID of every chunk of `section`.
+///
+/// The first copy of an identical sub-chunk keeps the plain content hash. Each later copy in the section adds its
+/// ordinal to the hash input. Two chunks that still share an ID are refused, since the second would replace the first.
+fn mint_chunk_ids(slug: &str, anchor: &str, section: &mut SourceSection) -> Result<(), PageWriteError> {
+    let mut seen_bodies: HashMap<String, usize> = HashMap::new();
+    for chunk in &mut section.chunks {
+        let occurrence = seen_bodies.entry(chunk.body.clone()).or_insert(0);
+        chunk.canonical_id = assemble_wiki_section_id(slug, anchor, chunk.sub_chunk_total, &chunk.body, *occurrence)
+            .map_err(|e| invalid(e.reason()))?;
+        *occurrence += 1;
+    }
+    let mut ids: BTreeSet<&str> = BTreeSet::new();
+    for chunk in &section.chunks {
+        if !ids.insert(chunk.canonical_id.as_str()) {
+            return Err(PageWriteError::Storage(format!(
+                "two chunks of section `{anchor}` of page wiki:page:{slug} mint the ID `{}`",
+                chunk.canonical_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The source coordinates a chunk carries, as typed values. Ingest stores the same keys the same way.
+fn chunk_caller_keys(doc: &SourceDocument, section: &SourceSection, chunk: &SourceChunk) -> HashMap<String, Value> {
+    let mut keys: BTreeMap<String, serde_json::Value> = chunk_metadata_with_alias(doc, section, chunk, None);
+    // The ID is minted from the page, and a caller key may not carry it.
+    keys.remove("canonical_id");
+    string_props(keys)
+        .into_iter()
+        .map(|(key, value)| (key, json_to_grafeo(value)))
+        .collect()
+}
+
+/// Reads the redacted tail of a chunk: the body from its stored `body_offset`.
+///
+/// A negative offset says redaction made the cut point unknown. The whole body stands for the tail then, so citations
+/// are still found.
+fn redacted_tail(chunk: &ScannedChunk) -> &str {
+    let offset = match chunk.metadata.get("body_offset") {
+        Some(Value::String(s)) => s.parse::<i64>().ok(),
+        Some(Value::Int64(n)) => Some(*n),
+        _ => None,
+    };
+    offset
+        .and_then(|o| usize::try_from(o).ok())
+        .and_then(|o| chunk.body.get(o..))
+        .unwrap_or(&chunk.body)
+}
+
+/// Extracts the links of every section from its redacted text, and stores them in the `cites` key of its chunks.
+///
+/// A section's text is its chunks' raw tails joined by a blank line, as the section reads back. A link belongs to the
+/// chunk it starts in. The key is written on every chunk, empty when the chunk holds no link. A malformed `elastane:`
+/// address is refused, so an agent learns of its own typo.
+fn add_citations(
+    page_key: &str,
+    doc: &SourceDocument,
+    anchors: &[String],
+    scanned: &mut [ScannedChunk],
+) -> Result<(), PageWriteError> {
+    // Each section's text and the byte range of each of its chunks within it.
+    let mut texts: Vec<(String, Vec<Range<usize>>)> = Vec::with_capacity(doc.sections.len());
+    let mut next = 0;
+    for section in &doc.sections {
+        let chunks = &scanned[next..next + section.chunks.len()];
+        let mut text = String::new();
+        let mut slices = Vec::with_capacity(chunks.len());
+        for (n, chunk) in chunks.iter().enumerate() {
+            if n > 0 {
+                text.push_str("\n\n");
+            }
+            let tail = redacted_tail(chunk);
+            slices.push(text.len()..text.len() + tail.len());
+            text.push_str(tail);
+        }
+        texts.push((text, slices));
+        next += section.chunks.len();
+    }
+
+    // The definitions of reference-style links usually sit in a later section than the links that use them.
+    let defs = RefDefs::from_sections(texts.iter().map(|(text, _)| text.as_str()));
+    let mut next = 0;
+    for ((text, slices), anchor) in texts.iter().zip(anchors) {
+        let per_chunk = page_links::extract_links_in_slices(text, slices, Citer::default(), &defs, Mode::Strict)
+            .map_err(|e| invalid(format!("page {page_key}, section `{anchor}`: {e}")))?;
+        for entries in per_chunk {
+            let list = serde_json::Value::Array(entries.iter().map(page_links::LinkEntry::to_json).collect());
+            scanned[next]
+                .metadata
+                .insert(CITES_KEY.to_owned(), json_to_grafeo(list));
+            next += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Embeds the stored bodies with the `Document` input kind. Returns one slot per chunk, all `None` without a provider.
+async fn embed_sections(
+    embedder: Option<&dyn EmbeddingProvider>,
+    page_key: &str,
+    scanned: &[ScannedChunk],
+) -> Result<Vec<Option<Vec<f32>>>, PageWriteError> {
+    let Some(provider) = embedder else {
+        return Ok(vec![None; scanned.len()]);
+    };
+    let texts: Vec<&str> = scanned.iter().map(|c| c.body.as_str()).collect();
+    let vectors = provider
+        .embed(&texts, EmbedKind::Document, None)
+        .await
+        .map_err(|e| PageWriteError::Embedding(format!("page {page_key} could not be embedded: {e}")))?;
+    if vectors.len() != texts.len() {
+        return Err(PageWriteError::Embedding(format!(
+            "page {page_key} was sent for {} embeddings and got {}",
+            texts.len(),
+            vectors.len()
+        )));
+    }
+    Ok(vectors.into_iter().map(Some).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Copies and versions
+// ---------------------------------------------------------------------------
+
+/// One stored copy of a page section, live or retired.
+#[derive(Debug, Clone)]
+pub(crate) struct PageCopy {
+    pub canonical_id: String,
+    /// The write time that inserted the copy. A copy stored without the stamp has none.
+    pub inserted_at: Option<i64>,
+    pub retired_at: Option<i64>,
+    pub body: String,
+    /// The caller keys as canonical JSON, the form the token hashes.
+    caller_keys_json: String,
+}
+
+impl PageCopy {
+    pub(crate) fn is_live(&self) -> bool {
+        self.retired_at.is_none()
+    }
+
+    fn live_at(&self, time: i64) -> bool {
+        self.inserted_at.unwrap_or(i64::MIN) <= time && self.retired_at.is_none_or(|retired| retired > time)
+    }
+}
+
+/// Every copy of one page in one layer, and the layer's latest page write time.
+#[derive(Debug, Clone)]
+pub(crate) struct PageCopies {
+    pub copies: Vec<PageCopy>,
+    /// The latest `inserted_at` or `retired_at` on any `wiki:page:` copy in the layer, of any page.
+    pub layer_last_write: Option<i64>,
+}
+
+impl PageCopies {
+    fn live(&self) -> impl Iterator<Item = &PageCopy> {
+        self.copies.iter().filter(|c| c.is_live())
+    }
+
+    /// The token of the live version. [`ABSENT_VERSION`] when the page has no live section.
+    pub(crate) fn current_token(&self) -> String {
+        version_token(self.live())
+    }
+}
+
+/// Reads the copies of `page_key` in `layer`, retired ones included.
+pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<PageCopies, PageWriteError> {
+    // Only `wiki:page:` copies are read. The range is every string from the prefix up to the one after it, since `;`
+    // follows `:`. The parse below keeps the filter exact.
+    let mut params = HashMap::new();
+    params.insert("lo".to_owned(), Value::String(WIKI_PAGE_ID_PREFIX.into()));
+    params.insert(
+        "hi".to_owned(),
+        Value::String(format!("{}{}", &WIKI_PAGE_ID_PREFIX[..WIKI_PAGE_ID_PREFIX.len() - 1], ";").into()),
+    );
+    let stamps = layer
+        .execute_query_with_params(
+            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi \
+             RETURN n.canonical_id, n.inserted_at, n.retired_at",
+            params,
+        )
+        .map_err(storage)?;
+    let mut layer_last_write: Option<i64> = None;
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for row in stamps.rows() {
+        let Some(Value::String(id)) = row.first() else {
+            continue;
+        };
+        let Some(parsed) = parse_section_id(id) else {
+            continue;
+        };
+        if parsed.namespace != PageNamespace::WikiPage {
+            continue;
+        }
+        for value in row.iter().skip(1) {
+            if let Value::Int64(at) = value {
+                layer_last_write = Some(layer_last_write.map_or(*at, |last| last.max(*at)));
+            }
+        }
+        if parsed.page_key == page_key {
+            ids.insert(id.to_string());
+        }
+    }
+
+    let mut copies = Vec::new();
+    for id in ids {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(id.clone().into()));
+        let result = layer
+            .execute_query_with_params("MATCH (n {canonical_id: $cid}) RETURN properties(n)", params)
+            .map_err(storage)?;
+        for row in result.rows() {
+            let Some(Value::Map(properties)) = row.first() else {
+                continue;
+            };
+            let int = |key: &str| match properties.get(&grafeo_common::types::PropertyKey::from(key)) {
+                Some(Value::Int64(at)) => Some(*at),
+                _ => None,
+            };
+            let body = match properties.get(&grafeo_common::types::PropertyKey::from("body")) {
+                Some(Value::String(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            let caller_keys: HashMap<String, Value> = properties
+                .iter()
+                .filter(|(key, _)| !is_server_written_key(key.as_ref()))
+                .map(|(key, value)| (key.to_string(), value.clone()))
+                .collect();
+            copies.push(PageCopy {
+                canonical_id: id.clone(),
+                inserted_at: int("inserted_at"),
+                retired_at: int("retired_at"),
+                body,
+                caller_keys_json: caller_keys_json(&caller_keys),
+            });
+        }
+    }
+    Ok(PageCopies {
+        copies,
+        layer_last_write,
+    })
+}
+
+/// The version token of a layer's live version of `page_key`. [`ABSENT_VERSION`] when the layer holds none.
+///
+/// The read side calls this to report a token with a page.
+pub(crate) fn layer_page_token(layer: &dyn Layer, page_key: &str) -> Result<String, PageWriteError> {
+    Ok(load_page_copies(layer, page_key)?.current_token())
+}
+
+/// One past write of a page: the copies live at its write time, and their token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageVersion {
+    pub write_time: i64,
+    pub token: String,
+    /// Indexes into [`PageCopies::copies`] of the copies live at this version.
+    pub members: Vec<usize>,
+}
+
+/// Every version of a page, oldest first, rebuilt from the `inserted_at` and `retired_at` spans of its copies.
+///
+/// A page write stamps all its inserts and retires with one write time, so each distinct stamp is one version: the
+/// copies live at it. A version with no live copy is the page after a delete, and has the token [`ABSENT_VERSION`].
+pub(crate) fn page_versions(copies: &[PageCopy]) -> Vec<PageVersion> {
+    let times: BTreeSet<i64> = copies
+        .iter()
+        .flat_map(|c| [c.inserted_at, c.retired_at])
+        .flatten()
+        .collect();
+    times
+        .into_iter()
+        .map(|time| {
+            let members: Vec<usize> = copies
+                .iter()
+                .enumerate()
+                .filter(|(_, copy)| copy.live_at(time))
+                .map(|(n, _)| n)
+                .collect();
+            let token = version_token(members.iter().map(|n| &copies[*n]));
+            PageVersion {
+                write_time: time,
+                token,
+                members,
+            }
+        })
+        .collect()
+}
+
+/// The token of the version just before the latest one. [`ABSENT_VERSION`] when there is no earlier version, since the
+/// page did not exist before its first write.
+pub(crate) fn previous_token(versions: &[PageVersion]) -> String {
+    match versions.len().checked_sub(2) {
+        Some(n) => versions[n].token.clone(),
+        None => ABSENT_VERSION.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------
+
+/// The token over a set of copies. [`ABSENT_VERSION`] for none.
+fn version_token<'a>(copies: impl IntoIterator<Item = &'a PageCopy>) -> String {
+    token_of(
+        copies
+            .into_iter()
+            .map(|c| (c.canonical_id.as_str(), c.body.as_str(), c.caller_keys_json.clone())),
+    )
+}
+
+/// The token over `(canonical_id, body, caller keys as canonical JSON)` entries.
+///
+/// The form is `v1:` and the hex SHA-256 of the entries sorted by ID, each field length-prefixed. The key set is the
+/// caller's. Keys the server writes, such as `last_ingested_at` and the embedding, are not in it.
+fn token_of<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str, String)>) -> String {
+    let mut entries: Vec<(&str, &str, String)> = entries.into_iter().collect();
+    if entries.is_empty() {
+        return ABSENT_VERSION.to_owned();
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = Sha256::new();
+    for (id, body, keys) in &entries {
+        for field in [id.as_bytes(), body.as_bytes(), keys.as_bytes()] {
+            hasher.update((field.len() as u64).to_be_bytes());
+            hasher.update(field);
+        }
+    }
+    format!("{VERSION_TOKEN_PREFIX}{:x}", hasher.finalize())
+}
+
+/// The caller keys as canonical JSON: keys sorted, no whitespace.
+fn caller_keys_json(keys: &HashMap<String, Value>) -> String {
+    let sorted: BTreeMap<&String, &Value> = keys.iter().collect();
+    let mut out = String::from("{");
+    for (n, (key, value)) in sorted.into_iter().enumerate() {
+        if n > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::Value::String(key.clone()).to_string());
+        out.push(':');
+        canonical_json(value, &mut out);
+    }
+    out.push('}');
+    out
+}
+
+fn canonical_json(value: &Value, out: &mut String) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int64(n) => out.push_str(&n.to_string()),
+        Value::Float64(f) => out.push_str(&format!("{f:?}")),
+        Value::String(s) => out.push_str(&serde_json::Value::String(s.to_string()).to_string()),
+        Value::List(items) => {
+            out.push('[');
+            for (n, item) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Map(map) => {
+            out.push('{');
+            for (n, (key, item)) in map.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::Value::String(key.to_string()).to_string());
+                out.push(':');
+                canonical_json(item, out);
+            }
+            out.push('}');
+        }
+        other => out.push_str(&serde_json::Value::String(format!("{other:?}")).to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commit: under the write lock
+// ---------------------------------------------------------------------------
+
+/// Where a page is written, and by whom.
+pub(crate) struct PageWriteTarget<'a> {
+    pub stack: &'a LayerStack,
+    /// The layer the page is written to. The caller has authorized it and provisioned it.
+    pub layer_id: &'a str,
+    /// The audit actor of every timeline entry.
+    pub actor: &'a str,
+}
+
+/// What a commit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutStatus {
+    /// At least one section was inserted, replaced or retired.
+    Written,
+    /// The layer already held exactly this page at the expected version. Nothing changed but `last_ingested_at`.
+    Unchanged,
+    /// The request had already landed: the layer holds this page, and the version before it was the expected one.
+    /// Nothing was written.
+    AlreadyApplied,
+}
+
+/// A retired section and the section that supersedes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Supersession {
+    pub successor: String,
+    pub retired: String,
+    pub method: &'static str,
+}
+
+/// The result of a page write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PagePutOutcome {
+    pub page_key: String,
+    /// The layer written.
+    pub layer_id: String,
+    /// The version token of the layer after the call.
+    pub version: String,
+    pub status: PutStatus,
+    /// The one write time of the call. `None` when nothing was written.
+    pub write_time: Option<i64>,
+    pub title: String,
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub unchanged: Vec<String>,
+    /// The sections the new version dropped, now retired.
+    pub retired: Vec<String>,
+    pub superseded: Vec<Supersession>,
+}
+
+/// Writes a prepared page to the target layer. The caller holds the write lock.
+///
+/// `expected_version` is the token the caller last read, or [`ABSENT_VERSION`] for a first put. It is compared here,
+/// under the lock. A mismatch is refused, naming the current token, unless the request had already landed.
+///
+/// Every refusal that can be known is made before the first write: the version, the binding decrees, and the copies
+/// the lineage edges would pin. Past that point a failure is a storage fault.
+///
+/// One write time stamps every insert and retire of the call. It is the later of the clock and one past the layer's
+/// latest page stamp, so write times are strictly increasing per layer.
+pub(crate) fn commit_page_put(
+    target: &PageWriteTarget<'_>,
+    expected_version: &str,
+    page: &PreparedPage,
+) -> Result<PagePutOutcome, PageWriteError> {
+    if expected_version.is_empty() {
+        return Err(invalid(format!(
+            "page {} needs `expected_version`. Pass the version you read, or `{ABSENT_VERSION}` for a page \
+            that does not exist yet",
+            page.page_key
+        )));
+    }
+    let layer = target
+        .stack
+        .get_layer(target.layer_id)
+        .ok_or_else(|| PageWriteError::Storage(format!("layer not found: {}", target.layer_id)))?;
+    let before = load_page_copies(layer, &page.page_key)?;
+    let current = before.current_token();
+
+    let outcome_base = |status: PutStatus, version: String| PagePutOutcome {
+        page_key: page.page_key.clone(),
+        layer_id: target.layer_id.to_owned(),
+        version,
+        status,
+        write_time: None,
+        title: page.title.clone(),
+        created: Vec::new(),
+        updated: Vec::new(),
+        unchanged: Vec::new(),
+        retired: Vec::new(),
+        superseded: Vec::new(),
+    };
+
+    if expected_version != current {
+        let versions = page_versions(&before.copies);
+        if page.token == current && previous_token(&versions) == expected_version {
+            return Ok(outcome_base(PutStatus::AlreadyApplied, current));
+        }
+        return Err(PageWriteError::VersionMismatch {
+            page_key: page.page_key.clone(),
+            layer_id: target.layer_id.to_owned(),
+            expected: expected_version.to_owned(),
+            current,
+        });
+    }
+
+    // Everything that can refuse runs before the first write, so a refusal leaves no partial page.
+    for section in &page.sections {
+        target
+            .stack
+            .check_binding_decree(target.layer_id, &section.canonical_id)
+            .map_err(|e| match e {
+                elastane_engine::Error::DecreeBlocksWrite { .. } => PageWriteError::DecreeBlocked(format!(
+                    "page {} cannot be written: {e}. Nothing was written",
+                    page.page_key
+                )),
+                other => storage(other),
+            })?;
+    }
+    check_instances_unambiguous(&page.page_key, &before.copies)?;
+
+    let new_ids: BTreeSet<&str> = page.sections.iter().map(|s| s.canonical_id.as_str()).collect();
+    let live: BTreeMap<&str, &PageCopy> = before.live().map(|c| (c.canonical_id.as_str(), c)).collect();
+    // Every live section the new version lacks, old `#hash` sub-chunks of an edited split section included. It is
+    // read here, under the lock, and not before the embedding call.
+    let absent: Vec<&PageCopy> = live
+        .iter()
+        .filter(|(id, _)| !new_ids.contains(*id))
+        .map(|(_, copy)| *copy)
+        .collect();
+    for copy in &absent {
+        if copy.inserted_at.is_none() {
+            return Err(PageWriteError::Storage(format!(
+                "section `{}` of page {} is live and has no `inserted_at` stamp, so it cannot be retired as one version",
+                copy.canonical_id, page.page_key
+            )));
+        }
+    }
+
+    let write_time = before
+        .layer_last_write
+        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let now_ms = now_epoch_millis();
+    let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
+
+    let mut outcome = outcome_base(PutStatus::Unchanged, current);
+    for section in &page.sections {
+        let existing = if layer
+            .node_by_canonical_id(&section.canonical_id)
+            .map_err(storage)?
+            .is_some()
+        {
+            Some(
+                layer
+                    .export_subgraph(&section.canonical_id)
+                    .map_err(storage)?
+                    .properties,
+            )
+        } else {
+            None
+        };
+        let properties = compose_properties(
+            MemoryDraft {
+                canonical_id: section.canonical_id.clone(),
+                body: section.body.clone(),
+                memory_type: Some(SECTION_MEMORY_TYPE.to_owned()),
+                caller_keys: section.caller_keys.clone(),
+                embedding: section.embedding.clone(),
+                embedding_config_id: section.embedding.as_ref().and(page.embedding_config_id),
+                scan: section.scan.clone(),
+                decree_strength: None,
+                extraction_group: None,
+                created_at: Some(now_ms),
+                last_ingested_at: Some(now_ms),
+            },
+            existing.as_ref(),
+        );
+        let (id, upserted) = target
+            .stack
+            .upsert_node_at(
+                target.layer_id,
+                "Memory",
+                properties,
+                &non_diffable,
+                target.actor,
+                Some(write_time),
+            )
+            .map_err(storage)?;
+        match upserted {
+            UpsertOutcome::Created => outcome.created.push(id),
+            UpsertOutcome::Updated => outcome.updated.push(id),
+            UpsertOutcome::Unchanged => {
+                // The primitive writes nothing for an unchanged node, so the stamp is touched directly.
+                let mut params = HashMap::new();
+                params.insert("cid".to_owned(), Value::String(id.clone().into()));
+                params.insert("now".to_owned(), Value::Int64(now_ms));
+                layer
+                    .execute_query_with_params(
+                        "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.last_ingested_at = $now",
+                        params,
+                    )
+                    .map_err(storage)?;
+                outcome.unchanged.push(id);
+            }
+        }
+    }
+
+    let mut retired_texts = Vec::with_capacity(absent.len());
+    for copy in &absent {
+        let removed = target
+            .stack
+            .remove_node_at(target.layer_id, &copy.canonical_id, target.actor, Some(write_time))
+            .map_err(storage)?;
+        if !removed {
+            return Err(PageWriteError::Storage(format!(
+                "section `{}` of page {} was live under the lock and could not be retired",
+                copy.canonical_id, page.page_key
+            )));
+        }
+        outcome.retired.push(copy.canonical_id.clone());
+        retired_texts.push(PageSectionText {
+            canonical_id: copy.canonical_id.clone(),
+            body: copy.body.clone(),
+        });
+    }
+
+    // Only sections this call created can supersede a retired one. A section live before the call, changed or not,
+    // would match an unchanged sibling by anchor stem.
+    let created_texts: Vec<PageSectionText> = page
+        .sections
+        .iter()
+        .filter(|s| outcome.created.contains(&s.canonical_id))
+        .map(|s| PageSectionText {
+            canonical_id: s.canonical_id.clone(),
+            body: s.body.clone(),
+        })
+        .collect();
+    let candidates = classify_page_successors(
+        &page.slug,
+        &retired_texts,
+        &created_texts,
+        &LineageHeuristicConfig::default(),
+    );
+    for candidate in candidates {
+        let Some(successor) = &candidate.successor_canonical_id else {
+            continue;
+        };
+        let retired_at_insert = absent
+            .iter()
+            .find(|c| c.canonical_id == candidate.orphan_canonical_id)
+            .and_then(|c| c.inserted_at)
+            .ok_or_else(|| {
+                PageWriteError::Storage(format!(
+                    "retired section `{}` has no stamp to pin a lineage edge to",
+                    candidate.orphan_canonical_id
+                ))
+            })?;
+        let linked = target
+            .stack
+            .insert_edge_between_instances(
+                target.layer_id,
+                &NodeInstance {
+                    canonical_id: successor,
+                    inserted_at: write_time,
+                },
+                &NodeInstance {
+                    canonical_id: &candidate.orphan_canonical_id,
+                    inserted_at: retired_at_insert,
+                },
+                SUPERSEDES_EDGE_TYPE,
+                build_heuristic_edge_properties(&candidate, now_ms),
+                target.actor,
+            )
+            .map_err(storage)?;
+        if !linked {
+            return Err(PageWriteError::Storage(format!(
+                "no lineage edge could be written from `{successor}` to `{}`",
+                candidate.orphan_canonical_id
+            )));
+        }
+        outcome.superseded.push(Supersession {
+            successor: successor.clone(),
+            retired: candidate.orphan_canonical_id.clone(),
+            method: candidate.method,
+        });
+    }
+
+    if !outcome.created.is_empty() || !outcome.updated.is_empty() || !outcome.retired.is_empty() {
+        outcome.status = PutStatus::Written;
+        outcome.write_time = Some(write_time);
+    }
+    // The state after the write follows from what the call wrote, so it is derived and not read again.
+    let mut after = before.clone();
+    for copy in &mut after.copies {
+        let replaced = copy.is_live() && outcome.updated.contains(&copy.canonical_id);
+        let dropped = copy.is_live() && outcome.retired.contains(&copy.canonical_id);
+        if replaced || dropped {
+            copy.retired_at = Some(write_time);
+        }
+    }
+    for section in &page.sections {
+        if outcome.created.contains(&section.canonical_id) || outcome.updated.contains(&section.canonical_id) {
+            after.copies.push(PageCopy {
+                canonical_id: section.canonical_id.clone(),
+                inserted_at: Some(write_time),
+                retired_at: None,
+                body: section.body.clone(),
+                caller_keys_json: caller_keys_json(&section.caller_keys),
+            });
+        }
+    }
+    outcome.version = after.current_token();
+    Ok(outcome)
+}
+
+/// Refuses a page that holds two copies of one section with one `inserted_at`. A lineage edge could not pin either.
+fn check_instances_unambiguous(page_key: &str, copies: &[PageCopy]) -> Result<(), PageWriteError> {
+    let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
+    for copy in copies {
+        if let Some(at) = copy.inserted_at {
+            if !seen.insert((copy.canonical_id.as_str(), at)) {
+                return Err(PageWriteError::Storage(format!(
+                    "page {page_key} holds two copies of `{}` stamped {at}",
+                    copy.canonical_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use elastane_core::{DecreeStrength, LayerId, Priority};
+    use elastane_layer::SeparateDbLayer;
+
+    use super::*;
+
+    // ── Fixtures ────────────────────────────────────────────────────
+
+    const LAYER: &str = "alice";
+    const SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
+
+    fn stack() -> LayerStack {
+        let mut stack = LayerStack::new();
+        for (name, priority) in [("shared", 0), (LAYER, 10)] {
+            stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
+                LayerId::new(name).unwrap(),
+                Priority::new(priority),
+            )));
+        }
+        stack
+    }
+
+    fn target(stack: &LayerStack) -> PageWriteTarget<'_> {
+        PageWriteTarget {
+            stack,
+            layer_id: LAYER,
+            actor: "tester",
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestEmbedder {
+        kinds: Arc<Mutex<Vec<EmbedKind>>>,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for TestEmbedder {
+        async fn embed(
+            &self,
+            texts: &[&str],
+            kind: EmbedKind,
+            _progress: Option<&elastane_inference::ProgressCallback>,
+        ) -> elastane_inference::Result<Vec<Vec<f32>>> {
+            self.kinds.lock().unwrap().push(kind);
+            *self.calls.lock().unwrap() += 1;
+            Ok(texts.iter().map(|t| vec![t.len() as f32, 1.0, 0.0, 0.5]).collect())
+        }
+
+        fn model_id(&self) -> &str {
+            "test-embedder"
+        }
+
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    async fn prepare_with(
+        slug: &str,
+        markdown: &str,
+        policy: SecretScanPolicy,
+        embedder: Option<&dyn EmbeddingProvider>,
+    ) -> Result<PreparedPage, PageWriteError> {
+        let allowlist = Allowlist::empty();
+        prepare_page_put(&PagePutInput {
+            slug,
+            markdown,
+            scan: ScanSettings {
+                allowlist: &allowlist,
+                policy,
+                context_chars: 32,
+            },
+            embedder,
+            embedding_config_id: embedder.map(|_| 7),
+        })
+        .await
+    }
+
+    async fn prepare(slug: &str, markdown: &str) -> Result<PreparedPage, PageWriteError> {
+        prepare_with(slug, markdown, SecretScanPolicy::Reject, None).await
+    }
+
+    /// Prepares and commits a page, returning the commit result.
+    async fn put(
+        stack: &LayerStack,
+        slug: &str,
+        markdown: &str,
+        expected: &str,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        let page = prepare(slug, markdown).await?;
+        commit_page_put(&target(stack), expected, &page)
+    }
+
+    fn token_of_page(stack: &LayerStack, slug: &str) -> String {
+        layer_page_token(stack.get_layer(LAYER).unwrap(), &format!("wiki:page:{slug}")).unwrap()
+    }
+
+    fn copies_of(stack: &LayerStack, slug: &str) -> PageCopies {
+        load_page_copies(stack.get_layer(LAYER).unwrap(), &format!("wiki:page:{slug}")).unwrap()
+    }
+
+    fn live_ids(stack: &LayerStack, slug: &str) -> Vec<String> {
+        let mut ids: Vec<String> = copies_of(stack, slug).live().map(|c| c.canonical_id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn node_properties(stack: &LayerStack, id: &str) -> HashMap<String, Value> {
+        stack.get_layer(LAYER).unwrap().export_subgraph(id).unwrap().properties
+    }
+
+    fn text_prop(stack: &LayerStack, id: &str, key: &str) -> String {
+        match node_properties(stack, id).get(key) {
+            Some(Value::String(s)) => s.to_string(),
+            other => panic!("{id}.{key} is {other:?}"),
+        }
+    }
+
+    /// The `SUPERSEDES` edges in the layer as `(from, from_inserted_at, to, to_inserted_at, to_retired_at)`.
+    fn supersedes_edges(stack: &LayerStack) -> Vec<(String, i64, String, i64, Option<i64>)> {
+        let result = stack
+            .get_layer(LAYER)
+            .unwrap()
+            .execute_query(
+                "MATCH (a)-[r:SUPERSEDES]->(b) \
+                 RETURN a.canonical_id, a.inserted_at, b.canonical_id, b.inserted_at, b.retired_at",
+            )
+            .unwrap();
+        let mut edges: Vec<_> = result
+            .rows()
+            .iter()
+            .map(|row| {
+                let text = |n: usize| match &row[n] {
+                    Value::String(s) => s.to_string(),
+                    other => panic!("expected text, got {other:?}"),
+                };
+                let int = |n: usize| match &row[n] {
+                    Value::Int64(i) => *i,
+                    other => panic!("expected int, got {other:?}"),
+                };
+                let retired = match &row[4] {
+                    Value::Int64(i) => Some(*i),
+                    _ => None,
+                };
+                (text(0), int(1), text(2), int(3), retired)
+            })
+            .collect();
+        edges.sort();
+        edges
+    }
+
+    fn expect_invalid(error: PageWriteError) -> String {
+        match error {
+            PageWriteError::Invalid(message) => message,
+            other => panic!("expected an invalid request, got {other:?}"),
+        }
+    }
+
+    const SIMPLE: &str = "# Guide\n\nIntro text.\n\n## Setup\n\nSetup text.\n";
+
+    /// A paragraph of 500 words with no trailing space, so identical paragraphs stay identical after trimming.
+    fn words(word: &str) -> String {
+        vec![word; 500].join(" ")
+    }
+
+    // ── The slug ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_slug_that_is_missing_over_long_or_not_normalized_is_refused_with_the_page_key() {
+        for (slug, fragment) in [
+            ("", "wiki:page:"),
+            ("C++", "wiki:page:C++"),
+            ("My Page", "wiki:page:My Page"),
+            ("a:b", "wiki:page:a:b"),
+        ] {
+            let message = expect_invalid(prepare(slug, SIMPLE).await.unwrap_err());
+            assert!(message.contains(fragment), "{slug}: {message}");
+        }
+        let long = "a".repeat(elastane_core::WIKI_SLUG_BYTE_CAP + 1);
+        let message = expect_invalid(prepare(&long, SIMPLE).await.unwrap_err());
+        assert!(message.contains("cap"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_slug_in_any_script_makes_a_page() {
+        let stack = stack();
+        let outcome = put(&stack, "日本語-ガイド", "# 概要\n\n本文です。\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        assert_eq!(outcome.page_key, "wiki:page:日本語-ガイド");
+        assert_eq!(live_ids(&stack, "日本語-ガイド"), ["wiki:page:日本語-ガイド:概要"]);
+    }
+
+    // ── The text ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn an_empty_whitespace_only_or_frontmatter_only_text_is_refused() {
+        for markdown in [
+            "",
+            "   \n\n\t",
+            "---\ntitle: Only\n---\n",
+            "---\ntitle: Only\n---\n\n   \n",
+        ] {
+            let message = expect_invalid(prepare("p", markdown).await.unwrap_err());
+            assert!(message.contains("wiki:page:p"), "{markdown:?}: {message}");
+            assert!(message.contains("delete"), "{markdown:?}: {message}");
+        }
+        // Headings with nothing under them hold no section either.
+        let message = expect_invalid(prepare("p", "# Title\n").await.unwrap_err());
+        assert!(message.contains("no text"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn malformed_frontmatter_is_refused() {
+        let message = expect_invalid(prepare("p", "---\n: : [\n---\n\nbody\n").await.unwrap_err());
+        assert!(message.contains("frontmatter"), "{message}");
+        let message = expect_invalid(prepare("p", "---\n- a\n- b\n---\n\nbody\n").await.unwrap_err());
+        assert!(message.contains("mapping"), "{message}");
+    }
+
+    // ── The headings ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn duplicate_sibling_headings_are_refused_naming_each_one() {
+        let markdown = "# Guide\n\n## Example\n\nOne.\n\n## Example\n\nTwo.\n\n## C++\n\nThree.\n\n## C\n\nFour.\n";
+        let message = expect_invalid(prepare("p", markdown).await.unwrap_err());
+        assert!(message.contains("`Guide > Example`, `Guide > Example`"), "{message}");
+        assert!(message.contains("`Guide > C++`, `Guide > C`"), "{message}");
+        assert!(
+            message.contains("guide/example") && message.contains("guide/c"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heading_with_no_letters_or_digits_is_refused() {
+        let message = expect_invalid(prepare("p", "# Guide\n\n## !!!\n\nText.\n").await.unwrap_err());
+        assert!(message.contains("\"!!!\""), "{message}");
+        assert!(message.contains("letters or digits"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_section_ends_at_the_next_heading_line_whatever_the_heading_holds() {
+        // The ingest chunker keeps a `#` of the next deeper heading in the body. A page the agent writes must not.
+        let page = prepare("p", "# C#\n\nText.\n\n## Next\n\nMore.\n\n### F# Notes\n\nLast.\n")
+            .await
+            .unwrap();
+        let bodies: Vec<&str> = page.sections.iter().map(|s| s.body.as_str()).collect();
+        assert_eq!(bodies, ["Text.", "More.", "Last."]);
+        let anchors: Vec<&str> = page.sections.iter().map(|s| s.anchor.as_str()).collect();
+        assert_eq!(anchors, ["c", "c/next", "c/next/f-notes"]);
+    }
+
+    #[tokio::test]
+    async fn the_same_heading_under_two_parents_makes_two_anchors() {
+        let stack = stack();
+        let markdown = "# A\n\n### Notes\n\nOne.\n\n# B\n\n### Notes\n\nTwo.\n";
+        put(&stack, "p", markdown, ABSENT_VERSION).await.unwrap();
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:a/notes", "wiki:page:p:b/notes"]);
+    }
+
+    #[tokio::test]
+    async fn headings_in_any_script_make_anchors() {
+        let stack = stack();
+        put(&stack, "p", "# Привет Мир\n\n## Ελληνικά\n\nText.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:привет-мир/ελληνικά"]);
+    }
+
+    #[tokio::test]
+    async fn text_before_the_first_heading_takes_the_root_anchor() {
+        let stack = stack();
+        put(&stack, "p", "Preamble.\n\n# Guide\n\nBody.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:_root", "wiki:page:p:guide"]);
+    }
+
+    // ── The stored keys ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn sections_carry_the_agent_wiki_coordinates_and_no_document_prefix() {
+        let stack = stack();
+        put(&stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let id = "wiki:page:guide:guide/setup";
+        let props = node_properties(&stack, id);
+        assert_eq!(text_prop(&stack, id, "source_system"), "agent-wiki");
+        assert_eq!(text_prop(&stack, id, "source_page_id"), "guide");
+        assert_eq!(text_prop(&stack, id, "source_file"), "");
+        assert_eq!(text_prop(&stack, id, "section_anchor"), "guide/setup");
+        assert_eq!(text_prop(&stack, id, "body"), "Setup text.");
+        assert_eq!(text_prop(&stack, "wiki:page:guide:guide", "body"), "Intro text.");
+        assert_eq!(text_prop(&stack, id, "title"), "Guide");
+        assert_eq!(text_prop(&stack, id, "sub_chunk_index"), "0");
+        assert_eq!(text_prop(&stack, id, "body_offset"), "0");
+        assert_eq!(text_prop(&stack, id, "memory_type"), "semantic");
+        assert_eq!(
+            props.get("heading_path_list"),
+            Some(&Value::List(
+                vec![Value::String("Guide".into()), Value::String("Setup".into())].into()
+            ))
+        );
+        assert!(!text_prop(&stack, id, "body").contains("[Document:"));
+        assert!(!props.contains_key("page_frontmatter"));
+        assert!(!props.contains_key("path_alias"));
+    }
+
+    #[tokio::test]
+    async fn an_unsplit_chunk_and_a_first_sub_chunk_have_offset_zero() {
+        // Three paragraphs of 500 words: the first chunk holds one, and each later chunk starts with the heading lines.
+        let paragraph = words("word");
+        let markdown = format!("# Big\n\n{paragraph}\n\n{paragraph}\n\n{paragraph}\n");
+        let page = prepare("p", &markdown).await.unwrap();
+        assert_eq!(page.sections.len(), 3);
+        let offsets: Vec<String> = page
+            .sections
+            .iter()
+            .map(|s| match s.caller_keys.get("body_offset") {
+                Some(Value::String(s)) => s.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let indexes: Vec<String> = page
+            .sections
+            .iter()
+            .map(|s| match s.caller_keys.get("sub_chunk_index") {
+                Some(Value::String(s)) => s.to_string(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(indexes, ["0", "1", "2"]);
+        assert_eq!(offsets[0], "0");
+        assert_eq!(offsets[1], "# Big\n\n".len().to_string());
+        assert_eq!(offsets[2], "# Big\n\n".len().to_string());
+        // The first sub-chunk has no prefix at all.
+        assert!(page.sections[0].body.starts_with("word"));
+        assert!(page.sections[1].body.starts_with("# Big\n\nword"));
+    }
+
+    #[tokio::test]
+    async fn identical_sub_chunks_in_a_section_get_distinct_ids_and_the_first_keeps_the_plain_hash() {
+        let paragraph = words("word");
+        let markdown = format!("# Big\n\n{paragraph}\n\n{paragraph}\n\n{paragraph}\n");
+        let page = prepare("p", &markdown).await.unwrap();
+        let ids: Vec<&str> = page.sections.iter().map(|s| s.canonical_id.as_str()).collect();
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 3, "{ids:?}");
+        // Chunks 1 and 2 have identical text. The first of the two has the plain hash.
+        assert_eq!(page.sections[1].body, page.sections[2].body);
+        let plain = elastane_core::sub_chunk_hash(&page.sections[1].body);
+        assert_eq!(ids[1], format!("wiki:page:p:big#{plain}"));
+        assert_ne!(ids[2], ids[1]);
+        for id in &ids {
+            let parsed = parse_section_id(id).unwrap();
+            assert_eq!(parsed.anchor, "big");
+            assert!(parsed.sub_chunk_hash.is_some());
+        }
+        // The page writes, and reads back as three live sections.
+        let stack = stack();
+        commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        assert_eq!(live_ids(&stack, "p").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_twin_appearing_does_not_move_the_first_copys_id() {
+        let paragraph = words("word");
+        let other = words("other");
+        let two = format!("# Big\n\n{paragraph}\n\n{other}\n");
+        let three = format!("# Big\n\n{paragraph}\n\n{other}\n\n{other}\n");
+        let a = prepare("p", &two).await.unwrap();
+        let b = prepare("p", &three).await.unwrap();
+        // The split changed the section's chunk total, but the plain hash is a function of the text.
+        assert_eq!(a.sections[1].body, b.sections[1].body);
+        assert_eq!(a.sections[1].canonical_id, b.sections[1].canonical_id);
+        assert_ne!(b.sections[2].canonical_id, b.sections[1].canonical_id);
+    }
+
+    // ── Frontmatter ─────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn frontmatter_is_stored_verbatim_and_typed_with_nothing_consumed() {
+        let stack = stack();
+        let block = "id: 12345\npage_id: 12345\npage-id: 12345\nurl: https://example.test/x\nstatus: draft\ncreated: 2026-10-01\ndate: 2026-10-02\nTags: [a, b]\nversion: 1.10\ntitle: Real Title";
+        let markdown = format!("---\n{block}\n---\n\n# Heading\n\nBody text.\n");
+        let outcome = put(&stack, "p", &markdown, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.version, prepare("p", &markdown).await.unwrap().token);
+        let id = "wiki:page:p:heading";
+        let props = node_properties(&stack, id);
+        // The raw block is stored whole.
+        assert_eq!(text_prop(&stack, id, PAGE_FRONTMATTER_KEY), block);
+        // Identity keys pass through and change nothing about the page's own identity.
+        assert_eq!(text_prop(&stack, id, "source_page_id"), "p");
+        assert_eq!(props.get("frontmatter.id"), Some(&Value::Int64(12345)));
+        assert_eq!(props.get("frontmatter.page_id"), Some(&Value::Int64(12345)));
+        assert_eq!(props.get("frontmatter.page-id"), Some(&Value::Int64(12345)));
+        assert_eq!(text_prop(&stack, id, "frontmatter.url"), "https://example.test/x");
+        assert_eq!(text_prop(&stack, id, "frontmatter.status"), "draft");
+        assert_eq!(text_prop(&stack, id, "frontmatter.created"), "2026-10-01");
+        assert_eq!(text_prop(&stack, id, "frontmatter.date"), "2026-10-02");
+        assert_eq!(text_prop(&stack, id, "frontmatter.title"), "Real Title");
+        // Keys are lowercased and values typed.
+        assert_eq!(
+            props.get("frontmatter.tags"),
+            Some(&Value::List(
+                vec![Value::String("a".into()), Value::String("b".into())].into()
+            ))
+        );
+        assert_eq!(props.get("frontmatter.version"), Some(&Value::Float64(1.1)));
+        // The title key takes the frontmatter title.
+        assert_eq!(text_prop(&stack, id, "title"), "Real Title");
+        // `source_url` is not read from `url`.
+        assert!(!props.contains_key("source_url"));
+        // The raw block is on every chunk.
+        let other = "---\ntitle: T\n---\n\n# A\n\nOne.\n\n# B\n\nTwo.\n";
+        put(&stack, "q", other, ABSENT_VERSION).await.unwrap();
+        for id in live_ids(&stack, "q") {
+            assert_eq!(text_prop(&stack, &id, PAGE_FRONTMATTER_KEY), "title: T");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_title_is_frontmatter_then_the_first_h1_then_the_slug() {
+        let with_fm = prepare("slug", "---\ntitle: From Frontmatter\n---\n\n# From H1\n\nBody.\n")
+            .await
+            .unwrap();
+        assert_eq!(with_fm.title, "From Frontmatter");
+        let with_h1 = prepare("slug", "Preamble.\n\n## Not Level One\n\nText.\n\n# From H1\n\nBody.\n")
+            .await
+            .unwrap();
+        assert_eq!(with_h1.title, "From H1");
+        let neither = prepare("slug", "## Only Level Two\n\nBody.\n").await.unwrap();
+        assert_eq!(neither.title, "slug");
+        for section in &with_h1.sections {
+            assert_eq!(section.caller_keys.get("title"), Some(&Value::String("From H1".into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decree_key_or_a_case_collision_in_frontmatter_is_refused() {
+        let message = expect_invalid(
+            prepare("p", "---\n_decree_strength: binding\n---\n\nBody.\n")
+                .await
+                .unwrap_err(),
+        );
+        assert!(message.contains("decree"), "{message}");
+        let message = expect_invalid(
+            prepare("p", "---\nTags: [a]\ntags: [b]\n---\n\nBody.\n")
+                .await
+                .unwrap_err(),
+        );
+        assert!(message.contains("`Tags`") && message.contains("`tags`"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn typed_frontmatter_is_derived_from_the_redacted_block() {
+        let markdown = format!("---\nnote: key {SECRET}\n---\n\nBody.\n");
+        let page = prepare_with("p", &markdown, SecretScanPolicy::Redact, None)
+            .await
+            .unwrap();
+        let section = &page.sections[0];
+        let raw = match section.caller_keys.get(PAGE_FRONTMATTER_KEY) {
+            Some(Value::String(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        };
+        let typed = match section.caller_keys.get("frontmatter.note") {
+            Some(Value::String(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!raw.contains(SECRET) && !typed.contains(SECRET), "{raw} / {typed}");
+        assert!(raw.contains("[REDACTED:"), "{raw}");
+        // The two agree.
+        assert_eq!(raw, format!("note: {typed}"));
+        assert!(section.scan.is_some());
+    }
+
+    // ── Secrets ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_secret_is_rejected_redacted_or_flagged_by_policy() {
+        let markdown = format!("# Guide\n\nThe key is {SECRET}.\n");
+        let err = prepare_with("p", &markdown, SecretScanPolicy::Reject, None)
+            .await
+            .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(!message.contains(SECRET), "{message}");
+
+        let redacted = prepare_with("p", &markdown, SecretScanPolicy::Redact, None)
+            .await
+            .unwrap();
+        assert!(!redacted.sections[0].body.contains(SECRET));
+        assert!(redacted.sections[0].body.contains("[REDACTED:"));
+
+        let flagged = prepare_with("p", &markdown, SecretScanPolicy::Flag, None)
+            .await
+            .unwrap();
+        assert!(flagged.sections[0].body.contains(SECRET));
+        assert!(flagged.sections[0].scan.is_some());
+    }
+
+    #[tokio::test]
+    async fn redaction_moves_the_body_offset_of_a_later_chunk() {
+        // The heading lines that a later chunk repeats hold the secret, so redaction moves the cut.
+        let paragraph = words("word");
+        let markdown = format!("# Key {SECRET}\n\n{paragraph}\n\n{paragraph}\n");
+        let page = prepare_with("p", &markdown, SecretScanPolicy::Redact, None)
+            .await
+            .unwrap();
+        assert_eq!(page.sections.len(), 2);
+        let offset = |section: &PreparedSection| -> usize {
+            match section.caller_keys.get("body_offset") {
+                Some(Value::String(s)) => s.parse().unwrap(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(offset(&page.sections[0]), 0);
+        let second = &page.sections[1];
+        let cut = offset(second);
+        assert!(!second.body.contains(SECRET));
+        let prefix = &second.body[..cut];
+        assert!(
+            prefix.starts_with("# Key [REDACTED:") && prefix.ends_with("\n\n"),
+            "{prefix:?}"
+        );
+        assert!(second.body[cut..].starts_with("word"));
+        // The raw cut would have fallen inside the marker.
+        assert_ne!(cut, "# Key AKIAIOSFODNN7EXAMPLE\n\n".len());
+    }
+
+    // ── Bounds ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_page_over_the_chunk_limit_is_refused_naming_the_bound_and_the_count() {
+        let mut markdown = String::new();
+        for n in 0..=PAGE_MAX_CHUNKS {
+            markdown.push_str(&format!("## Section {n}\n\nText.\n\n"));
+        }
+        match prepare("p", &markdown).await.unwrap_err() {
+            PageWriteError::TooLarge(message) => {
+                assert!(
+                    message.contains(&format!("{} chunks", PAGE_MAX_CHUNKS + 1)),
+                    "{message}"
+                );
+                assert!(message.contains(&format!("{PAGE_MAX_CHUNKS} chunk limit")), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // At the limit, the page is accepted.
+        let mut at_limit = String::new();
+        for n in 0..PAGE_MAX_CHUNKS {
+            at_limit.push_str(&format!("## Section {n}\n\nText.\n\n"));
+        }
+        assert_eq!(prepare("p", &at_limit).await.unwrap().sections.len(), PAGE_MAX_CHUNKS);
+    }
+
+    #[tokio::test]
+    async fn a_page_over_the_byte_limit_is_refused_naming_the_bound_and_the_size() {
+        let markdown = format!("# Big\n\n{}\n", "x".repeat(PAGE_PUT_MAX_BYTES + 10));
+        match prepare("p", &markdown).await.unwrap_err() {
+            PageWriteError::TooLarge(message) => {
+                assert!(
+                    message.contains(&format!("{PAGE_PUT_MAX_BYTES} byte limit")),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!("{} bytes", PAGE_PUT_MAX_BYTES + 10)),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_byte_bound_is_measured_after_redaction() {
+        // A private key block is much longer than its marker. The text is over the bound raw and under it redacted.
+        let key_body = "A".repeat(400);
+        let key = format!("-----BEGIN RSA PRIVATE KEY-----\n{key_body}\n-----END RSA PRIVATE KEY-----");
+        let filler = "x".repeat(PAGE_PUT_MAX_BYTES - 100);
+        let markdown = format!("# Big\n\n{filler}\n\n{key}\n");
+        assert!(markdown.len() > PAGE_PUT_MAX_BYTES);
+        let page = prepare_with("p", &markdown, SecretScanPolicy::Redact, None)
+            .await
+            .unwrap();
+        let bytes: usize = page.sections.iter().map(|s| s.body.len()).sum();
+        assert!(bytes <= PAGE_PUT_MAX_BYTES, "{bytes}");
+        assert!(page.sections.iter().all(|s| !s.body.contains("PRIVATE KEY-----\nAAAA")));
+    }
+
+    #[test]
+    fn the_chunk_limit_is_the_one_a_whole_page_read_uses() {
+        // One constant serves the write and the read, so every accepted page can be read whole by chunk count.
+        assert_eq!(PAGE_MAX_CHUNKS, crate::page_service::PAGE_MAX_CHUNKS);
+        assert_eq!(PAGE_PUT_MAX_BYTES, PAGE_GET_MAX_BYTES);
+    }
+
+    // ── Citations ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn cites_are_stored_on_every_chunk_empty_when_there_are_none() {
+        let stack = stack();
+        let markdown = "# Notes\n\nSee [the setup](elastane:ingest:doc:docs:guide.md:setup/db) and [other](b.md#x).\n\n\
+                        ## Plain\n\nNo links here.\n";
+        let outcome = put(&stack, "p", markdown, ABSENT_VERSION).await.unwrap();
+        // Maps with null entries round-trip, so the stored token is the prepared one.
+        assert_eq!(outcome.version, prepare("p", markdown).await.unwrap().token);
+        let cites = |id: &str| match node_properties(&stack, id).get("cites") {
+            Some(Value::List(items)) => items.to_vec(),
+            other => panic!("{id}: {other:?}"),
+        };
+        let notes = cites("wiki:page:p:notes");
+        assert_eq!(notes.len(), 2);
+        let first = match &notes[0] {
+            Value::Map(map) => map.clone(),
+            other => panic!("{other:?}"),
+        };
+        let get = |key: &str| first.get(&grafeo_common::types::PropertyKey::from(key)).cloned();
+        assert_eq!(get("kind"), Some(Value::String("cite".into())));
+        assert_eq!(get("syntax"), Some(Value::String("md".into())));
+        assert_eq!(get("target"), Some(Value::String("ingest:doc:docs:guide.md".into())));
+        assert_eq!(get("fragment"), Some(Value::String("setup/db".into())));
+        assert!(matches!(get("raw"), Some(Value::String(_))));
+        // The other link is a `kind: link` entry.
+        match &notes[1] {
+            Value::Map(map) => assert_eq!(
+                map.get(&grafeo_common::types::PropertyKey::from("kind")),
+                Some(&Value::String("link".into()))
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(cites("wiki:page:p:notes/plain").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_citation_of_a_wiki_page_names_its_page_key_and_anchor() {
+        let page = prepare("p", "# Notes\n\nSee [x](elastane:wiki:page:other:intro/a#deadbeef).\n")
+            .await
+            .unwrap();
+        let cites = match page.sections[0].caller_keys.get("cites") {
+            Some(Value::List(items)) => items.to_vec(),
+            other => panic!("{other:?}"),
+        };
+        let Value::Map(entry) = &cites[0] else { panic!() };
+        let get = |key: &str| entry.get(&grafeo_common::types::PropertyKey::from(key)).cloned();
+        assert_eq!(get("target"), Some(Value::String("wiki:page:other".into())));
+        // The sub-chunk suffix is never part of an address.
+        assert_eq!(get("fragment"), Some(Value::String("intro/a".into())));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_citation_is_refused() {
+        let message = expect_invalid(
+            prepare("p", "# Notes\n\nBroken [cite](elastane:nowhere).\n")
+                .await
+                .unwrap_err(),
+        );
+        assert!(message.contains("malformed citation"), "{message}");
+        assert!(message.contains("wiki:page:p"), "{message}");
+        assert!(message.contains("notes"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn citations_are_extracted_from_redacted_text() {
+        let markdown = format!("# Notes\n\n[a {SECRET}](elastane:ingest:doc:d:f.md:x)\n");
+        let page = prepare_with("p", &markdown, SecretScanPolicy::Redact, None)
+            .await
+            .unwrap();
+        let rendered = format!("{:?}", page.sections[0].caller_keys.get("cites"));
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(rendered.contains("REDACTED"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_link_in_a_code_fence_is_no_citation() {
+        let page = prepare("p", "# Notes\n\n```\n[x](elastane:bad)\n```\n").await.unwrap();
+        assert_eq!(
+            page.sections[0].caller_keys.get("cites"),
+            Some(&Value::List(Vec::new().into()))
+        );
+    }
+
+    // ── Embedding ───────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn sections_are_embedded_as_documents_before_any_write() {
+        let embedder = TestEmbedder::default();
+        let page = prepare_with("p", SIMPLE, SecretScanPolicy::Reject, Some(&embedder))
+            .await
+            .unwrap();
+        assert_eq!(*embedder.kinds.lock().unwrap(), [EmbedKind::Document]);
+        assert_eq!(*embedder.calls.lock().unwrap(), 1);
+        assert!(page.sections.iter().all(|s| s.embedding.is_some()));
+
+        let stack = stack();
+        commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let props = node_properties(&stack, "wiki:page:p:guide");
+        assert!(matches!(props.get("embedding"), Some(Value::Vector(_))));
+        assert_eq!(props.get("embedding_config_id"), Some(&Value::Int64(7)));
+    }
+
+    #[tokio::test]
+    async fn a_refused_page_is_never_embedded() {
+        let embedder = TestEmbedder::default();
+        let _ = prepare_with("C++", SIMPLE, SecretScanPolicy::Reject, Some(&embedder)).await;
+        let _ = prepare_with("p", "", SecretScanPolicy::Reject, Some(&embedder)).await;
+        let _ = prepare_with("p", "# A\n\n## !!!\n\nx\n", SecretScanPolicy::Reject, Some(&embedder)).await;
+        let _ = prepare_with(
+            "p",
+            "# A\n\n[x](elastane:bad)\n",
+            SecretScanPolicy::Reject,
+            Some(&embedder),
+        )
+        .await;
+        let huge = format!("# Big\n\n{}\n", "x".repeat(PAGE_PUT_MAX_BYTES + 10));
+        let _ = prepare_with("p", &huge, SecretScanPolicy::Reject, Some(&embedder)).await;
+        assert_eq!(*embedder.calls.lock().unwrap(), 0);
+    }
+
+    // ── Writing ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_first_put_creates_every_section_and_returns_the_token() {
+        let stack = stack();
+        let outcome = put(&stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.status, PutStatus::Written);
+        assert_eq!(outcome.layer_id, LAYER);
+        assert_eq!(outcome.page_key, "wiki:page:guide");
+        assert_eq!(outcome.title, "Guide");
+        assert_eq!(outcome.created.len(), 2);
+        assert!(outcome.retired.is_empty() && outcome.superseded.is_empty());
+        assert_eq!(outcome.version, token_of_page(&stack, "guide"));
+        assert!(outcome.version.starts_with(VERSION_TOKEN_PREFIX));
+        // The token the request would produce is the token the layer holds.
+        assert_eq!(outcome.version, prepare("guide", SIMPLE).await.unwrap().token);
+        // Nothing landed in the other layer.
+        let other = copies_of_layer(&stack, "shared", "guide");
+        assert!(other.copies.is_empty());
+    }
+
+    fn copies_of_layer(stack: &LayerStack, layer: &str, slug: &str) -> PageCopies {
+        load_page_copies(stack.get_layer(layer).unwrap(), &format!("wiki:page:{slug}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_put_names_the_version_it_expects() {
+        let stack = stack();
+        let empty = expect_invalid(put(&stack, "p", SIMPLE, "").await.unwrap_err());
+        assert!(empty.contains("expected_version"), "{empty}");
+
+        // A first put that expects some other version, as if the page existed, is refused.
+        match put(&stack, "p", SIMPLE, "v1:abc").await.unwrap_err() {
+            PageWriteError::VersionMismatch {
+                page_key,
+                expected,
+                current,
+                ..
+            } => {
+                assert_eq!(page_key, "wiki:page:p");
+                assert_eq!(expected, "v1:abc");
+                assert_eq!(current, ABSENT_VERSION);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(live_ids(&stack, "p").is_empty());
+
+        // A put that expects the page to be absent, when it exists, is refused naming the current token.
+        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let err = put(&stack, "p", "# New\n\nOther.\n", ABSENT_VERSION).await.unwrap_err();
+        match &err {
+            PageWriteError::VersionMismatch { current, .. } => assert_eq!(current, &first.version),
+            other => panic!("{other:?}"),
+        }
+        let message = err.message();
+        assert!(
+            message.contains(&first.version) && message.contains("wiki:page:p"),
+            "{message}"
+        );
+        // Nothing changed.
+        assert_eq!(token_of_page(&stack, "p"), first.version);
+    }
+
+    #[tokio::test]
+    async fn a_put_that_changes_nothing_keeps_the_token_and_writes_no_copy() {
+        let stack = stack();
+        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let copies_before = copies_of(&stack, "p").copies.len();
+        let stamp_before = text_stamp(&stack, "wiki:page:p:guide/setup");
+
+        let second = put(&stack, "p", SIMPLE, &first.version).await.unwrap();
+        assert_eq!(second.status, PutStatus::Unchanged);
+        assert_eq!(second.version, first.version);
+        assert_eq!(second.write_time, None);
+        assert_eq!(second.unchanged.len(), 2);
+        assert!(second.created.is_empty() && second.updated.is_empty() && second.retired.is_empty());
+        assert_eq!(copies_of(&stack, "p").copies.len(), copies_before);
+        assert_eq!(token_of_page(&stack, "p"), first.version);
+        // `last_ingested_at` is touched, and the token ignores it.
+        assert!(text_stamp(&stack, "wiki:page:p:guide/setup") >= stamp_before);
+    }
+
+    fn text_stamp(stack: &LayerStack, id: &str) -> i64 {
+        match node_properties(stack, id).get("last_ingested_at") {
+            Some(Value::Int64(at)) => *at,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_put_touches_last_ingested_at_without_moving_the_token() {
+        let stack = stack();
+        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        // Age the stamp, then put the same text again.
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .execute_query("MATCH (n:Memory) SET n.last_ingested_at = 1")
+            .unwrap();
+        assert_eq!(token_of_page(&stack, "p"), first.version);
+        let again = put(&stack, "p", SIMPLE, &first.version).await.unwrap();
+        assert_eq!(again.version, first.version);
+        assert!(text_stamp(&stack, "wiki:page:p:guide/setup") > 1);
+    }
+
+    #[tokio::test]
+    async fn the_token_moves_with_a_body_a_caller_key_and_a_retire_only_change() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+
+        // A body change moves it.
+        let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
+        let v2 = put(&stack, "p", &edited, &v1).await.unwrap().version;
+        assert_ne!(v2, v1);
+
+        // A caller key change moves it: the title key.
+        let titled = format!("---\ntitle: New Title\n---\n\n{edited}");
+        let v3 = put(&stack, "p", &titled, &v2).await.unwrap().version;
+        assert_ne!(v3, v2);
+
+        // A change that only retires a section moves it.
+        let shrunk = "---\ntitle: New Title\n---\n\n# Guide\n\nIntro text.\n";
+        let outcome = put(&stack, "p", shrunk, &v3).await.unwrap();
+        assert_eq!(outcome.status, PutStatus::Written);
+        assert_eq!(outcome.retired, ["wiki:page:p:guide/setup"]);
+        assert!(outcome.created.is_empty() && outcome.updated.is_empty());
+        assert_ne!(outcome.version, v3);
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:guide"]);
+    }
+
+    #[tokio::test]
+    async fn the_token_does_not_depend_on_the_embedding() {
+        let stack = stack();
+        let embedder = TestEmbedder::default();
+        let page = prepare_with("p", SIMPLE, SecretScanPolicy::Reject, Some(&embedder))
+            .await
+            .unwrap();
+        let outcome = commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        // The same text, written with no provider, has the same token.
+        let bare = prepare("p", SIMPLE).await.unwrap();
+        assert_eq!(bare.token, outcome.version);
+        assert_eq!(page.token, outcome.version);
+    }
+
+    #[tokio::test]
+    async fn dropped_sections_are_retired_in_the_same_call_old_sub_chunks_included() {
+        let stack = stack();
+        let paragraph = words("word");
+        let big = format!("# Big\n\n{paragraph}\n\n{paragraph}\n");
+        let v1 = put(&stack, "p", &format!("{big}\n# Small\n\nKeep.\n"), ABSENT_VERSION)
+            .await
+            .unwrap();
+        let before = live_ids(&stack, "p");
+        assert_eq!(before.len(), 3);
+
+        // The big section shrinks to one paragraph, so its two `#hash` chunks are replaced by one plain section.
+        let outcome = put(&stack, "p", "# Big\n\nNow short.\n\n# Small\n\nKeep.\n", &v1.version)
+            .await
+            .unwrap();
+        assert_eq!(outcome.retired.len(), 2, "{:?}", outcome.retired);
+        assert!(outcome.retired.iter().all(|id| id.contains("big#")));
+        assert_eq!(outcome.created, ["wiki:page:p:big"]);
+        assert_eq!(outcome.unchanged, ["wiki:page:p:small"]);
+        assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:big", "wiki:page:p:small"]);
+        // Retired, not deleted: the copies are still stored with a retire time.
+        let retired = copies_of(&stack, "p").copies.iter().filter(|c| !c.is_live()).count();
+        assert_eq!(retired, 2);
+    }
+
+    #[tokio::test]
+    async fn one_write_time_stamps_every_insert_and_retire_of_a_call() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let outcome = put(&stack, "p", "# A\n\nOne, edited.\n\n# C\n\nThree.\n", &v1.version)
+            .await
+            .unwrap();
+        let time = outcome.write_time.unwrap();
+        // The version derived from the write is the one a fresh read of the layer holds.
+        assert_eq!(outcome.version, token_of_page(&stack, "p"));
+        let copies = copies_of(&stack, "p");
+        let stamped_now: Vec<_> = copies
+            .copies
+            .iter()
+            .filter(|c| c.inserted_at == Some(time) || c.retired_at == Some(time))
+            .map(|c| c.canonical_id.as_str())
+            .collect();
+        // A updated (retire + insert), B retired, C created.
+        assert_eq!(stamped_now.iter().filter(|id| id.ends_with(":a")).count(), 2);
+        assert_eq!(stamped_now.iter().filter(|id| id.ends_with(":b")).count(), 1);
+        assert_eq!(stamped_now.iter().filter(|id| id.ends_with(":c")).count(), 1);
+    }
+
+    #[test]
+    fn the_copy_scan_reads_wiki_page_ids_only() {
+        let stack = stack();
+        let layer = stack.get_layer(LAYER).unwrap();
+        let far = now_epoch_millis() + 9_000_000;
+        for (id, at) in [
+            ("wiki:page:q:a", 100),
+            ("wiki:page:q:b#abcd1234", 200),
+            ("wiki:other:z", far),
+            ("wiki:pagf:z", far),
+            ("wiki:page;z", far),
+            ("ingest:doc:d:f.md:a", far),
+        ] {
+            let mut props = HashMap::new();
+            props.insert("canonical_id".to_owned(), Value::String(id.into()));
+            props.insert("body".to_owned(), Value::String("x".into()));
+            layer.insert_node_at("Memory", props, Some(at)).unwrap();
+        }
+        let copies = load_page_copies(layer, "wiki:page:q").unwrap();
+        assert_eq!(copies.copies.len(), 2);
+        assert_eq!(copies.layer_last_write, Some(200));
+    }
+
+    #[tokio::test]
+    async fn write_times_strictly_increase_per_layer() {
+        let stack = stack();
+        let mut version = ABSENT_VERSION.to_owned();
+        let mut last = 0;
+        for n in 0..6 {
+            let outcome = put(&stack, "p", &format!("# A\n\nEdit {n}.\n"), &version)
+                .await
+                .unwrap();
+            let time = outcome.write_time.unwrap();
+            assert!(time > last, "{time} after {last}");
+            last = time;
+            version = outcome.version;
+        }
+        // Another page in the same layer continues the sequence.
+        let other = put(&stack, "q", "# A\n\nOther page.\n", ABSENT_VERSION).await.unwrap();
+        assert!(other.write_time.unwrap() > last);
+    }
+
+    #[tokio::test]
+    async fn a_layer_stamped_by_a_faster_clock_still_gets_a_later_write_time() {
+        let stack = stack();
+        let future = now_epoch_millis() + 3_600_000;
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String("wiki:page:other:a".into()));
+        props.insert("body".to_owned(), Value::String("x".into()));
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .insert_node_at("Memory", props, Some(future))
+            .unwrap();
+        let outcome = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.write_time, Some(future + 1));
+    }
+
+    // ── Lineage ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_renamed_heading_is_linked_from_the_section_the_call_created() {
+        let stack = stack();
+        let v1 = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe old second section.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+        let outcome = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
+            &v1.version,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.retired, ["wiki:page:p:intro/b"]);
+        assert_eq!(outcome.created, ["wiki:page:p:intro/c"]);
+        assert_eq!(
+            outcome.superseded,
+            [Supersession {
+                successor: "wiki:page:p:intro/c".into(),
+                retired: "wiki:page:p:intro/b".into(),
+                method: "anchor-stem",
+            }]
+        );
+        let edges = supersedes_edges(&stack);
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(edges[0].0, "wiki:page:p:intro/c");
+        assert_eq!(edges[0].1, outcome.write_time.unwrap());
+        assert_eq!(edges[0].2, "wiki:page:p:intro/b");
+        assert_eq!(edges[0].4, outcome.write_time);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_section_is_not_superseded_by_an_unchanged_sibling() {
+        let stack = stack();
+        let v1 = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe dropped section.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+        // `intro/a` is live before the call and unchanged. It must not supersede the dropped `intro/b`.
+        let outcome = put(&stack, "p", "# Intro\n\n## A\n\nKept section.\n", &v1.version)
+            .await
+            .unwrap();
+        assert_eq!(outcome.retired, ["wiki:page:p:intro/b"]);
+        assert!(outcome.created.is_empty());
+        assert!(outcome.superseded.is_empty());
+        assert!(supersedes_edges(&stack).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_sibling_is_not_a_successor_either() {
+        let stack = stack();
+        let v1 = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe dropped section.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+        // `intro/a` changes in the same call. It was live before, so it is no successor.
+        let outcome = put(&stack, "p", "# Intro\n\n## A\n\nKept section, reworded.\n", &v1.version)
+            .await
+            .unwrap();
+        assert_eq!(outcome.updated, ["wiki:page:p:intro/a"]);
+        assert_eq!(outcome.retired, ["wiki:page:p:intro/b"]);
+        assert!(outcome.superseded.is_empty());
+        assert!(supersedes_edges(&stack).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_edge_targets_the_node_the_call_retired_and_no_older_copy() {
+        let stack = stack();
+        let mut version = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept.\n\n## B\n\nFirst text of b.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap()
+        .version;
+        // Edit B twice, so it has two retired copies and a live third.
+        for text in ["Second text of b.", "Third text of b."] {
+            version = put(
+                &stack,
+                "p",
+                &format!("# Intro\n\n## A\n\nKept.\n\n## B\n\n{text}\n"),
+                &version,
+            )
+            .await
+            .unwrap()
+            .version;
+        }
+        let drop_time = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept.\n\n## C\n\nThird text of c.\n",
+            &version,
+        )
+        .await
+        .unwrap()
+        .write_time
+        .unwrap();
+        let edges = supersedes_edges(&stack);
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        let (from, from_at, to, _, to_retired) = &edges[0];
+        assert_eq!(from, "wiki:page:p:intro/c");
+        assert_eq!(*from_at, drop_time);
+        assert_eq!(to, "wiki:page:p:intro/b");
+        // The target is the copy retired by this call, not an older one.
+        assert_eq!(*to_retired, Some(drop_time));
+        let b_copies: Vec<_> = copies_of(&stack, "p")
+            .copies
+            .into_iter()
+            .filter(|c| c.canonical_id == "wiki:page:p:intro/b")
+            .collect();
+        assert_eq!(b_copies.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_re_put_anchor_is_a_fresh_live_node_and_not_a_revived_one() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v3 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo again.\n", &v2.version)
+            .await
+            .unwrap();
+        assert_eq!(v3.created, ["wiki:page:p:b"]);
+        let b: Vec<_> = copies_of(&stack, "p")
+            .copies
+            .into_iter()
+            .filter(|c| c.canonical_id == "wiki:page:p:b")
+            .collect();
+        assert_eq!(b.len(), 2);
+        assert_eq!(b.iter().filter(|c| c.is_live()).count(), 1);
+        assert_eq!(b.iter().find(|c| c.is_live()).unwrap().body, "Two again.");
+    }
+
+    // ── Already applied ─────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_retry_of_a_landed_put_is_reported_as_applied_and_writes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
+        let landed = put(&stack, "p", &edited, &v1.version).await.unwrap();
+        assert_eq!(landed.status, PutStatus::Written);
+        let copies_before = copies_of(&stack, "p").copies.len();
+
+        // The response was lost. The agent sends the same request again with the token it still holds.
+        let retry = put(&stack, "p", &edited, &v1.version).await.unwrap();
+        assert_eq!(retry.status, PutStatus::AlreadyApplied);
+        assert_eq!(retry.version, landed.version);
+        assert_eq!(retry.write_time, None);
+        assert_eq!(copies_of(&stack, "p").copies.len(), copies_before);
+        assert_eq!(token_of_page(&stack, "p"), landed.version);
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_first_put_is_reported_as_applied() {
+        let stack = stack();
+        let landed = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let retry = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(retry.status, PutStatus::AlreadyApplied);
+        assert_eq!(retry.version, landed.version);
+    }
+
+    #[tokio::test]
+    async fn a_stale_token_with_different_text_is_a_conflict_not_a_retry() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let theirs = put(&stack, "p", "# Guide\n\nTheir text.\n", &v1.version).await.unwrap();
+        // Our edit was made on v1 and differs from what landed.
+        let err = put(&stack, "p", "# Guide\n\nOur text.\n", &v1.version)
+            .await
+            .unwrap_err();
+        match err {
+            PageWriteError::VersionMismatch { current, expected, .. } => {
+                assert_eq!(current, theirs.version);
+                assert_eq!(expected, v1.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(token_of_page(&stack, "p"), theirs.version);
+    }
+
+    #[tokio::test]
+    async fn a_token_older_than_the_previous_version_is_a_conflict_even_for_the_current_text() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
+        let v3 = put(&stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
+        // The text of v3 sent again with v1's token: the version before v3 was v2, not v1.
+        let err = put(&stack, "p", "# G\n\nThree.\n", &v1.version).await.unwrap_err();
+        assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
+        // With v2's token it is a retry.
+        let retry = put(&stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
+        assert_eq!(retry.status, PutStatus::AlreadyApplied);
+        assert_eq!(retry.version, v3.version);
+    }
+
+    // ── Versions ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn versions_are_rebuilt_from_the_stamps_of_the_copies() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
+        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v3 = put(&stack, "p", "# A\n\nOne, edited.\n\n# B\n\nTwo.\n", &v2.version)
+            .await
+            .unwrap();
+        let copies = copies_of(&stack, "p");
+        let versions = page_versions(&copies.copies);
+        let tokens: Vec<&str> = versions.iter().map(|v| v.token.as_str()).collect();
+        assert_eq!(tokens, [v1.version.as_str(), v2.version.as_str(), v3.version.as_str()]);
+        let times: Vec<i64> = versions.iter().map(|v| v.write_time).collect();
+        assert_eq!(
+            times,
+            [v1.write_time.unwrap(), v2.write_time.unwrap(), v3.write_time.unwrap()]
+        );
+        assert_eq!(versions[0].members.len(), 2);
+        assert_eq!(versions[1].members.len(), 1);
+        assert_eq!(versions[2].members.len(), 2);
+        assert_eq!(previous_token(&versions), v2.version);
+        assert_eq!(copies.current_token(), v3.version);
+    }
+
+    #[test]
+    fn a_page_with_no_copies_has_no_versions_and_an_absent_previous() {
+        assert!(page_versions(&[]).is_empty());
+        assert_eq!(previous_token(&[]), ABSENT_VERSION);
+        assert_eq!(version_token(std::iter::empty()), ABSENT_VERSION);
+    }
+
+    #[tokio::test]
+    async fn a_page_with_every_section_retired_is_absent_and_its_version_says_so() {
+        let stack = stack();
+        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        // Retire the page through the stack, as a delete would.
+        let write_time = v1.write_time.unwrap() + 1;
+        stack
+            .remove_node_at(LAYER, "wiki:page:p:a", "tester", Some(write_time))
+            .unwrap();
+        let copies = copies_of(&stack, "p");
+        assert_eq!(copies.current_token(), ABSENT_VERSION);
+        let versions = page_versions(&copies.copies);
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[1].token, ABSENT_VERSION);
+        assert!(versions[1].members.is_empty());
+        // A put that expects the page absent writes it again.
+        let again = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        assert_eq!(again.created, ["wiki:page:p:a"]);
+    }
+
+    // ── Decrees ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_binding_decree_fails_the_whole_call_before_anything_is_written() {
+        let stack = stack();
+        // A binding decree on one section ID, in a layer above the writer's.
+        let mut props = HashMap::new();
+        props.insert(
+            "canonical_id".to_owned(),
+            Value::String("wiki:page:p:guide/setup".into()),
+        );
+        props.insert("body".to_owned(), Value::String("decreed".into()));
+        props.insert(
+            "_decree_strength".to_owned(),
+            Value::String(DecreeStrength::Binding.as_str().into()),
+        );
+        stack.get_layer("shared").unwrap().insert_node("Memory", props).unwrap();
+
+        let err = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap_err();
+        match &err {
+            PageWriteError::DecreeBlocked(message) => {
+                assert!(message.contains("wiki:page:p"), "{message}");
+                assert!(message.contains("Nothing was written"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The first section was not written either.
+        assert!(copies_of(&stack, "p").copies.is_empty());
+        assert_eq!(token_of_page(&stack, "p"), ABSENT_VERSION);
+    }
+
+    // ── Layers ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_write_reads_and_writes_the_target_layer_only() {
+        let stack = stack();
+        // The same slug in another layer is another page version.
+        let theirs = PageWriteTarget {
+            stack: &stack,
+            layer_id: "shared",
+            actor: "tester",
+        };
+        let page = prepare("p", "# Shared\n\nShared text.\n").await.unwrap();
+        commit_page_put(&theirs, ABSENT_VERSION, &page).unwrap();
+
+        // The writer's layer does not hold the page, so a first put there expects it absent.
+        let outcome = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.layer_id, LAYER);
+        // Nothing in the shared layer was retired.
+        let shared = copies_of_layer(&stack, "shared", "p");
+        assert!(shared.copies.iter().all(PageCopy::is_live));
+        assert_eq!(shared.copies.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_layer_is_a_storage_error() {
+        let stack = stack();
+        let page = futures_block(prepare("p", SIMPLE)).unwrap();
+        let missing = PageWriteTarget {
+            stack: &stack,
+            layer_id: "nowhere",
+            actor: "tester",
+        };
+        assert!(matches!(
+            commit_page_put(&missing, ABSENT_VERSION, &page),
+            Err(PageWriteError::Storage(_))
+        ));
+    }
+
+    fn futures_block<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+}

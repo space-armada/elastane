@@ -31,6 +31,14 @@ pub(crate) const PAGE_LIST_MAX_LIMIT: usize = 200;
 /// a whole-page response over this and points to the by-anchor form. It is the size of one remote add-batch request.
 pub(crate) const PAGE_GET_MAX_BYTES: usize = 1024 * 1024;
 
+/// The most chunks a page may hold to be read whole.
+///
+/// The page write service refuses a page over it, and the server refuses a whole-page read over it, so every page a
+/// write accepts can be read whole. Chunk count is the shared quantity, since the work a write does under the lock is
+/// one upsert or retire per chunk, and redaction can change a body's length but not the chunk count. One heading per
+/// line packs this many chunks into a few kilobytes, so a byte bound alone would not stop it.
+pub(crate) const PAGE_MAX_CHUNKS: usize = 1000;
+
 /// Joins a section's chunks, and sits between the lines of a chunk's prefix.
 const BLANK_LINE: &str = "\n\n";
 
@@ -51,13 +59,42 @@ pub(crate) enum PageError {
     InvalidTarget(String),
     /// A layer could not be read.
     Storage(String),
+    /// A whole-page read is over the chunk limit. The message points to the by-anchor form.
+    TooLarge(String),
+}
+
+/// The refusal of a whole-page read over a limit.
+///
+/// `measured` says what was measured and which limit it crossed. The message lists the first sections by anchor, so the
+/// caller can read them one at a time.
+pub(crate) fn whole_page_refusal(page_key: &str, measured: &str, anchors: &[String]) -> String {
+    const LISTED_ANCHORS: usize = 50;
+    let listed = anchors
+        .iter()
+        .take(LISTED_ANCHORS)
+        .map(|a| format!("`{a}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = anchors.len().saturating_sub(LISTED_ANCHORS);
+    let tail = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "page {page_key} is {measured}. \
+         Read one section at a time by passing `anchor`. Its sections: {listed}{tail}"
+    )
 }
 
 impl PageError {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::Refused(refusal) => refusal.message(),
-            Self::NotFound(message) | Self::InvalidTarget(message) | Self::Storage(message) => message.clone(),
+            Self::NotFound(message)
+            | Self::InvalidTarget(message)
+            | Self::Storage(message)
+            | Self::TooLarge(message) => message.clone(),
         }
     }
 }
@@ -940,6 +977,17 @@ pub(crate) fn page_get(
     let (title, source_url) = page_title_and_url(&plans);
     let probably_stale_count = plans.iter().filter(|p| p.probably_stale).count();
     let section_count = plans.len();
+
+    // The count is known from the scan, so a whole-page read over the limit is refused before any body is read.
+    let chunk_count: usize = plans.iter().map(|p| p.rows.len()).sum();
+    if whole_page && chunk_count > PAGE_MAX_CHUNKS {
+        let anchors: Vec<String> = plans.iter().map(|p| p.anchor.to_owned()).collect();
+        return Err(PageError::TooLarge(whole_page_refusal(
+            &page_key,
+            &format!("{chunk_count} chunks, over the {PAGE_MAX_CHUNKS} chunk limit"),
+            &anchors,
+        )));
+    }
 
     let layer_ref = ctx
         .stack
