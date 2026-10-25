@@ -295,6 +295,16 @@ keeps the old form. A run that writes a shared tier from such a checkout fails a
 `--repo-name`. A run on a directory outside git that writes a shared tier fails unless the
 directory has a corpus name.
 
+Each chunk records the links in its own section text in a `cites` list, empty when
+it has none. An entry is `{kind, syntax, target, raw, fragment}` and comes from a
+relative `.md` link, a `[[wiki-link]]` or an `elastane:` citation. Links in code are
+not links. A `.md` link targets the page key of the file it names, such as
+`ingest:doc:@repo/github.com/org/web:docs/other.md`. A chunk of a page-ID file also
+carries `path_alias`, the page key of its own file. A server that predates the
+`cites` scan gets no `cites`. Existing chunks gain both keys on the next full
+re-ingest (`--bulk`). See
+[architecture/ingestion.md](architecture/ingestion.md#source-metadata-on-chunks).
+
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
 embeddings as part of the upsert. See
@@ -1265,7 +1275,8 @@ applies over HTTP (`filter` on `/memory/list` and `/search`), over MCP (the
   source=docs` is filtered with `--filter source=docs`.
 - Document ingestion stores its source coordinates as strings, `ordinal`,
   `sub_chunk_index` and `body_offset` included. Filter on `"3"`, not `3`. The
-  one exception is `heading_path_list`, which is a list of strings.
+  exceptions are `heading_path_list`, which is a list of strings, and `cites`,
+  which is a list of maps.
 - Only live memories match. A node an upsert replaced keeps its old values but
   never matches.
 

@@ -1198,7 +1198,13 @@ pub(crate) fn enforce_metadata_scan(
         SecretScanPolicy::Redact => {
             use std::collections::BTreeMap;
             let mut by_path: BTreeMap<String, (Vec<PathSeg>, Vec<Hit>)> = BTreeMap::new();
+            // A link entry with a hit is replaced whole, not edited in place, so it is kept apart.
+            let mut cites_hits: BTreeMap<usize, Vec<MetadataHit>> = BTreeMap::new();
             for mh in hits {
+                if let Some(index) = cites_entry_index(&mh.path) {
+                    cites_hits.entry(index).or_default().push(mh);
+                    continue;
+                }
                 by_path
                     .entry(render_path(&mh.path))
                     .or_insert_with(|| (mh.path.clone(), Vec::new()))
@@ -1224,6 +1230,7 @@ pub(crate) fn enforce_metadata_scan(
                     });
                 }
             }
+            tuples.extend(redact_cites_entries(metadata, cites_hits));
             SubgraphScanOutcome::Redact { tuples }
         }
         SecretScanPolicy::Flag => SubgraphScanOutcome::Flag {
@@ -1237,6 +1244,76 @@ pub(crate) fn enforce_metadata_scan(
                 .collect(),
         },
     }
+}
+
+/// The caller key holding a section's link entries.
+const CITES_KEY: &str = crate::page_links::CITES_KEY;
+
+/// The index of the `cites` entry a hit's path lies in, or `None` for a hit anywhere else.
+fn cites_entry_index(path: &[PathSeg]) -> Option<usize> {
+    match path {
+        [PathSeg::Key(key), PathSeg::Index(index), ..] if key == CITES_KEY => Some(*index),
+        _ => None,
+    }
+}
+
+/// Replaces each `cites` entry that has a hit with a marker, and returns one redaction tuple per hit.
+///
+/// An entry's `raw`, `target` and `fragment` come from document text, so a hit means the entry holds a secret. Cutting
+/// the secret out of `raw` would still leave a half link, so the entry keeps only its `kind` and `syntax` and is
+/// marked `redacted`. Those two are copied only when they are the values the extractor writes, so they cannot carry
+/// text of their own. A hit's offsets are those of the original string, and the string is gone, so both offsets of its
+/// tuple are the hit's start.
+fn redact_cites_entries(
+    metadata: &mut HashMap<String, Value>,
+    cites_hits: std::collections::BTreeMap<usize, Vec<MetadataHit>>,
+) -> Vec<MemoryRedactionTuple> {
+    let mut tuples = Vec::new();
+    if cites_hits.is_empty() {
+        return tuples;
+    }
+    if let Some(Value::List(entries)) = metadata.get(CITES_KEY) {
+        let rebuilt: Vec<Value> = entries
+            .iter()
+            .enumerate()
+            .map(|(n, entry)| {
+                if cites_hits.contains_key(&n) {
+                    redacted_cites_entry(entry)
+                } else {
+                    entry.clone()
+                }
+            })
+            .collect();
+        metadata.insert(CITES_KEY.to_owned(), Value::List(rebuilt.into()));
+    }
+    for hits in cites_hits.into_values() {
+        for mh in hits {
+            tuples.push(MemoryRedactionTuple {
+                field: render_path(&mh.path),
+                rule_id: mh.hit.rule_id,
+                original_offset: mh.hit.start,
+                redacted_offset: mh.hit.start,
+            });
+        }
+    }
+    tuples
+}
+
+/// A `cites` entry reduced to `{kind, syntax, redacted: true}`.
+fn redacted_cites_entry(entry: &Value) -> Value {
+    let keep = |key: &str, allowed: &[&str]| -> Option<(grafeo_common::types::PropertyKey, Value)> {
+        let Value::Map(map) = entry else { return None };
+        let value = map.get(&grafeo_common::types::PropertyKey::from(key))?;
+        let Value::String(text) = value else { return None };
+        allowed
+            .contains(&text.as_ref())
+            .then(|| (grafeo_common::types::PropertyKey::from(key), value.clone()))
+    };
+    let mut marker: std::collections::BTreeMap<_, _> = std::collections::BTreeMap::new();
+    marker.extend(keep("kind", &["cite", "link"]));
+    marker.extend(keep("syntax", &["md", "wiki"]));
+    marker.insert(grafeo_common::types::PropertyKey::from("redacted"), Value::Bool(true));
+    Value::Map(std::sync::Arc::new(marker))
 }
 
 /// Converts a metadata scan outcome into the persistable hit list. Each hit
@@ -1998,6 +2075,84 @@ mod tests {
         let persisted = metadata_outcome_hits(&outcome);
         assert_eq!(persisted.len(), 2);
         assert!(persisted.iter().all(|h| h.redacted_offset.is_none()));
+    }
+
+    /// A `cites` list: a clean entry, one whose `raw` holds a secret, and one whose `target` and `kind` do.
+    fn cites_metadata() -> HashMap<String, Value> {
+        let leak = format!("see {SYNTHETIC_AKIA_KEY}");
+        let entries = serde_json::json!([
+            { "kind": "link", "syntax": "md", "target": "ingest:doc:docs:a.md", "raw": "[a](a.md)", "fragment": null },
+            { "kind": "link", "syntax": "md", "target": "ingest:doc:docs:b.md", "raw": format!("[{leak}](b.md)"), "fragment": null },
+            { "kind": format!("x {SYNTHETIC_AKIA_KEY}"), "syntax": "wiki", "target": leak, "raw": "[[x]]", "fragment": "f" },
+        ]);
+        let mut m = HashMap::new();
+        m.insert("cites".to_owned(), elastane_core::json_to_grafeo(entries));
+        m
+    }
+
+    #[tokio::test]
+    async fn redacting_a_cites_entry_with_a_hit_leaves_only_a_marker() {
+        let mut m = cites_metadata();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Redact, TEST_CONTEXT_CHARS);
+        let persisted = metadata_outcome_hits(&outcome);
+        let fields: Vec<&str> = persisted.iter().filter_map(|h| h.field.as_deref()).collect();
+        assert!(
+            fields.contains(&"cites[1].raw") && fields.contains(&"cites[2].target"),
+            "{fields:?}"
+        );
+
+        let stored = format!("{m:?}");
+        assert!(!stored.contains(SYNTHETIC_AKIA_KEY), "redaction left bytes: {stored}");
+        let Value::List(entries) = &m["cites"] else {
+            panic!("cites stays a list");
+        };
+        let key = |name: &str| grafeo_common::types::PropertyKey::from(name);
+        let map_of = |n: usize| match &entries[n] {
+            Value::Map(map) => map.clone(),
+            other => panic!("entry {n} is {other:?}"),
+        };
+        // A clean entry is untouched.
+        assert_eq!(map_of(0).get(&key("raw")), Some(&Value::String("[a](a.md)".into())));
+        // An entry with a hit keeps its kind and syntax, and is marked.
+        let marked = map_of(1);
+        assert_eq!(marked.len(), 3);
+        assert_eq!(marked.get(&key("kind")), Some(&Value::String("link".into())));
+        assert_eq!(marked.get(&key("syntax")), Some(&Value::String("md".into())));
+        assert_eq!(marked.get(&key("redacted")), Some(&Value::Bool(true)));
+        // A `kind` that is not one the extractor writes is dropped, so a marker cannot carry text.
+        let hostile = map_of(2);
+        assert_eq!(hostile.get(&key("kind")), None);
+        assert_eq!(hostile.get(&key("syntax")), Some(&Value::String("wiki".into())));
+        assert_eq!(hostile.get(&key("redacted")), Some(&Value::Bool(true)));
+        assert_eq!(hostile.get(&key("target")), None);
+    }
+
+    #[tokio::test]
+    async fn a_cites_hit_under_reject_names_the_entry_without_the_bytes() {
+        let mut m = cites_metadata();
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Reject, TEST_CONTEXT_CHARS);
+        let SubgraphScanOutcome::Reject { details } = outcome else {
+            panic!("expected reject");
+        };
+        let message = details.render_message();
+        assert!(message.contains("metadata:cites[1].raw"), "{message}");
+        assert!(!message.contains(SYNTHETIC_AKIA_KEY), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_cites_hit_under_flag_keeps_the_entry_and_records_the_field() {
+        let mut m = cites_metadata();
+        let before = format!("{m:?}");
+        let hits = scan_metadata_values(&m, &Allowlist::empty()).await.unwrap();
+        let outcome = enforce_metadata_scan(&mut m, hits, SecretScanPolicy::Flag, TEST_CONTEXT_CHARS);
+        assert_eq!(format!("{m:?}"), before);
+        let fields: Vec<String> = metadata_outcome_hits(&outcome)
+            .into_iter()
+            .filter_map(|h| h.field)
+            .collect();
+        assert!(fields.iter().any(|f| f == "cites[1].raw"), "{fields:?}");
     }
 
     #[test]

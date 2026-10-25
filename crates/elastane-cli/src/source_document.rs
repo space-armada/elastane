@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use elastane_core::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id};
+use elastane_core::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id, mint_doc_page_key};
 
 use crate::ingest_docs::{Frontmatter, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP};
 use crate::slug::slug_section_anchor;
@@ -374,6 +374,30 @@ pub(crate) fn assign_canonical_ids(doc: &mut SourceDocument) -> CliResult<()> {
 /// It is the one chunk key persisted as a list. Persistence passes it through unstringified.
 pub(crate) const HEADING_PATH_LIST_KEY: &str = "heading_path_list";
 
+/// Chunk metadata key holding a page-ID chunk's own path-form page key.
+pub(crate) const PATH_ALIAS_KEY: &str = "path_alias";
+
+/// The path-form page key of a page-ID document's file, as the run mints it.
+///
+/// A link to the file names it by this key, while the chunk's own ID uses the page ID. The alias only maps one to the
+/// other at read time. It plays no part in which sections form a page. A document with no path, such as a connector
+/// page, has none.
+///
+/// A path that cannot be a page key, such as one with a `:` in it or one over the length cap, also has none. The file
+/// keeps its page-ID identity, and links to it by path do not map to it. The run warns, once per chunk.
+pub(crate) fn path_alias(doc: &SourceDocument) -> Option<String> {
+    if doc.source_dir.is_empty() || doc.relative_path.is_empty() {
+        return None;
+    }
+    match mint_doc_page_key(&doc.source_dir, &doc.relative_path) {
+        Ok(alias) => Some(alias),
+        Err(e) => {
+            tracing::warn!(path = %doc.relative_path, error = %e, "no path alias for a page-ID file whose path is not a page key");
+            None
+        }
+    }
+}
+
 /// Build the source-coordinate metadata a `Memory` chunk carries so a search
 /// result can identify its originating page and section.
 ///
@@ -400,6 +424,9 @@ pub(crate) fn chunk_metadata(
 
     if let Some(page_id) = &doc.source_page_id {
         meta.insert("source_page_id".into(), Value::String(page_id.clone()));
+        if let Some(alias) = path_alias(doc) {
+            meta.insert(PATH_ALIAS_KEY.into(), Value::String(alias));
+        }
     }
     if let Some(url) = &doc.source_url {
         meta.insert("source_url".into(), Value::String(url.clone()));

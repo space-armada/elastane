@@ -23,6 +23,7 @@ use elastane_timeline::Timeline;
 use crate::git_tree::{self, UncommittedFile};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
+use crate::page_links;
 use crate::project_config;
 use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
@@ -902,23 +903,74 @@ fn chunk_metadata_string_props(
         .collect()
 }
 
+/// The links of each chunk of `section`, in chunk order.
+///
+/// A split section's chunks are consecutive pieces of its raw content, cut at blank lines and joined by one. The cut
+/// can fall inside a fenced code block, so the raw content is parsed once and each link goes to the chunk it starts in.
+///
+/// Panics when the chunks' raw tails do not rebuild the section's content. The chunker guarantees they do, and an empty
+/// list must never stand for a section that was not read.
+fn section_chunk_links(
+    section: &SourceSection,
+    citer: page_links::Citer<'_>,
+    ref_defs: &page_links::RefDefs,
+) -> Vec<Vec<page_links::LinkEntry>> {
+    let mut slices: Vec<std::ops::Range<usize>> = Vec::with_capacity(section.chunks.len());
+    let mut start = 0usize;
+    for chunk in &section.chunks {
+        let tail = chunk
+            .body
+            .get(chunk.body_offset..)
+            .expect("a chunk's body offset lies inside its body");
+        slices.push(start..start + tail.len());
+        // The pieces of a split section are joined by a blank line.
+        start += tail.len() + 2;
+    }
+    assert!(
+        section.chunks.is_empty() || start - 2 == section.content.len(),
+        "the raw tails of a section's chunks rebuild the section's content"
+    );
+    page_links::extract_links_in_slices(&section.content, &slices, citer, ref_defs, page_links::Mode::Ingest)
+        .expect("ingest mode refuses no link")
+}
+
 /// Flatten the prepared documents into per-chunk `MemoryAddRequest` items, the
 /// shared shape both the local and remote ingestion paths persist through.
 ///
 /// The actor is the fixed `ingest-docs` label (node-attribution on the timeline)
 /// in both modes; the operator identity recorded as ingest-run provenance is
 /// resolved separately per mode (authenticated user remotely, OS user locally).
-pub(crate) fn source_documents_to_items(prepared: &[SourceDocument]) -> Vec<MemoryAddRequest> {
+///
+/// With `scans_cites`, every chunk also carries `cites`, the list of links in its raw text, empty when it has none.
+/// The key rides the typed metadata path, so it is a list of maps and not a string. A run passes `true` only when the
+/// target server secret-scans the key, since an older server would store link text its body policy would have redacted.
+/// Extraction lives here, where every source of documents converges, so markdown files, connector pages and
+/// `--from-json` pages all get it.
+pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites: bool) -> Vec<MemoryAddRequest> {
     let total_chunks: usize = prepared
         .iter()
         .map(|d| d.sections.iter().map(|s| s.chunks.len()).sum::<usize>())
         .sum();
     let mut items: Vec<MemoryAddRequest> = Vec::with_capacity(total_chunks);
     for doc in prepared {
+        // The definitions of reference-style links usually sit in a later section than the links that use them.
+        let ref_defs = if scans_cites {
+            page_links::RefDefs::from_sections(doc.sections.iter().map(|s| s.content.as_str()))
+        } else {
+            page_links::RefDefs::none()
+        };
+        let citer = page_links::Citer::at_path(&doc.source_dir, &doc.relative_path);
         for section in &doc.sections {
-            for chunk in &section.chunks {
+            let section_cites = scans_cites.then(|| section_chunk_links(section, citer, &ref_defs));
+            for (n, chunk) in section.chunks.iter().enumerate() {
                 let mut metadata: HashMap<String, serde_json::Value> =
                     chunk_metadata_string_props(doc, section, chunk).into_iter().collect();
+                if let Some(section_cites) = &section_cites {
+                    metadata.insert(
+                        page_links::CITES_KEY.to_string(),
+                        serde_json::Value::Array(section_cites[n].iter().map(page_links::LinkEntry::to_json).collect()),
+                    );
+                }
 
                 // Typed frontmatter passthrough rides untouched: the
                 // `frontmatter.` prefix cannot collide with a source coordinate,
@@ -2120,7 +2172,8 @@ pub(crate) fn persist_documents_local(
     // an unauthenticated call.
     let operator = resolve_operator_identity(None);
 
-    let items = source_documents_to_items(prepared);
+    // A local run scans `cites` in the same binary, so it always writes them.
+    let items = source_documents_to_items(prepared, true);
 
     // The document scanner is async, so the scan step runs on a short-lived
     // runtime; local mode supplies no embedding provider, so nothing is embedded.
@@ -2441,21 +2494,24 @@ fn pack_items(items: Vec<MemoryAddRequest>, batch_size: usize, max_bytes: usize)
 /// across requests and gets no skip entry. The next run sends it again, and the unchanged probe keeps that cheap.
 ///
 /// Without `keep_files_whole`, nothing records skip entries. Items are packed without regard to file boundaries.
+///
+/// `scans_cites` is whether the server secret-scans link entries. Without it the items carry no `cites`.
 fn plan_doc_batches(
     prepared: &[SourceDocument],
     batch_size: usize,
     max_bytes: usize,
     keep_files_whole: bool,
+    scans_cites: bool,
 ) -> Vec<DocBatch> {
     if !keep_files_whole {
-        return pack_items(source_documents_to_items(prepared), batch_size, max_bytes);
+        return pack_items(source_documents_to_items(prepared, scans_cites), batch_size, max_bytes);
     }
     let mut batches = Vec::new();
     let mut docs: Vec<&SourceDocument> = Vec::new();
     let mut items: Vec<MemoryAddRequest> = Vec::new();
     let mut bytes = 0usize;
     for doc in prepared {
-        let doc_items = source_documents_to_items(std::slice::from_ref(doc));
+        let doc_items = source_documents_to_items(std::slice::from_ref(doc), scans_cites);
         let doc_bytes: usize = doc_items.iter().map(item_wire_bytes).sum();
         let oversized = doc_items.len() > batch_size || doc_bytes > max_bytes;
         let overflows = items.len() + doc_items.len() > batch_size || bytes + doc_bytes > max_bytes;
@@ -2528,7 +2584,13 @@ pub(crate) async fn persist_documents_remote(
     }
 
     let keep_files_whole = record_files && route.server_holds_state();
-    for batch in plan_doc_batches(prepared, REMOTE_BATCH_SIZE, REMOTE_BATCH_MAX_BYTES, keep_files_whole) {
+    for batch in plan_doc_batches(
+        prepared,
+        REMOTE_BATCH_SIZE,
+        REMOTE_BATCH_MAX_BYTES,
+        keep_files_whole,
+        route.scans_cites,
+    ) {
         let request = MemoryAddBatchRequest {
             items: batch.items,
             ingestion_run: Some(ingestion_run.clone()),
@@ -3133,7 +3195,7 @@ mod tests {
     fn batches_split_between_files_and_never_inside_one() {
         let docs = vec![doc_of("a.md", 4), doc_of("b.md", 4), doc_of("c.md", 4)];
 
-        let batches = plan_doc_batches(&docs, 10, usize::MAX, true);
+        let batches = plan_doc_batches(&docs, 10, usize::MAX, true, false);
 
         // 4 + 4 fits in 10. The third file would make 12, so it starts a new request.
         assert_eq!(batches.len(), 2);
@@ -3148,7 +3210,7 @@ mod tests {
     fn a_file_larger_than_the_batch_is_split_and_gets_no_entry() {
         let docs = vec![doc_of("small.md", 2), doc_of("big.md", 7), doc_of("tail.md", 2)];
 
-        let batches = plan_doc_batches(&docs, 5, usize::MAX, true);
+        let batches = plan_doc_batches(&docs, 5, usize::MAX, true, false);
 
         let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
         assert_eq!(sizes, vec![2, 5, 2, 2]);
@@ -3162,9 +3224,9 @@ mod tests {
     #[test]
     fn a_file_over_the_byte_cap_is_split_and_gets_no_entry() {
         let docs = vec![doc_of("big.md", 6), doc_of("tail.md", 1)];
-        let one = item_wire_bytes(&source_documents_to_items(&docs[1..])[0]);
+        let one = item_wire_bytes(&source_documents_to_items(&docs[1..], false)[0]);
 
-        let batches = plan_doc_batches(&docs, 100, one * 3, true);
+        let batches = plan_doc_batches(&docs, 100, one * 3, true, false);
 
         assert!(batches.len() >= 3, "{} requests", batches.len());
         let last = batches.last().unwrap();
@@ -3178,7 +3240,7 @@ mod tests {
     fn without_skip_entries_batches_split_by_item_count() {
         let docs = vec![doc_of("a.md", 4), doc_of("b.md", 4), doc_of("c.md", 4)];
 
-        let batches = plan_doc_batches(&docs, 5, usize::MAX, false);
+        let batches = plan_doc_batches(&docs, 5, usize::MAX, false, false);
 
         let sizes: Vec<usize> = batches.iter().map(|b| b.items.len()).collect();
         assert_eq!(sizes, vec![5, 5, 2]);
@@ -3189,7 +3251,7 @@ mod tests {
     fn file_entries_name_consecutive_item_ranges_within_their_batch() {
         let docs = vec![doc_of("a.md", 3), doc_of("b.md", 2)];
 
-        let batches = plan_doc_batches(&docs, 100, usize::MAX, true);
+        let batches = plan_doc_batches(&docs, 100, usize::MAX, true, false);
 
         assert_eq!(batches.len(), 1);
         let files = &batches[0].files;
@@ -3225,7 +3287,7 @@ mod tests {
         .unwrap();
 
         assert!(doc_file_entries(&[&empty]).is_empty());
-        let batches = plan_doc_batches(&[empty], 100, usize::MAX, true);
+        let batches = plan_doc_batches(&[empty], 100, usize::MAX, true, false);
 
         assert!(batches.is_empty(), "an empty request would only cost a round trip");
     }
@@ -3642,12 +3704,167 @@ mod tests {
         let fm = Frontmatter::default();
         let text = "# A > B\n\nIntro.\n\n## C\n\nBody.\n";
         let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
-        let items = source_documents_to_items(std::slice::from_ref(&doc));
+        let items = source_documents_to_items(std::slice::from_ref(&doc), false);
         let metadata = items.last().unwrap().metadata.as_ref().unwrap();
         assert_eq!(metadata["heading_path_list"], serde_json::json!(["A > B", "C"]));
         assert_eq!(metadata["heading_path"], serde_json::json!("A > B > C"));
         assert_eq!(metadata["sub_chunk_index"], serde_json::json!("0"));
         assert!(metadata["body_offset"].is_string());
+    }
+
+    // ── link entries ────────────────────────────────────────────────
+
+    #[test]
+    fn items_carry_cites_as_a_list_of_maps_only_when_the_server_scans_them() {
+        let fm = Frontmatter::default();
+        let text = "# A\n\nSee [b](b.md#top) and [[wiki page]].\n\n## C\n\nNo links.\n";
+        let doc = build_source_document(Path::new("sub/f.md"), "docs", None, &fm, text, "h", 800).unwrap();
+
+        let without = source_documents_to_items(std::slice::from_ref(&doc), false);
+        assert!(
+            without
+                .iter()
+                .all(|i| !i.metadata.as_ref().unwrap().contains_key("cites")),
+            "a server that does not scan the key gets none"
+        );
+
+        let items = source_documents_to_items(std::slice::from_ref(&doc), true);
+        let cites = |n: usize| items[n].metadata.as_ref().unwrap()["cites"].clone();
+        // The key is a list of maps, not the string form the other coordinates take.
+        assert_eq!(
+            cites(0),
+            serde_json::json!([
+                {
+                    "kind": "link",
+                    "syntax": "md",
+                    "target": "ingest:doc:docs:sub/b.md",
+                    "raw": "[b](b.md#top)",
+                    "fragment": "top",
+                },
+                {
+                    "kind": "link",
+                    "syntax": "wiki",
+                    "target": "wiki page",
+                    "raw": "[[wiki page]]",
+                    "fragment": null,
+                },
+            ])
+        );
+        // A chunk with no links carries the empty list, which tells it from a chunk not yet extracted.
+        assert_eq!(cites(1), serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_page_id_document_carries_its_path_alias_and_a_path_document_does_not() {
+        let text = "# A\n\nAlpha.\n";
+        let by_id = build_source_document(
+            Path::new("sub/f.md"),
+            "docs",
+            Some("wiki"),
+            &fm_from("page_id: 42"),
+            text,
+            "h",
+            800,
+        )
+        .unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&by_id), false);
+        let metadata = items[0].metadata.as_ref().unwrap();
+        assert_eq!(metadata["path_alias"], serde_json::json!("ingest:doc:docs:sub/f.md"));
+        assert_eq!(metadata["source_page_id"], serde_json::json!("42"));
+
+        let by_path = build_source_document(
+            Path::new("sub/f.md"),
+            "docs",
+            None,
+            &Frontmatter::default(),
+            text,
+            "h",
+            800,
+        )
+        .unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&by_path), false);
+        assert!(!items[0].metadata.as_ref().unwrap().contains_key("path_alias"));
+    }
+
+    #[test]
+    fn a_page_id_file_whose_path_is_not_a_page_key_keeps_its_identity_and_has_no_alias() {
+        let doc = build_source_document(
+            Path::new("a:b.md"),
+            "docs",
+            Some("wiki"),
+            &fm_from("page_id: 42"),
+            "# A\n\nAlpha.\n",
+            "h",
+            800,
+        )
+        .unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&doc), false);
+        let metadata = items[0].metadata.as_ref().unwrap();
+        assert_eq!(metadata["source_page_id"], serde_json::json!("42"));
+        assert!(!metadata.contains_key("path_alias"));
+    }
+
+    #[test]
+    fn a_link_definition_in_a_later_section_resolves_a_link_in_an_earlier_one() {
+        let fm = Frontmatter::default();
+        let text = "# A\n\nSee [the guide][g].\n\n# B\n\nEnd.\n\n[g]: guide.md\n";
+        let doc = build_source_document(Path::new("f.md"), "docs", None, &fm, text, "h", 800).unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&doc), true);
+        let cites = &items[0].metadata.as_ref().unwrap()["cites"];
+        assert_eq!(cites[0]["target"], serde_json::json!("ingest:doc:docs:guide.md"));
+        assert_eq!(cites[0]["raw"], serde_json::json!("[the guide][g]"));
+    }
+
+    #[test]
+    fn a_split_section_gives_each_chunk_only_its_own_links() {
+        let fm = Frontmatter::default();
+        let text = "# Top\n\nFirst para has [one](one.md) and several words here.\n\nSecond para has [two](two.md) and several words here.\n\nThird para has [three](three.md) and even more words inside.\n";
+        let doc = build_source_document(Path::new("long.md"), "docs", None, &fm, text, "h", 5).unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&doc), true);
+        assert!(items.len() >= 3, "{} items", items.len());
+        let mut seen: Vec<String> = Vec::new();
+        for item in &items {
+            for entry in item.metadata.as_ref().unwrap()["cites"].as_array().unwrap() {
+                seen.push(entry["raw"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen, ["[one](one.md)", "[two](two.md)", "[three](three.md)"]);
+    }
+
+    #[test]
+    fn a_fence_split_across_chunks_is_still_code_and_a_link_goes_to_the_chunk_it_starts_in() {
+        let fm = Frontmatter::default();
+        // A fence with blank lines inside, which the chunker cuts at.
+        let text = "# Top\n\nFirst para has [one](one.md) and several words here.\n\n```\n[hidden](h.md)\n\nmore words in the fence here [also hidden](h2.md)\n\nand even more words in the fence\n```\n\nLast para has [two](two.md) and more words.\n";
+        let doc = build_source_document(Path::new("long.md"), "docs", None, &fm, text, "h", 12).unwrap();
+        let section = doc.sections.iter().find(|s| s.heading_path == ["Top"]).unwrap();
+        assert!(section.chunks.len() >= 3, "{} chunks", section.chunks.len());
+        let items = source_documents_to_items(std::slice::from_ref(&doc), true);
+        let mut seen: Vec<String> = Vec::new();
+        for item in &items {
+            for entry in item.metadata.as_ref().unwrap()["cites"].as_array().unwrap() {
+                seen.push(entry["raw"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen, ["[one](one.md)", "[two](two.md)"]);
+    }
+
+    #[test]
+    fn a_link_in_the_metadata_prefix_is_not_a_section_link() {
+        // The `[Document:]` prefix is built from the file path, which is not the author's text.
+        let fm = Frontmatter::default();
+        let doc = build_source_document(
+            Path::new("[x](y.md).md"),
+            "docs",
+            None,
+            &fm,
+            "# A\n\nPlain.\n",
+            "h",
+            800,
+        )
+        .unwrap();
+        let items = source_documents_to_items(std::slice::from_ref(&doc), true);
+        assert_eq!(items[0].metadata.as_ref().unwrap()["cites"], serde_json::json!([]));
     }
 
     // ── write-side chunk keys ───────────────────────────────────────

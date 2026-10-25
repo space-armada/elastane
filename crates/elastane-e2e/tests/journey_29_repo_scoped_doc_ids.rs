@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use elastane_e2e::{
     Project, ServeChild, commit_file, free_tcp_port, git_add_origin, git_remove_origin, git_repo, live_doc_ids,
-    supersedes_edges, tempdir,
+    live_property, supersedes_edges, tempdir,
 };
 
 /// The ID `shared-layer create project --selector project=web` derives.
@@ -353,6 +353,98 @@ fn a_directory_outside_git_needs_a_corpus_name_for_a_shared_tier() {
         live_doc_ids(project.db_dir(), SHARED_LAYER),
         vec!["ingest:doc:@corpus/team-notes:a.md:notes".to_owned()]
     );
+}
+
+/// A repo whose guide links to a sibling page, to a heading of it and by wiki name, and a page with a frontmatter ID.
+fn linked_repo(root: &Path) -> PathBuf {
+    let repo = originless_repo(root, "web");
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    commit_file(
+        &repo,
+        "docs/guide.md",
+        "# Guide\n\nSee [the api](sub/api.md#setup) and [[Release Notes]].\n\n```\n[not a link](hidden.md)\n```\n",
+        "docs: link the guide",
+    );
+    commit_file(
+        &repo,
+        "docs/keyed.md",
+        "---\nid: 7\n---\n\n# Keyed\n\nBack to the [guide](guide.md).\n",
+        "docs: add a keyed page",
+    );
+    repo
+}
+
+/// The `cites` the guide's section must carry, and the keyed page's `path_alias`.
+fn assert_links_stored(project: &Project) {
+    let cites = live_property(project.db_dir(), "e2e", REPO_GUIDE, "cites").expect("the guide carries cites");
+    assert_eq!(
+        cites,
+        serde_json::json!([
+            {
+                "kind": "link",
+                "syntax": "md",
+                "target": "ingest:doc:@repo/github.com/acme/web:docs/sub/api.md",
+                "raw": "[the api](sub/api.md#setup)",
+                "fragment": "setup",
+            },
+            {
+                "kind": "link",
+                "syntax": "wiki",
+                "target": "Release Notes",
+                "raw": "[[Release Notes]]",
+                "fragment": null,
+            },
+        ]),
+        "the link in the code fence is not a link"
+    );
+
+    // The page-ID page is keyed by its ID, and its alias is the key of its file.
+    let keyed = "ingest:doc:wiki:7:keyed";
+    assert_eq!(
+        live_property(project.db_dir(), "e2e", keyed, "path_alias"),
+        Some(serde_json::json!("ingest:doc:@repo/github.com/acme/web:docs/keyed.md"))
+    );
+    let cites = live_property(project.db_dir(), "e2e", keyed, "cites").expect("the keyed page carries cites");
+    assert_eq!(cites[0]["target"], "ingest:doc:@repo/github.com/acme/web:docs/guide.md");
+    // A path-form page has no alias.
+    assert_eq!(live_property(project.db_dir(), "e2e", REPO_GUIDE, "path_alias"), None);
+}
+
+#[test]
+fn a_local_run_stores_the_links_and_the_path_alias() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = linked_repo(tmp.path());
+
+    docs_json(
+        &project,
+        &repo,
+        &local(&project),
+        &["--bulk", "--source-system", "wiki"],
+    );
+
+    assert_links_stored(&project);
+}
+
+#[test]
+fn a_server_run_stores_the_links_and_the_path_alias() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = linked_repo(tmp.path());
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+
+    docs_json(
+        &project,
+        &repo,
+        &serve.base_url(),
+        &["--bulk", "--source-system", "wiki"],
+    );
+
+    drop(serve);
+    assert_links_stored(&project);
 }
 
 #[test]

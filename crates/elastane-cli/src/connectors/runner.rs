@@ -980,6 +980,14 @@ mod tests {
     /// A loopback server that records each POST's path and JSON body. It answers the resolve call with a shared layer
     /// and every other call with an empty batch result.
     fn recording_server(rt: &tokio::runtime::Runtime) -> (String, Recorded) {
+        recording_server_answering(
+            rt,
+            r#"{"layer_id":"@shared/project/project=web","tier":"project","authorization":{"basis":"service-only"}}"#,
+        )
+    }
+
+    /// [`recording_server`] with a chosen answer to the resolve call.
+    fn recording_server_answering(rt: &tokio::runtime::Runtime, resolve_reply: &'static str) -> (String, Recorded) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let recorded: Recorded = Default::default();
@@ -1013,7 +1021,7 @@ mod tests {
                     .unwrap_or(serde_json::Value::Null);
                 sink.lock().unwrap().push((path.clone(), body));
                 let reply = if path == "/route/resolve" {
-                    r#"{"layer_id":"@shared/project/project=web","tier":"project","authorization":{"basis":"service-only"}}"#
+                    resolve_reply
                 } else {
                     r#"{"results":[]}"#
                 };
@@ -1060,6 +1068,48 @@ mod tests {
             .expect("batch call");
         assert_eq!(batch.1["routing"]["source"]["kind"], "not-a-git-source");
         assert_eq!(batch.1["routing"]["target_layer_id"], "@shared/project/project=web");
+    }
+
+    /// The `cites` of the one item a connector run posted, or `None` when the item carries no such key.
+    fn posted_cites(rt: &tokio::runtime::Runtime, resolve_reply: &'static str) -> Option<serde_json::Value> {
+        let (base, recorded) = recording_server_answering(rt, resolve_reply);
+        let mut docs = fetched_docs(rt);
+        let body = "See [[other page]] and [x](x.md).".to_string();
+        docs[0].sections[0].content = body.clone();
+        docs[0].sections[0].chunks[0].body = body;
+        let transport = Transport::remote_static(base.clone(), None);
+        let setup =
+            ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default()).unwrap();
+
+        persist_remote(rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+
+        let calls = recorded.lock().unwrap();
+        let batch = calls
+            .iter()
+            .find(|(path, _)| path == "/memory/add-batch")
+            .expect("batch call");
+        batch.1["items"][0]["metadata"].get("cites").cloned()
+    }
+
+    #[test]
+    fn connector_chunks_carry_cites_only_when_the_server_says_it_scans_them() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        const SCANS: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"scans_cites":true}"#;
+        let cites = posted_cites(&rt, SCANS).expect("a scanning server gets cites");
+        // A connector page has no path, so its `.md` link has no target. A wiki-link keeps its name.
+        assert_eq!(cites[0]["target"], "other page");
+        assert_eq!(cites[0]["syntax"], "wiki");
+        assert_eq!(cites[1]["target"], serde_json::Value::Null);
+        assert_eq!(cites[1]["raw"], "[x](x.md)");
+
+        // An answer without the field gets none, as does one that says no.
+        const SILENT: &str = r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"}}"#;
+        assert_eq!(posted_cites(&rt, SILENT), None);
+        const NO: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"scans_cites":false}"#;
+        assert_eq!(posted_cites(&rt, NO), None);
     }
 
     #[test]

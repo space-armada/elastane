@@ -146,6 +146,69 @@ pub fn assemble_doc_canonical_id(
     )))
 }
 
+/// Mint the page key of an `ingest:doc:` page: `ingest:doc:{seg_a}:{seg_b}`.
+///
+/// This is the key [`parse_section_id`] reads back from a section ID, with no anchor. Both keying segments pass the
+/// checks [`assemble_doc_canonical_id`] makes: neither is empty, neither holds a `:`, and the key fits the ID byte cap
+/// with room for an anchor. A link target and a `path_alias` take this key, so a link names a page the same way a
+/// section ID does.
+pub fn mint_doc_page_key(seg_a: &str, seg_b: &str) -> Result<String, PageKeyError> {
+    if seg_a.is_empty() || seg_b.is_empty() {
+        return Err(PageKeyError::new(
+            "a page key needs two non-empty keying segments".to_owned(),
+        ));
+    }
+    if seg_a.contains(':') || seg_b.contains(':') {
+        return Err(PageKeyError::new(
+            "a page key's keying segments must be colon-free".to_owned(),
+        ));
+    }
+    let key = format!("{DOC_CANONICAL_ID_PREFIX}{seg_a}:{seg_b}");
+    // A section ID adds `:{anchor}` and a sub-chunk suffix to the key, so a key over half the cap cannot name a section.
+    if key.len() > DOC_CANONICAL_ID_BYTE_CAP / 2 {
+        return Err(PageKeyError::new(format!(
+            "a page key is {} bytes, over the {}-byte cap",
+            key.len(),
+            DOC_CANONICAL_ID_BYTE_CAP / 2
+        )));
+    }
+    Ok(key)
+}
+
+/// Resolve a relative link destination against the citing file, lexically and with no filesystem access.
+///
+/// `citing_file` and the result are paths relative to the corpus root. `./`, `../` and a leading `/` (corpus-root
+/// relative) are handled. Returns `None` when the path escapes above the root or collapses to empty.
+pub fn normalize_relative_path(citing_file: &str, dest: &str) -> Option<String> {
+    let mut stack: Vec<&str> = Vec::new();
+    if !dest.starts_with('/') {
+        // Seed with the citing file's directory components.
+        let dir = match citing_file.rsplit_once('/') {
+            Some((dir, _)) => dir,
+            None => "",
+        };
+        for seg in dir.split('/') {
+            if !seg.is_empty() && seg != "." {
+                stack.push(seg);
+            }
+        }
+    }
+    for seg in dest.trim_start_matches('/').split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                // Popping past the root means the link escaped the corpus.
+                stack.pop()?;
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
 /// Which namespace a page-forming section ID belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageNamespace {
@@ -265,6 +328,59 @@ mod tests {
         assert_eq!(parsed.anchor, "setup/db");
         assert_eq!(parsed.sub_chunk_hash, None);
         assert_eq!(parsed.anchor_with_suffix, "setup/db");
+    }
+
+    #[test]
+    fn a_minted_page_key_is_what_the_parse_reads_back() {
+        let key = mint_doc_page_key("@repo/github.com/org/web", "docs/guide.md").unwrap();
+        assert_eq!(key, "ingest:doc:@repo/github.com/org/web:docs/guide.md");
+        let id = format!("{key}:setup");
+        assert_eq!(page_key_of(&id), Some(key.as_str()));
+    }
+
+    #[test]
+    fn a_page_key_needs_clean_keying_segments() {
+        assert!(mint_doc_page_key("", "a.md").is_err());
+        assert!(mint_doc_page_key("docs", "").is_err());
+        assert!(mint_doc_page_key("do:cs", "a.md").is_err());
+        assert!(mint_doc_page_key("docs", "a:b.md").is_err());
+        assert!(mint_doc_page_key("docs", &"x".repeat(DOC_CANONICAL_ID_BYTE_CAP)).is_err());
+    }
+
+    #[test]
+    fn normalize_relative_path_resolves_relative_and_root_paths() {
+        assert_eq!(
+            normalize_relative_path("guide.md", "other.md").as_deref(),
+            Some("other.md")
+        );
+        assert_eq!(
+            normalize_relative_path("sub/guide.md", "other.md").as_deref(),
+            Some("sub/other.md")
+        );
+        assert_eq!(
+            normalize_relative_path("sub/guide.md", "./x.md").as_deref(),
+            Some("sub/x.md")
+        );
+        assert_eq!(
+            normalize_relative_path("sub/guide.md", "../other.md").as_deref(),
+            Some("other.md")
+        );
+        assert_eq!(
+            normalize_relative_path("a/b/guide.md", "../../x.md").as_deref(),
+            Some("x.md")
+        );
+        // A leading slash is corpus-root-relative.
+        assert_eq!(
+            normalize_relative_path("sub/guide.md", "/abs.md").as_deref(),
+            Some("abs.md")
+        );
+    }
+
+    #[test]
+    fn normalize_relative_path_rejects_an_escape_above_the_root() {
+        assert_eq!(normalize_relative_path("guide.md", "../escape.md"), None);
+        assert_eq!(normalize_relative_path("a/guide.md", "../../too-far.md"), None);
+        assert_eq!(normalize_relative_path("guide.md", ""), None);
     }
 
     #[test]

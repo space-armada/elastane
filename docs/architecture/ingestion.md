@@ -216,12 +216,53 @@ Written only when present (omitted, never blank, when absent):
   chunk key stored as a list. A heading title can contain ` > `, so the joined
   form cannot always be split back.
 
+- `path_alias` — on a chunk of a page-ID file that has a path, the page key of
+  its own file, `ingest:doc:{source_directory}:{source_file}`. Links to the
+  file name it by path, while the chunk's ID names it by page ID. The alias
+  maps one to the other when a link is read. It plays no part in which sections
+  form a page. A connector chunk has no path and carries none.
+- `cites` — the links in the chunk's raw section text, as a list of maps. It is
+  the second chunk key stored as a list, and it is on every document chunk,
+  empty when the chunk has no links. A commit chunk has none.
+
 All the other keys above are stored as strings, `sub_chunk_index` and
 `body_offset` included.
 
+A `cites` entry has five keys, with `null` for an absent one:
+
+- `kind` — `cite` for an `elastane:{page_key}:{section_anchor}` link, and `link`
+  for a relative `.md` link or a `[[wiki-link]]`.
+- `syntax` — `md` or `wiki`.
+- `target` — for a `.md` link, the page key of the file it names, computed from
+  the citing file's own path and the repo or corpus form the run mints. The
+  query string is stripped, and `%XX` escapes are decoded. For a `cite`, the
+  page key of the address. For a wiki-link, the name as written. It is `null`
+  when the link names no page the citing file can reach: a path above the
+  directory root, a citing file with no path such as a connector page, or a
+  malformed `elastane:` address. Ingestion never refuses a link.
+- `raw` — the link as written.
+- `fragment` — the heading fragment of a link, or the section anchor of a
+  `cite`.
+
+Links are read from the raw section text, not the stored body. A link in a code
+fence or an inline code span is not a link, and neither is an image, an external
+URL, a link to the same page or a link to a file that does not end in `.md`. A
+reference-style link takes its definition from anywhere in the document. A
+section is read whole, and a link belongs to the sub-chunk it starts in, so a
+code fence cut across sub-chunks is still code. A link in a heading is not
+recorded. A page-ID file whose path cannot be a page key, such as one with a
+`:` in it, has no `path_alias`, and the run warns.
+
+The secret scanner covers each entry's `raw`, `target` and `fragment` under the
+instance's policy. Under `redact`, an entry with a hit is stored as
+`{kind, syntax, redacted: true}`. Under `reject`, the chunk is rejected. A client
+writes `cites` only when the server's route resolution says it scans them, so an
+older server never stores link text its body policy would have redacted.
+`path_alias` is always written.
+
 Chunks ingested before these keys existed do not have `sub_chunk_index`,
-`body_offset` or `heading_path_list`. Run a full re-ingest (`--bulk`) once to
-add them. Catch-up mode and connector runs skip sources that have not changed,
+`body_offset`, `heading_path_list`, `cites` or `path_alias`. Run a full re-ingest
+(`--bulk`) once to add them. Catch-up mode and connector runs skip sources that have not changed,
 so they never rewrite those chunks. Each chunk is rewritten once, because the
 new keys count as a change to the stored metadata. The rewrite keeps the stored
 embedding when the body is unchanged and the embedding config is the active

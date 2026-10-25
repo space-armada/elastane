@@ -1503,6 +1503,124 @@ mod tests {
         assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
     }
 
+    // ── link entries ─────────────────────────────────────────────────
+
+    fn cites_item(cid: &str, raw: &str) -> MemoryAddRequest {
+        item_with(
+            cid,
+            "clean body",
+            serde_json::json!({
+                "path_alias": "ingest:doc:docs:g.md",
+                "cites": [
+                    { "kind": "link", "syntax": "md", "target": "ingest:doc:docs:a.md", "raw": raw, "fragment": null },
+                    { "kind": "cite", "syntax": "md", "target": null, "raw": "[x](elastane:bad)", "fragment": null },
+                ],
+            }),
+        )
+    }
+
+    #[test]
+    fn cites_are_stored_as_a_list_of_maps_and_a_re_ingest_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:wiki:42:s";
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![cites_item(cid, "[a](a.md)")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        let props = exported(dir.path(), cid);
+        assert_eq!(
+            props["path_alias"],
+            grafeo::Value::String("ingest:doc:docs:g.md".into())
+        );
+        let grafeo::Value::List(entries) = &props["cites"] else {
+            panic!("cites is not a list: {:?}", props["cites"]);
+        };
+        assert_eq!(entries.len(), 2);
+        let grafeo::Value::Map(first) = &entries[0] else {
+            panic!("an entry is not a map: {:?}", entries[0]);
+        };
+        let key = |name: &str| grafeo_common::types::PropertyKey::from(name);
+        assert_eq!(first.get(&key("raw")), Some(&grafeo::Value::String("[a](a.md)".into())));
+        assert_eq!(first.get(&key("fragment")), Some(&grafeo::Value::Null));
+
+        // The same entries again are no change, so the nulls survive the round trip.
+        let again = persist(
+            dir.path(),
+            &layer_id,
+            vec![cites_item(cid, "[a](a.md)")],
+            &run_meta(),
+            &local_operator(),
+            true,
+            2_000,
+        );
+        assert_eq!(again[0].upsert_outcome, Some(UpsertOutcome::Unchanged));
+    }
+
+    #[test]
+    fn a_secret_in_a_cites_entry_is_replaced_by_a_marker_under_redact() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:wiki:42:s";
+        let item = cites_item(cid, &format!("[key {SYNTHETIC_AKIA_KEY}](a.md)"));
+        let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::Redact).unwrap();
+        persist_prepared(dir.path(), &layer_id, prepared, SecretScanPolicy::Redact, 1_000);
+
+        let props = exported(dir.path(), cid);
+        assert!(!format!("{:?}", props["cites"]).contains(SYNTHETIC_AKIA_KEY));
+        assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
+        let grafeo::Value::List(entries) = &props["cites"] else {
+            panic!("cites is not a list");
+        };
+        let key = |name: &str| grafeo_common::types::PropertyKey::from(name);
+        let grafeo::Value::Map(marked) = &entries[0] else {
+            panic!("an entry is not a map");
+        };
+        assert_eq!(marked.get(&key("redacted")), Some(&grafeo::Value::Bool(true)));
+        assert_eq!(marked.get(&key("kind")), Some(&grafeo::Value::String("link".into())));
+        assert_eq!(marked.get(&key("raw")), None);
+        assert_eq!(marked.get(&key("target")), None);
+        // The other entry is untouched.
+        let grafeo::Value::Map(clean) = &entries[1] else {
+            panic!("an entry is not a map");
+        };
+        assert_eq!(
+            clean.get(&key("raw")),
+            Some(&grafeo::Value::String("[x](elastane:bad)".into()))
+        );
+    }
+
+    #[test]
+    fn a_secret_in_a_cites_entry_rejects_the_item_under_reject() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let item = cites_item("ingest:doc:wiki:42:s", &format!("[key {SYNTHETIC_AKIA_KEY}](a.md)"));
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![item, doc_item("ingest:doc:clean", "clean body")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        let rejection = results[0].rejection.as_ref().expect("cites secret rejected");
+        assert!(
+            !rejection
+                .context
+                .clone()
+                .unwrap_or_default()
+                .contains(SYNTHETIC_AKIA_KEY)
+        );
+        assert!(results[1].rejection.is_none());
+        assert!(!live_ids(dir.path()).contains(&"ingest:doc:wiki:42:s".to_owned()));
+    }
+
     // ── chunk keys ───────────────────────────────────────────────────
 
     #[test]

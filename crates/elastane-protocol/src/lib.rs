@@ -895,6 +895,13 @@ pub struct RouteResolveResponse {
     /// as `false`, so a server that cannot retire a file's legacy pages never sees IDs it would leave beside them.
     #[serde(default)]
     pub repo_scoped_doc_ids: bool,
+    /// Whether the server secret-scans the `cites` link entries a chunk carries in its metadata.
+    ///
+    /// A client writes `cites` only when this is true. A server that stores metadata without scanning it would keep
+    /// link text the body policy would have redacted. A response without the field reads as `false`, so the client
+    /// writes no `cites` for the run.
+    #[serde(default)]
+    pub scans_cites: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -3457,14 +3464,17 @@ mod tests {
         });
         let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
         assert!(!parsed.repo_scoped_doc_ids);
+        assert!(!parsed.scans_cites);
         let with: RouteResolveResponse = serde_json::from_value(serde_json::json!({
             "layer_id": "alice",
             "tier": "user",
             "authorization": { "basis": "own-layer" },
             "repo_scoped_doc_ids": true,
+            "scans_cites": true,
         }))
         .unwrap();
         assert!(with.repo_scoped_doc_ids);
+        assert!(with.scans_cites);
     }
 
     #[test]

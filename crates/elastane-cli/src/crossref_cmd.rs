@@ -32,7 +32,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, Layer};
+use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, Layer, normalize_relative_path};
 use grafeo::Value;
 use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
@@ -335,42 +335,6 @@ enum Resolution {
     Skip,
 }
 
-/// Lexically resolve a relative markdown destination against the citing chunk's
-/// own file, returning the corpus-relative path (no filesystem access).
-///
-/// Handles `./`, `../`, and a leading `/` (corpus-root-relative). Returns `None`
-/// when the path escapes above the corpus root or collapses to empty — the
-/// caller then treats the link as a corpus miss.
-fn normalize_rel(citing_file: &str, dest: &str) -> Option<String> {
-    let mut stack: Vec<&str> = Vec::new();
-    if !dest.starts_with('/') {
-        // Seed with the citing file's directory components.
-        let dir = match citing_file.rsplit_once('/') {
-            Some((dir, _)) => dir,
-            None => "",
-        };
-        for seg in dir.split('/') {
-            if !seg.is_empty() && seg != "." {
-                stack.push(seg);
-            }
-        }
-    }
-    for seg in dest.trim_start_matches('/').split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                // Popping past the root means the link escaped the corpus.
-                stack.pop()?;
-            }
-            other => stack.push(other),
-        }
-    }
-    if stack.is_empty() {
-        return None;
-    }
-    Some(stack.join("/"))
-}
-
 /// Resolve one link from `citing` to a [`Resolution`].
 ///
 /// Markdown links normalize against the citing file and look up by path.
@@ -386,7 +350,7 @@ fn resolve(link: &Link, citing: &DocChunk, index: &PageIndex) -> Resolution {
                 let _ = dest;
                 return Resolution::Skip;
             };
-            let Some(rel) = normalize_rel(file, dest) else {
+            let Some(rel) = normalize_relative_path(file, dest) else {
                 return Resolution::Placeholder(dest.clone());
             };
             match index.page_at_path(dir, &rel) {
@@ -728,18 +692,25 @@ fn emit_edge(
     }
     counts.edges_created += 1;
     if !dry_run {
-        layer.insert_edge(from_cid, to_cid, REFERENCES_EDGE_TYPE, HashMap::new())?;
+        // Pinned to the live copies. A bare insert also attaches the edge to every retired copy of either end.
+        layer.insert_edge_between_live(from_cid, to_cid, REFERENCES_EDGE_TYPE, HashMap::new())?;
     }
     Ok(true)
 }
 
-/// Probes for an existing `REFERENCES` edge from `doc_cid` to `ref_cid`.
+/// Probes for an existing `REFERENCES` edge from the live copy of `doc_cid` to the live copy of `ref_cid`.
+///
+/// A re-ingest that changes a chunk retires its old copy and inserts a fresh one with no edges. The edge on the
+/// retired copy must not count, or the fresh copy never gets its edge back.
 fn reference_edge_exists(layer: &dyn Layer, doc_cid: &str, ref_cid: &str) -> CliResult<bool> {
     let mut params = HashMap::new();
     params.insert("d".to_owned(), Value::String(doc_cid.into()));
     params.insert("e".to_owned(), Value::String(ref_cid.into()));
     let result = layer.execute_query_with_params(
-        &format!("MATCH (a {{canonical_id: $d}})-[r:{REFERENCES_EDGE_TYPE}]->(b {{canonical_id: $e}}) RETURN type(r)"),
+        &format!(
+            "MATCH (a {{canonical_id: $d}})-[r:{REFERENCES_EDGE_TYPE}]->(b {{canonical_id: $e}}) \
+             WHERE a.retired_at IS NULL AND b.retired_at IS NULL RETURN type(r)"
+        ),
         params,
     )?;
     Ok(!result.rows().is_empty())
@@ -973,6 +944,59 @@ mod tests {
     }
 
     #[test]
+    fn re_ingested_chunk_gets_its_token_edge_back() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let doc = "ingest:doc:specs:guide.md:intro";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node(l, doc, "Builds on FOO-51.");
+        }
+        {
+            let manager = transport::open_existing(dir.path()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            seed_layer(&stack, "alice", false, false).unwrap();
+        }
+
+        // A re-ingest that changes the content retires the old copy and inserts a fresh one with no edges.
+        {
+            let manager = transport::open_existing(dir.path()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            assert!(l.retire_live_node(doc).unwrap());
+            insert_doc_node(l, doc, "Still builds on FOO-51.");
+        }
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let second = seed_layer(&stack, "alice", false, false).unwrap();
+        assert_eq!(second.edges_created, 1, "the live copy needs its own edge");
+        assert_eq!(second.edges_already_linked, 0, "the retired copy's edge does not count");
+
+        let l = stack.get_layer("alice").unwrap();
+        let mut params = HashMap::new();
+        params.insert("c".to_owned(), Value::String(doc.into()));
+        let live = l
+            .execute_query_with_params(
+                &format!(
+                    "MATCH (a {{canonical_id: $c}})-[r:{REFERENCES_EDGE_TYPE}]->(b) \
+                     WHERE a.retired_at IS NULL AND b.retired_at IS NULL RETURN b.canonical_id"
+                ),
+                params,
+            )
+            .unwrap();
+        assert_eq!(live.rows().len(), 1, "exactly one edge from the live copy");
+
+        // The edge now exists on the live copy, so a further run adds nothing.
+        let third = seed_layer(&stack, "alice", false, false).unwrap();
+        assert_eq!(third.edges_created, 0, "a further run is idempotent");
+        assert_eq!(third.edges_already_linked, 1);
+    }
+
+    #[test]
     fn dry_run_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
@@ -1103,33 +1127,6 @@ mod tests {
             !links.iter().any(|l| matches!(l, Link::Markdown { .. })),
             "fenced link must not parse: {links:?}"
         );
-    }
-
-    // -------------------------------------------------------------------
-    // normalize_rel
-    // -------------------------------------------------------------------
-
-    #[test]
-    fn normalize_rel_resolves_relative_and_absolute() {
-        assert_eq!(normalize_rel("guide.md", "other.md").as_deref(), Some("other.md"));
-        assert_eq!(
-            normalize_rel("sub/guide.md", "other.md").as_deref(),
-            Some("sub/other.md")
-        );
-        assert_eq!(normalize_rel("sub/guide.md", "./x.md").as_deref(), Some("sub/x.md"));
-        assert_eq!(
-            normalize_rel("sub/guide.md", "../other.md").as_deref(),
-            Some("other.md")
-        );
-        assert_eq!(normalize_rel("a/b/guide.md", "../../x.md").as_deref(), Some("x.md"));
-        // Leading slash is corpus-root-relative.
-        assert_eq!(normalize_rel("sub/guide.md", "/abs.md").as_deref(), Some("abs.md"));
-    }
-
-    #[test]
-    fn normalize_rel_rejects_escape_above_root() {
-        assert_eq!(normalize_rel("guide.md", "../escape.md"), None);
-        assert_eq!(normalize_rel("a/guide.md", "../../too-far.md"), None);
     }
 
     // -------------------------------------------------------------------

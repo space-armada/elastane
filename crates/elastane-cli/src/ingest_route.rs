@@ -458,6 +458,9 @@ pub(crate) struct RemoteRoute {
     /// Whether the server mints and retires by the repo-scoped doc ID forms. A server that predates routing, and a
     /// response that does not say, read as `false`, so the run keeps the legacy form and sends no migration.
     pub repo_scoped_doc_ids: bool,
+    /// Whether the server secret-scans the `cites` entries in chunk metadata. A server that predates routing, and a
+    /// response that does not say, read as `false`, so the run writes no `cites`.
+    pub scans_cites: bool,
 }
 
 impl RemoteRoute {
@@ -469,6 +472,7 @@ impl RemoteRoute {
             catch_up: None,
             identity_target: true,
             repo_scoped_doc_ids: false,
+            scans_cites: false,
         }
     }
 
@@ -523,6 +527,7 @@ pub(crate) async fn resolve_remote(
                 catch_up: response.catch_up,
                 identity_target: response.identity_target,
                 repo_scoped_doc_ids: response.repo_scoped_doc_ids,
+                scans_cites: response.scans_cites,
             })
         }
         Err(failure) if failure.status == Some(404) => {
@@ -1060,6 +1065,34 @@ mod tests {
             .await
             .unwrap();
         assert!(route.repo_scoped_doc_ids);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_say_it_scans_cites_is_taken_not_to() {
+        let transport = |base: String| Transport::remote_static(base, None);
+        // A pre-routing server and a routing server whose answer lacks the field both read as `false`.
+        let base = canned_server("404 Not Found", "").await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(!route.scans_cites);
+
+        const WITHOUT: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"repo_scoped_doc_ids":true}"#;
+        let base = canned_server("200 OK", WITHOUT).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(route.server_holds_state());
+        assert!(!route.scans_cites, "an answer without the field writes no cites");
+
+        const WITH: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"scans_cites":true}"#;
+        let base = canned_server("200 OK", WITH).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(route.scans_cites);
     }
 
     #[tokio::test]

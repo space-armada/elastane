@@ -40,8 +40,8 @@ pub use layer::{ContentSynthesizer, Layer, NodeMatch};
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
     DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, PageKeyError, PageNamespace, ROOT_SECTION_ANCHOR,
-    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, assemble_doc_canonical_id, page_key_of, parse_section_id,
-    strip_sub_chunk_suffix, sub_chunk_hash,
+    SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, assemble_doc_canonical_id, mint_doc_page_key,
+    normalize_relative_path, page_key_of, parse_section_id, strip_sub_chunk_suffix, sub_chunk_hash,
 };
 pub use policy::{
     ActivateScope, ReadScope, ReadScopeFilterResult, TierPolicy, WriteScope, evaluate_activation_selectors,

@@ -261,6 +261,8 @@ impl ResolvedRoute {
             identity_target: self.identity_target,
             // Every server that resolves a route also reads the repo-scoped doc ID forms and runs the form migration.
             repo_scoped_doc_ids: true,
+            // Every server that resolves a route also scans the `cites` entries of a chunk's metadata.
+            scans_cites: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

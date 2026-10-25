@@ -21367,6 +21367,10 @@ mod tests {
             body["repo_scoped_doc_ids"], true,
             "the answer says the server reads the repo-scoped doc ID forms: {body}"
         );
+        assert_eq!(
+            body["scans_cites"], true,
+            "the answer says the server scans link entries: {body}"
+        );
     }
 
     /// A setup hook that stores the `main -> shared` rule and lets a session request any value of the `shared` selector.

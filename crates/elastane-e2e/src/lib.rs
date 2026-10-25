@@ -308,6 +308,33 @@ pub fn live_doc_ids(db_dir: &Path, layer_id: &str) -> Vec<String> {
     ids
 }
 
+/// One property of a live node, as plain JSON, or `None` when the node lacks it.
+///
+/// A list becomes an array, a map an object and a null a JSON null, so a test compares the stored shape with `json!`.
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn live_property(db_dir: &Path, layer_id: &str, canonical_id: &str, key: &str) -> Option<serde_json::Value> {
+    fn plain(value: &grafeo::Value) -> serde_json::Value {
+        match value {
+            grafeo::Value::Null => serde_json::Value::Null,
+            grafeo::Value::Bool(b) => serde_json::Value::Bool(*b),
+            grafeo::Value::Int64(n) => serde_json::json!(n),
+            grafeo::Value::String(s) => serde_json::Value::String(s.to_string()),
+            grafeo::Value::List(items) => serde_json::Value::Array(items.iter().map(plain).collect()),
+            grafeo::Value::Map(map) => {
+                serde_json::Value::Object(map.iter().map(|(k, v)| (k.as_str().to_owned(), plain(v))).collect())
+            }
+            other => panic!("a property of a kind the harness does not read: {other:?}"),
+        }
+    }
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let stack = manager.build_layer_stack().expect("build layer stack");
+    let layer = stack
+        .get_layer(layer_id)
+        .unwrap_or_else(|| panic!("no layer `{layer_id}`"));
+    let subgraph = layer.export_subgraph(canonical_id).expect("export the node");
+    subgraph.properties.get(key).map(plain)
+}
+
 /// Every `SUPERSEDES` edge in one layer as `(from, to)` canonical IDs, sorted. Retired targets are included, since
 /// that is where such an edge points.
 ///
