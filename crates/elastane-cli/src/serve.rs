@@ -453,6 +453,8 @@ pub(crate) async fn run_server(
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
+    // Before any bind, so a visible listener implies a live signal handler.
+    let shutdown = Shutdown::install()?;
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
@@ -467,14 +469,14 @@ pub(crate) async fn run_server(
     let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // Bind the dedicated health listener before `axum::serve` so a bad
     // `--health-bind` aborts startup rather than failing later.
-    let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
+    let health_task = spawn_health_listener(health_bind.as_deref(), manager, shutdown.clone()).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
     };
     info!(bind = %bind, "serve listening; graceful shutdown on SIGTERM/SIGINT");
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown.wait())
         .await
         .map_err(|e| format!("server error: {e}"));
     // The health task shuts down on the same SIGTERM/SIGINT; drain it.
@@ -495,6 +497,8 @@ pub(crate) async fn run_server_unix(
     otlp_endpoint: Option<String>,
     otlp_sample_rate: Option<f64>,
 ) -> Result<(), String> {
+    // Before any bind, so a visible socket implies a live signal handler.
+    let shutdown = Shutdown::install()?;
     let sock_path = db_dir.join(".elastane.sock");
     // Remove stale socket file if one exists from a previous run.
     let _ = std::fs::remove_file(&sock_path);
@@ -510,7 +514,7 @@ pub(crate) async fn run_server_unix(
     let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // The health listener is always a TCP bind, even when the data plane runs
     // on a Unix socket. Bound before `axum::serve` so a bad bind aborts startup.
-    let health_task = spawn_health_listener(health_bind.as_deref(), manager).await?;
+    let health_task = spawn_health_listener(health_bind.as_deref(), manager, shutdown.clone()).await?;
     let app = match metrics_layer {
         Some(layer) => app.layer(layer),
         None => app,
@@ -518,7 +522,7 @@ pub(crate) async fn run_server_unix(
     let app = app.into_make_service();
     info!(socket = %sock_path.display(), "serve listening on unix socket; graceful shutdown on SIGTERM/SIGINT");
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown.wait())
         .await
         .map_err(|e| format!("server error: {e}"));
     // The health task shuts down on the same SIGTERM/SIGINT; drain it.
@@ -720,6 +724,7 @@ fn login_hints_router(state: AppState) -> Router {
 async fn spawn_health_listener(
     health_bind: Option<&str>,
     manager: Arc<Mutex<DatabaseManager>>,
+    shutdown: Shutdown,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
     let Some(addr) = health_bind else {
         return Ok(None);
@@ -734,7 +739,7 @@ async fn spawn_health_listener(
     let router = health_router(manager);
     Ok(Some(tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(shutdown.wait())
             .await
         {
             warn!(error = %e, "health listener error");
@@ -742,35 +747,54 @@ async fn spawn_health_listener(
     })))
 }
 
-/// Future that completes when the server should shut down gracefully.
+/// Graceful-shutdown trigger shared by the data plane and the health listener.
 ///
-/// Waits for SIGINT (Ctrl-C) or SIGTERM (systemd/Docker/Kubernetes). On signal
-/// receipt, emits an explicit shutdown log line and resolves;
-/// `axum::serve(...).with_graceful_shutdown(...)` then drains in-flight
-/// requests and closes the listener, after which the [`DatabaseManager`]
-/// inside [`AppState`] drops and releases its advisory lock.
-async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
+/// [`Shutdown::install`] registers the SIGINT (Ctrl-C) and SIGTERM
+/// (systemd/Docker/Kubernetes) handlers immediately. Callers run it before
+/// binding any listener. A signal that arrives once a socket is visible then
+/// never takes the default action, which would kill the process without a
+/// drain. On signal receipt, a task emits an explicit shutdown log line and
+/// flips the flag. `axum::serve(...).with_graceful_shutdown(...)` then drains
+/// in-flight requests and closes the listener, after which the
+/// [`DatabaseManager`] inside [`AppState`] drops and releases its advisory
+/// lock.
+#[derive(Clone)]
+struct Shutdown(tokio::sync::watch::Receiver<bool>);
 
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+impl Shutdown {
+    /// Registers the signal handlers and spawns the task that watches them.
+    ///
+    /// Must run inside the tokio runtime. Fails when a handler cannot be
+    /// registered, since serving without one would skip the drain.
+    fn install() -> Result<Self, String> {
+        use tokio::signal::unix::{SignalKind, signal};
 
-    let terminate = async {
-        match signal(SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|e| format!("failed to install SIGINT handler: {e}"))?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|e| format!("failed to install SIGTERM handler: {e}"))?;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => info!("received SIGINT; shutting down gracefully"),
+                _ = terminate.recv() => info!("received SIGTERM; shutting down gracefully"),
             }
-            Err(e) => {
-                warn!(error = %e, "failed to install SIGTERM handler");
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+            let _ = tx.send(true);
+        });
+        Ok(Self(rx))
+    }
 
-    tokio::select! {
-        _ = ctrl_c => info!("received SIGINT; shutting down gracefully"),
-        _ = terminate => info!("received SIGTERM; shutting down gracefully"),
+    /// A trigger that never fires and installs no handlers, for unit tests.
+    #[cfg(test)]
+    fn inert() -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        std::mem::forget(tx);
+        Self(rx)
+    }
+
+    /// Completes once a shutdown signal has been received.
+    async fn wait(mut self) {
+        let _ = self.0.wait_for(|fired| *fired).await;
     }
 }
 
@@ -20283,7 +20307,7 @@ mod tests {
     async fn spawn_health_listener_rejects_invalid_bind() {
         let dir = tempfile::tempdir().unwrap();
         let manager = Arc::new(Mutex::new(DatabaseManager::open(dir.path()).unwrap()));
-        let result = spawn_health_listener(Some("not-an-address"), manager).await;
+        let result = spawn_health_listener(Some("not-an-address"), manager, Shutdown::inert()).await;
         assert!(result.is_err(), "invalid --health-bind should be rejected");
     }
 
@@ -20291,7 +20315,7 @@ mod tests {
     async fn spawn_health_listener_none_when_unset() {
         let dir = tempfile::tempdir().unwrap();
         let manager = Arc::new(Mutex::new(DatabaseManager::open(dir.path()).unwrap()));
-        let result = spawn_health_listener(None, manager).await.unwrap();
+        let result = spawn_health_listener(None, manager, Shutdown::inert()).await.unwrap();
         assert!(result.is_none(), "no --health-bind means no health listener");
     }
 

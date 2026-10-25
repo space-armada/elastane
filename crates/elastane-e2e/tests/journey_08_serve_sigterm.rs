@@ -21,13 +21,8 @@ fn sigterm_completes_within_five_seconds_and_releases_lock() {
     let mut serve = ServeChild::spawn(&project);
     serve.wait_until_ready().expect("serve becomes ready");
 
-    // Brief delay so the startup log lands before SIGTERM. The drain
-    // thread captures lines as they're written; without this pause the
-    // race between "socket bound" and "startup log flushed to the pipe"
-    // can leave the buffer empty when SIGTERM lands during the same
-    // tokio scheduler tick.
-    std::thread::sleep(Duration::from_millis(200));
-
+    // No pause here on purpose. A bound socket must already mean the
+    // SIGTERM handler is installed, so the signal can land at once.
     let t0 = Instant::now();
     serve.send_sigterm().expect("send SIGTERM");
 
@@ -47,7 +42,8 @@ fn sigterm_completes_within_five_seconds_and_releases_lock() {
         stderr.contains("received SIGTERM; shutting down gracefully"),
         "expected graceful-shutdown log line in stderr; got: {stderr}",
     );
-    let _ = status;
+    // Death by signal means the default SIGTERM action ran, not the handler.
+    assert!(status.success(), "expected a normal exit after SIGTERM; got {status:?}");
 
     // Lock must be released — re-opening the DatabaseManager succeeds
     // without contending the advisory lock.
