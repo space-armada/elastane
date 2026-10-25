@@ -5,8 +5,10 @@
 //! on them never sees a torn log. These tests re-execute this test binary as a child process, and the
 //! child calls `abort()`. Nothing is dropped, the way a kill leaves it.
 //!
-//! Databases are opened through `elastane_core::open_database`, as the server opens them. That is a
-//! single `.grafeo` file with a sidecar `.grafeo.wal` directory and the default durability mode.
+//! Databases are opened with Grafeo directly, not through `elastane_core::open_database`. That is a
+//! single `.grafeo` file with a sidecar `.grafeo.wal` directory and the default durability mode, as
+//! the server configures it. The elastane open function cleans up after a recovered open, which
+//! would hide the defects these tests pin.
 //!
 //! The ignored tests show known defects in the storage engine. They assert the behavior a database
 //! should have, so they fail today. Run them on demand, for example after a Grafeo upgrade:
@@ -36,8 +38,12 @@ fn db_path(dir: &Path) -> PathBuf {
     dir.join("crash.grafeo")
 }
 
+/// Opens with Grafeo directly, so the engine's own recovery shows.
+///
+/// `elastane_core::open_database` cleans up after a recovered open and hides the first defect. These
+/// tests pin the engine's behavior for a Grafeo upgrade. `wal_recovery_cleanup.rs` covers elastane's.
 fn open(dir: &Path) -> GrafeoDB {
-    elastane_core::open_database(&db_path(dir)).expect("open the layer database")
+    GrafeoDB::with_config(grafeo::Config::persistent(db_path(dir))).expect("open the layer database")
 }
 
 /// A fresh directory for one test.

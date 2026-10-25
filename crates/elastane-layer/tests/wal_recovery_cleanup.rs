@@ -123,6 +123,23 @@ fn child_main(role: &str, dir: &Path) -> ! {
                 .expect("the statement runs");
             std::process::exit(FINISHED_EARLY);
         }
+        "split_insert" => {
+            let db = open(dir);
+            let log = active_log(dir);
+            let start = fs::metadata(&log).map_or(0, |m| m.len());
+            std::thread::spawn(move || {
+                loop {
+                    if fs::metadata(&log).map_or(0, |m| m.len()) >= start + KILL_AFTER_LOG_BYTES {
+                        std::process::abort();
+                    }
+                }
+            });
+            let patterns: Vec<String> = (0..SEEDED_NODES).map(|i| format!("(:N {{i: {i}}})")).collect();
+            db.session()
+                .execute(&format!("INSERT {}", patterns.join(", ")))
+                .expect("the statement runs");
+            std::process::exit(FINISHED_EARLY);
+        }
         other => panic!("unknown child role {other}"),
     }
 }
@@ -138,6 +155,48 @@ fn seed_nodes(dir: &Path) {
     session.commit().expect("commit the seed");
     drop(session);
     drop(db);
+}
+
+/// A brand-new database whose first write dies leaves a log of orphans and nothing committed.
+/// The next open must still succeed, and it must show none of them.
+#[test]
+fn a_first_transaction_killed_on_an_empty_database_leaves_it_openable() {
+    if let Some((role, dir)) = child_role() {
+        child_main(&role, &dir);
+    }
+    let dir = scratch_dir("empty_tx");
+    crash(
+        "a_first_transaction_killed_on_an_empty_database_leaves_it_openable",
+        "orphan_tx",
+        &dir,
+    );
+
+    let db = open(&dir);
+    assert_eq!(count(&db, "MATCH (n:Orphan) RETURN count(n)"), 0);
+    drop(db);
+    assert!(!sidecar(&dir).exists(), "a clean close leaves no log behind");
+    let db = open(&dir);
+    assert_eq!(count(&db, "MATCH (n:Orphan) RETURN count(n)"), 0);
+}
+
+#[test]
+fn a_first_statement_killed_midway_on_an_empty_database_leaves_it_openable() {
+    if let Some((role, dir)) = child_role() {
+        child_main(&role, &dir);
+    }
+    let dir = scratch_dir("empty_statement");
+    crash(
+        "a_first_statement_killed_midway_on_an_empty_database_leaves_it_openable",
+        "split_insert",
+        &dir,
+    );
+
+    let db = open(&dir);
+    assert_eq!(count(&db, "MATCH (n:N) RETURN count(n)"), 0);
+    drop(db);
+    let db = open(&dir);
+    assert_eq!(count(&db, "MATCH (n:N) RETURN count(n)"), 0);
+    db.session().execute("INSERT (:Kept {name: 'kept'})").expect("write");
 }
 
 #[test]
