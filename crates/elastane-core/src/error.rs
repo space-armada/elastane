@@ -189,6 +189,13 @@ pub enum Error {
         count: usize,
     },
 
+    /// Closing and reopening a recovered database failed.
+    ///
+    /// The open is refused. The handle from the first open is not safe to
+    /// write through, because the log it replayed may hold orphaned records.
+    #[error("cannot open `{db_path}`: dropping orphaned write-ahead records after recovery failed: {reason}")]
+    WalRecoveryCleanupFailed { db_path: String, reason: String },
+
     /// A metadata filter could not be applied as written.
     #[error("invalid filter: {0}")]
     InvalidFilter(String),
