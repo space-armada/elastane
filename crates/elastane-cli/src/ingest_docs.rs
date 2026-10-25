@@ -27,8 +27,8 @@ use crate::page_links;
 use crate::project_config;
 use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
-    HEADING_PATH_LIST_KEY, SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata,
-    frontmatter_passthrough, resolve_frontmatter_identity,
+    HEADING_PATH_LIST_KEY, SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata_with_alias,
+    frontmatter_passthrough, path_alias, resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
@@ -885,13 +885,27 @@ fn build_source_document(
 ///
 /// The one exception is the list-valued heading path. It keeps its JSON array, since a title may contain the
 /// joined form's separator.
+#[cfg(test)]
 fn chunk_metadata_string_props(
     doc: &SourceDocument,
     section: &SourceSection,
     chunk: &SourceChunk,
 ) -> Vec<(String, serde_json::Value)> {
-    chunk_metadata(doc, section, chunk)
-        .into_iter()
+    string_props(crate::source_document::chunk_metadata(doc, section, chunk))
+}
+
+/// [`chunk_metadata_string_props`] with the document's path alias already minted, so a document warns once.
+fn chunk_metadata_string_props_with_alias(
+    doc: &SourceDocument,
+    section: &SourceSection,
+    chunk: &SourceChunk,
+    alias: Option<&str>,
+) -> Vec<(String, serde_json::Value)> {
+    string_props(chunk_metadata_with_alias(doc, section, chunk, alias))
+}
+
+fn string_props(meta: BTreeMap<String, serde_json::Value>) -> Vec<(String, serde_json::Value)> {
+    meta.into_iter()
         .map(|(k, v)| {
             let v = match v {
                 serde_json::Value::String(s) => serde_json::Value::String(s),
@@ -911,6 +925,7 @@ fn chunk_metadata_string_props(
 /// Panics when the chunks' raw tails do not rebuild the section's content. The chunker guarantees they do, and an empty
 /// list must never stand for a section that was not read.
 fn section_chunk_links(
+    doc: &SourceDocument,
     section: &SourceSection,
     citer: page_links::Citer<'_>,
     ref_defs: &page_links::RefDefs,
@@ -928,7 +943,14 @@ fn section_chunk_links(
     }
     assert!(
         section.chunks.is_empty() || start - 2 == section.content.len(),
-        "the raw tails of a section's chunks rebuild the section's content"
+        "the raw tails of a section's chunks do not rebuild the section's content (document `{}`, section {}). \
+        This is a bug in the chunker or connector that built the document. Report it.",
+        if doc.relative_path.is_empty() {
+            doc.source_page_id.as_deref().unwrap_or("unknown")
+        } else {
+            doc.relative_path.as_str()
+        },
+        section.ordinal
     );
     page_links::extract_links_in_slices(&section.content, &slices, citer, ref_defs, page_links::Mode::Ingest)
         .expect("ingest mode refuses no link")
@@ -960,11 +982,15 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites
             page_links::RefDefs::none()
         };
         let citer = page_links::Citer::at_path(&doc.source_dir, &doc.relative_path);
+        // Minted once per document, so a path that cannot be a page key warns once and not once per chunk.
+        let alias = doc.source_page_id.as_ref().and_then(|_| path_alias(doc));
         for section in &doc.sections {
-            let section_cites = scans_cites.then(|| section_chunk_links(section, citer, &ref_defs));
+            let section_cites = scans_cites.then(|| section_chunk_links(doc, section, citer, &ref_defs));
             for (n, chunk) in section.chunks.iter().enumerate() {
                 let mut metadata: HashMap<String, serde_json::Value> =
-                    chunk_metadata_string_props(doc, section, chunk).into_iter().collect();
+                    chunk_metadata_string_props_with_alias(doc, section, chunk, alias.as_deref())
+                        .into_iter()
+                        .collect();
                 if let Some(section_cites) = &section_cites {
                     metadata.insert(
                         page_links::CITES_KEY.to_string(),

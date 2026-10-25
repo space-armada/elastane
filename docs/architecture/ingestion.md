@@ -262,11 +262,11 @@ older server never stores link text its body policy would have redacted.
 
 Chunks ingested before these keys existed do not have `sub_chunk_index`,
 `body_offset`, `heading_path_list`, `cites` or `path_alias`. Run a full re-ingest
-(`--bulk`) once to add them. Catch-up mode and connector runs skip sources that have not changed,
-so they never rewrite those chunks. Each chunk is rewritten once, because the
-new keys count as a change to the stored metadata. The rewrite keeps the stored
-embedding when the body is unchanged and the embedding config is the active
-one, so it costs no embedding call.
+(`--bulk`) once to add them. Catch-up mode and connector runs skip sources that
+have not changed, so they never rewrite those chunks. Each chunk is rewritten
+once, because the new keys count as a change to the stored metadata. The
+rewrite keeps the stored embedding when the body is unchanged and the embedding
+config is the active one, so it costs no embedding call.
 
 ### Commits
 

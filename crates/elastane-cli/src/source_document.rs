@@ -384,7 +384,9 @@ pub(crate) const PATH_ALIAS_KEY: &str = "path_alias";
 /// page, has none.
 ///
 /// A path that cannot be a page key, such as one with a `:` in it or one over the length cap, also has none. The file
-/// keeps its page-ID identity, and links to it by path do not map to it. The run warns, once per chunk.
+/// keeps its page-ID identity, and links to it by path do not map to it. The run warns.
+/// A caller that persists many chunks of one document mints the alias once and passes it to
+/// [`chunk_metadata_with_alias`], so the warning appears once per file and not once per chunk.
 pub(crate) fn path_alias(doc: &SourceDocument) -> Option<String> {
     if doc.source_dir.is_empty() || doc.relative_path.is_empty() {
         return None;
@@ -406,10 +408,26 @@ pub(crate) fn path_alias(doc: &SourceDocument) -> Option<String> {
 /// `heading_path`) are omitted entirely when absent rather than written as empty
 /// values. The representation is a neutral string/JSON map so each persistence
 /// path can adapt it without re-deriving.
+///
+/// This mints the alias itself, so it suits a caller that builds one chunk's metadata. Production persistence mints
+/// the alias once per document and calls [`chunk_metadata_with_alias`].
+#[cfg(test)]
 pub(crate) fn chunk_metadata(
     doc: &SourceDocument,
     section: &SourceSection,
     chunk: &SourceChunk,
+) -> BTreeMap<String, Value> {
+    chunk_metadata_with_alias(doc, section, chunk, path_alias(doc).as_deref())
+}
+
+/// [`chunk_metadata`] with the document's [`path_alias`] already minted by the caller.
+///
+/// The alias is ignored for a document with no page ID.
+pub(crate) fn chunk_metadata_with_alias(
+    doc: &SourceDocument,
+    section: &SourceSection,
+    chunk: &SourceChunk,
+    alias: Option<&str>,
 ) -> BTreeMap<String, Value> {
     let mut meta: BTreeMap<String, Value> = BTreeMap::new();
     meta.insert("canonical_id".into(), Value::String(chunk.canonical_id.clone()));
@@ -424,8 +442,8 @@ pub(crate) fn chunk_metadata(
 
     if let Some(page_id) = &doc.source_page_id {
         meta.insert("source_page_id".into(), Value::String(page_id.clone()));
-        if let Some(alias) = path_alias(doc) {
-            meta.insert(PATH_ALIAS_KEY.into(), Value::String(alias));
+        if let Some(alias) = alias {
+            meta.insert(PATH_ALIAS_KEY.into(), Value::String(alias.to_string()));
         }
     }
     if let Some(url) = &doc.source_url {
