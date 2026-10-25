@@ -452,13 +452,17 @@ pub struct PagePutResponse {
     pub holders_error: Option<String>,
 }
 
-/// Retires every live section of a page in the caller's own writable layer.
+/// Retires every live section of a page in one layer: the caller's own writable layer, or the layer named.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageDeleteRequest {
     pub slug: String,
-    /// The version token of the caller's layer copy, as `page_get` returned it.
+    /// The version token of the target layer's copy, as `page_get` returned it.
     pub expected_version: String,
+    /// The layer to delete from. Absent means the caller's own writable layer. Another layer needs a write grant on it
+    /// or a `page_publish` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -486,9 +490,9 @@ pub struct PageDeleteResponse {
     pub holders_error: Option<String>,
 }
 
-/// Moves every live section of a page to a new slug in the caller's own writable layer.
+/// Moves every live section of a page to a new slug in one layer: the caller's own writable layer, or the layer named.
 ///
-/// There is no target layer and no actor. The server derives both from the caller.
+/// There is no actor. The server derives it from the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageRenameRequest {
@@ -496,8 +500,12 @@ pub struct PageRenameRequest {
     pub old_slug: String,
     /// The page's new name, in the same normalized form as any slug.
     pub new_slug: String,
-    /// The version token of the caller's layer copy of the old slug, as `page_get` returned it.
+    /// The version token of the target layer's copy of the old slug, as `page_get` returned it.
     pub expected_version: String,
+    /// The layer to rename in. Absent means the caller's own writable layer. Another layer needs a write grant on it or
+    /// a `page_publish` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 /// What a rename did, and where a read of the renamed page now goes. The holder fields describe the new slug.
@@ -532,21 +540,47 @@ pub struct PageRenameResponse {
     pub holders_error: Option<String>,
 }
 
-/// Writes a past version of a page again, in the caller's own writable layer.
+/// Writes a past version of a page again, in one layer: the caller's own writable layer, or the layer named.
 ///
-/// There is no target layer and no actor. The server derives both from the caller.
+/// There is no actor. The server derives it from the caller.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageRestoreRequest {
     pub slug: String,
-    /// The version token of a past version of the caller's layer copy, such as one an earlier write returned.
+    /// The version token of a past version of the target layer's copy, such as one an earlier write returned.
     pub to_version: String,
-    /// The version token of the caller's layer copy now, or `absent` after a delete.
+    /// The version token of the target layer's copy now, or `absent` after a delete.
     pub expected_version: String,
+    /// The layer to restore in. Absent means the caller's own writable layer. Another layer needs a write grant on it or
+    /// a `page_publish` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
 }
 
 /// What a restore did. It has the shape of a put, since a restore is written as one.
 pub type PageRestoreResponse = PagePutResponse;
+
+/// Copies the live version of a page in one layer into another layer, as a unit.
+///
+/// There is no actor. The server derives it from the caller. The target layer must exist, unless it is the caller's own
+/// writable layer, which a first write creates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PagePublishRequest {
+    pub slug: String,
+    /// The layer to write the page into.
+    pub to_layer: LayerId,
+    /// The version token of the target layer's copy, or `absent` for a first publish.
+    pub expected_version: String,
+    /// The version token of the source layer's copy, as `page_get` returned it. Only reviewed text ships.
+    pub expected_source_version: String,
+    /// The layer to copy from. Absent means the caller's own writable layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_layer: Option<LayerId>,
+}
+
+/// What a publish did. It has the shape of a put, and its holder fields describe the target layer's page.
+pub type PagePublishResponse = PagePutResponse;
 
 // ---------------------------------------------------------------------------
 // Memory CRUD protocol DTOs
@@ -2443,7 +2477,7 @@ pub struct AdminSharedLayerListResponse {
 pub struct LayerGrantDto {
     pub grant_id: String,
     pub layer_id: String,
-    /// What the grant authorizes: `write` or `certify`.
+    /// What the grant authorizes: `write`, `certify` or `page_publish`.
     #[serde(default = "default_grant_capability")]
     pub capability: String,
     pub grantee_kind: String,
@@ -2463,7 +2497,7 @@ fn default_grant_capability() -> String {
 #[serde(deny_unknown_fields)]
 pub struct AdminGrantAddRequest {
     pub layer: String,
-    /// What the grant authorizes: `write` (default) or `certify`.
+    /// What the grant authorizes: `write` (default), `certify` or `page_publish`.
     #[serde(default = "default_grant_capability")]
     pub capability: String,
     pub grantee_kind: String,
@@ -2491,7 +2525,7 @@ pub struct AdminGrantListResponse {
 #[serde(deny_unknown_fields)]
 pub struct AdminGrantRevokeRequest {
     pub layer: String,
-    /// Which capability grant to revoke: `write` (default) or `certify`.
+    /// Which capability grant to revoke: `write` (default), `certify` or `page_publish`.
     #[serde(default = "default_grant_capability")]
     pub capability: String,
     pub grantee_kind: String,
@@ -3864,8 +3898,9 @@ mod tests {
         let rename: PageRenameRequest =
             serde_json::from_str(r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a"}"#).unwrap();
         assert_eq!(rename.new_slug, "b");
+        assert_eq!(rename.layer_id, None);
         for body in [
-            r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a","layer_id":"shared"}"#,
+            r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a","actor":"me"}"#,
             r#"{"old_slug":"a","new_slug":"b"}"#,
             r#"{"old_slug":"a","expected_version":"v1:a"}"#,
         ] {
@@ -3881,6 +3916,24 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<PageRestoreRequest>(body).is_err(), "{body}");
         }
+        // Each names a layer by `layer_id`, as `page_get` does, and leaves it out of the wire form when absent.
+        let rename: PageRenameRequest =
+            serde_json::from_str(r#"{"old_slug":"a","new_slug":"b","expected_version":"v1:a","layer_id":"shared"}"#)
+                .unwrap();
+        assert_eq!(rename.layer_id, Some(LayerId::new("shared").unwrap()));
+        let restore: PageRestoreRequest =
+            serde_json::from_str(r#"{"slug":"a","to_version":"v1:a","expected_version":"absent","layer_id":"shared"}"#)
+                .unwrap();
+        assert_eq!(restore.layer_id, Some(LayerId::new("shared").unwrap()));
+        let delete: PageDeleteRequest =
+            serde_json::from_str(r#"{"slug":"a","expected_version":"v1:a","layer_id":"shared"}"#).unwrap();
+        assert_eq!(delete.layer_id, Some(LayerId::new("shared").unwrap()));
+        let without = PageDeleteRequest {
+            slug: "a".to_owned(),
+            expected_version: "v1:a".to_owned(),
+            layer_id: None,
+        };
+        assert!(!serde_json::to_string(&without).unwrap().contains("layer_id"));
         let reply: PageRenameResponse = serde_json::from_str(
             r#"{"page_key":"wiki:page:b","old_page_key":"wiki:page:a","layer":"alice","version":"v1:a",
                 "status":"renamed","holders":[],"future":1}"#,
@@ -3889,6 +3942,35 @@ mod tests {
         assert_eq!(reply.sections_moved, 0);
         let reply: PageRestoreResponse = serde_json::from_str(
             r#"{"page_key":"wiki:page:a","layer":"alice","version":"v1:a","status":"written","holders":[],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.sections_created, 0);
+    }
+
+    #[test]
+    fn publish_requests_refuse_unknown_fields_and_the_reply_accepts_them() {
+        let publish: PagePublishRequest = serde_json::from_str(
+            r#"{"slug":"a","to_layer":"shared","expected_version":"absent","expected_source_version":"v1:a"}"#,
+        )
+        .unwrap();
+        assert_eq!(publish.to_layer, LayerId::new("shared").unwrap());
+        assert_eq!(publish.from_layer, None);
+        let publish: PagePublishRequest = serde_json::from_str(
+            r#"{"slug":"a","to_layer":"shared","from_layer":"alice","expected_version":"absent",
+                "expected_source_version":"v1:a"}"#,
+        )
+        .unwrap();
+        assert_eq!(publish.from_layer, Some(LayerId::new("alice").unwrap()));
+        for body in [
+            r#"{"slug":"a","to_layer":"shared","expected_version":"absent","expected_source_version":"v1:a","actor":"me"}"#,
+            r#"{"slug":"a","to_layer":"shared","expected_version":"absent"}"#,
+            r#"{"slug":"a","to_layer":"shared","expected_source_version":"v1:a"}"#,
+            r#"{"slug":"a","expected_version":"absent","expected_source_version":"v1:a"}"#,
+        ] {
+            assert!(serde_json::from_str::<PagePublishRequest>(body).is_err(), "{body}");
+        }
+        let reply: PagePublishResponse = serde_json::from_str(
+            r#"{"page_key":"wiki:page:a","layer":"shared","version":"v1:a","status":"written","holders":[],"future":1}"#,
         )
         .unwrap();
         assert_eq!(reply.sections_created, 0);

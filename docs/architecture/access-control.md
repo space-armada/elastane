@@ -240,7 +240,8 @@ token's `exp` and is dropped early if the ID token's `jti` is revoked.
 | `SessionState`      | elastane-cli  | `src/serve.rs` | Pre-computed writable layer and activation |
 | `TierPolicy`        | elastane-core | `src/policy.rs` | Per-tier `activate_scope` / `read_scope` / `write_scope` |
 | `_TierPolicyEntry`  | elastane-core | registry | Persisted policy node in `_registry.db` |
-| `LayerGrant`        | elastane-core | `src/registry.rs` | An explicit write grant on one authority layer (grant ID + match tuple + audit fields) |
+| `LayerGrant`        | elastane-core | `src/registry.rs` | An explicit grant on one layer (grant ID + capability + match tuple + audit fields) |
+| `GrantCapability`   | elastane-core | `src/registry.rs` | What a grant authorizes: `Write`, `Certify`, or `PagePublish` |
 | `GranteeKind`       | elastane-core | `src/registry.rs` | `Identity` or `Attribute` — how a grant names its grantee |
 | `_LayerGrantEntry`  | elastane-core | registry | Persisted write-grant node in `_registry.db` |
 | `WriteProvenance`   | elastane-timeline | `src/types.rs` | Matched-grant provenance snapshotted on a changelog entry for an explicit-grant write |
@@ -260,6 +261,7 @@ token's `exp` and is dropped early if the ID token's `jti` is revoked.
 | `resolve_identity_writable_layer` | elastane-cli | `src/serve.rs` | Picks the writable layer from resolved selectors |
 | `check_write_authorization` | elastane-cli | `src/serve.rs` | Enforces write authorization on every mutation; returns the matched grant's provenance for the `explicit` path |
 | `check_write_scope_policy` | elastane-cli | `src/serve.rs` | Enforces the target tier's `write_scope` (own / service-only / explicit-grant match) |
+| `check_page_write_authorization` | elastane-cli | `src/serve.rs` | Authorizes a page tool that writes a layer: the layer's write-scope check, or a `page_publish` grant on it |
 | `grant_matches` | elastane-cli | `src/serve.rs` | Tests whether an authenticated user matches a layer write grant (identity or attribute) |
 | `evaluate_activation_selectors` | elastane-core | `src/policy.rs` | Enforces `activate_scope` during session creation |
 | `filter_layers_by_read_scope` | elastane-core | `src/policy.rs` | Filters the active layer set by each tier's `read_scope` |
@@ -474,6 +476,13 @@ questions in order:
    authorized for?** Implicit consequence. No separate AC check is needed.
    Add it to the implicit consequences inventory above.
 
+5. **Is it a page tool that writes a layer other than the caller's own?**
+   (`page_publish`, or `page_rename`, `page_delete` and `page_restore` with a
+   named `layer`.) It passes `check_page_write_authorization()`: the caller
+   passes the target layer's ordinary write-scope check, or holds a
+   `page_publish` grant on it. That grant authorizes all four page tools on the
+   layer, not only publishing, and no other write.
+
 If an operation does not fit any of these categories, it likely requires a new
 AC mechanism and should be discussed in a proposal before implementing.
 
@@ -606,9 +615,16 @@ authorizes:
   is the default when a request omits the capability.
 - `certify` — certification and revocation on the layer, and nothing else. See
   [Certification](#certification).
+- `page_publish` — the page tools on the layer, and nothing else. It lets the
+  grantee publish a page into the layer (`page_publish`), and also rename,
+  delete and restore pages in it (`page_rename`, `page_delete`, `page_restore`
+  with a named `layer`). It confers no `memory_add`, `memory_update` or other
+  write, and it needs no `write=explicit` tier policy. See [Page
+  publishing](#page-publishing).
 
-The two are independent. A `write` grant confers no certification power, and a
-`certifier` grant confers no write power.
+The three are independent. A `write` grant confers no certification power, a
+`certifier` grant confers no write power, and a `page_publish` grant confers
+neither. No principal type holds any of them implicitly.
 
 ### Identity and attribute grants
 
@@ -697,10 +713,49 @@ elastane policy grant  team:infra --capability certify --attribute groups=infra
 elastane policy revoke team:infra --capability certify --attribute groups=infra
 ```
 
+`--capability page_publish` lets an agent publish wiki pages into a layer. The
+grant also authorizes renaming, deleting and restoring pages in that layer, not
+only publishing, so grant it to a principal you trust with the whole page set of
+the layer:
+
+```bash
+# Let the curators publish, rename, delete and restore pages in the `wiki` layer.
+elastane policy grant  wiki --capability page_publish --attribute groups=curators
+elastane policy revoke wiki --capability page_publish --attribute groups=curators
+```
+
 `--identity` and `--attribute key=value` are mutually exclusive; exactly one is
 required. Remote grant management requires an authenticated `Admin` principal,
 matching the rest of the policy surface, and responses include the stable
 `grant_id` and full match tuple. See [Admin API](admin-api.md).
+
+Revoke every `page_publish` grant before rolling the server back to a release that
+predates the capability. An older server reads every grant row of a layer when it
+checks a write or a certification, and it fails on a capability it does not know.
+A release that skips an unknown capability with a warning, and never treats it as
+authority, loads such a row without harm.
+
+### Page publishing
+
+A page tool that writes a layer other than the caller's own writable layer is
+authorized by one check, `check_page_write_authorization`. The caller passes when
+either holds:
+
+- It passes the target layer's ordinary write-scope check: `own` for its personal
+  layer, `service-only` for a `Service` principal, or a matching `write` grant
+  under `explicit`.
+- It holds a `page_publish` grant on the layer. The grant is checked apart from
+  `write_scope`, as a `certify` grant is, so it works on a `service-only` or
+  `explicit` tier alike.
+
+An administrator gets nothing implicitly, and a service principal keeps the
+write-scope path. A write that a grant authorized records the grant's
+`WriteProvenance` on the timeline, as any grant-authorized write does.
+
+`page_publish` copies the live version of a page from one layer into another as a
+unit. It never creates a layer: the target must exist, except that a caller's own
+writable layer is created on its first write. A destructive page tool aimed at
+another layer names that layer, and never falls back to another holder.
 
 ### Layer deletion
 

@@ -345,6 +345,13 @@ pub const AGREEMENT_PROVENANCE_KEYS: &[&str] = &[
     "_provenance_materialization_type",
 ];
 
+/// The layer a page section was published from.
+pub const PROVENANCE_PUBLISHED_FROM_LAYER: &str = "_provenance_published_from_layer";
+/// Who published a page section.
+pub const PROVENANCE_PUBLISHED_BY: &str = "_provenance_published_by";
+/// When a page section was published, in epoch milliseconds.
+pub const PROVENANCE_PUBLISHED_AT: &str = "_provenance_published_at";
+
 /// `_provenance_*` keys that record where a node came from.
 ///
 /// They stay true after an edit, so a write carries them. A `_provenance_*`
@@ -363,6 +370,9 @@ pub const ORIGIN_PROVENANCE_KEYS: &[&str] = &[
     "_provenance_internalized_by",
     "_provenance_transferred_at",
     "_provenance_derived_from_decree",
+    PROVENANCE_PUBLISHED_FROM_LAYER,
+    PROVENANCE_PUBLISHED_BY,
+    PROVENANCE_PUBLISHED_AT,
     "_provenance_sync_source_instance",
     "_provenance_sync_source_layer",
     "_provenance_sync_rule_id",
@@ -1089,6 +1099,18 @@ impl Layer for SeparateDbLayer {
                     "_provenance_derived_from_decree".to_owned(),
                     Value::String(strength.clone().into()),
                 );
+            }
+            if let Some(ref layer_id) = provenance.published_from_layer {
+                props.insert(
+                    PROVENANCE_PUBLISHED_FROM_LAYER.to_owned(),
+                    Value::String(layer_id.as_str().into()),
+                );
+            }
+            if let Some(ref by) = provenance.published_by {
+                props.insert(PROVENANCE_PUBLISHED_BY.to_owned(), Value::String(by.clone().into()));
+            }
+            if let Some(at) = provenance.published_at {
+                props.insert(PROVENANCE_PUBLISHED_AT.to_owned(), Value::Int64(at));
             }
         }
 

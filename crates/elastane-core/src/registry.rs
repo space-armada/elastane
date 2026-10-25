@@ -71,13 +71,16 @@ impl std::str::FromStr for GranteeKind {
 /// `Write` is ordinary content authorship (create/update/delete). `Certify` is
 /// the separate attestation capability: it permits certifying and revoking the
 /// certification of a fact in the layer, and grants no content-write authority.
-/// The two are independent — a grantee may hold either, both, or neither on a
-/// given layer.
+/// `PagePublish` permits the page tools on the layer: publishing a page into it,
+/// and renaming, deleting and restoring a page in it. It grants no other write,
+/// so a holder cannot add or update a memory there. The three are independent —
+/// a grantee may hold any, all, or none of them on a given layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GrantCapability {
     #[default]
     Write,
     Certify,
+    PagePublish,
 }
 
 impl std::fmt::Display for GrantCapability {
@@ -85,6 +88,7 @@ impl std::fmt::Display for GrantCapability {
         match self {
             Self::Write => f.write_str("write"),
             Self::Certify => f.write_str("certify"),
+            Self::PagePublish => f.write_str("page_publish"),
         }
     }
 }
@@ -96,6 +100,7 @@ impl std::str::FromStr for GrantCapability {
         match s {
             "write" => Ok(Self::Write),
             "certify" => Ok(Self::Certify),
+            "page_publish" => Ok(Self::PagePublish),
             _ => Err(Error::InvalidPolicyScope {
                 field: "capability".to_string(),
                 value: s.to_string(),
@@ -6165,7 +6170,57 @@ mod tests {
         assert_eq!("certify".parse::<GrantCapability>().unwrap(), GrantCapability::Certify);
         assert_eq!(GrantCapability::Write.to_string(), "write");
         assert_eq!(GrantCapability::Certify.to_string(), "certify");
+        assert_eq!(
+            "page_publish".parse::<GrantCapability>().unwrap(),
+            GrantCapability::PagePublish
+        );
+        assert_eq!(GrantCapability::PagePublish.to_string(), "page_publish");
         assert!("owner".parse::<GrantCapability>().is_err());
+        assert!("page-publish".parse::<GrantCapability>().is_err());
+    }
+
+    #[test]
+    fn a_page_publish_grant_is_stored_loaded_and_revoked_apart_from_write() {
+        let reg = LayerRegistry::in_memory().unwrap();
+        let layer = LayerId::new("wiki").unwrap();
+        let publish = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::PagePublish,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        assert_eq!(publish.capability, GrantCapability::PagePublish);
+        assert_eq!(reg.load_layer_grants(&layer).unwrap(), vec![publish.clone()]);
+
+        // The same grantee holds a Write grant as a separate row.
+        let write = reg
+            .store_layer_grant(
+                &layer,
+                GrantCapability::Write,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+                "admin@corp.com",
+            )
+            .unwrap();
+        assert_ne!(write.grant_id, publish.grant_id);
+
+        assert!(
+            reg.delete_layer_grant(
+                &layer,
+                GrantCapability::PagePublish,
+                GranteeKind::Identity,
+                "identity",
+                "alice@corp.com",
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert_eq!(reg.load_layer_grants(&layer).unwrap(), vec![write]);
     }
 
     // ── OIDC issuer trust config ─────────────────────────────────

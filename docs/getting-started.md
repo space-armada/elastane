@@ -261,9 +261,13 @@ Your agent now has the following MCP tools available:
 - `page_list` — list pages, from ingested documents and from agents
 - `page_get` — read a whole page, or one section, from a single layer
 - `page_put` — write a whole markdown page into the writable layer
-- `page_delete` — remove a page from the writable layer
-- `page_rename` — move a page to a new slug in the writable layer
-- `page_restore` — write a past version of a page again in the writable layer
+- `page_delete` — remove a page from the writable layer, or from a layer you name
+- `page_rename` — move a page to a new slug in the writable layer, or in a layer you name
+- `page_restore` — write a past version of a page again in the writable layer, or in a layer you name
+- `page_publish` — copy a page from one layer into another. A layer other than
+  your own needs a write grant or a `page_publish` grant, which an operator gives
+  with `elastane policy grant LAYER --capability page_publish --identity ID`.
+  That grant also lets the grantee rename, delete and restore pages in the layer
 - `memory_history` — timeline entries for a memory
 - `memory_stats` — per-layer live and retired counts, by ID namespace
 - `memory_summarize` — LLM-driven memory compaction

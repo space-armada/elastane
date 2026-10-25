@@ -10,4 +10,7 @@ mod error;
 mod separate_db_layer;
 
 pub use error::{Error, Result};
-pub use separate_db_layer::{AGREEMENT_PROVENANCE_KEYS, ORIGIN_PROVENANCE_KEYS, SeparateDbLayer};
+pub use separate_db_layer::{
+    AGREEMENT_PROVENANCE_KEYS, ORIGIN_PROVENANCE_KEYS, PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY,
+    PROVENANCE_PUBLISHED_FROM_LAYER, SeparateDbLayer,
+};

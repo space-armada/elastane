@@ -11,9 +11,10 @@ use elastane_protocol::{
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
     MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageDeleteRequest, PageDeleteResponse,
-    PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse, PagePutRequest, PagePutResponse,
-    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PerLayerFusionDto,
-    RankedHitDto, SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
+    PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest,
+    PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest,
+    PageRestoreResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto,
+    WRITE_REVISION,
 };
 
 #[cfg(test)]
@@ -394,7 +395,7 @@ fn page_put_tool_definition() -> serde_json::Value {
 fn page_delete_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_delete",
-        "description": "Remove a page from your own writable layer. Every live section is retired, not erased. The tool takes no target layer, and never removes another layer's copy: a page that a shared layer holds stays there. `expected_version` is required: the `Version` that page_get shows for your own layer's copy. A delete of a page your layer does not hold is refused, and the reply names the layers that hold it. A repeat of a delete that already landed reports it as already applied. The reply gives the layer a read of the page chooses now, and every layer that still holds it. To empty a page, use this tool: page_put refuses an empty page.",
+        "description": "Remove a page from your own writable layer, or from the layer named in `layer`. Every live section is retired, not erased. Without `layer` the tool acts on your own layer and never falls back to another layer's copy: a page that a shared layer holds stays there. To remove the shared copy, name that layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. `expected_version` is required: the `Version` that page_get shows for the copy in the layer you act on. A delete of a page that layer does not hold is refused, and the reply names the layers that hold it. A repeat of a delete that already landed reports it as already applied. The reply gives the layer a read of the page chooses now, and every layer that still holds it. To empty a page, use this tool: page_put refuses an empty page.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -404,7 +405,11 @@ fn page_delete_tool_definition() -> serde_json::Value {
                 },
                 "expected_version": {
                     "type": "string",
-                    "description": "The `Version` of your own layer's copy, as page_get returned it."
+                    "description": "The `Version` of the copy in the layer you act on, as page_get returned it."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "The layer to remove the page from. Omit it for your own writable layer, the `Writable layer:` line of the `memory://config` resource."
                 }
             },
             "required": ["slug", "expected_version"]
@@ -415,7 +420,7 @@ fn page_delete_tool_definition() -> serde_json::Value {
 fn page_rename_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_rename",
-        "description": "Rename a page in your own writable layer. Every live section moves to the same heading under the new slug, with its text unchanged, and the old sections are retired, not erased. Each new section is linked to the old section it replaces. The tool takes no target layer, and never renames another layer's copy: a shared layer that holds the old slug keeps it. `expected_version` is required: the `Version` that page_get or page_list shows for the OLD slug in your own layer. A stale version is refused with the current one. The rename is refused when your layer holds no live section of the old slug, when your layer already holds the new slug, and when either slug is not normalized. A repeat of a rename that already landed reports it as already applied. To change the text as well, rename first and then page_put the new slug with the version this tool returns. The reply gives the new slug's page key and version, the layer written, the layer that a read of the new slug chooses now, and every layer that holds the new slug.",
+        "description": "Rename a page in your own writable layer, or in the layer named in `layer`. Every live section moves to the same heading under the new slug, with its text unchanged, and the old sections are retired, not erased. Each new section is linked to the old section it replaces. Without `layer` the tool acts on your own layer and never renames another layer's copy: a shared layer that holds the old slug keeps it. To rename the shared copy, name that layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. `expected_version` is required: the `Version` that page_get or page_list shows for the OLD slug in the layer you act on. A stale version is refused with the current one. The rename is refused when that layer holds no live section of the old slug, when it already holds the new slug, and when either slug is not normalized. A repeat of a rename that already landed reports it as already applied. To change the text as well, rename first and then page_put the new slug with the version this tool returns. The reply gives the new slug's page key and version, the layer written, the layer that a read of the new slug chooses now, and every layer that holds the new slug.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -429,7 +434,11 @@ fn page_rename_tool_definition() -> serde_json::Value {
                 },
                 "expected_version": {
                     "type": "string",
-                    "description": "The `Version` of your own layer's copy of the old slug, as page_get returned it."
+                    "description": "The `Version` of the old slug's copy in the layer you act on, as page_get returned it."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "The layer to rename the page in. Omit it for your own writable layer, the `Writable layer:` line of the `memory://config` resource."
                 }
             },
             "required": ["old_slug", "new_slug", "expected_version"]
@@ -440,7 +449,7 @@ fn page_rename_tool_definition() -> serde_json::Value {
 fn page_restore_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_restore",
-        "description": "Write a past version of a page in your own writable layer again. Use it to undo a bad edit or a delete. `to_version` is the `Version` of the version to bring back: a version that page_get, page_list or an earlier page_put, page_rename or page_restore returned for your own layer's copy. `expected_version` is the version your layer holds now, or `absent` after a page_delete. The past version is written as one new version, as a page_put of that text would be: sections it lacks are retired, nothing retired is revived, and the text, keys and vectors are the ones that version held. A `to_version` your layer never held is refused, and the refusal lists the latest versions it did hold. The tool takes no target layer. A stale `expected_version` is refused with the current one. A repeat of a restore that already landed reports it as already applied. The reply gives the new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page. It cannot restore the page to `absent`: use page_delete for that.",
+        "description": "Write a past version of a page in your own writable layer, or in the layer named in `layer`, again. Use it to undo a bad edit or a delete. `to_version` is the `Version` of the version to bring back: a version that page_get, page_list or an earlier page_put, page_rename, page_publish or page_restore returned for that layer's copy. `expected_version` is the version that layer holds now, or `absent` after a page_delete. The past version is written as one new version, as a page_put of that text would be: sections it lacks are retired, nothing retired is revived, and the text, keys and vectors are the ones that version held. A `to_version` that layer never held is refused, and the refusal lists the latest versions it did hold. Without `layer` the tool acts on your own layer. Another layer needs a write grant on it or a `page_publish` grant, which an operator gives you with `elastane policy grant --capability page_publish`. A stale `expected_version` is refused with the current one. A repeat of a restore that already landed reports it as already applied. The reply gives the new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page. It cannot restore the page to `absent`: use page_delete for that.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -454,10 +463,47 @@ fn page_restore_tool_definition() -> serde_json::Value {
                 },
                 "expected_version": {
                     "type": "string",
-                    "description": "The `Version` of your own layer's copy now, or `absent` after a page_delete."
+                    "description": "The `Version` of the copy in the layer you act on now, or `absent` after a page_delete."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "The layer to restore the page in. Omit it for your own writable layer, the `Writable layer:` line of the `memory://config` resource."
                 }
             },
             "required": ["slug", "to_version", "expected_version"]
+        }
+    })
+}
+
+fn page_publish_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_publish",
+        "description": "Copy a page from one layer into another, as a unit. By default the copy comes from your own writable layer: use it to share a reviewed draft. Every section is written to `to_layer`, a section of the target that the source lacks is retired, not erased, and the source is not changed. `to_layer` must already exist: the tool never creates a layer, so a shared layer is created by an operator first. Your own writable layer is created on your first write. Two versions are required, and both are checked together: `expected_version` is the `Version` of the `to_layer` copy, or `absent` for a first publish, and `expected_source_version` is the `Version` of the layer you copy from. A stale version is refused with the current one: read the page again. A draft you changed after reading it is refused, so only the text you reviewed ships, and a draft cannot overwrite a newer version in the target. A repeat of a publish that already landed reports it as already applied. The copy records who published it, from which layer and when. Writing to a layer that is not your own needs a write grant on it, or a `page_publish` grant. A `page_publish` grant lets you publish into the layer and also rename, delete and restore pages in it, and nothing else: it allows no memory write. An operator must give you the grant with `elastane policy grant --capability page_publish <layer>`. To start editing from the latest shared version, publish from the shared layer into your own writable layer. A secret the current policy would redact is refused, since the text is copied unchanged: take it out of the source with page_put first. The reply gives the target's new version, the layer written, the layer that a read of the page chooses now, and every layer that holds the page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {
+                    "type": "string",
+                    "description": "The page's name, as in page_put."
+                },
+                "to_layer": {
+                    "type": "string",
+                    "description": "The layer to publish into. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                },
+                "expected_version": {
+                    "type": "string",
+                    "description": "The `Version` of the `to_layer` copy, as page_get returned it with `layer` set to `to_layer`, or `absent` for a first publish."
+                },
+                "expected_source_version": {
+                    "type": "string",
+                    "description": "The `Version` of the layer you copy from, as page_get returned it."
+                },
+                "from_layer": {
+                    "type": "string",
+                    "description": "The layer to copy from. Omit it for your own writable layer. You must be able to see it."
+                }
+            },
+            "required": ["slug", "to_layer", "expected_version", "expected_source_version"]
         }
     })
 }
@@ -1609,6 +1655,7 @@ async fn handle_page_delete(
     let request = PageDeleteRequest {
         slug: required_string(arguments, "slug", "It names the page")?,
         expected_version: required_string(arguments, "expected_version", EXPECTED_VERSION_HINT)?,
+        layer_id: optional_layer(arguments)?,
     };
 
     let response_bytes = post_json(transport, "/page/delete", &request, session_id)
@@ -1691,6 +1738,7 @@ async fn handle_page_rename(
         old_slug: required_string(arguments, "old_slug", "It names the page to rename")?,
         new_slug: required_string(arguments, "new_slug", "It is the page's new name")?,
         expected_version: required_string(arguments, "expected_version", EXPECTED_VERSION_HINT)?,
+        layer_id: optional_layer(arguments)?,
     };
 
     let response_bytes = post_json(transport, "/page/rename", &request, session_id)
@@ -1717,6 +1765,7 @@ async fn handle_page_restore(
             "It is the `Version` of the past version to write again",
         )?,
         expected_version: required_string(arguments, "expected_version", EXPECTED_VERSION_HINT)?,
+        layer_id: optional_layer(arguments)?,
     };
 
     let response_bytes = post_json(transport, "/page/restore", &request, session_id)
@@ -1727,6 +1776,81 @@ async fn handle_page_restore(
 
     Ok(serde_json::json!({
         "content": [{ "type": "text", "text": format_page_restore(&response) }]
+    }))
+}
+
+fn format_page_publish(response: &PagePublishResponse) -> String {
+    let headline = match response.status.as_str() {
+        "already_applied" => format!(
+            "Page {} was already published to layer {} at this version. Nothing was written.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+        "unchanged" => format!(
+            "Page {} in layer {} already held this text. Nothing changed.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+        _ => format!(
+            "Published page {} to layer {}.",
+            response.page_key,
+            response.layer.as_str()
+        ),
+    };
+    let mut text = format!("{headline}\nVersion: {}", response.version);
+    text.push_str(&format!(
+        "\nSections: {} created, {} updated, {} unchanged, {} retired\n",
+        response.sections_created, response.sections_updated, response.sections_unchanged, response.sections_retired
+    ));
+    text.push_str(&page_write_holding_text(
+        &response.layer,
+        response.chosen_layer.as_ref(),
+        response.chosen_by.as_deref(),
+        &response.holders,
+        response.holders_error.as_deref(),
+    ));
+    text
+}
+
+async fn handle_page_publish(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let layer_argument = |name: &str, hint: &str| -> Result<elastane_core::LayerId, JsonRpcError> {
+        let value = required_string(arguments, name, hint)?;
+        elastane_core::LayerId::new(&value).map_err(|e| invalid_params(format!("invalid `{name}` `{value}`: {e}")))
+    };
+    let request = PagePublishRequest {
+        slug: required_string(arguments, "slug", "It names the page")?,
+        to_layer: layer_argument("to_layer", "It names the layer to publish into")?,
+        expected_version: required_string(
+            arguments,
+            "expected_version",
+            "Pass the `Version` that page_get shows for the `to_layer` copy, or `absent` for a first publish",
+        )?,
+        expected_source_version: required_string(
+            arguments,
+            "expected_source_version",
+            "Pass the `Version` that page_get shows for the layer you publish from",
+        )?,
+        from_layer: match optional_string(arguments, "from_layer")? {
+            Some(value) => Some(
+                elastane_core::LayerId::new(&value)
+                    .map_err(|e| invalid_params(format!("invalid `from_layer` `{value}`: {e}")))?,
+            ),
+            None => None,
+        },
+    };
+
+    let response_bytes = post_json(transport, "/page/publish", &request, session_id)
+        .await
+        .map_err(internal_error)?;
+    let response: PagePublishResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page publish response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_publish(&response) }]
     }))
 }
 
@@ -2184,6 +2308,7 @@ async fn handle_tools_call(
         "page_delete" => handle_page_delete(transport, session_id, arguments).await,
         "page_rename" => handle_page_rename(transport, session_id, arguments).await,
         "page_restore" => handle_page_restore(transport, session_id, arguments).await,
+        "page_publish" => handle_page_publish(transport, session_id, arguments).await,
         "memory_add_batch" => handle_memory_add_batch(transport, session_id, arguments).await,
         "memory_history" => handle_memory_history(transport, session_id, arguments).await,
         "memory_stats" => handle_memory_stats(transport, session_id, arguments).await,
@@ -2394,6 +2519,7 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     page_delete_tool_definition(),
                     page_rename_tool_definition(),
                     page_restore_tool_definition(),
+                    page_publish_tool_definition(),
                     memory_history_tool_definition(),
                     memory_stats_tool_definition(),
                     memory_summarize_tool_definition(),
@@ -2562,7 +2688,7 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 21);
+        assert_eq!(tools.len(), 22);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_related"));
@@ -2579,6 +2705,7 @@ mod tests {
         assert!(names.contains(&"page_delete"));
         assert!(names.contains(&"page_rename"));
         assert!(names.contains(&"page_restore"));
+        assert!(names.contains(&"page_publish"));
         assert!(names.contains(&"memory_history"));
         assert!(names.contains(&"memory_stats"));
         assert!(names.contains(&"elastane_internalize"));
@@ -3502,6 +3629,72 @@ mod tests {
             let err = handle_page_restore(&transport, None, &arguments).await.unwrap_err();
             assert_eq!(err.code, -32602, "{arguments}");
         }
+        for arguments in [
+            serde_json::json!({}),
+            serde_json::json!({ "slug": "a" }),
+            serde_json::json!({ "slug": "a", "to_layer": "shared" }),
+            serde_json::json!({ "slug": "a", "to_layer": "shared", "expected_version": "absent" }),
+            serde_json::json!({ "slug": "a", "expected_version": "absent", "expected_source_version": "v1:a" }),
+            serde_json::json!({
+                "slug": "a", "to_layer": "", "expected_version": "absent", "expected_source_version": "v1:a"
+            }),
+            serde_json::json!({
+                "slug": "a", "to_layer": "shared", "from_layer": 5,
+                "expected_version": "absent", "expected_source_version": "v1:a"
+            }),
+        ] {
+            let err = handle_page_publish(&transport, None, &arguments).await.unwrap_err();
+            assert_eq!(err.code, -32602, "{arguments}");
+        }
+        // A layer argument that is not a layer ID is refused before any request.
+        for tool in ["delete", "rename", "restore"] {
+            let arguments = serde_json::json!({
+                "slug": "a", "old_slug": "a", "new_slug": "b", "to_version": "v1:a",
+                "expected_version": "absent", "layer": ""
+            });
+            let err = match tool {
+                "delete" => handle_page_delete(&transport, None, &arguments).await,
+                "rename" => handle_page_rename(&transport, None, &arguments).await,
+                _ => handle_page_restore(&transport, None, &arguments).await,
+            }
+            .unwrap_err();
+            assert_eq!(err.code, -32602, "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_page_publish_reply_reads_like_a_put_and_names_the_layer_written() {
+        let published = PagePublishResponse {
+            page_key: "wiki:page:new".to_owned(),
+            title: None,
+            layer: elastane_core::LayerId::new("wiki").unwrap(),
+            version: "v1:aaa".to_owned(),
+            status: "written".to_owned(),
+            sections_created: 2,
+            sections_updated: 0,
+            sections_unchanged: 0,
+            sections_retired: 1,
+            chosen_layer: Some(elastane_core::LayerId::new("wiki").unwrap()),
+            chosen_by: Some("priority".to_owned()),
+            holders: vec![
+                holder("wiki", 2, Some("v1:aaa"), false),
+                holder("alice", 2, Some("v1:aaa"), true),
+            ],
+            holders_error: None,
+        };
+        let text = format_page_publish(&published);
+        assert!(
+            text.starts_with("Published page wiki:page:new to layer wiki."),
+            "{text}"
+        );
+        assert!(text.contains("Version: v1:aaa"), "{text}");
+        assert!(text.contains("2 created, 0 updated, 0 unchanged, 1 retired"), "{text}");
+        let mut applied = published.clone();
+        applied.status = "already_applied".to_owned();
+        assert!(format_page_publish(&applied).contains("was already published to layer wiki"));
+        let mut unchanged = published;
+        unchanged.status = "unchanged".to_owned();
+        assert!(format_page_publish(&unchanged).contains("already held this text"));
     }
 
     #[test]
@@ -3865,10 +4058,49 @@ mod tests {
             restore["inputSchema"]["required"],
             serde_json::json!(["slug", "to_version", "expected_version"])
         );
-        // No write tool takes a target layer or an actor.
-        for definition in [&put, &delete, &rename, &restore] {
+        let publish = page_publish_tool_definition();
+        assert_eq!(
+            publish["inputSchema"]["required"],
+            serde_json::json!(["slug", "to_layer", "expected_version", "expected_source_version"])
+        );
+        // The delete, rename and restore tools take an optional layer. No page write tool takes an actor, and a put
+        // takes no layer.
+        for definition in [&delete, &rename, &restore] {
             let properties = definition["inputSchema"]["properties"].as_object().unwrap();
-            assert!(!properties.contains_key("layer") && !properties.contains_key("actor"));
+            assert!(properties.contains_key("layer"), "{definition}");
+            let required = definition["inputSchema"]["required"].as_array().unwrap();
+            assert!(!required.iter().any(|name| name == "layer"), "{definition}");
+        }
+        for definition in [&put, &delete, &rename, &restore, &publish] {
+            let properties = definition["inputSchema"]["properties"].as_object().unwrap();
+            assert!(!properties.contains_key("actor"), "{definition}");
+        }
+        assert!(
+            !put["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("layer")
+        );
+        for name in ["to_layer", "from_layer"] {
+            assert!(publish["inputSchema"]["properties"][name].is_object(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_page_publish_text_names_the_grant_and_the_operator() {
+        let publish = page_publish_tool_definition().to_string();
+        assert!(publish.contains("page_publish"), "{publish}");
+        assert!(publish.contains("policy grant"), "{publish}");
+        assert!(publish.contains("operator"), "{publish}");
+        assert!(publish.contains("expected_source_version"), "{publish}");
+        assert!(publish.contains("never creates"), "{publish}");
+        for tool in [
+            page_delete_tool_definition(),
+            page_rename_tool_definition(),
+            page_restore_tool_definition(),
+        ] {
+            let text = tool.to_string();
+            assert!(text.contains("page_publish"), "{text}");
         }
     }
 

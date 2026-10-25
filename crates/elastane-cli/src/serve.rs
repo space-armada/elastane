@@ -68,12 +68,12 @@ use elastane_protocol::{
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse,
     OrphanCandidateDto, PageChunkDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
-    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePutRequest, PagePutResponse,
-    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
-    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
-    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse,
+    PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse,
+    PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -90,8 +90,9 @@ use crate::page_service::{
 };
 use crate::page_write_service::{
     DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageRenameOutcome, PageWriteError, PageWriteTarget,
-    PreparedSection, PutStatus, RenameStatus, ScanSettings, commit_page_delete, commit_page_put, commit_page_rename,
-    commit_page_restore, plan_page_rename, plan_page_restore, prepare_page_put, rescan_moved_sections,
+    PreparedSection, PublishRequest, PublishSource, PutStatus, RenameStatus, ScanSettings, commit_page_delete,
+    commit_page_publish, commit_page_put, commit_page_rename, commit_page_restore, plan_page_publish, plan_page_rename,
+    plan_page_restore, prepare_page_put, rescan_moved_sections,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -381,7 +382,7 @@ fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
 /// (`action_class ∈ {destroy, admin}` OR `cross_tenant_blast_radius = database`).
 ///
 /// Admin endpoints are independently `always_auth` on [`admin_auth_middleware`];
-/// this list covers the eight data-plane endpoints that fall under the rule.
+/// this list covers the nine data-plane endpoints that fall under the rule.
 ///
 /// Paired with [`INSECURE_OPT_OUT_DATA_PLANE_PATHS`] in [`router`]: each
 /// data-plane endpoint must appear in exactly one of the two arrays. Adding a
@@ -393,6 +394,7 @@ const ALWAYS_AUTH_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/delete",
     "/memory/delete-all",
     "/page/delete",
+    "/page/publish",
     "/sync/get-cursor",
     "/sync/upsert-cursor",
     "/elastane/list-tiers",
@@ -1144,6 +1146,7 @@ pub(crate) async fn router(
         .route("/memory/delete", post(memory_delete))
         .route("/memory/delete-all", post(memory_delete_all))
         .route("/page/delete", post(page_delete))
+        .route("/page/publish", post(page_publish))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             data_plane_always_auth_middleware,
@@ -4699,6 +4702,50 @@ fn check_certify_authorization(
     }
 }
 
+/// Authorizes a page tool that writes `target_layer_id`: a publish into it, or a rename, delete or restore in it.
+///
+/// The caller passes when it passes the layer's ordinary write-scope check, which is the check for its own layer too, or
+/// when it holds a `PagePublish` grant on the layer. The grant is checked apart from `write_scope`, as a certify grant
+/// is, and it covers the page tools only: it authorizes no memory write. A service principal keeps the write-scope path.
+/// An administrator gets nothing implicitly. Returns the matched-grant provenance for the timeline audit, or `None` when
+/// auth is not required or no grant was needed.
+fn check_page_write_authorization(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    target_layer_id: &str,
+    auth_user: Option<&AuthenticatedUser>,
+) -> HandlerResult<Option<WriteProvenance>> {
+    let (status, message) = match check_write_authorization(state, headers, manager, target_layer_id, auth_user) {
+        Err((status, message)) if status == StatusCode::FORBIDDEN => (status, message),
+        other => return other,
+    };
+    let Some(user) = auth_user else {
+        return Err((status, message));
+    };
+
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let target_lid =
+        LayerId::new(target_layer_id).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
+    let grants = registry.load_layer_grants(&target_lid).map_err(map_core_error)?;
+    match grants
+        .into_iter()
+        .find(|g| g.capability == elastane_core::GrantCapability::PagePublish && grant_matches(g, user))
+    {
+        Some(grant) => Ok(Some(provenance_from_grant(&grant, user))),
+        None => Err((
+            status,
+            format!(
+                "{message}. The page tools write another layer only for a principal that passes its write scope or \
+                holds a `page_publish` grant on it. Ask an operator to run `elastane policy grant --capability \
+                page_publish {target_layer_id}` for you"
+            ),
+        )),
+    }
+}
+
 /// Builds grant provenance from the matched grant and acting principal, for the
 /// timeline audit of an explicit-grant write.
 fn provenance_from_grant(grant: &elastane_core::LayerGrant, user: &AuthenticatedUser) -> WriteProvenance {
@@ -7268,10 +7315,31 @@ async fn page_put(
     Ok(Json(page_put_response(layer_id, outcome, holding)))
 }
 
-/// Retires every live section of a page in the caller's own writable layer. A thin adapter over the page write service.
+/// The layer the holder fields of a page write mark as the caller's writable layer.
 ///
-/// It never reaches another layer's copy. A retry after a lost reply reports the delete as already applied only when no
-/// other visible layer holds the page.
+/// A write to the caller's own layer marks the layer it wrote. A write to another layer must not mark that layer, so the
+/// caller's real writable layer is looked up, and it is left unmarked when the caller cannot see it.
+fn writable_layer_mark(
+    state: &AppState,
+    headers: &HeaderMap,
+    manager: &DatabaseManager,
+    auth: Option<&AuthenticatedUser>,
+    visible: &[String],
+    written: &LayerId,
+    explicit: bool,
+) -> HandlerResult<Option<String>> {
+    if !explicit {
+        return Ok(Some(written.as_str().to_owned()));
+    }
+    Ok(principal_writable_layer(state, headers, manager, auth)?.filter(|w| visible.contains(w)))
+}
+
+/// Retires every live section of a page in one layer: the caller's own writable layer, or the layer named in
+/// `layer_id`. A thin adapter over the page write service.
+///
+/// It never reaches another layer's copy. A layer other than the caller's own needs the same authorization as a publish
+/// into it. A retry after a lost reply reports the delete as already applied only when no other visible layer holds the
+/// page.
 #[tracing::instrument(level = "info", skip_all, name = "page_delete", fields(slug = %request.slug))]
 async fn page_delete(
     State(state): State<AppState>,
@@ -7283,13 +7351,17 @@ async fn page_delete(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
     // A delete provisions no layer: a caller with none holds no page.
-    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, None, auth, false)?;
-    let write_provenance = check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+    let explicit = request.layer_id.is_some();
+    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id.clone(), auth, false)?;
+    let write_provenance = check_page_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
     let actor = resolve_operator_identity(auth).identity;
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    if explicit {
+        require_visible_layer(&visible, layer_id.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
+    }
     stack.set_timeline(Arc::new(timeline));
     stack.set_write_provenance(write_provenance);
 
@@ -7305,11 +7377,12 @@ async fn page_delete(
     )
     .map_err(map_page_write_error)?;
 
+    let writable = writable_layer_mark(&state, &headers, &manager, auth, &visible, &layer_id, explicit)?;
     let ctx = PageContext {
         actor: &actor,
         stack: &stack,
         visible: &visible,
-        writable_layer: Some(layer_id.as_str()),
+        writable_layer: writable.as_deref(),
     };
     let holding = write_holding(&ctx, &outcome.page_key);
     Ok(Json(page_delete_response(layer_id, outcome, holding)))
@@ -7335,32 +7408,55 @@ fn page_rename_response(layer: LayerId, outcome: PageRenameOutcome, holding: Wri
     }
 }
 
-/// The first step of a rename or a restore: authorize the caller, read the sections the write would repeat, and rescan
-/// them under the current secret scan policy. The scan runs without the lock, as a put's does.
+/// The layer a rename, a restore or a publish writes.
+struct WrittenLayer<'a> {
+    /// The layer written.
+    layer_id: &'a LayerId,
+    /// The allowlist records the secret scan of that layer uses.
+    allowlist_records: &'a [elastane_core::AllowlistRecord],
+    /// Whether the request named the layer. A named layer must be one the request can see.
+    named: bool,
+}
+
+/// The first step of a rename, a restore or a publish: authorize the caller on the layer written, read the sections the
+/// write would repeat, and rescan them under the current secret scan policy. The scan runs without the lock, as a
+/// put's does.
 ///
-/// Neither tool provisions a layer: a caller with none holds no page.
+/// `plan` reads the sections from the stack and the visible layers, and a publish reads them from its source layer. No
+/// tool here provisions a layer: the publish handler does that before this call.
 async fn scan_moved_sections(
     state: &AppState,
     headers: &HeaderMap,
     auth: Option<&AuthenticatedUser>,
     label: &str,
-    plan: impl FnOnce(&PageWriteTarget<'_>) -> Result<Vec<PreparedSection>, PageWriteError>,
-) -> HandlerResult<(LayerId, Option<WriteProvenance>, Vec<PreparedSection>)> {
-    let (layer_id, allowlist_records) = resolve_layer_and_allowlist(headers, state, None, auth, false)?;
+    written: WrittenLayer<'_>,
+    plan: impl FnOnce(&PageWriteTarget<'_>, &[String]) -> Result<Vec<PreparedSection>, PageWriteError>,
+) -> HandlerResult<(Option<WriteProvenance>, Vec<PreparedSection>)> {
+    let WrittenLayer {
+        layer_id,
+        allowlist_records,
+        named: explicit,
+    } = written;
     let (write_provenance, mut sections) = {
         let manager = lock_manager(state)?;
-        let write_provenance = check_write_authorization(state, headers, &manager, layer_id.as_str(), auth)?;
+        let write_provenance = check_page_write_authorization(state, headers, &manager, layer_id.as_str(), auth)?;
         let actor = resolve_operator_identity(auth).identity;
-        let (stack, _) = visible_stack(headers, state, &manager)?;
-        let sections = plan(&PageWriteTarget {
-            stack: &stack,
-            layer_id: layer_id.as_str(),
-            actor: &actor,
-        })
+        let (stack, visible) = visible_stack(headers, state, &manager)?;
+        if explicit {
+            require_visible_layer(&visible, layer_id.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
+        }
+        let sections = plan(
+            &PageWriteTarget {
+                stack: &stack,
+                layer_id: layer_id.as_str(),
+                actor: &actor,
+            },
+            &visible,
+        )
         .map_err(map_page_write_error)?;
         (write_provenance, sections)
     };
-    let allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&layer_id), None)
+    let allowlist = crate::secret_scan::build_scan_allowlist(allowlist_records, Some(layer_id), None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     rescan_moved_sections(
         label,
@@ -7373,14 +7469,15 @@ async fn scan_moved_sections(
     )
     .await
     .map_err(map_page_write_error)?;
-    Ok((layer_id, write_provenance, sections))
+    Ok((write_provenance, sections))
 }
 
-/// Moves every live section of a page to a new slug in the caller's own writable layer. A thin adapter over the page
-/// write service.
+/// Moves every live section of a page to a new slug in one layer: the caller's own writable layer, or the layer named in
+/// `layer_id`. A thin adapter over the page write service.
 ///
-/// It never reaches another layer's copy. The old slug's sections are retired and linked to the new ones, and a shared
-/// layer's copy of the old slug stays as it is.
+/// It never reaches another layer's copy. A layer other than the caller's own needs the same authorization as a publish
+/// into it. The old slug's sections are retired and linked to the new ones, and another layer's copy of the old slug
+/// stays as it is.
 #[tracing::instrument(level = "info", skip_all, name = "page_rename", fields(old_slug = %request.old_slug, new_slug = %request.new_slug))]
 async fn page_rename(
     State(state): State<AppState>,
@@ -7389,12 +7486,20 @@ async fn page_rename(
     Json(request): Json<PageRenameRequest>,
 ) -> ApiResult<PageRenameResponse> {
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
-    let (layer_id, write_provenance, sections) = scan_moved_sections(
+    let explicit = request.layer_id.is_some();
+    let (layer_id, allowlist_records) =
+        resolve_layer_and_allowlist(&headers, &state, request.layer_id.clone(), auth, false)?;
+    let (write_provenance, sections) = scan_moved_sections(
         &state,
         &headers,
         auth,
         &format!("page wiki:page:{}", request.new_slug),
-        |target| plan_page_rename(target, &request.old_slug, &request.new_slug),
+        WrittenLayer {
+            layer_id: &layer_id,
+            allowlist_records: &allowlist_records,
+            named: explicit,
+        },
+        |target, _| plan_page_rename(target, &request.old_slug, &request.new_slug),
     )
     .await?;
 
@@ -7421,20 +7526,22 @@ async fn page_rename(
     )
     .map_err(map_page_write_error)?;
 
+    let writable = writable_layer_mark(&state, &headers, &manager, auth, &visible, &layer_id, explicit)?;
     let ctx = PageContext {
         actor: &actor,
         stack: &stack,
         visible: &visible,
-        writable_layer: Some(layer_id.as_str()),
+        writable_layer: writable.as_deref(),
     };
     let holding = write_holding(&ctx, &outcome.page_key);
     Ok(Json(page_rename_response(layer_id, outcome, holding)))
 }
 
-/// Writes a past version of a page again in the caller's own writable layer. A thin adapter over the page write service.
+/// Writes a past version of a page again in one layer: the caller's own writable layer, or the layer named in
+/// `layer_id`. A thin adapter over the page write service.
 ///
-/// The version is written as a put of that text would be, so no node is unretired and the old sections stay in the
-/// history.
+/// A layer other than the caller's own needs the same authorization as a publish into it. The version is written as a
+/// put of that text would be, so no node is unretired and the old sections stay in the history.
 #[tracing::instrument(level = "info", skip_all, name = "page_restore", fields(slug = %request.slug))]
 async fn page_restore(
     State(state): State<AppState>,
@@ -7443,12 +7550,20 @@ async fn page_restore(
     Json(request): Json<PageRestoreRequest>,
 ) -> ApiResult<PageRestoreResponse> {
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
-    let (layer_id, write_provenance, sections) = scan_moved_sections(
+    let explicit = request.layer_id.is_some();
+    let (layer_id, allowlist_records) =
+        resolve_layer_and_allowlist(&headers, &state, request.layer_id.clone(), auth, false)?;
+    let (write_provenance, sections) = scan_moved_sections(
         &state,
         &headers,
         auth,
         &format!("page wiki:page:{}", request.slug),
-        |target| plan_page_restore(target, &request.slug, &request.to_version),
+        WrittenLayer {
+            layer_id: &layer_id,
+            allowlist_records: &allowlist_records,
+            named: explicit,
+        },
+        |target, _| plan_page_restore(target, &request.slug, &request.to_version),
     )
     .await?;
 
@@ -7474,11 +7589,152 @@ async fn page_restore(
     )
     .map_err(map_page_write_error)?;
 
+    let writable = writable_layer_mark(&state, &headers, &manager, auth, &visible, &layer_id, explicit)?;
     let ctx = PageContext {
         actor: &actor,
         stack: &stack,
         visible: &visible,
-        writable_layer: Some(layer_id.as_str()),
+        writable_layer: writable.as_deref(),
+    };
+    let holding = write_holding(&ctx, &outcome.page_key);
+    Ok(Json(page_put_response(layer_id, outcome, holding)))
+}
+
+/// The layer a publish writes, with the allowlist records of that layer.
+///
+/// The caller's own writable layer is created on a first write, as every write creates it. Any other layer must already
+/// exist: a publish never creates a layer, and so never a shared one.
+///
+/// A layer other than the caller's own is authorized before anything says whether it exists or is visible. A caller
+/// with no authority gets the same 403 for a missing layer and a layer it cannot see, so the status does not reveal
+/// which layers exist. A grant needs an existing layer, so only a caller with authority can reach the 404.
+fn resolve_publish_target(
+    headers: &HeaderMap,
+    state: &AppState,
+    auth: Option<&AuthenticatedUser>,
+    to_layer: &LayerId,
+    own_layer: Option<&str>,
+) -> HandlerResult<(LayerId, Vec<elastane_core::AllowlistRecord>)> {
+    if own_layer != Some(to_layer.as_str()) {
+        let manager = lock_manager(state)?;
+        check_page_write_authorization(state, headers, &manager, to_layer.as_str(), auth)?;
+    }
+    let registered = {
+        let manager = lock_manager(state)?;
+        match manager.registry() {
+            Some(registry) => registry.get_layer(to_layer).map_err(map_core_error)?.is_some(),
+            None => false,
+        }
+    };
+    if registered {
+        return resolve_layer_and_allowlist(headers, state, Some(to_layer.clone()), auth, false);
+    }
+    if own_layer == Some(to_layer.as_str()) {
+        let (layer_id, records) = resolve_layer_and_allowlist(headers, state, None, auth, true)?;
+        if layer_id.as_str() == to_layer.as_str() {
+            return Ok((layer_id, records));
+        }
+    }
+    Err((
+        StatusCode::NOT_FOUND,
+        format!(
+            "layer `{}` does not exist. page_publish writes an existing layer, or your own writable layer on a first \
+            write, and never creates a layer. An operator creates a shared layer first",
+            to_layer.as_str()
+        ),
+    ))
+}
+
+/// Copies the live version of a page in one layer into another layer, as a unit. A thin adapter over the page write
+/// service.
+///
+/// The target is authorized as any page tool's layer is: the caller passes its write scope, or holds a `page_publish`
+/// grant on it. The source is any layer the caller can see, and defaults to the caller's own writable layer. Both
+/// version tokens are checked under the lock, so a stale draft cannot overwrite a newer version and only reviewed text
+/// ships.
+#[tracing::instrument(level = "info", skip_all, name = "page_publish", fields(slug = %request.slug, to_layer = %request.to_layer.as_str()))]
+async fn page_publish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PagePublishRequest>,
+) -> ApiResult<PagePublishResponse> {
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let own_layer = {
+        let manager = lock_manager(&state)?;
+        principal_writable_layer(&state, &headers, &manager, auth)?
+    };
+    let from_layer = match &request.from_layer {
+        Some(layer) => layer.as_str().to_owned(),
+        None => own_layer.clone().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "you have no writable layer to publish from. Pass `from_layer`".to_owned(),
+            )
+        })?,
+    };
+    let (layer_id, allowlist_records) =
+        resolve_publish_target(&headers, &state, auth, &request.to_layer, own_layer.as_deref())?;
+
+    let (write_provenance, sections) = scan_moved_sections(
+        &state,
+        &headers,
+        auth,
+        &format!("page wiki:page:{}", request.slug),
+        WrittenLayer {
+            layer_id: &layer_id,
+            allowlist_records: &allowlist_records,
+            named: true,
+        },
+        |target, visible| {
+            require_visible_layer(visible, &from_layer)
+                .map_err(|r| PageWriteError::Invalid(format!("`from_layer` is not usable: {}", r.message())))?;
+            plan_page_publish(
+                target,
+                &PublishSource {
+                    layer_id: &from_layer,
+                    visible,
+                },
+                &request.slug,
+            )
+        },
+    )
+    .await?;
+
+    let mut manager = lock_manager(&state)?;
+    let actor = resolve_operator_identity(auth).identity;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(write_provenance);
+
+    let outcome = commit_page_publish(
+        &PageWriteTarget {
+            stack: &stack,
+            layer_id: layer_id.as_str(),
+            actor: &actor,
+        },
+        &PublishRequest {
+            slug: &request.slug,
+            source: PublishSource {
+                layer_id: &from_layer,
+                visible: &visible,
+            },
+            expected_version: &request.expected_version,
+            expected_source_version: &request.expected_source_version,
+        },
+        &sections,
+    )
+    .map_err(map_page_write_error)?;
+
+    let writable = writable_layer_mark(&state, &headers, &manager, auth, &visible, &layer_id, true)?;
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+        writable_layer: writable.as_deref(),
     };
     let holding = write_holding(&ctx, &outcome.page_key);
     Ok(Json(page_put_response(layer_id, outcome, holding)))
@@ -10615,6 +10871,7 @@ mod tests {
                     .route("/memory/delete", post(memory_delete))
                     .route("/memory/delete-all", post(memory_delete_all))
                     .route("/page/delete", post(page_delete))
+                    .route("/page/publish", post(page_publish))
                     .layer(axum::middleware::from_fn_with_state(
                         state.clone(),
                         data_plane_always_auth_middleware,
@@ -12043,7 +12300,7 @@ mod tests {
         );
         assert_eq!(status, 404, "{text}");
         let text = text.as_str().unwrap();
-        assert!(text.contains("`shared`") && text.contains("own layer only"), "{text}");
+        assert!(text.contains("`shared`") && text.contains("acts on layer `"), "{text}");
         let (status, curated) = post("/page/get", serde_json::json!({ "target": "wiki:page:curated" }));
         assert_eq!(status, 200, "the shared copy is still live: {curated}");
 
@@ -12083,12 +12340,9 @@ mod tests {
         assert!(status == 422 || status == 400, "{status}");
         let (status, _) = post(
             "/page/delete",
-            serde_json::json!({ "slug": "notes", "expected_version": "absent", "layer_id": "shared" }),
+            serde_json::json!({ "slug": "notes", "expected_version": "absent", "actor": "me" }),
         );
-        assert!(
-            status == 422 || status == 400,
-            "a delete takes no target layer: {status}"
-        );
+        assert!(status == 422 || status == 400, "a delete takes no actor: {status}");
 
         // The delete is on the always-authenticated list: no token, no delete.
         let resp = client
@@ -12221,19 +12475,15 @@ mod tests {
         let (status, text) = post_page_json(&server, "/page/rename", rename_body("curated", "mine", "v1:whatever"));
         assert_eq!(status, 404, "{text}");
         let text = text.as_str().unwrap();
-        assert!(
-            text.contains("`shared`") && text.contains("your own layer only"),
-            "{text}"
-        );
+        assert!(text.contains("`shared`") && text.contains("acts on layer `"), "{text}");
         let (status, _) = get_page(
             &server,
             serde_json::json!({ "target": "wiki:page:curated", "layer_id": "shared" }),
         );
         assert_eq!(status, 200, "the shared copy is untouched");
 
-        // The request names no layer and no actor, and needs every field.
+        // The request names no actor, and needs every field.
         for body in [
-            serde_json::json!({ "old_slug": "other", "new_slug": "x", "expected_version": other_version, "layer_id": "shared" }),
             serde_json::json!({ "old_slug": "other", "new_slug": "x", "expected_version": other_version, "actor": "me" }),
             serde_json::json!({ "old_slug": "other", "new_slug": "x" }),
         ] {
@@ -12301,12 +12551,9 @@ mod tests {
         let (status, _) = post_page_json(
             &server,
             "/page/restore",
-            serde_json::json!({ "slug": "notes", "to_version": v1, "expected_version": v1, "layer_id": "shared" }),
+            serde_json::json!({ "slug": "notes", "to_version": v1, "expected_version": v1, "actor": "me" }),
         );
-        assert!(
-            status == 422 || status == 400,
-            "a restore takes no target layer: {status}"
-        );
+        assert!(status == 422 || status == 400, "a restore takes no actor: {status}");
         let (status, _) = post_page_json(
             &server,
             "/page/restore",
@@ -12439,6 +12686,506 @@ mod tests {
             serde_json::json!({ "target": "wiki:page:notes" }),
         );
         assert_eq!(status, 200, "{page}");
+    }
+
+    // ── page publish and the explicit-layer forms ───────────────────
+
+    /// Stores a token of the given principal type for `identity`.
+    fn store_typed_token(dir: &Path, identity: &str, principal: PrincipalType) -> String {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        let raw_token = elastane_core::generate_token();
+        registry
+            .store_token(
+                &elastane_core::hash_token(&raw_token),
+                &format!("token-{identity}"),
+                identity,
+                principal,
+            )
+            .unwrap();
+        raw_token
+    }
+
+    /// Seeds an identity grant of `capability` on `layer` for `identity`.
+    fn store_identity_capability_grant(
+        dir: &Path,
+        layer: &str,
+        identity: &str,
+        capability: elastane_core::GrantCapability,
+    ) {
+        let registry_path = dir.join("_registry.grafeo");
+        let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+        registry
+            .store_layer_grant(
+                &LayerId::new(layer).unwrap(),
+                capability,
+                elastane_core::GranteeKind::Identity,
+                "identity",
+                identity,
+                "admin@test.com",
+            )
+            .unwrap();
+    }
+
+    /// One authenticated caller with a session, posting to the data plane.
+    struct PageCaller<'a> {
+        server: &'a TestServer,
+        client: reqwest::blocking::Client,
+        token: String,
+        session: String,
+    }
+
+    impl<'a> PageCaller<'a> {
+        fn new(server: &'a TestServer, token: String, identity: &str) -> Self {
+            let client = reqwest::blocking::Client::new();
+            let session = open_session(server, &client, &token, identity);
+            Self {
+                server,
+                client,
+                token,
+                session,
+            }
+        }
+
+        fn post(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+            let resp = self
+                .client
+                .post(url_of(self.server, path))
+                .header("Authorization", format!("Bearer {}", self.token))
+                .header("x-elastane-session", &self.session)
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            (
+                status,
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+            )
+        }
+
+        fn put(&self, slug: &str, markdown: &str, expected: &str) -> serde_json::Value {
+            let (status, reply) = self.post("/page/put", page_put_body(slug, markdown, expected));
+            assert_eq!(status, 200, "{reply}");
+            reply
+        }
+
+        fn version_in(&self, layer: &str, slug: &str) -> String {
+            let (status, page) = self.post(
+                "/page/get",
+                serde_json::json!({ "target": format!("wiki:page:{slug}"), "layer_id": layer }),
+            );
+            assert_eq!(status, 200, "{page}");
+            page["version"].as_str().unwrap().to_owned()
+        }
+    }
+
+    fn publish_body(slug: &str, to: &str, expected: &str, expected_source: &str) -> serde_json::Value {
+        serde_json::json!({
+            "slug": slug,
+            "to_layer": to,
+            "expected_version": expected,
+            "expected_source_version": expected_source,
+        })
+    }
+
+    fn version_of(reply: &serde_json::Value) -> String {
+        reply["version"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn page_publish_follows_the_write_scope_or_a_page_publish_grant_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        // The authority layer is `write=explicit`. Alice holds only a `page_publish` grant on it. Bob holds a write
+        // grant. Root is an administrator with no grant. Carol has no grant.
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        let root_token = store_typed_token(dir.path(), "root@test.com", PrincipalType::Admin);
+        let carol_token = store_token_for_identity(dir.path(), "carol@test.com");
+        store_identity_capability_grant(
+            dir.path(),
+            "infra-policy",
+            "alice@test.com",
+            elastane_core::GrantCapability::PagePublish,
+        );
+        store_identity_grant(dir.path(), "infra-policy", "bob@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let alice = PageCaller::new(&server, alice_token, "alice@test.com");
+        let bob = PageCaller::new(&server, bob_token, "bob@test.com");
+        let root = PageCaller::new(&server, root_token, "root@test.com");
+        let carol = PageCaller::new(&server, carol_token, "carol@test.com");
+
+        let draft = alice.put("notes", NOTES, "absent");
+        let v1 = version_of(&draft);
+        assert_eq!(draft["layer"], "alice");
+
+        // No grant, no publish. An administrator gets nothing implicitly. The refusal names the grant to ask for.
+        for caller in [&carol, &root] {
+            let (status, text) = caller.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v1));
+            assert_eq!(status, 403, "{text}");
+            let text = text.as_str().unwrap();
+            assert!(text.contains("page_publish") && text.contains("infra-policy"), "{text}");
+        }
+        let (status, _) = carol.post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": v1, "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 403, "a delete elsewhere needs the same authorization");
+
+        // The page_publish grant admits Alice. The copy lands in the authority layer and the reply is about it.
+        let (status, published) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v1));
+        assert_eq!(status, 200, "{published}");
+        assert_eq!(published["layer"], "infra-policy");
+        assert_eq!(published["status"], "written");
+        assert_eq!(published["sections_created"], 2);
+        assert_eq!(published["version"], v1, "a copy has its source's token");
+        assert_eq!(published["chosen_layer"], "infra-policy");
+        let holders = published["holders"].as_array().unwrap();
+        assert_eq!(holders.len(), 2, "{published}");
+        assert!(
+            holders
+                .iter()
+                .any(|h| h["layer"] == "alice" && h["writable"] == true && h["live_sections"] == 2),
+            "{published}"
+        );
+        assert!(
+            holders
+                .iter()
+                .any(|h| h["layer"] == "infra-policy" && h["writable"] != true),
+            "{published}"
+        );
+
+        // The grant is recorded with the write on the timeline.
+        let (_, history) = alice.post(
+            "/memory/history",
+            serde_json::json!({ "canonical_id": "wiki:page:notes:notes" }),
+        );
+        let entry = history["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["layer"] == "infra-policy")
+            .unwrap_or_else(|| panic!("no entry for the published copy: {history}"));
+        assert_eq!(entry["actor"], "alice@test.com", "{history}");
+        assert_eq!(entry["provenance"]["grantee_value"], "alice@test.com", "{history}");
+        assert!(
+            entry["provenance"]["grant_id"].as_str().is_some_and(|s| !s.is_empty()),
+            "{history}"
+        );
+
+        // The grant covers the page tools and no memory write. Alice cannot add a memory there, and cannot update the
+        // one Bob adds with his write grant.
+        let (status, text) = alice.post(
+            "/memory/add",
+            serde_json::json!({ "content": "sneaking in", "actor": "alice", "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 403, "{text}");
+        let (status, added) = bob.post(
+            "/memory/add",
+            serde_json::json!({ "content": "a policy note", "actor": "bob", "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 200, "{added}");
+        let note = added["canonical_id"].as_str().unwrap().to_owned();
+        let (status, text) = alice.post(
+            "/memory/update",
+            serde_json::json!({
+                "canonical_id": note,
+                "content": "changed",
+                "actor": "alice",
+                "layer_id": "infra-policy",
+                "write_revision": elastane_protocol::WRITE_REVISION,
+            }),
+        );
+        assert_eq!(status, 403, "{text}");
+
+        // A write grant admits the write-scope path with no page_publish grant: Bob publishes his own page.
+        let bobs = bob.put("bobs", "# Bobs\n\nText.\n", "absent");
+        let (status, published) = bob.post(
+            "/page/publish",
+            publish_body("bobs", "infra-policy", "absent", &version_of(&bobs)),
+        );
+        assert_eq!(status, 200, "{published}");
+        assert_eq!(published["layer"], "infra-policy");
+
+        // The route is on the always-authenticated list.
+        let resp = reqwest::blocking::Client::new()
+            .post(url_of(&server, "/page/publish"))
+            .json(&publish_body("notes", "infra-policy", "absent", &v1))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn page_publish_guards_both_versions_and_reports_a_retry_as_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_capability_grant(
+            dir.path(),
+            "infra-policy",
+            "alice@test.com",
+            elastane_core::GrantCapability::PagePublish,
+        );
+        let server = spawn_server(dir.path().to_path_buf());
+        let alice = PageCaller::new(&server, alice_token, "alice@test.com");
+        let v1 = version_of(&alice.put("notes", NOTES, "absent"));
+        let v2 = version_of(&alice.put("notes", "# Notes\n\nUnreviewed.\n", &v1));
+
+        // The draft changed after it was read: only the reviewed text ships.
+        let (status, text) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v1));
+        assert_eq!(status, 409, "{text}");
+        assert!(text.as_str().unwrap().contains(&v2), "{text}");
+
+        // The landing is reported once, then as already applied. A wrong target token is a conflict.
+        let (status, first) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v2));
+        assert_eq!(status, 200, "{first}");
+        let (status, retry) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v2));
+        assert_eq!(status, 200, "{retry}");
+        assert_eq!(retry["status"], "already_applied");
+        assert_eq!(retry["version"], first["version"]);
+        let (status, text) = alice.post("/page/publish", publish_body("notes", "infra-policy", "v1:other", &v2));
+        assert_eq!(status, 409, "{text}");
+        assert!(text.as_str().unwrap().contains(&v2), "names the current token: {text}");
+
+        // A page the source does not hold, and an unknown field, are refused.
+        let (status, text) = alice.post("/page/publish", publish_body("ghost", "infra-policy", "absent", &v2));
+        assert_eq!(status, 404, "{text}");
+        assert!(text.as_str().unwrap().contains("nothing to publish"), "{text}");
+        let mut body = publish_body("notes", "infra-policy", &v2, &v2);
+        body["actor"] = serde_json::json!("me");
+        let (status, _) = alice.post("/page/publish", body);
+        assert!(status == 422 || status == 400, "{status}");
+    }
+
+    #[test]
+    fn page_publish_never_creates_a_layer_and_a_shared_copy_can_start_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_capability_grant(
+            dir.path(),
+            "infra-policy",
+            "alice@test.com",
+            elastane_core::GrantCapability::PagePublish,
+        );
+        let server = spawn_server(dir.path().to_path_buf());
+        let alice = PageCaller::new(&server, alice_token, "alice@test.com");
+        let v1 = version_of(&alice.put("notes", NOTES, "absent"));
+
+        // A layer that does not exist is not created. Nobody holds authority on it, so the refusal is the 403 any
+        // layer the caller cannot write gets.
+        let (status, text) = alice.post("/page/publish", publish_body("notes", "wiki-public", "absent", &v1));
+        assert_eq!(status, 403, "{text}");
+        let (status, text) = alice.post(
+            "/page/get",
+            serde_json::json!({ "target": "wiki:page:notes", "layer_id": "wiki-public" }),
+        );
+        assert_eq!(status, 404, "{text}");
+
+        // Publish the draft, then bring the shared version back into the writer's own layer to edit it.
+        let (status, _) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v1));
+        assert_eq!(status, 200);
+        let (_, edited) = alice.post("/page/put", page_put_body("notes", "# Notes\n\nDraft edit.\n", &v1));
+        let v2 = version_of(&edited);
+        assert_ne!(v1, v2);
+        let shared_version = alice.version_in("infra-policy", "notes");
+        assert_eq!(shared_version, v1);
+        let (status, copied) = alice.post(
+            "/page/publish",
+            serde_json::json!({
+                "slug": "notes",
+                "to_layer": "alice",
+                "from_layer": "infra-policy",
+                "expected_version": v2,
+                "expected_source_version": shared_version,
+            }),
+        );
+        assert_eq!(status, 200, "{copied}");
+        assert_eq!(copied["layer"], "alice");
+        assert_eq!(copied["version"], v1, "the draft is the shared text again");
+        // The shared layer is untouched.
+        assert_eq!(alice.version_in("infra-policy", "notes"), v1);
+    }
+
+    #[test]
+    fn rename_delete_and_restore_name_another_layer_under_the_same_authorization_as_a_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let carol_token = store_token_for_identity(dir.path(), "carol@test.com");
+        store_identity_capability_grant(
+            dir.path(),
+            "infra-policy",
+            "alice@test.com",
+            elastane_core::GrantCapability::PagePublish,
+        );
+        let server = spawn_server(dir.path().to_path_buf());
+        let alice = PageCaller::new(&server, alice_token, "alice@test.com");
+        let carol = PageCaller::new(&server, carol_token, "carol@test.com");
+        let v1 = version_of(&alice.put("notes", NOTES, "absent"));
+        let (status, _) = alice.post("/page/publish", publish_body("notes", "infra-policy", "absent", &v1));
+        assert_eq!(status, 200);
+
+        // Without `layer_id` the tools act on the caller's own layer and never on the published copy.
+        let (status, renamed) = alice.post(
+            "/page/rename",
+            serde_json::json!({ "old_slug": "notes", "new_slug": "own-notes", "expected_version": v1 }),
+        );
+        assert_eq!(status, 200, "{renamed}");
+        assert_eq!(renamed["layer"], "alice");
+        assert_eq!(alice.version_in("infra-policy", "notes"), v1, "the shared copy stays");
+
+        // Carol has no grant: every explicit-layer form is refused, and the copy stays.
+        for (path, body) in [
+            (
+                "/page/rename",
+                serde_json::json!({
+                    "old_slug": "notes", "new_slug": "x", "expected_version": v1, "layer_id": "infra-policy"
+                }),
+            ),
+            (
+                "/page/delete",
+                serde_json::json!({ "slug": "notes", "expected_version": v1, "layer_id": "infra-policy" }),
+            ),
+            (
+                "/page/restore",
+                serde_json::json!({
+                    "slug": "notes", "to_version": v1, "expected_version": v1, "layer_id": "infra-policy"
+                }),
+            ),
+        ] {
+            let (status, text) = carol.post(path, body);
+            assert_eq!(status, 403, "{path}: {text}");
+        }
+
+        // The grant admits Alice on the named layer. A rename moves the shared copy, with its lineage.
+        let (status, renamed) = alice.post(
+            "/page/rename",
+            serde_json::json!({
+                "old_slug": "notes", "new_slug": "policy-notes", "expected_version": v1, "layer_id": "infra-policy"
+            }),
+        );
+        assert_eq!(status, 200, "{renamed}");
+        assert_eq!(renamed["layer"], "infra-policy");
+        assert_eq!(renamed["page_key"], "wiki:page:policy-notes");
+        let v2 = version_of(&renamed);
+        // A holder mark follows the caller's real writable layer and not the layer written.
+        let holders = renamed["holders"].as_array().unwrap();
+        assert!(
+            holders.iter().all(|h| h["writable"] != true || h["layer"] == "alice"),
+            "{renamed}"
+        );
+
+        // A delete elsewhere is refused for a stale token, then lands, then restores from `absent`.
+        let (status, text) = alice.post(
+            "/page/delete",
+            serde_json::json!({ "slug": "policy-notes", "expected_version": "v1:stale", "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 409, "{text}");
+        let (status, deleted) = alice.post(
+            "/page/delete",
+            serde_json::json!({ "slug": "policy-notes", "expected_version": v2, "layer_id": "infra-policy" }),
+        );
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["layer"], "infra-policy");
+        assert_eq!(deleted["version"], "absent");
+        let (status, restored) = alice.post(
+            "/page/restore",
+            serde_json::json!({
+                "slug": "policy-notes", "to_version": v2, "expected_version": "absent", "layer_id": "infra-policy"
+            }),
+        );
+        assert_eq!(status, 200, "{restored}");
+        assert_eq!(restored["layer"], "infra-policy");
+        assert_eq!(restored["version"], v2);
+
+        // A delete aimed at an empty own layer never falls back to the holder: it is refused and names it.
+        let (status, text) = alice.post(
+            "/page/delete",
+            serde_json::json!({ "slug": "policy-notes", "expected_version": v2 }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.as_str().unwrap().contains("infra-policy"), "{text}");
+
+        // A layer the caller cannot see is refused by name.
+        let (status, text) = alice.post(
+            "/page/delete",
+            serde_json::json!({ "slug": "policy-notes", "expected_version": v2, "layer_id": "bob" }),
+        );
+        assert!(status == 403 || status == 404 || status == 400, "{status}: {text}");
+    }
+
+    #[test]
+    fn a_caller_without_authority_cannot_tell_a_missing_layer_from_one_it_cannot_see() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let carol_token = store_token_for_identity(dir.path(), "carol@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let carol = PageCaller::new(&server, carol_token, "carol@test.com");
+        let v1 = version_of(&carol.put("notes", NOTES, "absent"));
+
+        // `bob` is registered and outside Carol's session. `nowhere` is not registered. Both answer alike, and neither
+        // answers 404.
+        let statuses = |layer: &str| {
+            let publish = carol.post("/page/publish", publish_body("notes", layer, "absent", &v1));
+            let delete = carol.post(
+                "/page/delete",
+                serde_json::json!({ "slug": "notes", "expected_version": v1, "layer_id": layer }),
+            );
+            let rename = carol.post(
+                "/page/rename",
+                serde_json::json!({
+                    "old_slug": "notes", "new_slug": "x", "expected_version": v1, "layer_id": layer
+                }),
+            );
+            let restore = carol.post(
+                "/page/restore",
+                serde_json::json!({
+                    "slug": "notes", "to_version": v1, "expected_version": v1, "layer_id": layer
+                }),
+            );
+            [publish.0, delete.0, rename.0, restore.0]
+        };
+        let hidden = statuses("bob");
+        let missing = statuses("nowhere");
+        assert_eq!(hidden, missing);
+        assert!(hidden.iter().all(|s| *s == 403 || *s == 400), "{hidden:?}");
+    }
+
+    #[test]
+    fn a_service_principal_publishes_through_the_write_scope_of_a_service_only_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        {
+            // The tier of the authority layer takes service writes without a grant.
+            let registry_path = dir.path().join("_registry.grafeo");
+            let registry = elastane_core::LayerRegistry::from_db(Arc::new(GrafeoDB::open(&registry_path).unwrap()));
+            registry
+                .store_tier_policy(&elastane_core::TierPolicy {
+                    tier_name: TierName::new("shared").unwrap(),
+                    activate_scope: elastane_core::ActivateScope::Mapped,
+                    read_scope: elastane_core::ReadScope::Ancestors,
+                    write_scope: elastane_core::WriteScope::ServiceOnly,
+                })
+                .unwrap();
+        }
+        let service_token = store_service_token(dir.path(), "ci@test.com");
+        let carol_token = store_token_for_identity(dir.path(), "carol@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let service = PageCaller::new(&server, service_token, "ci@test.com");
+        let carol = PageCaller::new(&server, carol_token, "carol@test.com");
+        let v1 = version_of(&service.put("report", "# Report\n\nNightly numbers.\n", "absent"));
+        let carol_v = version_of(&carol.put("report", "# Report\n\nCarol's.\n", "absent"));
+
+        let (status, published) = service.post("/page/publish", publish_body("report", "infra-policy", "absent", &v1));
+        assert_eq!(status, 200, "{published}");
+        assert_eq!(published["layer"], "infra-policy");
+
+        // An interactive principal passes neither the service-only scope nor a grant.
+        let (status, text) = carol.post("/page/publish", publish_body("report", "infra-policy", &v1, &carol_v));
+        assert_eq!(status, 403, "{text}");
     }
 
     #[test]
@@ -20879,12 +21626,12 @@ mod tests {
             always.is_disjoint(&opt_out),
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
-        assert_eq!(always.len(), 8, "always-auth data-plane set size drifted");
+        assert_eq!(always.len(), 9, "always-auth data-plane set size drifted");
         assert_eq!(opt_out.len(), 32, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            40,
-            "total data-plane endpoint count drifted from audited surface (40)"
+            41,
+            "total data-plane endpoint count drifted from audited surface (41)"
         );
     }
 
@@ -22033,6 +22780,65 @@ mod tests {
             .json()
             .unwrap();
         assert!(after["grants"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn admin_grant_routes_take_the_page_publish_capability_and_refuse_an_unknown_one() {
+        let _guard = BootstrapEnvGuard::set(None);
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let admin_token = store_admin_token(dir.path(), "ops@test.com");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let auth = format!("Bearer {admin_token}");
+        let body = |capability: &str| {
+            serde_json::json!({
+                "layer": "alice",
+                "capability": capability,
+                "grantee_kind": "identity",
+                "grantee_key": "identity",
+                "grantee_value": "alice@test.com",
+            })
+        };
+
+        let added: serde_json::Value = client
+            .post(format!("{}/admin/grant/add", server.base_url))
+            .header("Authorization", &auth)
+            .json(&body("page_publish"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(added["grant"]["capability"], "page_publish");
+
+        let resp = client
+            .post(format!("{}/admin/grant/add", server.base_url))
+            .header("Authorization", &auth)
+            .json(&body("page-publish"))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 400);
+
+        // A write revoke leaves the page_publish grant alone, and a page_publish revoke removes it.
+        let revoked: serde_json::Value = client
+            .post(format!("{}/admin/grant/revoke", server.base_url))
+            .header("Authorization", &auth)
+            .json(&body("write"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(revoked["revoked"], false);
+        let revoked: serde_json::Value = client
+            .post(format!("{}/admin/grant/revoke", server.base_url))
+            .header("Authorization", &auth)
+            .json(&body("page_publish"))
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(revoked["revoked"], true);
     }
 
     #[test]

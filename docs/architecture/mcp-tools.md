@@ -12,13 +12,14 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The twenty-one tools fall into four categories that map onto the operation
+The twenty-two tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
 | **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
 | **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete`, `page_rename`, `page_restore` |
+| **Write to another layer** | A page tool that names a layer other than the writable one. Passes the target layer's write-scope check, or needs a `page_publish` grant on it. | `page_publish`, and `page_delete`, `page_rename`, `page_restore` with `layer` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
 | **Engine-driven cascade** | Issued by the user as a write, but may trigger system-autonomous follow-on writes (consensus materialization). The user-visible write is checked normally; the engine-actor follow-ons are exempt. | `memory_add`, `memory_update`, `memory_delete` (when consensus crosses a threshold) |
 
@@ -425,15 +426,20 @@ reply carries `page_key`, `title`, `layer`, `version`, `status` (`written`,
 
 #### `page_delete`
 
-Remove a page from your own writable layer. Every live section is retired, not
-erased. The tool takes no target layer, and never reaches another layer's copy.
+Remove a page from your own writable layer, or from the layer named in `layer`.
+Every live section is retired, not erased. Without `layer` the tool acts on your
+own layer and never falls back to another layer's copy. To remove a shared copy,
+name its layer. Another layer needs the same authorization as
+[`page_publish`](#page_publish): a pass of its write-scope check, or a
+`page_publish` grant on it.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `slug` | yes | The page's name |
-| `expected_version` | yes | The version token of your own layer's copy, as `page_get` returned it |
+| `expected_version` | yes | The version token of the copy in the layer you act on, as `page_get` returned it |
+| `layer` | no | The layer to remove the page from. Omit it for your own writable layer |
 
-A delete of a page your layer does not hold is refused with a 404 that names the
+A delete of a page the layer does not hold is refused with a 404 that names the
 visible layers that do. A stale token is refused with a 409 that names the
 current version. A repeat of a delete that already landed reports status
 `already_applied`, but only when no other visible layer holds a live copy of the
@@ -449,21 +455,24 @@ success with the new version. It carries `holders_error` (a warning line over
 MCP) in place of the holder fields, and the server logs a warning. Read the page
 with `page_get` to see the holders.
 
-Over HTTP this is `POST /page/delete`. Unlike `POST /page/put`, it needs a
-credential even when the server runs with `--insecure`, as `POST /memory/delete`
-does.
+Over HTTP this is `POST /page/delete` with `slug`, `expected_version` and an
+optional `layer_id`. Unlike `POST /page/put`, it needs a credential even when the
+server runs with `--insecure`, as `POST /memory/delete` does. A caller without
+authorization on the named layer gets a 403.
 
 #### `page_rename`
 
-Move a page to a new slug in your own writable layer. The tool takes no target
-layer, and never renames another layer's copy: a shared layer that holds the old
-slug keeps it.
+Move a page to a new slug in your own writable layer, or in the layer named in
+`layer`. Without `layer` the tool never renames another layer's copy: a shared
+layer that holds the old slug keeps it. To rename a shared copy, name its layer.
+Another layer needs the same authorization as [`page_publish`](#page_publish).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `old_slug` | yes | The page's current name |
 | `new_slug` | yes | The page's new name, normalized as for `page_put` |
-| `expected_version` | yes | The version token of your own layer's copy of the **old** slug, as `page_get` returned it |
+| `expected_version` | yes | The version token of the **old** slug's copy in the layer you act on, as `page_get` returned it |
+| `layer` | no | The layer to rename the page in. Omit it for your own writable layer |
 
 Every live section moves to the same anchor under the new slug. The new copies
 carry the old text, keys and vectors unchanged, so nothing is embedded again.
@@ -483,9 +492,9 @@ with `page_put`. The same holds for `page_restore`.
 
 A rename is refused, and nothing is written, when:
 
-- your layer holds no live section of the old slug. The 404 names the visible
+- the layer holds no live section of the old slug. The 404 names the visible
   layers that hold it;
-- your layer already holds a live section of the new slug (a 409);
+- the layer already holds a live section of the new slug (a 409);
 - either slug is missing, over length or not normalized;
 - the token is stale. The 409 names the current version;
 - a binding decree in another layer blocks a new section.
@@ -501,19 +510,22 @@ old slug stays live.
 The reply describes the new slug: `page_key`, `old_page_key`, `title`, `layer`,
 `version`, `status` (`renamed` or `already_applied`), `sections_moved`,
 `chosen_layer`, `chosen_by` and `holders`, with `holders_error` as for
-`page_put`. Over HTTP this is `POST /page/rename` with `old_slug`, `new_slug` and
-`expected_version`. It is on the opt-out list beside `POST /page/put`.
+`page_put`. Over HTTP this is `POST /page/rename` with `old_slug`, `new_slug`,
+`expected_version` and an optional `layer_id`. It is on the opt-out list beside
+`POST /page/put`.
 
 #### `page_restore`
 
-Write a past version of a page again in your own writable layer. Use it to undo
-a bad edit or a delete. The tool takes no target layer.
+Write a past version of a page again in your own writable layer, or in the layer
+named in `layer`. Use it to undo a bad edit or a delete. Another layer needs the
+same authorization as [`page_publish`](#page_publish).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `slug` | yes | The page's name |
-| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get`, `page_list` or an earlier write reply for your own layer's copy |
-| `expected_version` | yes | The version token of your own layer's copy now, or `absent` after a `page_delete` |
+| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get`, `page_list` or an earlier write reply for the copy in the layer you act on |
+| `expected_version` | yes | The version token of the copy in the layer you act on now, or `absent` after a `page_delete` |
+| `layer` | no | The layer to restore the page in. Omit it for your own writable layer |
 
 The server rebuilds the versions of the page in your layer from the
 `inserted_at` and `retired_at` spans of its copies, and picks the latest one
@@ -524,7 +536,7 @@ history stays. The restored sections keep the stored text, keys and vectors of
 that version, so a body stays byte for byte what it was and nothing is embedded
 again.
 
-A `to_version` that your layer never held is refused with a 400 that lists the
+A `to_version` that the layer never held is refused with a 400 that lists the
 latest versions it did hold. `absent` is not a version to restore: use
 `page_delete`. A stale `expected_version` is a 409 that names the current
 version. A repeat of a restore that already landed reports status
@@ -533,8 +545,59 @@ holds reports `unchanged`. An operator cannot revive a single section of a page
 with `gc revive`, which refuses `wiki:page:` IDs and names this tool.
 
 The reply has the shape of a `page_put` reply. Over HTTP this is
-`POST /page/restore` with `slug`, `to_version` and `expected_version`. It is on
-the opt-out list beside `POST /page/put`.
+`POST /page/restore` with `slug`, `to_version`, `expected_version` and an optional
+`layer_id`. It is on the opt-out list beside `POST /page/put`.
+
+#### `page_publish`
+
+Copy the live version of a page from one layer into another, as a unit. By
+default the source is your own writable layer, so an agent shares a reviewed draft
+with it. The source is not changed.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `slug` | yes | The page's name |
+| `to_layer` | yes | The layer to publish into. It must exist, unless it is your own writable layer |
+| `expected_version` | yes | The version token of the `to_layer` copy, as `page_get` returned it with `layer` set to `to_layer`. `absent` for a first publish |
+| `expected_source_version` | yes | The version token of the source layer's copy, as `page_get` returned it |
+| `from_layer` | no | The layer to copy from. Omit it for your own writable layer. You must be able to see it |
+
+Every section is upserted into the target as a `page_put` of the same text would
+write it: new copies, one write time, the target sections the source lacks
+retired and not erased, and lineage written in the same call. The sections keep
+the stored text, keys and vectors of the source, so nothing is embedded again. The
+text is scanned under the policy in force now, as for a rename. Each copy records
+who published it, from which layer and when, in origin provenance keys that later
+writes keep.
+
+Both tokens are compared under the write lock. A stale `expected_source_version`
+is a 409 naming the source's current version, so only the text you reviewed ships.
+A stale `expected_version` is a 409 naming the target's current version, so a
+stale draft cannot overwrite a newer one. A copy has its source's token, since a
+token covers the text and the caller keys. A repeat of a publish that already
+landed reports status `already_applied` and writes nothing, when the target holds
+exactly what the publish writes, its previous version had the version named, and
+the source still has `expected_source_version`.
+
+A publish never creates a layer. A `to_layer` that does not exist is a 404, and a
+shared layer is created by an operator first. Your own writable layer is created
+on your first write. Publishing from a shared layer into your own layer is
+allowed: it is how you start editing from the latest shared version.
+
+**Authorization.** The caller passes the target layer's ordinary write-scope
+check, or holds a `page_publish` grant on it. An operator gives the grant with
+`elastane policy grant <layer> --capability page_publish --identity <identity>`.
+The grant also authorizes `page_rename`, `page_delete` and `page_restore` with a
+named `layer`, not only publishing. It confers no `memory_add`, `memory_update`
+or other write, and no principal type holds it implicitly. A service principal
+uses the write-scope path, and an administrator needs a grant like anyone else.
+See [access-control.md](access-control.md#page-publishing).
+
+The reply has the shape of a `page_put` reply, and describes the target layer.
+Over HTTP this is `POST /page/publish` with `slug`, `to_layer`,
+`expected_version`, `expected_source_version` and an optional `from_layer`. Unlike
+`POST /page/put`, it needs a credential even when the server runs with
+`--insecure`.
 
 ### Cross-layer copy
 

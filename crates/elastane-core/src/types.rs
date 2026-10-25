@@ -371,6 +371,15 @@ pub struct Provenance {
     /// stripped from the derived copy, so this mark is what keeps the derivation
     /// auditable.
     pub derived_from_decree: Option<String>,
+    /// If this entity is a published copy of a page section, the layer the page was published from.
+    #[serde(default)]
+    pub published_from_layer: Option<LayerId>,
+    /// If this entity is a published copy of a page section, who published it.
+    #[serde(default)]
+    pub published_by: Option<String>,
+    /// When the page was published (UTC milliseconds since Unix epoch).
+    #[serde(default)]
+    pub published_at: Option<i64>,
 }
 
 impl Provenance {
@@ -394,6 +403,9 @@ impl Provenance {
             materialized_from: Vec::new(),
             materialization_type: None,
             derived_from_decree: None,
+            published_from_layer: None,
+            published_by: None,
+            published_at: None,
         }
     }
 
@@ -425,6 +437,9 @@ impl Provenance {
             materialized_from: Vec::new(),
             materialization_type: None,
             derived_from_decree: None,
+            published_from_layer: None,
+            published_by: None,
+            published_at: None,
         }
     }
 

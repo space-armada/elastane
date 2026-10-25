@@ -100,6 +100,9 @@ pub(crate) enum PolicyAction {
     /// Grant explicit authority on a layer to an identity or attribute group
     /// (e.g. `policy grant team:infra-policy --attribute groups=infra`). Use
     /// `--capability certify` to grant the separate certification capability.
+    /// Use `--capability page_publish` to let the grantee publish wiki pages into
+    /// the layer, and also rename, delete and restore them there. It confers no
+    /// other write.
     Grant {
         /// Database directory path (local escape hatch; conflicts with --instance).
         #[arg(long, conflicts_with = "instance")]
@@ -113,7 +116,7 @@ pub(crate) enum PolicyAction {
         #[arg(short, long)]
         instance: Option<String>,
 
-        /// What the grant authorizes: `write` (default) or `certify`.
+        /// What the grant authorizes: `write` (default), `certify` or `page_publish`.
         #[arg(long, default_value = "write")]
         capability: String,
 
@@ -161,7 +164,7 @@ pub(crate) enum PolicyAction {
         #[arg(short, long)]
         instance: Option<String>,
 
-        /// Which capability grant to revoke: `write` (default) or `certify`.
+        /// Which capability grant to revoke: `write` (default), `certify` or `page_publish`.
         #[arg(long, default_value = "write")]
         capability: String,
 
@@ -307,7 +310,7 @@ async fn run_policy_async(action: PolicyAction) -> CliResult<()> {
 /// invalid value as a validation error.
 fn parse_capability(value: &str) -> CliResult<GrantCapability> {
     value.parse::<GrantCapability>().map_err(|_| CliError::Validation {
-        reason: format!("unknown capability `{value}` (expected: write, certify)"),
+        reason: format!("unknown capability `{value}` (expected: write, certify, page_publish)"),
     })
 }
 
@@ -1284,6 +1287,47 @@ mod tests {
         let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
         let registry = manager.registry().unwrap();
         assert!(registry.load_layer_grants(&layer_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn capability_flag_accepts_page_publish_and_names_it_when_refusing() {
+        assert_eq!(parse_capability("page_publish").unwrap(), GrantCapability::PagePublish);
+        let CliError::Validation { reason } = parse_capability("owner").unwrap_err() else {
+            panic!("expected Validation error");
+        };
+        assert!(reason.contains("page_publish"), "{reason}");
+    }
+
+    #[test]
+    fn local_page_publish_grant_roundtrip_leaves_a_write_grant_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_db(dir.path());
+        let tier = first_tier(dir.path());
+        seed_layer(dir.path(), "infra-policy", &tier);
+
+        let grantee = resolve_grantee(Some("alice@corp.com"), None).unwrap();
+        cmd_grant_local(dir.path(), GrantCapability::Write, "infra-policy", &grantee).unwrap();
+        cmd_grant_local(dir.path(), GrantCapability::PagePublish, "infra-policy", &grantee).unwrap();
+
+        let layer_id = LayerId::new("infra-policy").unwrap();
+        let capabilities = |dir: &Path| {
+            let hierarchy = serve::load_locked_hierarchy(dir).unwrap();
+            let manager = DatabaseManager::open_with_registry(dir, hierarchy).unwrap();
+            let mut found: Vec<String> = manager
+                .registry()
+                .unwrap()
+                .load_layer_grants(&layer_id)
+                .unwrap()
+                .iter()
+                .map(|g| g.capability.to_string())
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(capabilities(dir.path()), vec!["page_publish", "write"]);
+
+        cmd_revoke_local(dir.path(), GrantCapability::PagePublish, "infra-policy", &grantee).unwrap();
+        assert_eq!(capabilities(dir.path()), vec!["write"]);
     }
 
     #[test]

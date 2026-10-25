@@ -33,6 +33,9 @@ fn full_provenance() -> Provenance {
         materialized_from: vec![lid("a"), lid("b")],
         materialization_type: Some("consensus".to_string()),
         derived_from_decree: Some("advisory".to_string()),
+        published_from_layer: Some(lid("drafts")),
+        published_by: Some("erin".to_string()),
+        published_at: Some(5),
     };
     let Provenance {
         origin_layer: _,
@@ -52,6 +55,9 @@ fn full_provenance() -> Provenance {
         materialized_from: _,
         materialization_type: _,
         derived_from_decree: _,
+        published_from_layer: _,
+        published_by: _,
+        published_at: _,
     } = &provenance;
     provenance
 }

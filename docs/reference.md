@@ -911,6 +911,45 @@ Remove a tier-level authorization policy (reverts to defaults).
 elastane policy delete --db-dir PATH TIER
 ```
 
+### elastane policy grant
+
+Give an identity or an attribute group explicit authority on one layer.
+
+```
+elastane policy grant [--db-dir PATH | --instance URI] [--capability CAPABILITY] LAYER (--identity ID | --attribute KEY=VALUE)
+```
+
+| Argument | Description |
+|----------|-------------|
+| `LAYER` | The layer the grant applies to. It must exist |
+| `--capability` | What the grant authorizes: `write` (the default), `certify` or `page_publish` |
+| `--identity ID` | Grant to one authenticated identity, such as `alice@corp.com` |
+| `--attribute KEY=VALUE` | Grant to an attribute value, such as `groups=infra` |
+
+A `write` grant admits ordinary writes to a layer under `write=explicit`. A
+`certify` grant admits certification and its revocation. A `page_publish` grant
+admits the page tools on the layer: `page_publish` into it, and `page_rename`,
+`page_delete` and `page_restore` with a named `layer`. It confers no other write,
+so a holder cannot add or update a memory there. Grant it to a principal you
+trust with the whole page set of the layer. Revoke every `page_publish` grant
+before you roll the server back to a release that predates the capability.
+
+### elastane policy grants
+
+List the grants on a layer.
+
+```
+elastane policy grants [--db-dir PATH | --instance URI] LAYER
+```
+
+### elastane policy revoke
+
+Remove one grant. The capability, the layer and the grantee must match the grant.
+
+```
+elastane policy revoke [--db-dir PATH | --instance URI] [--capability CAPABILITY] LAYER (--identity ID | --attribute KEY=VALUE)
+```
+
 ### elastane route add
 
 Add an ingestion routing rule. Rules are checked in order, and the first match wins. A database with no rules sends every run to the principal's own identity layer.

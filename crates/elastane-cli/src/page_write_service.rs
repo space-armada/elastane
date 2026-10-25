@@ -34,6 +34,7 @@ use elastane_engine::lineage::{
 };
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
+use elastane_layer::{PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER};
 use elastane_secret_scanner::{Allowlist, SecretScanPolicy};
 use grafeo::Value;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -92,16 +93,16 @@ pub(crate) enum PageWriteError {
         expected: String,
         current: String,
     },
-    /// A delete or a rename found no live section in the caller's layer. `holders` are the other visible layers that hold
-    /// the page.
+    /// A delete, a rename or a publish found no live section in the layer it acts on, which is the source layer for a
+    /// publish. `holders` are the other visible layers that hold the page.
     NotHeld {
-        /// `delete` or `rename`.
+        /// `delete`, `rename` or `publish`.
         action: &'static str,
         page_key: String,
         layer_id: String,
         holders: Vec<String>,
     },
-    /// A rename found the new slug already live in the caller's layer.
+    /// A rename found the new slug already live in the layer it acts on.
     Occupied { page_key: String, layer_id: String },
     /// The page changed between the check of its text and the write. Nothing was written.
     Changed { page_key: String },
@@ -139,18 +140,19 @@ impl PageWriteError {
                 let held = if holders.is_empty() {
                     "No visible layer holds the page, so check the slug".to_owned()
                 } else {
-                    let (gerund, effect) = match *action {
-                        "rename" => ("Renaming", "move"),
-                        _ => ("Deleting", "remove"),
+                    let (gerund, effect, remedy) = match *action {
+                        "rename" => ("Renaming", "move", "name that layer in `layer`"),
+                        "publish" => ("Publishing", "copy", "name that layer in `from_layer`"),
+                        _ => ("Deleting", "remove", "name that layer in `layer`"),
                     };
                     format!(
-                        "The page is held by {}. {gerund} acts on your own layer only, and cannot {effect} another \
-                        layer's copy",
+                        "The page is held by {}. {gerund} acts on layer `{layer_id}` only, and cannot {effect} another \
+                        layer's copy. To act on a holder, {remedy}",
                         quoted_layers(holders)
                     )
                 };
                 format!(
-                    "page {page_key} has no live section in your layer `{layer_id}`, so there is nothing to {action}. {held}"
+                    "page {page_key} has no live section in layer `{layer_id}`, so there is nothing to {action}. {held}"
                 )
             }
             Self::Changed { page_key } => format!(
@@ -158,8 +160,8 @@ impl PageWriteError {
                 retry"
             ),
             Self::Occupied { page_key, layer_id } => format!(
-                "page {page_key} already has live sections in your layer `{layer_id}`, so the rename would overwrite it. \
-                Pick a slug your layer does not hold, or delete that page first"
+                "page {page_key} already has live sections in layer `{layer_id}`, so the rename would overwrite it. \
+                Pick a slug that layer does not hold, or delete that page first"
             ),
         }
     }
@@ -228,6 +230,8 @@ pub(crate) struct PreparedSection {
     /// The server-written keys a copy under another ID carries, as if it were the same node. `None` for a section that
     /// a put writes.
     carry: Option<HashMap<String, Value>>,
+    /// The origin provenance a publish writes on top of whatever the copy carries. `None` for any other write.
+    origin: Option<HashMap<String, Value>>,
 }
 
 /// A page that passed every check that needs only its text, with its sections embedded.
@@ -371,6 +375,7 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
             embedding_config_id: embedding.as_ref().and(input.embedding_config_id),
             embedding,
             carry: None,
+            origin: None,
         });
     }
 
@@ -1178,7 +1183,7 @@ fn commit_prepared_page(
         .layer_last_write
         .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
     let now_ms = now_epoch_millis();
-    let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
+    let non_diffable = non_diffable_keys();
 
     let mut outcome = outcome_base(PutStatus::Unchanged, current);
     for section in &page.sections {
@@ -1299,6 +1304,21 @@ fn commit_prepared_page(
     Ok(outcome)
 }
 
+/// The keys an upsert leaves out when it decides whether a section changed: the ingestion stamps, the vector and the
+/// origin provenance of a publish. A publish of text the layer already holds writes nothing.
+fn non_diffable_keys() -> Vec<&'static str> {
+    INGESTION_STAMP_KEYS
+        .iter()
+        .copied()
+        .chain([
+            "embedding",
+            PROVENANCE_PUBLISHED_FROM_LAYER,
+            PROVENANCE_PUBLISHED_BY,
+            PROVENANCE_PUBLISHED_AT,
+        ])
+        .collect()
+}
+
 /// Upserts one section at the call's write time. An unchanged section only has its `last_ingested_at` touched.
 fn upsert_section(
     target: &PageWriteTarget<'_>,
@@ -1308,11 +1328,7 @@ fn upsert_section(
     now_ms: i64,
     non_diffable: &[&str],
 ) -> Result<(String, UpsertOutcome), PageWriteError> {
-    // A section moved from another copy carries that copy's keys. Any other section carries those of the live node it
-    // replaces.
-    let existing = if let Some(carry) = &section.carry {
-        Some(carry.clone())
-    } else if layer
+    let live = if layer
         .node_by_canonical_id(&section.canonical_id)
         .map_err(storage)?
         .is_some()
@@ -1326,6 +1342,19 @@ fn upsert_section(
     } else {
         None
     };
+    // A section moved from another copy carries that copy's keys. Any other section carries those of the live node it
+    // replaces. A published section replaces the live node of its own ID when there is one, and otherwise starts from
+    // the keys of its source copy. Its origin provenance goes on top.
+    let mut existing = if section.origin.is_some() {
+        live.or_else(|| section.carry.clone())
+    } else {
+        section.carry.clone().or(live)
+    };
+    if let Some(origin) = &section.origin {
+        existing
+            .get_or_insert_with(HashMap::new)
+            .extend(origin.iter().map(|(key, value)| (key.clone(), value.clone())));
+    }
     let properties = compose_properties(
         MemoryDraft {
             canonical_id: section.canonical_id.clone(),
@@ -1535,6 +1564,7 @@ fn stored_section(copy: &PageCopy) -> Result<PreparedSection, PageWriteError> {
         embedding_config_id: payload.embedding_config_id,
         scan: payload.scan.clone(),
         carry: Some(payload.carry.clone()),
+        origin: None,
     })
 }
 
@@ -1744,10 +1774,10 @@ fn unknown_version(page_key: &str, layer_id: &str, to_version: &str, versions: &
         }
     }
     let held = if listed.is_empty() {
-        format!("Your layer `{layer_id}` has held no version of the page")
+        format!("Layer `{layer_id}` has held no version of the page")
     } else {
         format!(
-            "Versions your layer `{layer_id}` has held, newest first: {}",
+            "Versions layer `{layer_id}` has held, newest first: {}",
             listed
                 .iter()
                 .map(|token| format!("`{token}`"))
@@ -1756,9 +1786,141 @@ fn unknown_version(page_key: &str, layer_id: &str, to_version: &str, versions: &
         )
     };
     invalid(format!(
-        "page {page_key} has no past version `{to_version}` in your layer. Pass a version that a read or a write of \
-        your own layer's copy returned. {held}"
+        "page {page_key} has no past version `{to_version}` in layer `{layer_id}`. Pass a version that a read or a \
+        write of that layer's copy returned. {held}"
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Publish
+// ---------------------------------------------------------------------------
+
+/// What a publish copies, and from which layer.
+#[derive(Clone, Copy)]
+pub(crate) struct PublishSource<'a> {
+    /// The layer the page is copied from.
+    pub layer_id: &'a str,
+    /// Every layer the request can see. It names the holders when the source holds nothing.
+    pub visible: &'a [String],
+}
+
+/// Reads the live sections of the page in the source layer. Refuses when the source holds none.
+fn source_copies(
+    target: &PageWriteTarget<'_>,
+    source: &PublishSource<'_>,
+    page_key: &str,
+) -> Result<PageCopies, PageWriteError> {
+    let source_target = PageWriteTarget {
+        stack: target.stack,
+        layer_id: source.layer_id,
+        actor: target.actor,
+    };
+    let copies = load_page_copies_with_payload(target_layer(&source_target)?, page_key)?;
+    if copies.live().next().is_none() {
+        return Err(PageWriteError::NotHeld {
+            action: "publish",
+            page_key: page_key.to_owned(),
+            layer_id: source.layer_id.to_owned(),
+            holders: other_holders(&source_target, source.visible, page_key)?,
+        });
+    }
+    Ok(copies)
+}
+
+/// The sections a publish would write, before they are rescanned: the live sections of the source layer, as stored.
+/// `target` is only the stack the layers are read from. Takes no lock and writes nothing.
+pub(crate) fn plan_page_publish(
+    target: &PageWriteTarget<'_>,
+    source: &PublishSource<'_>,
+    slug: &str,
+) -> Result<Vec<PreparedSection>, PageWriteError> {
+    let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
+    source_copies(target, source, &page_key)?
+        .live()
+        .map(stored_section)
+        .collect()
+}
+
+/// What a publish is asked to do.
+pub(crate) struct PublishRequest<'a> {
+    pub slug: &'a str,
+    pub source: PublishSource<'a>,
+    /// The token of the target layer's copy, or [`ABSENT_VERSION`] for a first publish.
+    pub expected_version: &'a str,
+    /// The token of the source layer's copy.
+    pub expected_source_version: &'a str,
+}
+
+/// Copies the live version of a page from the source layer into the target layer, as one write. The caller holds the
+/// write lock.
+///
+/// Both tokens are compared here. A source that changed since it was read is refused, so only reviewed text ships. The
+/// target is written as a `page_put` of the source text would write it: every section is upserted, the target sections
+/// the source lacks are soft-retired, lineage is written in the same call, and one write time stamps all of it. Each
+/// copy carries origin provenance: who published it, from which layer, and when. The source is not touched.
+///
+/// The sections keep the stored bodies, caller keys and vectors of the source, so nothing is prepared or embedded again.
+/// `scanned` is the plan of [`plan_page_publish`] after [`rescan_moved_sections`]. A source that changed since the plan
+/// was made is refused.
+///
+/// A retry after a lost reply is already applied when the target holds exactly what this publish writes, its previous
+/// version had `expected_version` as its token, and the source still has `expected_source_version`.
+pub(crate) fn commit_page_publish(
+    target: &PageWriteTarget<'_>,
+    request: &PublishRequest<'_>,
+    scanned: &[PreparedSection],
+) -> Result<PagePutOutcome, PageWriteError> {
+    let page_key = mint_wiki_page_key(request.slug).map_err(|e| invalid(e.reason()))?;
+    check_expected_version(&page_key, request.expected_version)?;
+    if request.expected_source_version.is_empty() {
+        return Err(invalid(format!(
+            "publishing page {page_key} needs `expected_source_version`. Pass the version you read in layer `{}`",
+            request.source.layer_id
+        )));
+    }
+    if request.source.layer_id == target.layer_id {
+        return Err(invalid(format!(
+            "page {page_key} cannot be published from layer `{}` into itself. Name a different `to_layer`",
+            target.layer_id
+        )));
+    }
+
+    let copies = source_copies(target, &request.source, &page_key)?;
+    let source_token = copies.current_token();
+    if source_token != request.expected_source_version {
+        return Err(PageWriteError::VersionMismatch {
+            page_key,
+            layer_id: request.source.layer_id.to_owned(),
+            expected: request.expected_source_version.to_owned(),
+            current: source_token,
+        });
+    }
+
+    let origin = HashMap::from([
+        (
+            PROVENANCE_PUBLISHED_FROM_LAYER.to_owned(),
+            Value::String(request.source.layer_id.to_owned().into()),
+        ),
+        (
+            PROVENANCE_PUBLISHED_BY.to_owned(),
+            Value::String(target.actor.to_owned().into()),
+        ),
+        (PROVENANCE_PUBLISHED_AT.to_owned(), Value::Int64(now_epoch_millis())),
+    ]);
+    let mut sections = copies.live().map(stored_section).collect::<Result<Vec<_>, _>>()?;
+    for section in &mut sections {
+        section.origin = Some(origin.clone());
+    }
+    apply_scans(&page_key, &mut sections, scanned)?;
+    let page = PreparedPage {
+        slug: request.slug.to_owned(),
+        page_key,
+        title: title_of_sections(&sections, request.slug),
+        sections,
+        token: source_token,
+    };
+    let before = load_page_copies(target_layer(target)?, &page.page_key)?;
+    commit_prepared_page(target, request.expected_version, &page, before)
 }
 
 // ---------------------------------------------------------------------------
@@ -1917,7 +2079,7 @@ pub(crate) fn commit_page_rename(
         .layer_last_write
         .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
     let now_ms = now_epoch_millis();
-    let non_diffable: Vec<&str> = INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect();
+    let non_diffable = non_diffable_keys();
 
     for section in &sections {
         let (id, upserted) = upsert_section(target, layer, section, write_time, now_ms, &non_diffable)?;
@@ -3461,7 +3623,7 @@ mod tests {
         }
         let message = err.message();
         assert!(
-            message.contains("`shared`") && message.contains("your own layer only"),
+            message.contains("`shared`") && message.contains("acts on layer `alice`"),
             "{message}"
         );
         assert_eq!(copies_of_layer(&stack, "shared", "p").copies.len(), 2);
@@ -3826,7 +3988,7 @@ mod tests {
         }
         let message = err.message();
         assert!(
-            message.contains("`shared`") && message.contains("your own layer only"),
+            message.contains("`shared`") && message.contains("acts on layer `alice`"),
             "{message}"
         );
 
@@ -4548,6 +4710,535 @@ mod tests {
             assert_eq!(renamed.title, new, "{slug}");
             assert_eq!(text_prop(&stack, &format!("wiki:page:{new}:_root"), "title"), new);
         }
+    }
+
+    // ── Publish ─────────────────────────────────────────────────────
+
+    const PUBLISHER: &str = "publisher";
+
+    fn shared_target(stack: &LayerStack) -> PageWriteTarget<'_> {
+        PageWriteTarget {
+            stack,
+            layer_id: "shared",
+            actor: PUBLISHER,
+        }
+    }
+
+    /// Plans, rescans under `policy` and commits a publish from the writer's layer into `to`, as the handler does.
+    async fn publish_with_policy(
+        stack: &LayerStack,
+        slug: &str,
+        to: &str,
+        expected: &str,
+        expected_source: &str,
+        policy: SecretScanPolicy,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        publish_from(stack, LAYER, slug, to, expected, expected_source, policy).await
+    }
+
+    async fn publish_from(
+        stack: &LayerStack,
+        from: &str,
+        slug: &str,
+        to: &str,
+        expected: &str,
+        expected_source: &str,
+        policy: SecretScanPolicy,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        let allowlist = Allowlist::empty();
+        let visible = visible();
+        let to_target = PageWriteTarget {
+            stack,
+            layer_id: to,
+            actor: PUBLISHER,
+        };
+        let source = PublishSource {
+            layer_id: from,
+            visible: &visible,
+        };
+        let mut sections = plan_page_publish(&to_target, &source, slug)?;
+        rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
+        commit_page_publish(
+            &to_target,
+            &PublishRequest {
+                slug,
+                source,
+                expected_version: expected,
+                expected_source_version: expected_source,
+            },
+            &sections,
+        )
+    }
+
+    async fn publish(
+        stack: &LayerStack,
+        slug: &str,
+        expected: &str,
+        expected_source: &str,
+    ) -> Result<PagePutOutcome, PageWriteError> {
+        publish_with_policy(
+            stack,
+            slug,
+            "shared",
+            expected,
+            expected_source,
+            SecretScanPolicy::Reject,
+        )
+        .await
+    }
+
+    fn shared_props(stack: &LayerStack, id: &str) -> HashMap<String, Value> {
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .export_subgraph(id)
+            .unwrap()
+            .properties
+    }
+
+    fn shared_token(stack: &LayerStack, slug: &str) -> String {
+        layer_page_token(stack.get_layer("shared").unwrap(), &format!("wiki:page:{slug}")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_first_publish_copies_every_section_and_leaves_the_source_alone() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let source_stamps = stamps(&stack, "p");
+
+        let outcome = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+
+        assert_eq!(outcome.status, PutStatus::Written);
+        assert_eq!(outcome.layer_id, "shared");
+        assert_eq!(outcome.created.len(), 2);
+        assert!(outcome.retired.is_empty());
+        // The copy has the source's text and keys, so it has the source's token.
+        assert_eq!(outcome.version, v1.version);
+        assert_eq!(shared_token(&stack, "p"), v1.version);
+        // The source is untouched.
+        assert_eq!(token_of_page(&stack, "p"), v1.version);
+        assert_eq!(stamps(&stack, "p"), source_stamps);
+        assert!(!node_properties(&stack, "wiki:page:p:guide").contains_key("_provenance_published_by"));
+        // One write time stamps the copies.
+        let copies = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p").unwrap();
+        let stamped: BTreeSet<Option<i64>> = copies.copies.iter().map(|c| c.inserted_at).collect();
+        assert_eq!(stamped, BTreeSet::from([outcome.write_time]));
+    }
+
+    #[tokio::test]
+    async fn a_published_copy_records_who_published_it_from_which_layer_and_when() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let before = now_epoch_millis();
+        publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+
+        for id in ["wiki:page:p:guide", "wiki:page:p:guide/setup"] {
+            let props = shared_props(&stack, id);
+            assert_eq!(
+                props.get(PROVENANCE_PUBLISHED_BY),
+                Some(&Value::String(PUBLISHER.into())),
+                "{id}"
+            );
+            assert_eq!(
+                props.get(PROVENANCE_PUBLISHED_FROM_LAYER),
+                Some(&Value::String(LAYER.into())),
+                "{id}"
+            );
+            assert!(
+                matches!(props.get(PROVENANCE_PUBLISHED_AT), Some(Value::Int64(at)) if *at >= before),
+                "{id}"
+            );
+            // The body, the keys and the vector are the source's.
+            assert_eq!(
+                props.get("body"),
+                node_properties(&stack, id).get("body"),
+                "{id}: the text is copied unchanged"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_published_copy_keeps_its_origin_through_a_later_rename_and_put_on_the_target() {
+        let stack = stack();
+        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let published = publish(&stack, "old", ABSENT_VERSION, &v1.version).await.unwrap();
+        let origin = shared_props(&stack, "wiki:page:old:guide");
+
+        // A put on the target carries the origin keys of the node it replaces.
+        let page = prepare("old", "# Guide\n\nIntro, edited.\n\n## Setup\n\nSetup text.\n")
+            .await
+            .unwrap();
+        let edited = commit_page_put(&shared_target(&stack), &published.version, &page).unwrap();
+        let after_put = shared_props(&stack, "wiki:page:old:guide");
+        for key in [
+            PROVENANCE_PUBLISHED_BY,
+            PROVENANCE_PUBLISHED_FROM_LAYER,
+            PROVENANCE_PUBLISHED_AT,
+        ] {
+            assert_eq!(after_put.get(key), origin.get(key), "{key} survives a put");
+        }
+
+        // A rename on the target carries them to the new ID.
+        let allowlist = Allowlist::empty();
+        let to_target = shared_target(&stack);
+        let mut sections = plan_page_rename(&to_target, "old", "new").unwrap();
+        rescan_moved_sections(
+            "page",
+            &mut sections,
+            &scan_settings(&allowlist, SecretScanPolicy::Reject),
+        )
+        .await
+        .unwrap();
+        commit_page_rename(&to_target, &visible(), "old", "new", &edited.version, &sections).unwrap();
+        let moved = shared_props(&stack, "wiki:page:new:guide");
+        for key in [
+            PROVENANCE_PUBLISHED_BY,
+            PROVENANCE_PUBLISHED_FROM_LAYER,
+            PROVENANCE_PUBLISHED_AT,
+        ] {
+            assert_eq!(moved.get(key), origin.get(key), "{key} survives a rename");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_target_token_is_refused_naming_the_current_one() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        // A newer shared version exists. A draft that expects no page there must not overwrite it.
+        let newer = put_shared(&stack, "p", "# Guide\n\nCurated text.\n").await;
+
+        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+
+        match &err {
+            PageWriteError::VersionMismatch {
+                layer_id,
+                expected,
+                current,
+                ..
+            } => {
+                assert_eq!(layer_id, "shared");
+                assert_eq!(expected, ABSENT_VERSION);
+                assert_eq!(current, &newer.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.message().contains(&newer.version));
+        assert_eq!(shared_token(&stack, "p"), newer.version, "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn a_stale_source_token_is_refused_so_only_reviewed_text_ships() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        // Another session of the same principal edits the draft after it was read.
+        let v2 = put(&stack, "p", "# Guide\n\nUnreviewed edit.\n", &v1.version)
+            .await
+            .unwrap();
+
+        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+
+        match &err {
+            PageWriteError::VersionMismatch {
+                layer_id,
+                expected,
+                current,
+                ..
+            } => {
+                assert_eq!(layer_id, LAYER);
+                assert_eq!(expected, &v1.version);
+                assert_eq!(current, &v2.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION, "nothing shipped");
+    }
+
+    #[tokio::test]
+    async fn a_publish_with_no_token_is_refused() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let message = expect_invalid(publish(&stack, "p", "", &v1.version).await.unwrap_err());
+        assert!(message.contains("expected_version"), "{message}");
+        let message = expect_invalid(publish(&stack, "p", ABSENT_VERSION, "").await.unwrap_err());
+        assert!(message.contains("expected_source_version"), "{message}");
+        assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_lost_reply_is_reported_as_already_applied() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let first = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        let stamps_after = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p")
+            .unwrap()
+            .copies
+            .len();
+
+        let retry = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+
+        assert_eq!(retry.status, PutStatus::AlreadyApplied);
+        assert_eq!(retry.version, first.version);
+        assert_eq!(retry.write_time, None);
+        let copies = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p").unwrap();
+        assert_eq!(copies.copies.len(), stamps_after, "the retry wrote nothing");
+
+        // A publish that expects some other version of the target is a conflict, not a retry.
+        let err = publish(&stack, "p", "v1:other", &v1.version).await.unwrap_err();
+        assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_not_applied_once_the_source_changed() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        put(&stack, "p", "# Guide\n\nEdited after.\n", &v1.version)
+            .await
+            .unwrap();
+
+        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+        assert!(matches!(err, PageWriteError::VersionMismatch { ref layer_id, .. } if layer_id == LAYER));
+    }
+
+    #[tokio::test]
+    async fn publishing_the_text_the_target_already_holds_writes_no_copy() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        // The curator wrote the very same text.
+        let curated = put_shared(&stack, "p", SIMPLE).await;
+        assert_eq!(curated.version, v1.version);
+        let copies = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p")
+            .unwrap()
+            .copies
+            .len();
+
+        let outcome = publish(&stack, "p", &curated.version, &v1.version).await.unwrap();
+
+        assert_eq!(outcome.status, PutStatus::Unchanged);
+        let after = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p").unwrap();
+        assert_eq!(
+            after.copies.len(),
+            copies,
+            "the provenance alone does not rewrite a copy"
+        );
+        assert!(!shared_props(&stack, "wiki:page:p:guide").contains_key(PROVENANCE_PUBLISHED_BY));
+    }
+
+    #[tokio::test]
+    async fn a_publish_retires_target_sections_the_source_lacks_and_links_the_lineage() {
+        let stack = stack();
+        let shared = {
+            let page = prepare(
+                "p",
+                "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe old second section.\n\n## Gone\n\nRemoved entirely.\n",
+            )
+            .await
+            .unwrap();
+            commit_page_put(&shared_target(&stack), ABSENT_VERSION, &page).unwrap()
+        };
+        let draft = put(
+            &stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+
+        let outcome = publish(&stack, "p", &shared.version, &draft.version).await.unwrap();
+
+        assert_eq!(outcome.created, ["wiki:page:p:intro/c"]);
+        assert_eq!(
+            outcome.retired.iter().cloned().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["wiki:page:p:intro/b".to_owned(), "wiki:page:p:intro/gone".to_owned()])
+        );
+        // The classifier links a section this call created to a section it retired. The kept section is no successor.
+        assert!(
+            outcome.superseded.contains(&Supersession {
+                successor: "wiki:page:p:intro/c".into(),
+                retired: "wiki:page:p:intro/b".into(),
+                method: "anchor-stem",
+            }),
+            "{:?}",
+            outcome.superseded
+        );
+        assert!(
+            outcome.superseded.iter().all(|s| s.successor == "wiki:page:p:intro/c"),
+            "{:?}",
+            outcome.superseded
+        );
+        let shared_copies = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p").unwrap();
+        let live: BTreeSet<&str> = shared_copies.live().map(|c| c.canonical_id.as_str()).collect();
+        assert_eq!(live, BTreeSet::from(["wiki:page:p:intro/a", "wiki:page:p:intro/c"]));
+        assert_eq!(shared_token(&stack, "p"), draft.version);
+        // One write time, and the retire time of the dropped sections is that time.
+        assert!(
+            shared_copies
+                .copies
+                .iter()
+                .filter(|c| c.retired_at.is_some() && c.canonical_id != "wiki:page:p:intro/a")
+                .all(|c| c.retired_at == outcome.write_time)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_never_falls_back_to_a_different_source_or_an_empty_one() {
+        let stack = stack();
+        // Only the shared layer holds the page. The writer's layer, the default source, holds nothing.
+        let curated = put_shared(&stack, "p", SIMPLE).await;
+        let err = publish(&stack, "p", ABSENT_VERSION, &curated.version)
+            .await
+            .unwrap_err();
+        match &err {
+            PageWriteError::NotHeld {
+                action,
+                layer_id,
+                holders,
+                ..
+            } => {
+                assert_eq!(*action, "publish");
+                assert_eq!(layer_id, LAYER);
+                assert_eq!(holders, &["shared".to_owned()]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(err.message().contains("from_layer"), "{}", err.message());
+
+        // The same layer on both sides is refused.
+        let message = expect_invalid(
+            publish_from(
+                &stack,
+                "shared",
+                "p",
+                "shared",
+                &curated.version,
+                &curated.version,
+                SecretScanPolicy::Reject,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert!(message.contains("into itself"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_shared_page_can_be_copied_into_the_writers_own_layer() {
+        let stack = stack();
+        let curated = put_shared(&stack, "p", SIMPLE).await;
+
+        let outcome = publish_from(
+            &stack,
+            "shared",
+            "p",
+            LAYER,
+            ABSENT_VERSION,
+            &curated.version,
+            SecretScanPolicy::Reject,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.layer_id, LAYER);
+        assert_eq!(outcome.created.len(), 2);
+        assert_eq!(token_of_page(&stack, "p"), curated.version);
+        assert_eq!(
+            node_properties(&stack, "wiki:page:p:guide").get(PROVENANCE_PUBLISHED_FROM_LAYER),
+            Some(&Value::String("shared".into()))
+        );
+        assert_eq!(
+            shared_token(&stack, "p"),
+            curated.version,
+            "the shared page is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_publish_runs_the_current_secret_policy_over_the_copied_text() {
+        // A flagged body is copied only while the policy still flags.
+        let stack = stack();
+        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        publish_with_policy(
+            &stack,
+            "p",
+            "shared",
+            ABSENT_VERSION,
+            &v1.version,
+            SecretScanPolicy::Flag,
+        )
+        .await
+        .unwrap();
+        assert!(
+            shared_props(&stack, "wiki:page:p:guide")
+                .get("body")
+                .is_some_and(|body| matches!(body, Value::String(s) if s.contains(SECRET)))
+        );
+
+        let stack = self::stack();
+        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        let err = publish_with_policy(
+            &stack,
+            "p",
+            "shared",
+            ABSENT_VERSION,
+            &v1.version,
+            SecretScanPolicy::Reject,
+        )
+        .await
+        .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(
+            message.contains("current secret scan policy") && !message.contains(SECRET),
+            "{message}"
+        );
+        assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION, "nothing was written");
+
+        let err = publish_with_policy(
+            &stack,
+            "p",
+            "shared",
+            ABSENT_VERSION,
+            &v1.version,
+            SecretScanPolicy::Redact,
+        )
+        .await
+        .unwrap_err();
+        let message = expect_invalid(err);
+        assert!(message.contains("page_put") && message.contains("redacts"), "{message}");
+        assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION);
+    }
+
+    #[tokio::test]
+    async fn a_binding_decree_above_the_target_refuses_the_whole_publish() {
+        let stack = stack();
+        let curated = put_shared(&stack, "p", SIMPLE).await;
+        // A binding decree on one section of the shared copy, which outranks the writer's layer.
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .execute_query(&format!(
+                "MATCH (n {{canonical_id: 'wiki:page:p:guide/setup'}}) SET n._decree_strength = '{}'",
+                DecreeStrength::Binding.as_str()
+            ))
+            .unwrap();
+
+        let err = publish_from(
+            &stack,
+            "shared",
+            "p",
+            LAYER,
+            ABSENT_VERSION,
+            &curated.version,
+            SecretScanPolicy::Reject,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, PageWriteError::DecreeBlocked(_)), "{err:?}");
+        assert_eq!(
+            token_of_page(&stack, "p"),
+            ABSENT_VERSION,
+            "a refusal leaves no partial page"
+        );
     }
 
     // ── Versions ────────────────────────────────────────────────────
