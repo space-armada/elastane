@@ -90,9 +90,10 @@ use crate::page_service::{
 };
 use crate::page_write_service::{
     DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageRenameOutcome, PageWriteError, PageWriteTarget,
-    PreparedSection, PublishRequest, PublishSource, PutStatus, RenameStatus, ScanSettings, commit_page_delete,
-    commit_page_publish, commit_page_put, commit_page_rename, commit_page_restore, plan_page_publish, plan_page_rename,
-    plan_page_restore, prepare_page_put, rescan_moved_sections,
+    PreparedSection, PublishRequest, PublishSource, PutStatus, RenameStatus, ScanSettings,
+    check_publish_into_absent_layer, check_put_into_absent_layer, commit_page_delete, commit_page_publish,
+    commit_page_put, commit_page_rename, commit_page_restore, plan_page_publish, plan_page_rename, plan_page_restore,
+    prepare_page_put, rescan_moved_sections,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -4624,6 +4625,25 @@ fn resolve_identity_writable_layer(user: &AuthenticatedUser, manager: &DatabaseM
         })
 }
 
+/// The identity tier of the caller's own layer when `target_layer_id` is that layer and it is not registered yet.
+///
+/// `None` for any other layer, registered or not. A name that is not the caller's own layer gets no answer from here, so
+/// the answer does not say which layers exist.
+fn pending_own_layer_tier(
+    manager: &DatabaseManager,
+    user: &AuthenticatedUser,
+    target_layer_id: &str,
+) -> Option<TierName> {
+    let (own_id, tier, _) = request_writable_layer_target(manager, Some(user)).ok()?;
+    if own_id.as_str() != target_layer_id {
+        return None;
+    }
+    match manager.registry()?.get_layer(&own_id) {
+        Ok(None) => Some(tier),
+        _ => None,
+    }
+}
+
 /// Checks whether a write to `target_layer_id` is authorized for the current request.
 ///
 /// Returns `Ok(Some(provenance))` when an explicit write grant authorized the write, so
@@ -4676,8 +4696,15 @@ fn check_write_authorization(
         return Ok(None);
     }
 
-    // Session-less path: resolve writable layer from identity.
-    let writable = resolve_identity_writable_layer(user, manager)?;
+    // Session-less path: resolve writable layer from identity. The caller's own layer does not resolve before its first
+    // write creates it, and that write is its own to make.
+    let writable = match resolve_identity_writable_layer(user, manager) {
+        Ok(writable) => writable,
+        Err((StatusCode::FORBIDDEN, _)) if pending_own_layer_tier(manager, user, target_layer_id).is_some() => {
+            return Ok(None);
+        }
+        Err(other) => return Err(other),
+    };
     if writable.as_str() != target_layer_id {
         return Err((StatusCode::FORBIDDEN, not_own_layer_message(user, target_layer_id)));
     }
@@ -4804,9 +4831,13 @@ fn check_write_scope_policy(
         LayerId::new(target_layer_id).map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid layer id: {e}")))?;
     let layer_reg = registry.get_layer(&target_lid).map_err(map_core_error)?;
     let target_tier = match layer_reg {
-        // Layer not in registry — defer to existing checks.
         Some(reg) => reg.tier,
-        None => return Ok(WriteScopeDecision::RequireOwnLayer),
+        // The caller's own layer, before its first write creates it, is governed by the identity tier it will get.
+        None => match pending_own_layer_tier(manager, user, target_layer_id) {
+            Some(tier) => tier,
+            // Layer not in registry — defer to existing checks.
+            None => return Ok(WriteScopeDecision::RequireOwnLayer),
+        },
     };
 
     let identity_tier = match hierarchy.tiers().last() {
@@ -7314,6 +7345,29 @@ fn page_delete_response(layer: LayerId, outcome: PageDeleteOutcome, holding: Wri
     }
 }
 
+/// Creates the caller's own writable layer, the one `layer_id` names, right before its first write. The caller holds the
+/// manager lock and has made every refusal the write can make.
+fn provision_own_layer(
+    state: &AppState,
+    manager: &mut DatabaseManager,
+    auth: Option<&AuthenticatedUser>,
+    layer_id: &LayerId,
+) -> HandlerResult<()> {
+    let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
+    let ensured = ensure_request_writable_layer(manager, auth, true, embedding_dims)?;
+    if ensured.layer_id() != layer_id {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "the writable layer is `{}`, not `{}`. Retry the call",
+                ensured.layer_id().as_str(),
+                layer_id.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes a whole page into the caller's own writable layer. A thin adapter over the page write service.
 ///
 /// The layer is the caller's own. The request names none, and the first write into a layer creates it. The text is
@@ -7328,9 +7382,9 @@ async fn page_put(
 ) -> ApiResult<PagePutResponse> {
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
-    // Resolve the layer, provision it on a first write, and refuse an unauthorized caller before the text is scanned
-    // or embedded.
-    let (layer_id, allowlist_records) = resolve_layer_and_allowlist(&headers, &state, None, auth, true)?;
+    // Resolve the layer without creating it, and refuse an unauthorized caller before the text is scanned or embedded.
+    // A layer that does not exist yet is created at the commit, once nothing refuses the write.
+    let (layer_id, allowlist_records) = resolve_layer_and_allowlist(&headers, &state, None, auth, false)?;
     let write_provenance = {
         let manager = lock_manager(&state)?;
         check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?
@@ -7353,6 +7407,11 @@ async fn page_put(
     .map_err(map_page_write_error)?;
 
     let mut manager = lock_manager(&state)?;
+    if manager.get_layer(&layer_id).is_none() {
+        check_put_into_absent_layer(layer_id.as_str(), &prepared, &request.expected_version)
+            .map_err(map_page_write_error)?;
+        provision_own_layer(&state, &mut manager, auth, &layer_id)?;
+    }
     // The audit actor is always server-derived from the verified identity.
     let actor = resolve_operator_identity(auth).identity;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
@@ -7483,6 +7542,8 @@ struct WrittenLayer<'a> {
     allowlist_records: &'a [elastane_core::AllowlistRecord],
     /// Whether the request named the layer. A named layer must be one the request can see.
     named: bool,
+    /// Whether the layer is the caller's own and does not exist yet. It is created at the commit, so it is not visible.
+    pending: bool,
 }
 
 /// The first step of a rename, a restore or a publish: authorize the caller on the layer written, read the sections the
@@ -7490,7 +7551,8 @@ struct WrittenLayer<'a> {
 /// put's does.
 ///
 /// `plan` reads the sections from the stack and the visible layers, and a publish reads them from its source layer. No
-/// tool here provisions a layer: the publish handler does that before this call.
+/// tool here creates a layer before this call. A publish into the caller's own layer may name one that does not exist
+/// yet, and its handler creates it at the commit.
 async fn scan_moved_sections(
     state: &AppState,
     headers: &HeaderMap,
@@ -7503,13 +7565,14 @@ async fn scan_moved_sections(
         layer_id,
         allowlist_records,
         named: explicit,
+        pending,
     } = written;
     let (write_provenance, mut sections) = {
         let manager = lock_manager(state)?;
         let write_provenance = check_page_write_authorization(state, headers, &manager, layer_id.as_str(), auth)?;
         let actor = resolve_operator_identity(auth).identity;
         let (stack, visible) = visible_stack(headers, state, &manager)?;
-        if explicit {
+        if explicit && !pending {
             require_visible_layer(&visible, layer_id.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
         }
         let sections = plan(
@@ -7565,6 +7628,7 @@ async fn page_rename(
             layer_id: &layer_id,
             allowlist_records: &allowlist_records,
             named: explicit,
+            pending: false,
         },
         |target, _| plan_page_rename(target, &request.old_slug, &request.new_slug),
     )
@@ -7629,6 +7693,7 @@ async fn page_restore(
             layer_id: &layer_id,
             allowlist_records: &allowlist_records,
             named: explicit,
+            pending: false,
         },
         |target, _| plan_page_restore(target, &request.slug, &request.to_version),
     )
@@ -7669,8 +7734,9 @@ async fn page_restore(
 
 /// The layer a publish writes, with the allowlist records of that layer.
 ///
-/// The caller's own writable layer is created on a first write, as every write creates it. Any other layer must already
-/// exist: a publish never creates a layer, and so never a shared one.
+/// The caller's own writable layer may not exist yet. It is returned as the target, and the commit creates it on the first
+/// write, as every write creates it. Any other layer must already exist: a publish never creates a layer, and so never a
+/// shared one.
 ///
 /// A layer other than the caller's own is authorized before anything says whether it exists or is visible. A caller
 /// with no authority gets the same 403 for a missing layer and a layer it cannot see, so the status does not reveal
@@ -7697,7 +7763,8 @@ fn resolve_publish_target(
         return resolve_layer_and_allowlist(headers, state, Some(to_layer.clone()), auth, false);
     }
     if own_layer == Some(to_layer.as_str()) {
-        let (layer_id, records) = resolve_layer_and_allowlist(headers, state, None, auth, true)?;
+        // The layer is created at the commit, once nothing refuses the write.
+        let (layer_id, records) = resolve_layer_and_allowlist(headers, state, None, auth, false)?;
         if layer_id.as_str() == to_layer.as_str() {
             return Ok((layer_id, records));
         }
@@ -7742,6 +7809,7 @@ async fn page_publish(
     };
     let (layer_id, allowlist_records) =
         resolve_publish_target(&headers, &state, auth, &request.to_layer, own_layer.as_deref())?;
+    let pending = lock_manager(&state)?.get_layer(&layer_id).is_none();
 
     let (write_provenance, sections) = scan_moved_sections(
         &state,
@@ -7752,6 +7820,7 @@ async fn page_publish(
             layer_id: &layer_id,
             allowlist_records: &allowlist_records,
             named: true,
+            pending,
         },
         |target, visible| {
             require_visible_layer(visible, &from_layer)
@@ -7770,6 +7839,30 @@ async fn page_publish(
 
     let mut manager = lock_manager(&state)?;
     let actor = resolve_operator_identity(auth).identity;
+
+    if manager.get_layer(&layer_id).is_none() {
+        // Make every refusal against the source before the layer exists.
+        let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+        check_publish_into_absent_layer(
+            &PageWriteTarget {
+                stack: &stack,
+                layer_id: layer_id.as_str(),
+                actor: &actor,
+            },
+            &PublishRequest {
+                slug: &request.slug,
+                source: PublishSource {
+                    layer_id: &from_layer,
+                    visible: &visible,
+                },
+                expected_version: &request.expected_version,
+                expected_source_version: &request.expected_source_version,
+            },
+            &sections,
+        )
+        .map_err(map_page_write_error)?;
+        provision_own_layer(&state, &mut manager, auth, &layer_id)?;
+    }
 
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
@@ -19929,6 +20022,69 @@ mod tests {
 
         drop(server);
         assert_eq!(registered_layer_count(dir.path()), 1, "exactly one writable layer");
+    }
+
+    #[test]
+    fn a_refused_page_put_creates_no_layer_and_the_first_good_put_creates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+        let leaked = format!("config: aws_access_key_id = \"{SYNTHETIC_AKIA_KEY}\"");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        for (markdown, expected, refused) in [
+            (NOTES, "v1:stale", 409),
+            (NOTES, "", 400),
+            ("", "absent", 400),
+            ("# A\n\none\n\n# A\n\ntwo\n", "absent", 400),
+            (leaked.as_str(), "absent", 400),
+        ] {
+            let (status, text) = put_page(&server, "notes", markdown, expected);
+            assert_eq!(status, refused, "{expected:?} {markdown:?}: {text}");
+        }
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 0, "a refused put creates no layer");
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let (status, put) = put_page(&server, "notes", NOTES, "absent");
+        assert_eq!(status, 200, "{put}");
+        assert_eq!(put["status"], "written");
+        let (status, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 200, "{page}");
+        drop(server);
+        assert_eq!(
+            registered_layer_count(dir.path()),
+            1,
+            "the first write creates the layer"
+        );
+    }
+
+    #[test]
+    fn a_refused_page_put_by_an_authenticated_caller_without_a_session_creates_no_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layerless_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let put = |server: &TestServer, expected: &str| {
+            let resp = reqwest::blocking::Client::new()
+                .post(url_of(server, "/page/put"))
+                .header("Authorization", format!("Bearer {token}"))
+                .json(&page_put_body("notes", NOTES, expected))
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.text().unwrap_or_default())
+        };
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let (status, text) = put(&server, "v1:stale");
+        assert_eq!(status, 409, "{text}");
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 0);
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let (status, text) = put(&server, "absent");
+        assert_eq!(status, 200, "{text}");
+        drop(server);
+        assert_eq!(registered_layer_count(dir.path()), 1);
     }
 
     #[test]

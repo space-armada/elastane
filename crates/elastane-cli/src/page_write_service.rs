@@ -1119,6 +1119,33 @@ pub(crate) fn commit_page_put(
     commit_prepared_page(target, expected_version, page, before)
 }
 
+/// The refusals of [`commit_page_put`] for a layer that does not exist yet. The caller holds the write lock and has
+/// created nothing.
+///
+/// A layer that does not exist holds no page, so its token is [`ABSENT_VERSION`]. A put that names any other token is
+/// refused, as it would be against the layer once created. Past this check the caller creates the layer and commits.
+pub(crate) fn check_put_into_absent_layer(
+    layer_id: &str,
+    page: &PreparedPage,
+    expected_version: &str,
+) -> Result<(), PageWriteError> {
+    check_expected_version("writing", &page.page_key, expected_version, true)?;
+    check_absent_token(layer_id, &page.page_key, expected_version)
+}
+
+/// Refuses a token other than [`ABSENT_VERSION`] for a layer that holds no page.
+fn check_absent_token(layer_id: &str, page_key: &str, expected_version: &str) -> Result<(), PageWriteError> {
+    if expected_version == ABSENT_VERSION {
+        return Ok(());
+    }
+    Err(PageWriteError::VersionMismatch {
+        page_key: page_key.to_owned(),
+        layer_id: layer_id.to_owned(),
+        expected: expected_version.to_owned(),
+        current: ABSENT_VERSION.to_owned(),
+    })
+}
+
 /// Refuses a request that names no `expected_version`. `action` is the gerund that opens the message.
 ///
 /// `absent_ok` adds the hint for a page the layer does not hold. A delete and a rename act on a live page, so for them
@@ -1899,6 +1926,31 @@ pub(crate) fn commit_page_publish(
     request: &PublishRequest<'_>,
     scanned: &[PreparedSection],
 ) -> Result<PagePutOutcome, PageWriteError> {
+    let page = prepare_publish(target, request, scanned)?;
+    let before = load_page_copies(target_layer(target)?, &page.page_key)?;
+    commit_prepared_page(target, request.expected_version, &page, before)
+}
+
+/// The refusals of [`commit_page_publish`] for a target layer that does not exist yet. The caller holds the write lock
+/// and has created nothing. `target.stack` only needs the source layer.
+///
+/// Every refusal the publish would make against the layer once created is made here: the tokens, the source and the
+/// rescan. A layer that does not exist holds no page, so its token is [`ABSENT_VERSION`].
+pub(crate) fn check_publish_into_absent_layer(
+    target: &PageWriteTarget<'_>,
+    request: &PublishRequest<'_>,
+    scanned: &[PreparedSection],
+) -> Result<(), PageWriteError> {
+    let page = prepare_publish(target, request, scanned)?;
+    check_absent_token(target.layer_id, &page.page_key, request.expected_version)
+}
+
+/// Checks a publish and builds the page it writes. Reads the source layer only.
+fn prepare_publish(
+    target: &PageWriteTarget<'_>,
+    request: &PublishRequest<'_>,
+    scanned: &[PreparedSection],
+) -> Result<PreparedPage, PageWriteError> {
     let page_key = mint_wiki_page_key(request.slug).map_err(|e| invalid(e.reason()))?;
     check_expected_version("publishing", &page_key, request.expected_version, true)?;
     if request.expected_source_version.is_empty() {
@@ -1941,15 +1993,13 @@ pub(crate) fn commit_page_publish(
         section.origin = Some(origin.clone());
     }
     apply_scans(&page_key, &mut sections, scanned)?;
-    let page = PreparedPage {
+    Ok(PreparedPage {
         slug: request.slug.to_owned(),
         page_key,
         title: title_of_sections(&sections, request.slug),
         sections,
         token: source_token,
-    };
-    let before = load_page_copies(target_layer(target)?, &page.page_key)?;
-    commit_prepared_page(target, request.expected_version, &page, before)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -5414,6 +5464,81 @@ mod tests {
             commit_page_put(&missing, ABSENT_VERSION, &page),
             Err(PageWriteError::Storage(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_put_into_a_layer_that_does_not_exist_yet_expects_the_page_absent() {
+        let page = prepare("p", SIMPLE).await.unwrap();
+
+        assert!(check_put_into_absent_layer("nowhere", &page, ABSENT_VERSION).is_ok());
+        match check_put_into_absent_layer("nowhere", &page, "v1:stale") {
+            Err(PageWriteError::VersionMismatch {
+                layer_id,
+                expected,
+                current,
+                ..
+            }) => {
+                assert_eq!(layer_id, "nowhere");
+                assert_eq!(expected, "v1:stale");
+                assert_eq!(current, ABSENT_VERSION);
+            }
+            other => panic!("expected a version mismatch, got {other:?}"),
+        }
+        assert!(matches!(
+            check_put_into_absent_layer("nowhere", &page, ""),
+            Err(PageWriteError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_publish_into_a_layer_that_does_not_exist_yet_makes_every_refusal_first() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let allowlist = Allowlist::empty();
+        let visible = visible();
+        let to_target = PageWriteTarget {
+            stack: &stack,
+            layer_id: "nowhere",
+            actor: PUBLISHER,
+        };
+        let source = PublishSource {
+            layer_id: LAYER,
+            visible: &visible,
+        };
+        let mut sections = plan_page_publish(&to_target, &source, "p").unwrap();
+        rescan_moved_sections(
+            "page",
+            &mut sections,
+            &scan_settings(&allowlist, SecretScanPolicy::Reject),
+        )
+        .await
+        .unwrap();
+        let check = |expected: &str, expected_source: &str| {
+            check_publish_into_absent_layer(
+                &to_target,
+                &PublishRequest {
+                    slug: "p",
+                    source,
+                    expected_version: expected,
+                    expected_source_version: expected_source,
+                },
+                &sections,
+            )
+        };
+
+        assert!(check(ABSENT_VERSION, &v1.version).is_ok());
+        // A bad source token is refused, naming the source layer.
+        assert!(matches!(
+            check(ABSENT_VERSION, "v1:stale"),
+            Err(PageWriteError::VersionMismatch { layer_id, .. }) if layer_id == LAYER
+        ));
+        // A target token other than `absent` is refused, since a layer that does not exist holds no page.
+        assert!(matches!(
+            check("v1:stale", &v1.version),
+            Err(PageWriteError::VersionMismatch { layer_id, current, .. })
+                if layer_id == "nowhere" && current == ABSENT_VERSION
+        ));
+        assert!(matches!(check("", &v1.version), Err(PageWriteError::Invalid(_))));
     }
 
     fn futures_block<T>(future: impl std::future::Future<Output = T>) -> T {
