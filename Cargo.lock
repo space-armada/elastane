@@ -1870,6 +1870,7 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1891,6 +1892,7 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1945,6 +1947,7 @@ dependencies = [
  "serde",
  "smallvec",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

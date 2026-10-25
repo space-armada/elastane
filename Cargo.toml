@@ -21,6 +21,7 @@ grafeo = { version = "0.5", default-features = false, features = [
     "text-index",
     "hybrid-search",
     "parallel",
+    "tracing",
 ] }
 grafeo-common = "0.5"
 grafeo-core = { version = "0.5", default-features = false, features = ["hybrid-search", "text-index"] }
