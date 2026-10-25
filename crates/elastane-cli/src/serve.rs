@@ -67,13 +67,13 @@ use elastane_protocol::{
     MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
     MemoryUpdateRequest, MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse,
-    OrphanCandidateDto, PageChunkDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
-    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse,
-    PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse,
-    PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    OrphanCandidateDto, PageChunkDto, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest,
+    PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest,
+    PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest,
+    PageRestoreResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto,
+    RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest,
+    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -85,8 +85,8 @@ use crate::oidc::{
     TokenIntrospector,
 };
 use crate::page_service::{
-    Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection, PageVersionFilter, PageView,
-    whole_page_refusal,
+    Citation, CitationStatus, Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection,
+    PageVersionFilter, PageView, whole_page_refusal,
 };
 use crate::page_write_service::{
     DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageRenameOutcome, PageWriteError, PageWriteTarget,
@@ -6969,7 +6969,34 @@ fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
         .collect()
 }
 
+/// Maps a citation. It cannot fail the read: a layer ID that does not parse leaves the citation unchecked.
+fn page_citation_dto(c: Citation) -> PageCitationDto {
+    let (layer, status, note) = match c.layer.as_deref().map(LayerId::new) {
+        Some(Err(e)) => (
+            None,
+            CitationStatus::Unchecked,
+            Some(format!(
+                "the layer `{}` is not a valid layer ID: {e}",
+                c.layer.unwrap_or_default()
+            )),
+        ),
+        Some(Ok(layer)) => (Some(layer), c.status, c.note),
+        None => (None, c.status, c.note),
+    };
+    PageCitationDto {
+        target: c.target,
+        fragment: c.fragment,
+        raw: c.raw,
+        status: status.as_str().to_owned(),
+        layer,
+        probably_stale: c.probably_stale,
+        successor: c.successor,
+        note,
+    }
+}
+
 fn page_section_dto(section: PageSection) -> PageSectionDto {
+    let citations = section.citations.into_iter().map(page_citation_dto).collect();
     PageSectionDto {
         anchor: section.anchor,
         heading_path: section.heading_path,
@@ -6979,6 +7006,7 @@ fn page_section_dto(section: PageSection) -> PageSectionDto {
         unstripped: section.unstripped.iter().map(|u| u.as_str().to_owned()).collect(),
         non_contiguous: section.non_contiguous,
         heading_path_ambiguous: section.heading_path_ambiguous,
+        citations,
         chunks: section
             .chunks
             .into_iter()

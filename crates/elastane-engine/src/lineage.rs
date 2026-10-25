@@ -536,6 +536,71 @@ pub(crate) fn read_existing_supersedes_targets(layer: &dyn Layer, canonical_id: 
     Ok(set)
 }
 
+/// The most `SUPERSEDES` edges a successor walk follows from a retired node.
+pub const SUCCESSOR_WALK_MAX_STEPS: usize = 8;
+
+/// The most distinct nodes a successor walk looks at. It bounds a graph that fans out.
+pub const SUCCESSOR_WALK_MAX_NODES: usize = 64;
+
+/// Finds the live node that supersedes a retired one, following `SUPERSEDES` edges from successor to predecessor.
+///
+/// `retired` holds the canonical IDs to start from. At each step the walk reads the edges that end at any copy of
+/// each ID, retired copies included, because a successor edited later leaves its outgoing edge on a retired copy of
+/// itself. It reads the source of each edge by ID, and stops at the first ID that has a live copy. A step sorts its
+/// candidates before it admits any, so the smallest IDs are admitted first and the smallest live one wins. The result
+/// is the same whatever order the edge rows come back in. The walk gives up after [`SUCCESSOR_WALK_MAX_STEPS`] steps or
+/// [`SUCCESSOR_WALK_MAX_NODES`] nodes, and then reports no successor.
+pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Option<String>> {
+    let mut seen: HashSet<String> = retired.iter().cloned().collect();
+    let mut frontier: Vec<String> = retired.to_vec();
+    frontier.sort();
+    frontier.dedup();
+    for _ in 0..SUCCESSOR_WALK_MAX_STEPS {
+        let mut sources: Vec<String> = Vec::new();
+        let mut next: Vec<String> = Vec::new();
+        for id in &frontier {
+            let mut params = HashMap::new();
+            params.insert("cid".to_owned(), Value::String(id.as_str().into()));
+            let result = layer.execute_query_with_params(
+                "MATCH (s)-[:SUPERSEDES]->(t {canonical_id: $cid}) RETURN DISTINCT s.canonical_id",
+                params,
+            )?;
+            for row in result.rows() {
+                if let Some(Value::String(source)) = row.first() {
+                    sources.push(source.to_string());
+                }
+            }
+        }
+        sources.sort();
+        sources.dedup();
+        for source in sources {
+            if seen.len() < SUCCESSOR_WALK_MAX_NODES && seen.insert(source.clone()) {
+                next.push(source);
+            }
+        }
+        for candidate in &next {
+            if has_live_copy(layer, candidate)? {
+                return Ok(Some(candidate.clone()));
+            }
+        }
+        if next.is_empty() {
+            return Ok(None);
+        }
+        frontier = next;
+    }
+    Ok(None)
+}
+
+fn has_live_copy(layer: &dyn Layer, canonical_id: &str) -> Result<bool> {
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), Value::String(canonical_id.into()));
+    let result = layer.execute_query_with_params(
+        "MATCH (n:Memory {canonical_id: $cid}) WHERE n.retired_at IS NULL RETURN n.canonical_id",
+        params,
+    )?;
+    Ok(!result.rows().is_empty())
+}
+
 /// Builds the property bag for a heuristic-derived edge per the settled
 /// edge-property convention: `detection_method` always present;
 /// `confidence` only for [`METHOD_BODY_SIMILARITY`]; `detected_at` always
@@ -1454,5 +1519,96 @@ mod tests {
         let edges = outgoing_edges(layer, "ingest:doc:docs:guide.md:setup/new");
         let (_, _, props) = edges.iter().find(|(t, _, _)| t == SUPERSEDES_EDGE_TYPE).unwrap();
         assert_eq!(props.get(EDGE_PROP_DETECTED_AT), Some(&Value::Int64(pinned)));
+    }
+
+    // ── find_live_successor ────────────────────────────────────────────
+
+    fn link(layer: &dyn Layer, successor: &str, predecessor: &str) {
+        layer
+            .insert_edge(successor, predecessor, SUPERSEDES_EDGE_TYPE, HashMap::new())
+            .unwrap();
+    }
+
+    fn with_layer(check: impl FnOnce(&dyn Layer)) {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        check(stack.get_layer("alice").unwrap());
+    }
+
+    #[test]
+    fn a_live_successor_is_found_from_a_retired_node() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:new", "y", None);
+            link(layer, "wiki:page:p:new", "wiki:page:p:old");
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found.as_deref(), Some("wiki:page:p:new"));
+        });
+    }
+
+    #[test]
+    fn the_walk_follows_a_chain_of_retired_successors() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:a", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:b", "y", Some(200));
+            insert_memory(layer, "wiki:page:p:c", "z", None);
+            link(layer, "wiki:page:p:b", "wiki:page:p:a");
+            link(layer, "wiki:page:p:c", "wiki:page:p:b");
+            let found = find_live_successor(layer, &["wiki:page:p:a".to_owned()]).unwrap();
+            assert_eq!(found.as_deref(), Some("wiki:page:p:c"));
+        });
+    }
+
+    #[test]
+    fn an_edge_left_on_a_retired_copy_of_the_successor_still_counts() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:new", "y", Some(200));
+            link(layer, "wiki:page:p:new", "wiki:page:p:old");
+            // The successor was edited later: its live copy has no edges.
+            insert_memory(layer, "wiki:page:p:new", "y2", None);
+            let found = find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap();
+            assert_eq!(found.as_deref(), Some("wiki:page:p:new"));
+        });
+    }
+
+    #[test]
+    fn no_edge_and_no_live_end_both_report_no_successor() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:p:old", "x", Some(100));
+            insert_memory(layer, "wiki:page:p:gone", "y", Some(200));
+            assert_eq!(
+                find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap(),
+                None
+            );
+            link(layer, "wiki:page:p:gone", "wiki:page:p:old");
+            assert_eq!(
+                find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap(),
+                None
+            );
+        });
+    }
+
+    #[test]
+    fn the_walk_stops_at_the_step_bound() {
+        with_layer(|layer| {
+            let ids: Vec<String> = (0..=SUCCESSOR_WALK_MAX_STEPS + 1)
+                .map(|n| format!("wiki:page:p:s{n:02}"))
+                .collect();
+            for (n, id) in ids.iter().enumerate() {
+                let retired = (n <= SUCCESSOR_WALK_MAX_STEPS).then_some(100);
+                insert_memory(layer, id, "x", retired);
+            }
+            for pair in ids.windows(2) {
+                link(layer, &pair[1], &pair[0]);
+            }
+            // The live node is one step past the bound.
+            assert_eq!(find_live_successor(layer, &ids[..1]).unwrap(), None);
+            // From the node before it, the walk reaches it in one step.
+            let near = &ids[SUCCESSOR_WALK_MAX_STEPS..=SUCCESSOR_WALK_MAX_STEPS];
+            assert_eq!(find_live_successor(layer, near).unwrap(), ids.last().cloned());
+        });
     }
 }

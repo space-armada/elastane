@@ -10,11 +10,11 @@ use elastane_protocol::{
     MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageDeleteRequest, PageDeleteResponse,
-    PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest,
-    PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest,
-    PageRestoreResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto,
-    WRITE_REVISION,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageCitationDto, PageDeleteRequest,
+    PageDeleteResponse, PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse,
+    PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse,
+    PageRestoreRequest, PageRestoreResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest,
+    TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
@@ -345,7 +345,7 @@ fn page_list_tool_definition() -> serde_json::Value {
 fn page_get_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_get",
-        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A page over 1 MiB is refused. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the layer you will write as `expected_version` to page_put or page_delete. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
+        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links also shows one `Citation` line each: resolved, with the layer that answers, retired, with the live successor when one is found, missing, or unchecked. A page over 1 MiB is refused. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the layer you will write as `expected_version` to page_put or page_delete. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1352,6 +1352,30 @@ fn page_flags_text(section: &PageSectionDto) -> Vec<String> {
     flags
 }
 
+/// One citation and how it resolved, on one line.
+fn page_citation_text(citation: &PageCitationDto) -> String {
+    let address = match (&citation.target, &citation.fragment) {
+        (Some(target), Some(fragment)) => format!("{target}:{fragment}"),
+        _ => citation.raw.clone(),
+    };
+    let mut text = format!("{address} is {}", citation.status);
+    if let Some(layer) = &citation.layer {
+        text.push_str(&format!(" in layer {}", layer.as_str()));
+    }
+    if citation.probably_stale {
+        text.push_str(", probably stale");
+    }
+    match (&citation.successor, citation.status.as_str()) {
+        (Some(successor), _) => text.push_str(&format!(", superseded by {successor}")),
+        (None, "retired") => text.push_str(", no live successor found"),
+        _ => {}
+    }
+    if let Some(note) = &citation.note {
+        text.push_str(&format!(" ({note})"));
+    }
+    text
+}
+
 /// Renders a page: where it was read from, what else holds it, what it hides, and its sections.
 fn format_page_get(response: &PageGetResponse) -> String {
     let mut text = format!("Page {}", response.page_key);
@@ -1415,6 +1439,9 @@ fn format_page_get(response: &PageGetResponse) -> String {
             })
             .collect();
         text.push_str(&format!("\nChunks: {}", chunks.join(", ")));
+        for citation in &section.citations {
+            text.push_str(&format!("\nCitation, {}", page_citation_text(citation)));
+        }
         text.push_str(&format!("\n\n{}", section.text));
     }
     text
@@ -3889,6 +3916,7 @@ mod tests {
             unstripped: Vec::new(),
             non_contiguous: false,
             heading_path_ambiguous: false,
+            citations: Vec::new(),
             chunks: vec![elastane_protocol::PageChunkDto {
                 canonical_id: format!("ingest:doc:wiki:1:{anchor}"),
                 index_known: true,
@@ -3964,6 +3992,40 @@ mod tests {
             "ingest:doc:wiki:1:intro (position unknown)",
         ] {
             assert!(text.contains(flag), "missing {flag}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_page_shows_how_each_citation_resolved() {
+        let cite = |status: &str| elastane_protocol::PageCitationDto {
+            target: Some("wiki:page:other".to_owned()),
+            fragment: Some("intro".to_owned()),
+            raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
+            status: status.to_owned(),
+            layer: Some(elastane_core::LayerId::new("shared").unwrap()),
+            probably_stale: false,
+            successor: None,
+            note: None,
+        };
+        let mut section = page_section_dto("intro");
+        let mut resolved = cite("resolved");
+        resolved.probably_stale = true;
+        let mut moved = cite("retired");
+        moved.successor = Some("wiki:page:other:intro-2".to_owned());
+        let lost = cite("retired");
+        let mut missing = cite("missing");
+        missing.layer = None;
+        missing.target = None;
+        missing.note = Some("the address names no page and section".to_owned());
+        section.citations = vec![resolved, moved, lost, missing];
+        let text = format_page_get(&page_get_response(vec![section]));
+        for line in [
+            "Citation, wiki:page:other:intro is resolved in layer shared, probably stale\n",
+            "Citation, wiki:page:other:intro is retired in layer shared, superseded by wiki:page:other:intro-2\n",
+            "Citation, wiki:page:other:intro is retired in layer shared, no live successor found\n",
+            "Citation, [x](elastane:wiki:page:other:intro) is missing (the address names no page and section)\n",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
         }
     }
 

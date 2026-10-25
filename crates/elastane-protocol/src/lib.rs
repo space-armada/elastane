@@ -267,6 +267,38 @@ pub struct PageChunkDto {
     pub index_known: bool,
 }
 
+/// One citation of a section, resolved through the page rule at read time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageCitationDto {
+    /// The cited page key. Absent when the stored address names no page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// The cited section anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    /// The link as written in the section. Empty on the summary entry of a section's overflow.
+    #[serde(default)]
+    pub raw: String,
+    /// `resolved`, `retired`, `missing` or `unchecked`. `unchecked` is a citation the read did not resolve: the page's
+    /// version cannot be decided, the layers could not be read, or the section or call hit its bound. The note says
+    /// which. A section's overflow is one `unchecked` entry with no address, and the note gives the count.
+    #[serde(default)]
+    pub status: String,
+    /// For `resolved`, the layer whose copy of the page a read picks. For `retired`, the layer that holds the retired
+    /// section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<LayerId>,
+    /// The cited section sits among older chunks. Set for `resolved` only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probably_stale: bool,
+    /// For `retired`, the canonical ID of the live node that supersedes the section, when the lineage walk finds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    /// Why the status is what it is, when the status alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// One section of a page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageSectionDto {
@@ -290,6 +322,9 @@ pub struct PageSectionDto {
     /// The heading path came from splitting a joined string, and the split may be wrong.
     #[serde(default)]
     pub heading_path_ambiguous: bool,
+    /// The section's `elastane:` citations, each resolved through the page rule. Links of any other kind are not here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<PageCitationDto>,
     pub chunks: Vec<PageChunkDto>,
 }
 
@@ -3860,6 +3895,18 @@ mod tests {
         assert_eq!(view.version, None);
         assert_eq!(view.page_frontmatter, None);
         assert!(!view.holders[0].writable);
+        // A reply from a server that predates citation resolution has none, and a newer reply's extra fields are
+        // ignored.
+        assert!(view.sections[0].citations.is_empty());
+        let view: PageGetResponse = serde_json::from_str(
+            r#"{"page_key":"k","chosen_layer":"s","chosen_by":"decree","holders":[],
+                "sections":[{"anchor":"a","heading_path":[],"text":"t","chunks":[],
+                  "citations":[{"raw":"r","status":"missing","future":1}]}],
+                "section_count":1}"#,
+        )
+        .unwrap();
+        assert_eq!(view.sections[0].citations[0].status, "missing");
+        assert_eq!(view.sections[0].citations[0].target, None);
     }
 
     #[test]
@@ -4010,6 +4057,16 @@ mod tests {
                 unstripped: vec!["prefix_shape".to_owned()],
                 non_contiguous: true,
                 heading_path_ambiguous: true,
+                citations: vec![PageCitationDto {
+                    target: Some("wiki:page:other".to_owned()),
+                    fragment: Some("intro".to_owned()),
+                    raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
+                    status: "retired".to_owned(),
+                    layer: Some(LayerId::new("shared").unwrap()),
+                    probably_stale: false,
+                    successor: Some("wiki:page:other:intro-2".to_owned()),
+                    note: None,
+                }],
                 chunks: vec![PageChunkDto {
                     canonical_id: "ingest:doc:wiki:1:a".to_owned(),
                     index_known: false,

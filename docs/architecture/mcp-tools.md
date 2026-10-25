@@ -166,6 +166,30 @@ It also shows the chunk IDs, and flags that say how far to trust it:
 | `anchor` | no | Read only the section with this anchor |
 | `layer` | no | Read this layer's version. An unknown or invisible layer is refused by name |
 
+A section that cites other sections with `elastane:` links shows one
+`Citation` line for each. The read resolves each citation by its page key and
+section anchor, through the same page rule, so the layer that answers can be a
+different one from the layer the citing page was read from. A citation has one
+of these statuses:
+
+- **resolved:** the chosen copy of the cited page holds the section. The line
+  names that layer, and says if the section is probably stale.
+- **retired:** the chosen copy no longer holds the section, and a retired copy
+  does. The line names the live node that superseded it, when the lineage walk
+  finds one. The walk follows at most 8 links, and it reads the retired copies
+  of each step. A source that was ingested has a successor only after
+  `gc lineage` has run, so "no live successor found" is common.
+- **missing:** no visible layer holds the section, live or retired. A copy of
+  the page in a less authoritative layer does not count, since that copy is
+  hidden as a unit.
+- **unchecked:** the read did not resolve the citation. Either the cited page
+  holds a malformed decree and has no decided version, or the page cites more
+  than 100 distinct sections. Read the section alone with `anchor` to resolve
+  the rest.
+
+Links of other kinds are not resolved here and are not listed. Their text stays
+in the section.
+
 A whole-page reply over 1 MiB is refused, and the error lists the section
 anchors. Read such a page with `anchor`. A read by anchor or by section ID is
 never refused for size.
@@ -182,7 +206,9 @@ layer's copy hides from a read without `layer`. Read it with `layer` set to the
 Over HTTP this is `POST /page/get`, with `layer_id` in place of `layer`. A bad
 target is a 400, a missing page, section or layer is a 404, and an oversized
 page is a 413. The response carries `version` and `page_frontmatter`, and each
-holder carries `version` and `writable`.
+holder carries `version` and `writable`. Each section carries `citations`, a list
+of `{target, fragment, raw, status, layer, probably_stale, successor, note}`.
+The list is absent when the section cites nothing.
 
 #### Metadata filters
 

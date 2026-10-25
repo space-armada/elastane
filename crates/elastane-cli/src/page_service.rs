@@ -10,18 +10,21 @@
 //! One version wins a whole page. A layer's version that holds a decree wins first, then the most authoritative layer.
 //! The same choice drives the search filter, so a page read and a search hit never come from different versions.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::OnceLock;
 
 use elastane_core::{
     DOC_CANONICAL_ID_PREFIX, DecreeStrength, Layer, WIKI_PAGE_ID_PREFIX, decree_strength_from, parse_section_id,
 };
+use elastane_engine::lineage::find_live_successor;
 use elastane_engine::{LayerStack, PageShadowFilter};
 use grafeo::Value;
+use grafeo_common::types::PropertyKey;
 use tracing::debug;
 
 use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
+use crate::page_links::{CITES_KEY, LinkKind};
 use crate::page_write_service::{PAGE_FRONTMATTER_KEY, layer_page_token};
 
 /// Rows a `page_list` call returns when the caller names no limit.
@@ -41,6 +44,12 @@ pub(crate) const PAGE_GET_MAX_BYTES: usize = 1024 * 1024;
 /// one upsert or retire per chunk, and redaction can change a body's length but not the chunk count. One heading per
 /// line packs this many chunks into a few kilobytes, so a byte bound alone would not stop it.
 pub(crate) const PAGE_MAX_CHUNKS: usize = 1000;
+
+/// The most distinct citations one `page_get` call resolves. The rest come back unchecked.
+///
+/// Each distinct citation costs a read of its page in every visible layer, and a retired one a lineage walk. The bound
+/// keeps a page with a great many citations from setting the latency of the read.
+pub(crate) const CITATION_RESOLVE_LIMIT: usize = 100;
 
 /// Joins a section's chunks, and sits between the lines of a chunk's prefix.
 const BLANK_LINE: &str = "\n\n";
@@ -750,7 +759,48 @@ pub(crate) struct PageSection {
     pub order_unknown: bool,
     pub probably_stale: bool,
     pub non_contiguous: bool,
+    /// The section's `kind: cite` entries, resolved. Other link kinds are not read here.
+    pub citations: Vec<Citation>,
     pub chunks: Vec<SectionChunk>,
+}
+
+/// How a citation resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CitationStatus {
+    /// The page rule's copy of the page holds the section.
+    Resolved,
+    /// The section is retired. A successor may have been found.
+    Retired,
+    /// No visible layer holds the section, live or retired.
+    Missing,
+    /// The read did not resolve it. The note says why.
+    Unchecked,
+}
+
+impl CitationStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Retired => "retired",
+            Self::Missing => "missing",
+            Self::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// One citation of a section and how it resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Citation {
+    pub target: Option<String>,
+    pub fragment: Option<String>,
+    pub raw: String,
+    pub status: CitationStatus,
+    /// The layer of the resolved copy, or of the retired section.
+    pub layer: Option<String>,
+    pub probably_stale: bool,
+    /// The live node that supersedes a retired section.
+    pub successor: Option<String>,
+    pub note: Option<String>,
 }
 
 /// A page read from one layer.
@@ -894,7 +944,7 @@ fn scan_page_range(layer: &dyn Layer, page_key: &str) -> Result<(LayerScan, bool
     let result = layer
         .execute_query_with_params(
             "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NULL \
-             RETURN n.canonical_id, n._decree_strength",
+             RETURN n.canonical_id, n._decree_strength, n.sub_chunk_index, n.last_ingested_at",
             params,
         )
         .map_err(|e| format!("layer `{layer_id}` could not be scanned: {e}"))?;
@@ -927,8 +977,8 @@ fn scan_page_range(layer: &dyn Layer, page_key: &str) -> Result<(LayerScan, bool
         rows.push(ChunkRow {
             anchor: parsed.anchor.to_owned(),
             ordinal: None,
-            sub_chunk_index: None,
-            last_ingested_at: None,
+            sub_chunk_index: unsigned_of(row.get(2)),
+            last_ingested_at: number_of(row.get(3)),
             decree,
             title: None,
             source_url: None,
@@ -1136,12 +1186,15 @@ pub(crate) fn page_get(
         .stack
         .get_layer(version.layer)
         .ok_or_else(|| PageError::Storage(format!("layer not found: {}", version.layer)))?;
+    let mut resolver = CitationResolver::new(ctx);
     let mut sections = Vec::new();
     for plan in &plans {
         if anchor.as_deref().is_some_and(|wanted| wanted != plan.anchor) {
             continue;
         }
-        sections.push(build_section(layer_ref, plan).map_err(PageError::Storage)?);
+        let (mut section, cites) = build_section(layer_ref, plan).map_err(PageError::Storage)?;
+        section.citations = resolver.resolve_section(&cites);
+        sections.push(section);
     }
     if let Some(wanted) = &anchor
         && sections.is_empty()
@@ -1197,6 +1250,38 @@ struct LoadedChunk<'a> {
     offset: StoredOffset,
     heading_path_list: Option<Vec<String>>,
     heading_path: Option<String>,
+    cites: Vec<CiteRef>,
+}
+
+/// A `kind: cite` entry as stored, before it is resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CiteRef {
+    target: Option<String>,
+    fragment: Option<String>,
+    raw: String,
+}
+
+/// The `kind: cite` entries of a chunk's stored `cites`. An entry of any other kind, or one that is not a map, is left
+/// out.
+fn cite_refs(value: Option<&Value>) -> Vec<CiteRef> {
+    let Some(Value::List(entries)) = value else {
+        return Vec::new();
+    };
+    let kind = PropertyKey::from("kind");
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let Value::Map(map) = entry else { return None };
+            if text_of(map.get(&kind)).as_deref() != Some(LinkKind::Cite.as_str()) {
+                return None;
+            }
+            Some(CiteRef {
+                target: text_of(map.get(&PropertyKey::from("target"))),
+                fragment: text_of(map.get(&PropertyKey::from("fragment"))),
+                raw: text_of(map.get(&PropertyKey::from("raw"))).unwrap_or_default(),
+            })
+        })
+        .collect()
 }
 
 fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a>, String> {
@@ -1222,6 +1307,7 @@ fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a
         offset,
         heading_path_list,
         heading_path: text_of(properties.get("heading_path")),
+        cites: cite_refs(properties.get(CITES_KEY)),
     })
 }
 
@@ -1255,7 +1341,9 @@ fn legacy_order<'a>(mut chunks: Vec<LoadedChunk<'a>>, heading_path: &[String]) -
     chunks
 }
 
-fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<PageSection, String> {
+/// Builds a section from its chunks. The citations come back unresolved, in chunk order with exact duplicates dropped,
+/// and the section's own `citations` are empty.
+fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<(PageSection, Vec<CiteRef>), String> {
     let mut chunks = plan
         .rows
         .iter()
@@ -1305,7 +1393,15 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<PageSectio
         }
     }
 
-    Ok(PageSection {
+    let mut seen: HashSet<&CiteRef> = HashSet::new();
+    let cites: Vec<CiteRef> = chunks
+        .iter()
+        .flat_map(|c| c.cites.iter())
+        .filter(|cite| seen.insert(*cite))
+        .cloned()
+        .collect();
+
+    let section = PageSection {
         anchor: plan.anchor.to_owned(),
         ordinal: plan.ordinal,
         heading_path,
@@ -1315,6 +1411,7 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<PageSectio
         order_unknown,
         probably_stale: plan.probably_stale,
         non_contiguous: plan.non_contiguous,
+        citations: Vec::new(),
         chunks: chunks
             .iter()
             .map(|c| SectionChunk {
@@ -1322,7 +1419,250 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<PageSectio
                 index_known: c.row.sub_chunk_index.is_some(),
             })
             .collect(),
-    })
+    };
+    Ok((section, cites))
+}
+
+// ---------------------------------------------------------------------------
+// Citations
+// ---------------------------------------------------------------------------
+
+/// What one distinct citation resolved to. Shared by every section that cites the same address.
+#[derive(Clone)]
+struct Resolution {
+    status: CitationStatus,
+    layer: Option<String>,
+    probably_stale: bool,
+    successor: Option<String>,
+    note: Option<String>,
+}
+
+impl Resolution {
+    fn of(status: CitationStatus) -> Self {
+        Self {
+            status,
+            layer: None,
+            probably_stale: false,
+            successor: None,
+            note: None,
+        }
+    }
+
+    fn unchecked(note: String) -> Self {
+        Self {
+            note: Some(note),
+            ..Self::of(CitationStatus::Unchecked)
+        }
+    }
+}
+
+/// A page's live chunks in each visible layer, read through the ID range of its key.
+struct PageLookup {
+    scan: PageScan,
+    undecidable: bool,
+}
+
+/// Resolves the citations of one `page_get` call through the page rule.
+///
+/// A citation names a page key and a section anchor, so the version that answers is the one a default read of the
+/// cited page picks, whatever layer the citing read came from. Each cited page is read once, by ID range, and each
+/// distinct citation is resolved once.
+///
+/// Two bounds keep the cost and the reply size in check, and both are [`CITATION_RESOLVE_LIMIT`]. A call resolves at
+/// most that many distinct addresses, and a section lists at most that many citations. The rest of a section collapses
+/// into one unchecked summary entry. A failure to resolve one citation leaves it unchecked and never fails the read.
+struct CitationResolver<'a, 'c> {
+    ctx: &'c PageContext<'a>,
+    /// The visible layers, most authoritative first, or why they could not be ordered.
+    ordered: Result<Vec<String>, String>,
+    pages: HashMap<String, Result<PageLookup, String>>,
+    resolved: HashMap<(String, String), Resolution>,
+}
+
+impl<'a, 'c> CitationResolver<'a, 'c> {
+    fn new(ctx: &'c PageContext<'a>) -> Self {
+        Self {
+            ctx,
+            ordered: order_visible_layers(ctx.stack, ctx.visible),
+            pages: HashMap::new(),
+            resolved: HashMap::new(),
+        }
+    }
+
+    /// Resolves one section's citations, in order. The overflow past either bound is counted and not listed.
+    fn resolve_section(&mut self, cites: &[CiteRef]) -> Vec<Citation> {
+        let mut listed = Vec::new();
+        let mut overflow = 0usize;
+        for cite in cites {
+            if listed.len() >= CITATION_RESOLVE_LIMIT {
+                overflow += 1;
+                continue;
+            }
+            match self.resolve(cite) {
+                Some(citation) => listed.push(citation),
+                None => overflow += 1,
+            }
+        }
+        if overflow > 0 {
+            listed.push(Citation {
+                target: None,
+                fragment: None,
+                raw: String::new(),
+                status: CitationStatus::Unchecked,
+                layer: None,
+                probably_stale: false,
+                successor: None,
+                note: Some(format!(
+                    "{overflow} more citations in this section were not resolved. A read lists at most \
+                     {CITATION_RESOLVE_LIMIT} citations per section and resolves at most {CITATION_RESOLVE_LIMIT} \
+                     distinct addresses"
+                )),
+            });
+        }
+        listed
+    }
+
+    /// `None` when the citation is past the bound on distinct addresses.
+    fn resolve(&mut self, cite: &CiteRef) -> Option<Citation> {
+        let resolution = match (&cite.target, &cite.fragment) {
+            (Some(target), Some(anchor)) => {
+                let key = (target.clone(), anchor.clone());
+                if !self.resolved.contains_key(&key) && self.resolved.len() >= CITATION_RESOLVE_LIMIT {
+                    return None;
+                }
+                self.resolve_address(target, anchor)
+            }
+            _ => Resolution {
+                note: Some("the address names no page and section".to_owned()),
+                ..Resolution::of(CitationStatus::Missing)
+            },
+        };
+        Some(Citation {
+            target: cite.target.clone(),
+            fragment: cite.fragment.clone(),
+            raw: cite.raw.clone(),
+            status: resolution.status,
+            layer: resolution.layer,
+            probably_stale: resolution.probably_stale,
+            successor: resolution.successor,
+            note: resolution.note,
+        })
+    }
+
+    fn resolve_address(&mut self, page_key: &str, anchor: &str) -> Resolution {
+        let key = (page_key.to_owned(), anchor.to_owned());
+        if let Some(found) = self.resolved.get(&key) {
+            return found.clone();
+        }
+        let resolution = self
+            .lookup(page_key, anchor)
+            .unwrap_or_else(|e| Resolution::unchecked(format!("the citation could not be resolved: {e}")));
+        self.resolved.insert(key, resolution.clone());
+        resolution
+    }
+
+    fn page(&mut self, page_key: &str) -> &Result<PageLookup, String> {
+        let ctx = self.ctx;
+        let ordered = &self.ordered;
+        self.pages
+            .entry(page_key.to_owned())
+            .or_insert_with(|| -> Result<PageLookup, String> {
+                let ordered = ordered.as_ref().map_err(Clone::clone)?;
+                let mut layers = Vec::with_capacity(ordered.len());
+                let mut undecidable = false;
+                for id in ordered {
+                    let layer = ctx
+                        .stack
+                        .get_layer(id)
+                        .ok_or_else(|| format!("layer not found: {id}"))?;
+                    let (pages, bad) = scan_page_range(layer, page_key)?;
+                    undecidable |= bad;
+                    layers.push(pages);
+                }
+                Ok(PageLookup {
+                    scan: PageScan { layers },
+                    undecidable,
+                })
+            })
+    }
+
+    fn lookup(&mut self, page_key: &str, anchor: &str) -> Result<Resolution, String> {
+        let ctx = self.ctx;
+        let ordered = self.ordered.clone()?;
+        let lookup = match self.page(page_key) {
+            Ok(lookup) => lookup,
+            Err(e) => return Err(e.clone()),
+        };
+        if lookup.undecidable {
+            return Ok(Resolution::unchecked(
+                "a node of the cited page holds a malformed decree, so its version cannot be decided".to_owned(),
+            ));
+        }
+        let versions = lookup.scan.versions(page_key);
+        let chosen = choose(&versions, None).map(|(i, _)| i);
+        if let Some(i) = chosen {
+            let version = &versions[i];
+            if let Some(plan) = plan_sections(version.rows).into_iter().find(|p| p.anchor == anchor) {
+                return Ok(Resolution {
+                    layer: Some(version.layer.to_owned()),
+                    probably_stale: plan.probably_stale,
+                    ..Resolution::of(CitationStatus::Resolved)
+                });
+            }
+        }
+        // The page rule picked a copy that lacks the section, or no layer holds the page. A retired section is looked
+        // for in the picked copy's layer alone, since a lower layer's copy of the page is shadowed.
+        let layers: Vec<String> = match chosen {
+            Some(i) => vec![versions[i].layer.to_owned()],
+            None => ordered,
+        };
+        for layer_id in layers {
+            let layer = ctx
+                .stack
+                .get_layer(&layer_id)
+                .ok_or_else(|| format!("layer not found: {layer_id}"))?;
+            let retired = retired_section_ids(layer, page_key, anchor)?;
+            if retired.is_empty() {
+                continue;
+            }
+            let successor = find_live_successor(layer, &retired).map_err(|e| e.to_string())?;
+            return Ok(Resolution {
+                layer: Some(layer_id),
+                successor,
+                ..Resolution::of(CitationStatus::Retired)
+            });
+        }
+        Ok(Resolution::of(CitationStatus::Missing))
+    }
+}
+
+/// The IDs of the retired chunks of one section in one layer. A section's chunks share its anchor, and a split section's
+/// chunks carry a `#` suffix.
+fn retired_section_ids(layer: &dyn Layer, page_key: &str, anchor: &str) -> Result<Vec<String>, String> {
+    let lo = format!("{page_key}:{anchor}");
+    // Every ID that starts with the address sorts below the address followed by the highest code point.
+    let hi = format!("{lo}\u{10FFFF}");
+    let mut params = HashMap::new();
+    params.insert("lo".to_owned(), Value::String(lo.into()));
+    params.insert("hi".to_owned(), Value::String(hi.into()));
+    let result = layer
+        .execute_query_with_params(
+            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NOT NULL \
+             RETURN DISTINCT n.canonical_id",
+            params,
+        )
+        .map_err(|e| format!("layer `{}` could not be scanned: {e}", layer.id().as_str()))?;
+    let mut ids: Vec<String> = result
+        .rows()
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(Value::String(id)) => Some(id.to_string()),
+            _ => None,
+        })
+        .filter(|id| parse_section_id(id).is_some_and(|p| p.page_key == page_key && p.anchor == anchor))
+        .collect();
+    ids.sort();
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -2279,5 +2619,225 @@ mod tests {
         let filter = PageVersionFilter::new(&stack);
         assert!(!filter.keeps("shared", PAGE).unwrap());
         assert!(filter.keeps("team", PAGE).unwrap());
+    }
+
+    // ── Citations ───────────────────────────────────────────────────
+
+    const CITER: &str = "ingest:doc:docs:citer.md";
+
+    fn cite_entry(target: &str, anchor: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "cite",
+            "syntax": "md",
+            "target": target,
+            "raw": format!("[x](elastane:{target}:{anchor})"),
+            "fragment": anchor,
+        })
+    }
+
+    /// Writes the citing section into `shared`, with `entries` as its stored `cites`.
+    fn put_citing(stack: &LayerStack, entries: Vec<serde_json::Value>) {
+        let header = "[Document: citer.md]\n\n";
+        put(
+            stack,
+            "shared",
+            &format!("{CITER}:s"),
+            &format!("{header}Cites."),
+            &[
+                ("source_file", s("citer.md")),
+                ("ordinal", s("0")),
+                ("sub_chunk_index", s("0")),
+                ("body_offset", s(&header.len().to_string())),
+                ("last_ingested_at", Value::Int64(5)),
+                (
+                    "cites",
+                    elastane_core::json_to_grafeo(serde_json::Value::Array(entries)),
+                ),
+            ],
+        );
+    }
+
+    fn citations(stack: &LayerStack) -> Vec<Citation> {
+        get(stack, CITER, None, None).unwrap().sections[0].citations.clone()
+    }
+
+    fn retire(stack: &LayerStack, layer: &str, cid: &str) {
+        assert!(stack.get_layer(layer).unwrap().remove_node(cid).unwrap());
+    }
+
+    #[test]
+    fn a_citation_resolves_through_the_chosen_copy_and_ignores_links() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        let link = serde_json::json!({
+            "kind": "link", "syntax": "md", "target": PAGE, "raw": "[y](guide.md)", "fragment": null,
+        });
+        put_citing(
+            &stack,
+            vec![
+                cite_entry(PAGE, "one"),
+                cite_entry(PAGE, "nope"),
+                cite_entry("ingest:doc:docs:none.md", "x"),
+                link,
+            ],
+        );
+        let found = citations(&stack);
+        let statuses: Vec<_> = found.iter().map(|c| c.status).collect();
+        assert_eq!(
+            statuses,
+            vec![
+                CitationStatus::Resolved,
+                CitationStatus::Missing,
+                CitationStatus::Missing
+            ]
+        );
+        assert_eq!(found[0].layer.as_deref(), Some("shared"));
+        assert!(!found[0].probably_stale);
+        assert_eq!(found[0].fragment.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_section_only_a_shadowed_copy_holds_is_not_resolved() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:two"), 1, 0, "Two.", 5);
+        put_md(&stack, "team", &format!("{PAGE}:gone"), 2, 0, "Gone.", 5);
+        retire(&stack, "team", &format!("{PAGE}:gone"));
+        put_citing(&stack, vec![cite_entry(PAGE, "two"), cite_entry(PAGE, "gone")]);
+        // Shared wins the page, and it holds neither section. Team's copy is shadowed as a unit.
+        let statuses: Vec<_> = citations(&stack).iter().map(|c| c.status).collect();
+        assert_eq!(statuses, vec![CitationStatus::Missing, CitationStatus::Missing]);
+    }
+
+    #[test]
+    fn a_resolved_citation_carries_the_probably_stale_flag() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:kept"), 0, 0, "Kept.", 100);
+        put_md(&stack, "shared", &format!("{PAGE}:old"), 1, 0, "Old.", 40);
+        put_citing(&stack, vec![cite_entry(PAGE, "kept"), cite_entry(PAGE, "old")]);
+        let found = citations(&stack);
+        assert!(!found[0].probably_stale);
+        assert_eq!(found[1].status, CitationStatus::Resolved);
+        assert!(found[1].probably_stale);
+    }
+
+    #[test]
+    fn a_retired_section_reports_no_successor_when_the_walk_finds_none() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:gone"), 1, 0, "Gone.", 5);
+        retire(&stack, "shared", &format!("{PAGE}:gone"));
+        put_citing(&stack, vec![cite_entry(PAGE, "gone")]);
+        let found = citations(&stack);
+        assert_eq!(found[0].status, CitationStatus::Retired);
+        assert_eq!(found[0].layer.as_deref(), Some("shared"));
+        assert_eq!(found[0].successor, None);
+    }
+
+    #[test]
+    fn a_retired_section_names_its_live_successor_through_a_retired_copy() {
+        let stack = stack();
+        let layer = stack.get_layer("shared").unwrap();
+        let (old, mid, new) = (format!("{PAGE}:old"), format!("{PAGE}:mid"), format!("{PAGE}:new"));
+        for (n, cid) in [&old, &mid, &new].into_iter().enumerate() {
+            put_md(&stack, "shared", cid, n as u64, 0, "Text.", 5);
+        }
+        // The successor of `old` is `mid`, which a later edit left with a retired copy and a live one.
+        layer.insert_edge(&mid, &old, "SUPERSEDES", HashMap::new()).unwrap();
+        layer.insert_edge(&new, &mid, "SUPERSEDES", HashMap::new()).unwrap();
+        retire(&stack, "shared", &old);
+        retire(&stack, "shared", &mid);
+        put_md(&stack, "shared", &mid, 1, 0, "Text again.", 6);
+        put_citing(&stack, vec![cite_entry(PAGE, "old")]);
+        let found = citations(&stack);
+        assert_eq!(found[0].status, CitationStatus::Retired);
+        assert_eq!(found[0].successor.as_deref(), Some(mid.as_str()));
+    }
+
+    #[test]
+    fn a_page_that_is_gone_from_every_layer_reports_its_retired_section() {
+        let stack = stack();
+        put_md(&stack, "team", &format!("{PAGE}:only"), 0, 0, "Only.", 5);
+        retire(&stack, "team", &format!("{PAGE}:only"));
+        put_citing(&stack, vec![cite_entry(PAGE, "only")]);
+        let found = citations(&stack);
+        assert_eq!(found[0].status, CitationStatus::Retired);
+        assert_eq!(found[0].layer.as_deref(), Some("team"));
+    }
+
+    #[test]
+    fn a_citation_of_a_page_with_a_malformed_decree_is_unchecked() {
+        let stack = stack();
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Bad.",
+            &[("_decree_strength", s("mandatory"))],
+        );
+        put_citing(&stack, vec![cite_entry(PAGE, "one")]);
+        let found = citations(&stack);
+        assert_eq!(found[0].status, CitationStatus::Unchecked);
+        assert!(found[0].note.as_deref().unwrap().contains("malformed decree"));
+    }
+
+    #[test]
+    fn an_entry_with_no_address_is_missing_and_an_exact_repeat_is_listed_once() {
+        let stack = stack();
+        let blank = serde_json::json!({
+            "kind": "cite", "syntax": "md", "target": null, "raw": "[x](elastane:nowhere)", "fragment": null,
+        });
+        let mut reworded = cite_entry(PAGE, "x");
+        reworded["raw"] = serde_json::json!("[again](elastane:ingest:doc:docs:guide.md:x)");
+        put_citing(
+            &stack,
+            vec![blank, cite_entry(PAGE, "x"), cite_entry(PAGE, "x"), reworded],
+        );
+        let found = citations(&stack);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].status, CitationStatus::Missing);
+        assert!(found[0].note.is_some());
+        // The same address under another wording resolves alike.
+        assert_eq!((found[1].status, &found[1].layer), (found[2].status, &found[2].layer));
+    }
+
+    #[test]
+    fn citations_past_the_bound_come_back_unchecked() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:a0"), 0, 0, "Text.", 5);
+        let entries = (0..=CITATION_RESOLVE_LIMIT)
+            .map(|n| cite_entry(PAGE, &format!("a{n}")))
+            .collect();
+        put_citing(&stack, entries);
+        let found = citations(&stack);
+        assert_eq!(found.len(), CITATION_RESOLVE_LIMIT + 1);
+        assert_eq!(found[0].status, CitationStatus::Resolved);
+        let unchecked: Vec<_> = found.iter().filter(|c| c.status == CitationStatus::Unchecked).collect();
+        assert_eq!(unchecked.len(), 1);
+        assert_eq!(found.last().unwrap().status, CitationStatus::Unchecked);
+    }
+
+    #[test]
+    fn a_section_with_far_more_citations_than_the_bound_lists_one_summary_for_the_rest() {
+        let stack = stack();
+        let total = CITATION_RESOLVE_LIMIT * 3;
+        let entries = (0..total).map(|n| cite_entry(PAGE, &format!("a{n}"))).collect();
+        put_citing(&stack, entries);
+        let found = citations(&stack);
+        assert_eq!(found.len(), CITATION_RESOLVE_LIMIT + 1);
+        assert!(
+            found[..CITATION_RESOLVE_LIMIT]
+                .iter()
+                .all(|c| c.status == CitationStatus::Missing)
+        );
+        let summary = found.last().unwrap();
+        assert_eq!(summary.status, CitationStatus::Unchecked);
+        assert_eq!((&summary.target, &summary.fragment), (&None, &None));
+        let note = summary.note.as_deref().unwrap();
+        assert!(
+            note.starts_with(&format!("{} more citations", total - CITATION_RESOLVE_LIMIT)),
+            "{note}"
+        );
     }
 }
