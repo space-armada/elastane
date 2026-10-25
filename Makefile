@@ -86,10 +86,10 @@ test-select: ## Run a chosen subset of tests by test-fn substring, e.g. make tes
 	ELASTANE_E2E_BIN=$(abspath $(E2E_BIN_DIR)/elastane) cargo nextest run --workspace --no-tests=warn $(TESTS)
 
 lint-rust: ## Lint Rust code using clippy
-	cargo clippy --workspace -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 
 lint-ui: ## Lint elastane-cli with the operator browser UI feature enabled
-	cargo clippy -p elastane-cli --features ui -- -D warnings
+	cargo clippy -p elastane-cli --features ui --all-targets -- -D warnings
 
 lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
 	@find crates -name '*.rs' -print0 | xargs -0 awk ' \
@@ -124,7 +124,7 @@ wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
 	cargo bench -p elastane-e2e --bench wiki_eval
 
 fix-rust: ## Fix Rust clippy warnings
-	cargo clippy --workspace --fix --allow-dirty -- -D warnings
+	cargo clippy --workspace --all-targets --fix --allow-dirty -- -D warnings
 
 # Cargo never garbage-collects its target directory. Artifacts pile up across
 # feature-flag combinations, dependency bumps, and toolchain upgrades. Nothing

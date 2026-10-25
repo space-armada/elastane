@@ -1400,8 +1400,11 @@ mod tests {
     #[derive(Clone)]
     struct FakeConfluenceApi {
         responses: Arc<Mutex<VecDeque<Result<Value, ConfluenceHttpError>>>>,
-        captured: Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>,
+        captured: Arc<Mutex<Vec<CapturedRequest>>>,
     }
+
+    /// One request's `(path, query)`, with the query as name and value pairs.
+    type CapturedRequest = (String, Vec<(String, String)>);
 
     impl FakeConfluenceApi {
         fn new(responses: Vec<Value>) -> Self {
@@ -1415,7 +1418,7 @@ mod tests {
             }
         }
 
-        fn captured(&self) -> Vec<(String, Vec<(String, String)>)> {
+        fn captured(&self) -> Vec<CapturedRequest> {
             self.captured.lock().unwrap().clone()
         }
     }

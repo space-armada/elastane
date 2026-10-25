@@ -250,9 +250,12 @@ mod tests {
         }
     }
 
+    /// The instances a delete sink was asked to clear, in call order.
+    type DeleteCalls = Arc<Mutex<Vec<String>>>;
+
     /// A delete sink that records every instance it was asked to clear.
-    fn delete_sink() -> (Arc<Mutex<Vec<String>>>, impl Fn(&str) -> Result<(), String>) {
-        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    fn delete_sink() -> (DeleteCalls, impl Fn(&str) -> Result<(), String>) {
+        let calls: DeleteCalls = Arc::new(Mutex::new(Vec::new()));
         let sink = calls.clone();
         let delete = move |instance: &str| -> Result<(), String> {
             sink.lock().unwrap().push(instance.to_string());

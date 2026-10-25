@@ -1277,8 +1277,11 @@ mod tests {
         endpoints: OidcEndpoints,
         authorization: DeviceAuthorization,
         polls: Mutex<VecDeque<PollScript>>,
-        seen_authorize: Mutex<Option<(String, String, Vec<(String, String)>)>>,
+        seen_authorize: Mutex<Option<SeenAuthorize>>,
     }
+
+    /// The `(endpoint, client id, extra params)` of the last authorization request.
+    type SeenAuthorize = (String, String, Vec<(String, String)>);
 
     #[async_trait::async_trait]
     impl crate::oidc::DiscoveryProvider for DeviceFakeTransport {

@@ -981,8 +981,7 @@ mod tests {
                 let mut request = Vec::new();
                 let mut buf = vec![0u8; 8192];
                 // Read until the declared body has arrived.
-                loop {
-                    let Ok(read) = socket.read(&mut buf).await else { break };
+                while let Ok(read) = socket.read(&mut buf).await {
                     if read == 0 {
                         break;
                     }

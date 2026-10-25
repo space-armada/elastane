@@ -151,7 +151,7 @@ fn metrics_endpoint_reachable_on_metrics_bind() {
     assert!(
         body.contains("# HELP") || body.contains("# TYPE"),
         "expected Prometheus exposition body after a warmed request; got first 400 chars: {:?}",
-        &body.chars().take(400).collect::<String>()
+        body.chars().take(400).collect::<String>()
     );
 }
 
@@ -211,7 +211,7 @@ fn http_red_metrics_recorded_under_elastane_namespace() {
         assert!(
             body.contains(needle),
             "expected `{needle}` in /metrics body; first 600 chars: {:?}",
-            &body.chars().take(600).collect::<String>()
+            body.chars().take(600).collect::<String>()
         );
     }
 }
@@ -241,7 +241,7 @@ fn unmatched_path_collapses_to_sentinel_endpoint() {
         body.contains("endpoint=\"<unmatched>\""),
         "expected unmatched-path sentinel `endpoint=\"<unmatched>\"` in /metrics body; \
          first 600 chars: {:?}",
-        &body.chars().take(600).collect::<String>()
+        body.chars().take(600).collect::<String>()
     );
     assert!(
         !body.contains("not-a-real-endpoint-xyz"),
@@ -287,7 +287,7 @@ fn duration_histogram_uses_library_default_buckets() {
             body.contains(boundary),
             "expected duration-histogram bucket `{boundary}` in /metrics body; \
              first 800 chars: {:?}",
-            &body.chars().take(800).collect::<String>()
+            body.chars().take(800).collect::<String>()
         );
     }
 }

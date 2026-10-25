@@ -5486,7 +5486,7 @@ mod tests {
         drop(manager);
 
         // Verify registry was created with correct tiers
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(
             tier_names(&loaded_hierarchy),
@@ -5516,7 +5516,7 @@ mod tests {
         }
         drop(manager);
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(db_dir.join("_registry.grafeo")).unwrap()));
         let (loaded_hierarchy, _) = registry.load_hierarchy().unwrap().unwrap();
         assert_eq!(tier_names(&loaded_hierarchy), vec!["org", "team", "user"]);
     }
@@ -5664,7 +5664,7 @@ new_parent_layer_id = "shared"
             .unwrap();
         assert_eq!(alice.parent_layer_id.as_ref().map(|id| id.as_str()), Some("shared"));
 
-        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(&db_dir.join("_registry.grafeo")).unwrap()));
+        let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(db_dir.join("_registry.grafeo")).unwrap()));
         assert!(registry.get_layer(&LayerId::new("rust").unwrap()).unwrap().is_none());
         assert!(!db_dir.join(rust_filename).exists());
     }

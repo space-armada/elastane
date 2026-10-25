@@ -394,8 +394,11 @@ mod tests {
     struct FakeWikiApi {
         responses: Arc<Mutex<VecDeque<Value>>>,
         last: Arc<Mutex<Option<Value>>>,
-        captured: Arc<Mutex<Vec<Vec<(String, String)>>>>,
+        captured: Arc<Mutex<Vec<RequestParams>>>,
     }
+
+    /// One request's query parameters, as name and value pairs.
+    type RequestParams = Vec<(String, String)>;
 
     impl FakeWikiApi {
         fn new(responses: Vec<Value>) -> Self {
@@ -406,7 +409,7 @@ mod tests {
             }
         }
 
-        fn captured(&self) -> Vec<Vec<(String, String)>> {
+        fn captured(&self) -> Vec<RequestParams> {
             self.captured.lock().unwrap().clone()
         }
     }

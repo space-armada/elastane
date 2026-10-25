@@ -24,7 +24,7 @@ fn build_stack() -> LayerStack {
     stack
 }
 
-fn layer<'a>(stack: &'a LayerStack) -> &'a dyn Layer {
+fn layer(stack: &LayerStack) -> &dyn Layer {
     stack.get_layer(LAYER).unwrap()
 }
 

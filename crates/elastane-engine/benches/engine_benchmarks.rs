@@ -71,7 +71,7 @@ fn bench_fan_out_by_layer_count(c: &mut Criterion) {
     for layer_count in [2, 5, 10] {
         let stack = build_stack(layer_count, 50);
 
-        group.bench_function(&format!("{layer_count}_layers"), |b| {
+        group.bench_function(format!("{layer_count}_layers"), |b| {
             b.iter(|| black_box(stack.query(QUERY).unwrap()));
         });
     }
@@ -87,7 +87,7 @@ fn bench_fan_out_by_result_size(c: &mut Criterion) {
     for result_size in [10, 50, 200] {
         let stack = build_stack(5, result_size);
 
-        group.bench_function(&format!("{result_size}_per_layer"), |b| {
+        group.bench_function(format!("{result_size}_per_layer"), |b| {
             b.iter(|| black_box(stack.query(QUERY).unwrap()));
         });
     }
@@ -173,7 +173,7 @@ fn bench_disk_db_open(c: &mut Criterion) {
     let mut group = c.benchmark_group("disk_db_open");
 
     for layer_count in [2, 5, 10] {
-        group.bench_function(&format!("{layer_count}_layers"), |b| {
+        group.bench_function(format!("{layer_count}_layers"), |b| {
             b.iter_with_setup(
                 || tempfile::tempdir().unwrap(),
                 |tmp| {
@@ -198,7 +198,7 @@ fn bench_disk_db_query(c: &mut Criterion) {
         let tmp = tempfile::tempdir().unwrap();
         let stack = build_disk_stack(tmp.path(), layer_count, 50);
 
-        group.bench_function(&format!("{layer_count}_layers"), |b| {
+        group.bench_function(format!("{layer_count}_layers"), |b| {
             b.iter(|| black_box(stack.query(QUERY).unwrap()));
         });
     }
@@ -223,7 +223,7 @@ fn bench_disk_db_overhead_report(c: &mut Criterion) {
                         let name = format!("bench_{count}_{i}");
                         let id = LayerId::new(&name).unwrap();
                         let _ = mgr.get_or_open_layer(&id).unwrap();
-                        let l = SeparateDbLayer::open(base, id, Priority::new(i as i32)).unwrap();
+                        let l = SeparateDbLayer::open(base, id, Priority::new(i)).unwrap();
                         seed_disk_layer(&l, &format!("L{i}"), 100);
                         layers.push(l);
                     }
@@ -393,14 +393,14 @@ fn bench_provenance_dedup_density(c: &mut Criterion) {
         ("75pct", 0.75),
         ("100pct", 1.0),
     ] {
-        group.bench_function(&format!("{label}_dedup_on"), |b| {
+        group.bench_function(format!("{label}_dedup_on"), |b| {
             b.iter_with_setup(
                 || build_provenance_layer_results(nodes_per_layer, density),
                 |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, false)),
             );
         });
 
-        group.bench_function(&format!("{label}_dedup_off"), |b| {
+        group.bench_function(format!("{label}_dedup_off"), |b| {
             b.iter_with_setup(
                 || build_provenance_layer_results(nodes_per_layer, density),
                 |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, true)),
@@ -419,14 +419,14 @@ fn bench_provenance_dedup_scale(c: &mut Criterion) {
     let policy = RankingPolicy::Rrf { k: 60 };
 
     for nodes_per_layer in [50, 200, 500] {
-        group.bench_function(&format!("{nodes_per_layer}_nodes_dedup_on"), |b| {
+        group.bench_function(format!("{nodes_per_layer}_nodes_dedup_on"), |b| {
             b.iter_with_setup(
                 || build_provenance_layer_results(nodes_per_layer, density),
                 |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, false)),
             );
         });
 
-        group.bench_function(&format!("{nodes_per_layer}_nodes_dedup_off"), |b| {
+        group.bench_function(format!("{nodes_per_layer}_nodes_dedup_off"), |b| {
             b.iter_with_setup(
                 || build_provenance_layer_results(nodes_per_layer, density),
                 |data| black_box(fuse_cross_layer(data, &policy, nodes_per_layer, true)),

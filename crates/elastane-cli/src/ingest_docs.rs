@@ -3451,7 +3451,7 @@ mod tests {
         );
 
         let all = filter_changed(
-            &[committed.clone()],
+            std::slice::from_ref(&committed),
             &keying,
             &SkipSet::Client(DocState::default()),
             None,
