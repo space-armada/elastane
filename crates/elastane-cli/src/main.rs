@@ -40,6 +40,8 @@ mod memory_write;
 mod migration_notice;
 mod oidc;
 mod otlp;
+#[cfg(test)]
+mod page_bench;
 mod page_links;
 mod page_service;
 mod page_write_service;

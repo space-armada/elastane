@@ -117,6 +117,9 @@ lint-tracing: ## Verify every #[instrument] attribute uses skip_all or skip(...)
 bench-rust: ## Run Rust benchmarks
 	cargo bench --workspace
 
+bench-pages: ## Time page_list and the page version token (ignored tests; not part of make test)
+	cargo test -p elastane-cli --release page_bench -- --ignored --nocapture
+
 wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
 	cargo bench -p elastane-e2e --bench wiki_eval
 
