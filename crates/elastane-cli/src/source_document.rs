@@ -385,8 +385,6 @@ pub(crate) const PATH_ALIAS_KEY: &str = "path_alias";
 ///
 /// A path that cannot be a page key, such as one with a `:` in it or one over the length cap, also has none. The file
 /// keeps its page-ID identity, and links to it by path do not map to it. The run warns.
-/// A caller that persists many chunks of one document mints the alias once and passes it to
-/// [`chunk_metadata_with_alias`], so the warning appears once per file and not once per chunk.
 pub(crate) fn path_alias(doc: &SourceDocument) -> Option<String> {
     if doc.source_dir.is_empty() || doc.relative_path.is_empty() {
         return None;
@@ -409,8 +407,7 @@ pub(crate) fn path_alias(doc: &SourceDocument) -> Option<String> {
 /// values. The representation is a neutral string/JSON map so each persistence
 /// path can adapt it without re-deriving.
 ///
-/// This mints the alias itself, so it suits a caller that builds one chunk's metadata. Production persistence mints
-/// the alias once per document and calls [`chunk_metadata_with_alias`].
+/// This mints the alias itself, so it suits a caller that builds one chunk's metadata.
 #[cfg(test)]
 pub(crate) fn chunk_metadata(
     doc: &SourceDocument,
@@ -422,7 +419,8 @@ pub(crate) fn chunk_metadata(
 
 /// [`chunk_metadata`] with the document's [`path_alias`] already minted by the caller.
 ///
-/// The alias is ignored for a document with no page ID.
+/// A caller that persists many chunks of one document mints the alias once. The warning then appears once per file and
+/// not once per chunk. The alias is ignored for a document with no page ID.
 pub(crate) fn chunk_metadata_with_alias(
     doc: &SourceDocument,
     section: &SourceSection,
