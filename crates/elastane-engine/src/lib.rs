@@ -19,6 +19,7 @@ pub mod graph_traversal;
 mod layer_stack;
 pub mod lineage;
 pub mod lineage_embedding;
+pub mod namespace_stats;
 pub mod page_copies;
 pub mod provenance;
 pub mod provenance_trace;
@@ -82,6 +83,7 @@ pub use storage_migration::{
     MigrationOutcome, MigrationReport, SlugStorage, migrate_to_single_file, probe_slug_storage,
 };
 pub use sync::{
-    SyncConflictStrategy, SyncEndpoint, SyncMode, SyncOptions, SyncReport, SyncRequest, lookup_sync_cursor,
+    PAGE_DECREE_MALFORMED_REMEDY, PAGE_DECREE_SKIP_REMEDY, PageDecreeRefusal, SyncConflictStrategy, SyncEndpoint,
+    SyncMode, SyncOptions, SyncReport, SyncRequest, apply_page_decree_rule, lookup_sync_cursor, page_decree_refusal,
     sync_layers, sync_local_layers,
 };

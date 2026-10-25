@@ -3206,6 +3206,15 @@ impl LayerStack {
         actor: &str,
         text_override: Option<&str>,
     ) -> Result<ImportResult> {
+        // One section copied into another layer would form a version of its page that wins page resolution over the
+        // full page there. A page moves only as a unit.
+        if let Some(remedy) = elastane_core::page_owned_remedy(canonical_id) {
+            return Err(Error::PageOwnedOperation {
+                canonical_id: canonical_id.to_owned(),
+                operation: "internalize",
+                remedy,
+            });
+        }
         let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
             id: source_layer_id.to_owned(),
         })?;

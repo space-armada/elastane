@@ -241,6 +241,13 @@ pub struct PageHolderDto {
     pub layer: LayerId,
     /// Distinct live anchors the layer holds for the page.
     pub live_sections: usize,
+    /// The layer's version token for the page: the `expected_version` of a write to this layer. Only an agent-written
+    /// page has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// This layer is the caller's own writable layer. A page write lands here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writable: bool,
 }
 
 /// A decree section that the chosen version of a page hides.
@@ -312,6 +319,9 @@ pub struct PageSummaryDto {
     /// `explicit`, `decree` or `priority`.
     pub chosen_by: String,
     pub holders: Vec<PageHolderDto>,
+    /// The version token of the chosen layer's copy. Only an agent-written page has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     /// Live sections of the chosen version, probably-stale ones included.
     pub section_count: usize,
     #[serde(default)]
@@ -366,6 +376,14 @@ pub struct PageGetResponse {
     pub chosen_by: String,
     /// Every visible layer with a live section, most authoritative first.
     pub holders: Vec<PageHolderDto>,
+    /// The version token of the chosen layer's copy. Pass it as `expected_version` to write that layer. Only an
+    /// agent-written page has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The page's frontmatter block, as written, without the `---` fences. Put it back at the top of the markdown, between
+    /// fences, to keep it. Absent when the page has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_frontmatter: Option<String>,
     /// The sections in order. Only the one asked for, when the read named an anchor.
     pub sections: Vec<PageSectionDto>,
     /// Live sections of the chosen version, whether or not they are returned.
@@ -377,6 +395,95 @@ pub struct PageGetResponse {
     /// Live `ingest:doc:` IDs in the visible layers that form no page.
     #[serde(default)]
     pub unparseable_ids: usize,
+}
+
+/// Writes a whole page into the caller's own writable layer.
+///
+/// There is no target layer and no actor. The server derives both from the caller. A first write into a layer creates it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PagePutRequest {
+    /// The page's name. It must already be in normalized form: lowercase letters and digits joined by `-`.
+    pub slug: String,
+    /// The whole page. Optional frontmatter between `---` fences, then the body.
+    pub markdown: String,
+    /// The version token of the caller's layer copy that the text was edited from, or `absent` for a page the layer does
+    /// not hold yet.
+    pub expected_version: String,
+}
+
+/// What a page write did, and where a read of the page now goes.
+///
+/// A default read picks the most authoritative layer that holds the page, and the writer's layer is the least
+/// authoritative one. When another layer holds the page, `chosen_layer` is not the layer written, and the draft is read
+/// by naming `layer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagePutResponse {
+    pub page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The layer written.
+    pub layer: LayerId,
+    /// The version token the layer holds now. Pass it as `expected_version` to the next write.
+    pub version: String,
+    /// `written`, `unchanged` or `already_applied`. The last means the request had landed already, and nothing was
+    /// written now.
+    pub status: String,
+    #[serde(default)]
+    pub sections_created: usize,
+    #[serde(default)]
+    pub sections_updated: usize,
+    #[serde(default)]
+    pub sections_unchanged: usize,
+    /// Sections the new version dropped. They are retired, not deleted.
+    #[serde(default)]
+    pub sections_retired: usize,
+    /// The layer a default read of the page chooses now. Absent when the choice cannot be made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_layer: Option<LayerId>,
+    /// `explicit`, `decree` or `priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_by: Option<String>,
+    /// Every visible layer with a live section of the page, most authoritative first, the written layer included.
+    pub holders: Vec<PageHolderDto>,
+    /// Set when the write landed and the holders could not be read afterwards. `holders` and `chosen_layer` are then
+    /// empty and mean nothing. The version and the status are still true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders_error: Option<String>,
+}
+
+/// Retires every live section of a page in the caller's own writable layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageDeleteRequest {
+    pub slug: String,
+    /// The version token of the caller's layer copy, as `page_get` returned it.
+    pub expected_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDeleteResponse {
+    pub page_key: String,
+    /// The layer the page was removed from.
+    pub layer: LayerId,
+    /// The version token the layer holds now. A layer with no live section holds `absent`.
+    pub version: String,
+    /// `deleted` or `already_applied`. The last means the request had landed already, and nothing was changed now.
+    pub status: String,
+    #[serde(default)]
+    pub sections_retired: usize,
+    /// The layer a default read of the page chooses now. Absent when no visible layer holds the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_layer: Option<LayerId>,
+    /// `explicit`, `decree` or `priority`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_by: Option<String>,
+    /// Every visible layer that still holds a live section of the page.
+    pub holders: Vec<PageHolderDto>,
+    /// Set when the delete landed and the holders could not be read afterwards. `holders` and `chosen_layer` are then
+    /// empty and mean nothing. The version and the status are still true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holders_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,12 +1233,33 @@ pub struct MemoryStatsRequest {}
 pub struct MemoryStatsResponse {
     pub total_memories: u64,
     pub per_layer: Vec<LayerStatsDto>,
+    /// The bytes the timeline database holds on disk. Absent when the server has none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerStatsDto {
     pub layer_id: LayerId,
+    /// Live nodes.
     pub count: u64,
+    /// Retired nodes that have a canonical ID. A rewrite of a node retires its earlier copy and nothing purges it.
+    #[serde(default)]
+    pub retired: u64,
+    /// Live and retired nodes per ID namespace, sorted by label. A namespace with no node is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<NamespaceStatsDto>,
+}
+
+/// The nodes of one ID namespace in one layer.
+///
+/// The namespace is the longest of `ingest:doc:`, `ingest:commit:`, `ingest:`, `wiki:page:`, `page:`, `fact:`,
+/// `entity:` and `ref:` that the canonical ID starts with. Any other ID is `other`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceStatsDto {
+    pub namespace: String,
+    pub live: u64,
+    pub retired: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -3632,6 +3760,50 @@ mod tests {
         .unwrap();
         assert_eq!(view.sections[0].heading_path, vec!["A".to_owned()]);
         assert!(view.hidden_decrees.is_empty());
+        // A reply from a server that predates the token, the frontmatter and the writable mark still reads.
+        assert_eq!(view.version, None);
+        assert_eq!(view.page_frontmatter, None);
+        assert!(!view.holders[0].writable);
+    }
+
+    #[test]
+    fn page_write_requests_refuse_unknown_fields_and_responses_accept_them() {
+        let put: PagePutRequest =
+            serde_json::from_str(r#"{"slug":"s","markdown":"Some text","expected_version":"absent"}"#).unwrap();
+        assert_eq!(put.expected_version, "absent");
+        assert!(
+            serde_json::from_str::<PagePutRequest>(
+                r#"{"slug":"s","markdown":"x","expected_version":"absent","layer_id":"shared"}"#
+            )
+            .is_err(),
+            "a page write takes no target layer"
+        );
+        assert!(serde_json::from_str::<PagePutRequest>(r#"{"slug":"s","markdown":"x"}"#).is_err());
+        assert!(
+            serde_json::from_str::<PageDeleteRequest>(r#"{"slug":"s","expected_version":"v1:a","actor":"me"}"#)
+                .is_err()
+        );
+        let reply: PagePutResponse = serde_json::from_str(
+            r#"{"page_key":"wiki:page:s","layer":"alice","version":"v1:a","status":"written",
+                "holders":[{"layer":"alice","live_sections":1,"writable":true}],"future":1}"#,
+        )
+        .unwrap();
+        assert!(reply.holders[0].writable);
+        assert_eq!(reply.chosen_layer, None);
+        let reply: PageDeleteResponse = serde_json::from_str(
+            r#"{"page_key":"wiki:page:s","layer":"alice","version":"absent","status":"deleted","holders":[],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.sections_retired, 0);
+    }
+
+    #[test]
+    fn a_stats_reply_from_an_older_server_still_reads() {
+        let stats: MemoryStatsResponse =
+            serde_json::from_str(r#"{"total_memories":3,"per_layer":[{"layer_id":"alice","count":3}]}"#).unwrap();
+        assert_eq!(stats.timeline_bytes, None);
+        assert_eq!(stats.per_layer[0].retired, 0);
+        assert!(stats.per_layer[0].namespaces.is_empty());
     }
 
     #[test]
@@ -3645,7 +3817,11 @@ mod tests {
             holders: vec![PageHolderDto {
                 layer: LayerId::new("shared").unwrap(),
                 live_sections: 2,
+                version: Some("v1:abc".to_owned()),
+                writable: true,
             }],
+            version: Some("v1:abc".to_owned()),
+            page_frontmatter: Some("title: T".to_owned()),
             sections: vec![PageSectionDto {
                 anchor: "a".to_owned(),
                 heading_path: vec!["A".to_owned(), "B".to_owned()],

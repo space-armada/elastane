@@ -510,6 +510,48 @@ fn revive_orphan_refuses_a_tie_on_the_newest_retire_time() {
 }
 
 #[test]
+fn revive_orphan_refuses_a_wiki_page_section_and_names_the_page_restore() {
+    let (stack, timeline) = stack_with_timeline("gc_revive_wiki");
+    let l = stack.get_layer("gc_revive_wiki").unwrap();
+    let cid = "wiki:page:notes:intro";
+    insert_doc_node(l, cid, Some(10));
+    assert!(stack.remove_node("gc_revive_wiki", cid, "test").unwrap());
+    let entries_before = timeline.query_entity(cid).unwrap().len();
+
+    let err = revive_orphan(&stack, "gc_revive_wiki", cid).unwrap_err();
+
+    assert!(
+        matches!(
+            &err,
+            elastane_engine::Error::PageOwnedOperation {
+                operation: "revive",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("page_restore"), "{err}");
+    assert_eq!(count_live(l, cid), 0, "nothing came back");
+    assert_eq!(timeline.query_entity(cid).unwrap().len(), entries_before);
+}
+
+#[test]
+fn the_orphan_scan_skips_wiki_page_sections() {
+    let l = layer("gc_wiki_skip");
+    // The page tools retire what a new version drops, so a stale `last_ingested_at` is not an orphan sign here.
+    insert_doc_node(&l, "wiki:page:notes:intro", Some(10));
+    insert_doc_node(&l, "wiki:page:notes:setup", Some(20));
+    insert_doc_node(&l, "ingest:doc:docs:guide.md:setup", Some(10));
+    insert_doc_node(&l, "ingest:doc:docs:guide.md:install", Some(20));
+
+    let result = scan_layer_orphans(&l, &OrphanScanConfig::default()).unwrap();
+
+    assert_eq!(result.ingest_doc_node_count, 2, "only the ingested document is counted");
+    let ids: Vec<&str> = result.candidates.iter().map(|c| c.canonical_id.as_str()).collect();
+    assert_eq!(ids, vec!["ingest:doc:docs:guide.md:setup"]);
+}
+
+#[test]
 fn revive_orphan_is_noop_on_never_retired_node() {
     let (stack, timeline) = stack_with_timeline("gc_revive_noop");
     let l = stack.get_layer("gc_revive_noop").unwrap();

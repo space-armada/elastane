@@ -558,6 +558,13 @@ Operators drive this with `elastane db gc <name> scan` (scoped with `--layer`
 or `--all-layers`, previewed with `--dry-run`, forced past the cap with
 `--force`); `elastane db gc <name> revive` clears an orphan soft-mark.
 
+The scan reads `ingest:doc:` nodes only. A page that an agent wrote
+(`wiki:page:`) is never an orphan, because the page tools retire what a new
+version drops in the same call. Enrichment skips those sections as well, so no
+fact is extracted from an agent-written page. `revive` refuses a `wiki:page:` ID:
+reviving one section builds a version of the page that never existed, so a page
+is restored as a whole.
+
 ## Hooks and cron
 
 `elastane install-hook` writes two git hooks into the target repo's git

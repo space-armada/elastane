@@ -12,13 +12,13 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The seventeen tools fall into four categories that map onto the operation
+The nineteen tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
 | **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
-| **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize` |
+| **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
 | **Engine-driven cascade** | Issued by the user as a write, but may trigger system-autonomous follow-on writes (consensus materialization). The user-visible write is checked normally; the engine-actor follow-ons are exempt. | `memory_add`, `memory_update`, `memory_delete` (when consensus crosses a threshold) |
 
@@ -98,17 +98,19 @@ List memories across the active layer set.
 
 #### `page_list`
 
-List the pages built from ingested documents. A page has no node of its own.
-Its sections are the ingested chunks that share a page key, which is the
-section ID without its anchor. Search hits from a page show the page key, the
-section anchor and the title, so an agent can go from a hit to its page.
+List pages. A page has no node of its own. Its sections are the chunks that
+share a page key, which is the section ID without its anchor. Pages come from
+ingested documents and from agents that wrote them with [`page_put`](#page_put).
+Search hits from a page show the page key, the section anchor and the title, so
+an agent can go from a hit to its page.
 
 Rows are sorted by page key in UTF-8 byte order. Each row shows the page key,
 the title and source URL, the layer the page is read from, its live section
 count, the probably-stale count, every layer that holds it with that layer's
-section count, and the number of decree sections the chosen version hides. The
-reply ends with a cursor or the end of the list, and the count of ingested IDs
-that form no page.
+section count, and the number of decree sections the chosen version hides. A
+page that an agent wrote also shows each holder's version token. The holder that
+is your own writable layer is marked. The reply ends with a cursor or the end of
+the list, and the count of ingested IDs that form no page.
 
 A page whose version cannot be decided, because a section has a malformed decree
 strength, is not listed. The reply names it with the reason, and it does not
@@ -123,7 +125,13 @@ count against the limit. `page_get` fails for that page.
 Every call scans the live memories of every visible layer, whatever the cursor.
 
 Over HTTP this is `POST /page/list`, with `layer_id` in place of `layer`. The
-response carries `next_after`, `unparseable_ids` and `undecidable`.
+response carries `next_after`, `unparseable_ids` and `undecidable`. Each row
+carries `version`, and each holder carries `version` and `writable`.
+
+Your own layer is the least authoritative one, so once a more authoritative layer
+holds the same page, a listing without `layer` shows that layer's copy. List your
+draft with `layer` set to your writable layer. The `memory://config` resource
+prints it on its `Writable layer:` line.
 
 #### `page_get`
 
@@ -161,9 +169,19 @@ A whole-page reply over 1 MiB is refused, and the error lists the section
 anchors. Read such a page with `anchor`. A read by anchor or by section ID is
 never refused for size.
 
+A page that an agent wrote also shows its version token, as `Version`, and each
+holder's token in the holder list. Pass the token of the layer you will write as
+`expected_version` to `page_put` or `page_delete`. The reply also shows the
+page's frontmatter block as stored, without the `---` fences. Put it back at the
+top of the markdown, between fences, to keep it. The holder that is your own
+writable layer is marked. That copy can be a draft that a more authoritative
+layer's copy hides from a read without `layer`. Read it with `layer` set to the
+`Writable layer:` line of the `memory://config` resource.
+
 Over HTTP this is `POST /page/get`, with `layer_id` in place of `layer`. A bad
 target is a 400, a missing page, section or layer is a 404, and an oversized
-page is a 413.
+page is a 413. The response carries `version` and `page_frontmatter`, and each
+holder carries `version` and `writable`.
 
 #### Metadata filters
 
@@ -201,7 +219,22 @@ Timeline entries (creates, updates, deletes) for a single memory.
 
 #### `memory_stats`
 
-Total count plus per-layer breakdown.
+Total count plus per-layer breakdown. Each layer shows its live and retired node
+counts, split by ID namespace, and the reply ends with the size of the timeline
+database.
+
+A rewrite of a node retires its earlier copy, and nothing purges retired
+copies. A layer that agents rewrite pages in grows by a retired copy of every
+section they change. The retired counts and the timeline size are the figures to
+watch.
+
+The namespace of a node is the longest of these prefixes that its canonical ID
+starts with: `ingest:doc:`, `ingest:commit:`, `ingest:` (other ingest IDs),
+`wiki:page:`, `page:`, `fact:`, `entity:` and `ref:`. Any other ID is counted as
+`other`, which covers random IDs and the names callers choose. A namespace with
+no node in the layer is left out. The counts cover nodes that have a canonical
+ID. Over HTTP this is `POST /memory/stats`. Each layer carries `count` (live),
+`retired` and `namespaces`, and the response carries `timeline_bytes`.
 
 No parameters.
 
@@ -285,9 +318,16 @@ holder and names any copy that a read prefers over the one written.
 Metadata cannot be changed on an ID that starts with `ingest:`, `fact:`,
 `entity:`, `ref:`, `wiki:page:` or `page:`.
 
+An update of a `wiki:page:` ID is refused outright, whatever it changes. A page
+is a set of sections that change together, so one section changed alone leaves
+a page that no write produced. Rewrite the page with [`page_put`](#page_put).
+`memory_clear_decree` still works on such an ID.
+
 #### `memory_delete`
 
-Delete a single memory. Same write-authorization rules as `memory_update`.
+Delete a single memory. Same write-authorization rules as `memory_update`. A
+`wiki:page:` ID is refused, for the same reason. Remove a page with
+[`page_delete`](#page_delete).
 
 Delete targets your writable layer's copy. If that layer does not hold the ID,
 the delete is refused and names the layers that do. It never falls back to
@@ -318,6 +358,101 @@ versions.
 |-----------|----------|-------------|
 | `layer_id` | no | Target layer (defaults to writable layer) |
 
+#### `page_put`
+
+Write a whole markdown page into your own writable layer. The layer is created
+on your first write. The tool takes no target layer, so a page reaches another
+layer only by an operation made for that. The actor of the timeline entries is
+derived from your credentials.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `slug` | yes | The page's name. It must already be normalized: lowercase letters and digits of any script, joined by `-`. A slug that differs from its own normalization is refused, so `C++` is refused and not folded into `c`. At most 256 bytes. The page key is `wiki:page:` and the slug |
+| `markdown` | yes | The whole page: optional frontmatter between `---` fences, then headings and text |
+| `expected_version` | yes | The version token of your own layer's copy, as `page_get` returned it. `absent` for a page your layer does not hold yet |
+
+Each section is stored under the ID `wiki:page:{slug}:{anchor}`, where the anchor
+is the heading path. The sections go through the same chunking, secret scan and
+embedding as an ingested document. Sections are replaced by heading: a heading
+the new text drops is retired in the same call, not erased, and a section whose
+text did not change is left as it is. A put that changes nothing leaves the
+version alone.
+
+The frontmatter block is stored as written, and `page_get` returns it. Every
+key also becomes a `frontmatter.<key>` property that filters can use. A
+`_decree_` key is refused, since no page tool sets a decree. The title is the
+frontmatter `title`, else the first level-1 heading, else the slug.
+
+**Versions.** A version token is `v1:` and a hash of the page's live sections.
+`expected_version` is required, and the first write of a page passes `absent`.
+The token is compared under the write lock. A stale token is refused with a 409
+that names the current version, and the agent reads the page again. A retry
+whose first attempt landed is told apart from a conflict: when the layer holds
+exactly the text sent and the version before it was the version named, the call
+succeeds with status `already_applied` and writes nothing.
+
+**Where the page is read from.** Your layer is the least authoritative one. When
+a more authoritative layer holds the same page, a read without `layer` returns
+that layer's copy, and your draft is read by naming your layer. The reply says so:
+it gives the layer written, the layer a read chooses now, and every visible
+holder with its live section count and version. The holder that is your writable
+layer is marked.
+
+**Refusals.** A page is refused, before anything is written, when:
+
+- the slug is missing, over length or not normalized;
+- the text is empty, whitespace only, or only frontmatter. To empty a page, use
+  `page_delete`;
+- the frontmatter is not valid YAML, repeats a key that differs only in case, or
+  has a `_decree_` key;
+- two sibling headings make one anchor, and the error names each;
+- the page has more than 1000 chunks or more than 1 MiB of stored text, and the
+  error names the bound and the measured value;
+- the secret scan policy rejects the text;
+- a link of the form `elastane:...` is malformed;
+- a binding decree in another layer blocks a section. No page tool creates a
+  decree, so this does not happen in a database that only the page tools write
+  pages into.
+
+A refusal leaves no partial page.
+
+Over HTTP this is `POST /page/put` with `slug`, `markdown` and
+`expected_version`. The request takes no other field. A bad request is a 400, an
+oversized page is a 413, and a stale version or a blocking decree is a 409. The
+reply carries `page_key`, `title`, `layer`, `version`, `status` (`written`,
+`unchanged` or `already_applied`), the section counts, `chosen_layer`,
+`chosen_by` and `holders`.
+
+#### `page_delete`
+
+Remove a page from your own writable layer. Every live section is retired, not
+erased. The tool takes no target layer, and never reaches another layer's copy.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `slug` | yes | The page's name |
+| `expected_version` | yes | The version token of your own layer's copy, as `page_get` returned it |
+
+A delete of a page your layer does not hold is refused with a 404 that names the
+visible layers that do. A stale token is refused with a 409 that names the
+current version. A repeat of a delete that already landed reports status
+`already_applied`, but only when no other visible layer holds a live copy of the
+page. A token does not depend on the layer, and a published copy carries its
+source's token. Without that check, a delete aimed at an empty own layer with a
+token read from a shared copy would report success while the shared page stays
+live.
+
+The reply gives the layer a read of the page chooses now, if any, and every layer
+that still holds it. This holds for `page_put` too. If the write landed and the
+layers that hold the page could not be read afterwards, the reply is still a
+success with the new version. It carries `holders_error` (a warning line over
+MCP) in place of the holder fields, and the server logs a warning. Read the page
+with `page_get` to see the holders.
+
+Over HTTP this is `POST /page/delete`. Unlike `POST /page/put`, it needs a
+credential even when the server runs with `--insecure`, as `POST /memory/delete`
+does.
+
 ### Cross-layer copy
 
 #### `elastane_internalize`
@@ -332,6 +467,12 @@ without breaking the shared version.
 | `memory_id` | yes | Canonical ID of the source memory |
 | `source_layer_id` | yes | Layer ID owning the source |
 | `text_override` | no | Replacement text for the copy |
+
+A section of a page is refused: an ID that starts with `ingest:doc:`,
+`wiki:page:` or `page:`. One copied section would make a version of its page that
+wins page resolution over the full page in the target layer. The error names what
+to do instead, which for a `wiki:page:` ID is `page_publish`, and for an ingested
+page is to ingest the source into the target layer.
 
 ## Why this set
 

@@ -39,6 +39,7 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 
 use crate::CliError;
+use crate::copy_policy::quoted_layers;
 use crate::ingest_docs::{
     DEFAULT_CHUNK_MAX_TOKENS, Frontmatter, SectionEnds, chunk_markdown_body_with, parse_frontmatter_block,
     split_frontmatter_block, string_props,
@@ -90,6 +91,12 @@ pub(crate) enum PageWriteError {
         expected: String,
         current: String,
     },
+    /// A delete found no live section in the caller's layer. `holders` are the other visible layers that hold the page.
+    NotHeld {
+        page_key: String,
+        layer_id: String,
+        holders: Vec<String>,
+    },
     /// A binding decree in a higher-authority layer blocks a section. Nothing was written.
     DecreeBlocked(String),
     /// The embedding provider failed. Nothing was written.
@@ -115,6 +122,24 @@ impl PageWriteError {
                 "page {page_key} in layer `{layer_id}` is at version `{current}`, not `{expected}`. \
                 Read the page again and make the edit on that version"
             ),
+            Self::NotHeld {
+                page_key,
+                layer_id,
+                holders,
+            } => {
+                let held = if holders.is_empty() {
+                    "No visible layer holds the page, so check the slug".to_owned()
+                } else {
+                    format!(
+                        "The page is held by {}. Deleting acts on your own layer only, and cannot remove another \
+                        layer's copy",
+                        quoted_layers(holders)
+                    )
+                };
+                format!(
+                    "page {page_key} has no live section in your layer `{layer_id}`, so there is nothing to delete. {held}"
+                )
+            }
         }
     }
 }
@@ -170,8 +195,6 @@ pub(crate) struct PagePutInput<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedSection {
     pub canonical_id: String,
-    /// The anchor of the section, without any sub-chunk suffix.
-    pub anchor: String,
     /// The stored body: redacted, and with no prefix.
     pub body: String,
     /// The caller keys: source coordinates, title, frontmatter, citations. No key the server writes.
@@ -314,16 +337,10 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
     let embeddings = embed_sections(input.embedder, &page_key, &scanned).await?;
 
     let mut prepared = Vec::with_capacity(scanned.len());
-    let ids_and_anchors = doc
-        .sections
-        .iter()
-        .zip(&anchors)
-        .flat_map(|(section, anchor)| section.chunks.iter().map(move |_| anchor));
-    for ((chunk, anchor), embedding) in scanned.into_iter().zip(ids_and_anchors).zip(embeddings) {
+    for (chunk, embedding) in scanned.into_iter().zip(embeddings) {
         prepared.push(PreparedSection {
             scan: secret_scan::persisted_scan_properties(&chunk.hits, input.scan.policy),
             canonical_id: chunk.canonical_id,
-            anchor: anchor.clone(),
             body: chunk.body,
             caller_keys: chunk.metadata,
             embedding,
@@ -699,29 +716,9 @@ pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<Page
             .execute_query_with_params("MATCH (n {canonical_id: $cid}) RETURN properties(n)", params)
             .map_err(storage)?;
         for row in result.rows() {
-            let Some(Value::Map(properties)) = row.first() else {
-                continue;
-            };
-            let int = |key: &str| match properties.get(&grafeo_common::types::PropertyKey::from(key)) {
-                Some(Value::Int64(at)) => Some(*at),
-                _ => None,
-            };
-            let body = match properties.get(&grafeo_common::types::PropertyKey::from("body")) {
-                Some(Value::String(s)) => s.to_string(),
-                _ => String::new(),
-            };
-            let caller_keys: HashMap<String, Value> = properties
-                .iter()
-                .filter(|(key, _)| !is_server_written_key(key.as_ref()))
-                .map(|(key, value)| (key.to_string(), value.clone()))
-                .collect();
-            copies.push(PageCopy {
-                canonical_id: id.clone(),
-                inserted_at: int("inserted_at"),
-                retired_at: int("retired_at"),
-                body,
-                caller_keys_json: caller_keys_json(&caller_keys),
-            });
+            if let Some(Value::Map(properties)) = row.first() {
+                copies.push(page_copy_from_properties(&id, properties));
+            }
         }
     }
     Ok(PageCopies {
@@ -730,11 +727,59 @@ pub(crate) fn load_page_copies(layer: &dyn Layer, page_key: &str) -> Result<Page
     })
 }
 
+/// Reads one stored copy of a section from its properties.
+fn page_copy_from_properties(
+    canonical_id: &str,
+    properties: &std::collections::BTreeMap<grafeo_common::types::PropertyKey, Value>,
+) -> PageCopy {
+    let int = |key: &str| match properties.get(&grafeo_common::types::PropertyKey::from(key)) {
+        Some(Value::Int64(at)) => Some(*at),
+        _ => None,
+    };
+    let body = match properties.get(&grafeo_common::types::PropertyKey::from("body")) {
+        Some(Value::String(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let caller_keys: HashMap<String, Value> = properties
+        .iter()
+        .filter(|(key, _)| !is_server_written_key(key.as_ref()))
+        .map(|(key, value)| (key.to_string(), value.clone()))
+        .collect();
+    PageCopy {
+        canonical_id: canonical_id.to_owned(),
+        inserted_at: int("inserted_at"),
+        retired_at: int("retired_at"),
+        body,
+        caller_keys_json: caller_keys_json(&caller_keys),
+    }
+}
+
 /// The version token of a layer's live version of `page_key`. [`ABSENT_VERSION`] when the layer holds none.
 ///
-/// The read side calls this to report a token with a page.
+/// The read side calls this to report a token with a page. It reads only the live sections of the one page, through
+/// the ID range of the page key, so its cost does not grow with the layer or with the retired copies.
 pub(crate) fn layer_page_token(layer: &dyn Layer, page_key: &str) -> Result<String, PageWriteError> {
-    Ok(load_page_copies(layer, page_key)?.current_token())
+    let mut params = HashMap::new();
+    params.insert("lo".to_owned(), Value::String(format!("{page_key}:").into()));
+    params.insert("hi".to_owned(), Value::String(format!("{page_key};").into()));
+    let result = layer
+        .execute_query_with_params(
+            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NULL \
+             RETURN n.canonical_id, properties(n)",
+            params,
+        )
+        .map_err(storage)?;
+    let mut live = Vec::new();
+    for row in result.rows() {
+        let (Some(Value::String(id)), Some(Value::Map(properties))) = (row.first(), row.get(1)) else {
+            continue;
+        };
+        // The range holds every ID that starts with the page key and a colon. The parse keeps the page exact.
+        if parse_section_id(id).is_some_and(|parsed| parsed.page_key == page_key) {
+            live.push(page_copy_from_properties(id, properties));
+        }
+    }
+    Ok(version_token(live.iter()))
 }
 
 /// One past write of a page: the copies live at its write time, and their token.
@@ -1184,6 +1229,134 @@ pub(crate) fn commit_page_put(
     Ok(outcome)
 }
 
+/// What a delete did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteStatus {
+    /// Every live section of the page in the layer was retired.
+    Deleted,
+    /// The layer already held no live section, because this delete had landed. Nothing was changed.
+    AlreadyApplied,
+}
+
+/// The result of a page delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageDeleteOutcome {
+    pub page_key: String,
+    pub layer_id: String,
+    /// The version token of the layer after the call. A layer with no live section holds [`ABSENT_VERSION`].
+    pub version: String,
+    pub status: DeleteStatus,
+    /// The one write time of the call. `None` when nothing was written.
+    pub write_time: Option<i64>,
+    /// The sections the call retired.
+    pub retired: Vec<String>,
+}
+
+/// Retires every live section of a page in the target layer. The caller holds the write lock.
+///
+/// `visible` is every layer the request can see. It decides the retry rule: an empty layer reports the delete as
+/// already applied only when no other visible layer holds the page, because a token does not depend on the layer and a
+/// published copy carries its source's token. Without that check, a delete aimed at an empty own layer with a token read
+/// from a shared copy would report success while the shared page stays live.
+///
+/// A delete never falls back to another holder. A layer with no live section is refused, naming the visible holders,
+/// unless the retry rule holds.
+pub(crate) fn commit_page_delete(
+    target: &PageWriteTarget<'_>,
+    visible: &[String],
+    slug: &str,
+    expected_version: &str,
+) -> Result<PageDeleteOutcome, PageWriteError> {
+    let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
+    if expected_version.is_empty() {
+        return Err(invalid(format!(
+            "deleting page {page_key} needs `expected_version`. Pass the version you read with the page"
+        )));
+    }
+    let before = match target.stack.get_layer(target.layer_id) {
+        Some(layer) => load_page_copies(layer, &page_key)?,
+        None => PageCopies {
+            copies: Vec::new(),
+            layer_last_write: None,
+        },
+    };
+    let live: Vec<&PageCopy> = before.live().collect();
+
+    let outcome = |status: DeleteStatus, write_time: Option<i64>, retired: Vec<String>| PageDeleteOutcome {
+        page_key: page_key.clone(),
+        layer_id: target.layer_id.to_owned(),
+        version: ABSENT_VERSION.to_owned(),
+        status,
+        write_time,
+        retired,
+    };
+
+    if live.is_empty() {
+        let other_holders = other_holders(target, visible, &page_key)?;
+        let versions = page_versions(&before.copies);
+        let deleted_before = !before.copies.is_empty() && previous_token(&versions) == expected_version;
+        if deleted_before && other_holders.is_empty() {
+            return Ok(outcome(DeleteStatus::AlreadyApplied, None, Vec::new()));
+        }
+        return Err(PageWriteError::NotHeld {
+            page_key,
+            layer_id: target.layer_id.to_owned(),
+            holders: other_holders,
+        });
+    }
+
+    let current = before.current_token();
+    if expected_version != current {
+        return Err(PageWriteError::VersionMismatch {
+            page_key,
+            layer_id: target.layer_id.to_owned(),
+            expected: expected_version.to_owned(),
+            current,
+        });
+    }
+    check_instances_unambiguous(&page_key, &before.copies)?;
+
+    let write_time = before
+        .layer_last_write
+        .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1));
+    let mut retired = Vec::with_capacity(live.len());
+    for copy in &live {
+        let removed = target
+            .stack
+            .remove_node_at(target.layer_id, &copy.canonical_id, target.actor, Some(write_time))
+            .map_err(storage)?;
+        if !removed {
+            return Err(PageWriteError::Storage(format!(
+                "section `{}` of page {page_key} was live under the lock and could not be retired",
+                copy.canonical_id
+            )));
+        }
+        retired.push(copy.canonical_id.clone());
+    }
+    Ok(outcome(DeleteStatus::Deleted, Some(write_time), retired))
+}
+
+/// The visible layers other than the target that hold a live section of the page.
+fn other_holders(
+    target: &PageWriteTarget<'_>,
+    visible: &[String],
+    page_key: &str,
+) -> Result<Vec<String>, PageWriteError> {
+    let mut holders = Vec::new();
+    for id in visible {
+        if id == target.layer_id {
+            continue;
+        }
+        let Some(layer) = target.stack.get_layer(id) else {
+            continue;
+        };
+        if layer_page_token(layer, page_key)? != ABSENT_VERSION {
+            holders.push(id.clone());
+        }
+    }
+    Ok(holders)
+}
+
 /// Refuses a page that holds two copies of one section with one `inserted_at`. A lineage edge could not pin either.
 fn check_instances_unambiguous(page_key: &str, copies: &[PageCopy]) -> Result<(), PageWriteError> {
     let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
@@ -1454,7 +1627,11 @@ mod tests {
             .unwrap();
         let bodies: Vec<&str> = page.sections.iter().map(|s| s.body.as_str()).collect();
         assert_eq!(bodies, ["Text.", "More.", "Last."]);
-        let anchors: Vec<&str> = page.sections.iter().map(|s| s.anchor.as_str()).collect();
+        let anchors: Vec<&str> = page
+            .sections
+            .iter()
+            .map(|s| parse_section_id(&s.canonical_id).unwrap().anchor)
+            .collect();
         assert_eq!(anchors, ["c", "c/next", "c/next/f-notes"]);
     }
 
@@ -2387,6 +2564,184 @@ mod tests {
         let retry = put(&stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, v3.version);
+    }
+
+    // ── Delete ──────────────────────────────────────────────────────
+
+    fn visible() -> Vec<String> {
+        vec!["shared".to_owned(), LAYER.to_owned()]
+    }
+
+    fn delete(stack: &LayerStack, slug: &str, expected: &str) -> Result<PageDeleteOutcome, PageWriteError> {
+        commit_page_delete(&target(stack), &visible(), slug, expected)
+    }
+
+    /// Writes `markdown` as `slug` into the shared layer, which outranks the writer's.
+    async fn put_shared(stack: &LayerStack, slug: &str, markdown: &str) -> PagePutOutcome {
+        let page = prepare(slug, markdown).await.unwrap();
+        let shared = PageWriteTarget {
+            stack,
+            layer_id: "shared",
+            actor: "curator",
+        };
+        commit_page_put(&shared, ABSENT_VERSION, &page).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_delete_retires_every_live_section_at_one_write_time() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(live_ids(&stack, "p").len(), 2);
+
+        let outcome = delete(&stack, "p", &v1.version).unwrap();
+
+        assert_eq!(outcome.status, DeleteStatus::Deleted);
+        assert_eq!(outcome.version, ABSENT_VERSION);
+        assert_eq!(outcome.retired.len(), 2);
+        assert!(live_ids(&stack, "p").is_empty());
+        assert_eq!(token_of_page(&stack, "p"), ABSENT_VERSION);
+        let copies = copies_of(&stack, "p");
+        let stamps: BTreeSet<Option<i64>> = copies.copies.iter().map(|c| c.retired_at).collect();
+        assert_eq!(
+            stamps,
+            BTreeSet::from([outcome.write_time]),
+            "one write time stamps the call"
+        );
+        assert!(outcome.write_time.unwrap() > v1.write_time.unwrap());
+        // The page after a delete is a version with the absent token, and the one before it is the page as it was.
+        let versions = page_versions(&copies.copies);
+        assert_eq!(versions.last().unwrap().token, ABSENT_VERSION);
+        assert_eq!(previous_token(&versions), v1.version);
+    }
+
+    #[tokio::test]
+    async fn a_delete_with_a_stale_token_is_a_conflict_that_names_the_current_one() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# Guide\n\nOther text.\n", &v1.version).await.unwrap();
+
+        let err = delete(&stack, "p", &v1.version).unwrap_err();
+
+        match err {
+            PageWriteError::VersionMismatch { current, expected, .. } => {
+                assert_eq!(current, v2.version);
+                assert_eq!(expected, v1.version);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(token_of_page(&stack, "p"), v2.version, "nothing was retired");
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_landed_delete_is_reported_as_applied_and_changes_nothing() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&stack, "p", &v1.version).unwrap();
+        let copies_before = copies_of(&stack, "p").copies.len();
+
+        let retry = delete(&stack, "p", &v1.version).unwrap();
+
+        assert_eq!(retry.status, DeleteStatus::AlreadyApplied);
+        assert_eq!(retry.version, ABSENT_VERSION);
+        assert_eq!(retry.write_time, None);
+        assert!(retry.retired.is_empty());
+        assert_eq!(copies_of(&stack, "p").copies.len(), copies_before);
+    }
+
+    #[tokio::test]
+    async fn a_delete_of_an_empty_layer_is_refused_unless_it_had_landed() {
+        let stack = stack();
+        // A page that never existed in the layer, and that no visible layer holds.
+        let err = delete(&stack, "p", ABSENT_VERSION).unwrap_err();
+        match &err {
+            PageWriteError::NotHeld { holders, .. } => assert!(holders.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        assert!(err.message().contains("check the slug"), "{}", err.message());
+
+        // A token that is not the one before the delete is not a retry.
+        let v1 = put(&stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
+        delete(&stack, "p", &v2.version).unwrap();
+        let err = delete(&stack, "p", &v1.version).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+        let err = delete(&stack, "p", ABSENT_VERSION).unwrap_err();
+        assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_delete_never_reaches_a_copy_in_another_layer() {
+        let stack = stack();
+        let shared = put_shared(&stack, "p", SIMPLE).await;
+
+        // The writer's layer holds nothing. The token was read from the shared copy.
+        let err = delete(&stack, "p", &shared.version).unwrap_err();
+        match &err {
+            PageWriteError::NotHeld { holders, layer_id, .. } => {
+                assert_eq!(holders, &["shared".to_owned()]);
+                assert_eq!(layer_id, LAYER);
+            }
+            other => panic!("{other:?}"),
+        }
+        let message = err.message();
+        assert!(
+            message.contains("`shared`") && message.contains("your own layer only"),
+            "{message}"
+        );
+        assert_eq!(copies_of_layer(&stack, "shared", "p").copies.len(), 2);
+        assert!(
+            copies_of_layer(&stack, "shared", "p")
+                .copies
+                .iter()
+                .all(PageCopy::is_live)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retried_delete_is_refused_while_another_layer_holds_the_page() {
+        let stack = stack();
+        // The writer's draft has the same text as the shared copy, so the two tokens are equal.
+        let shared = put_shared(&stack, "p", SIMPLE).await;
+        let own = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(own.version, shared.version, "a token does not depend on the layer");
+        delete(&stack, "p", &own.version).unwrap();
+
+        // The retry finds the layer empty and the version before it matches, but the shared copy is still live.
+        let err = delete(&stack, "p", &own.version).unwrap_err();
+        match err {
+            PageWriteError::NotHeld { holders, .. } => assert_eq!(holders, ["shared"]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(copies_of_layer(&stack, "shared", "p").copies.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_page_can_be_written_again_and_a_delete_needs_a_token() {
+        let stack = stack();
+        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&stack, "p", &v1.version).unwrap();
+
+        let again = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(again.status, PutStatus::Written);
+        assert_eq!(again.version, v1.version, "the same text makes the same token");
+        assert_eq!(live_ids(&stack, "p").len(), 2);
+
+        let err = delete(&stack, "p", "").unwrap_err();
+        assert!(expect_invalid(err).contains("expected_version"));
+        let err = delete(&stack, "C++", ABSENT_VERSION).unwrap_err();
+        assert!(expect_invalid(err).contains("wiki:page:C++"));
+    }
+
+    #[tokio::test]
+    async fn a_delete_leaves_the_pages_around_it_alone() {
+        let stack = stack();
+        let one = put(&stack, "one", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let two = put(&stack, "two", "# A\n\nTwo.\n", ABSENT_VERSION).await.unwrap();
+
+        delete(&stack, "one", &one.version).unwrap();
+
+        assert_eq!(token_of_page(&stack, "two"), two.version);
+        assert_eq!(live_ids(&stack, "two"), ["wiki:page:two:a"]);
     }
 
     // ── Versions ────────────────────────────────────────────────────

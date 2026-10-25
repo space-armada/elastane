@@ -812,6 +812,15 @@ impl DatabaseManager {
         self.timeline_db.clone()
     }
 
+    /// The bytes the timeline database holds on disk, or `None` when the slug has none yet.
+    ///
+    /// The single-file `_timeline.grafeo` is one file. The legacy `_timeline.db` is a directory, summed over its files.
+    /// Every write stores before and after snapshots here, so this is the figure to watch as agents rewrite pages.
+    pub fn timeline_size_bytes(&self) -> Option<u64> {
+        let path = resolve_db_path(&self.base_dir, TIMELINE_FILENAME, LEGACY_TIMELINE_FILENAME);
+        path_size_bytes(&path)
+    }
+
     /// Returns the IDs of all managed layer databases.
     pub fn layer_ids(&self) -> Vec<&str> {
         let mut ids: Vec<&str> = self.databases.keys().map(|s| s.as_str()).collect();
@@ -1111,6 +1120,19 @@ fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> Pa
         return legacy;
     }
     primary
+}
+
+/// The size of a file, or of every file under a directory. `None` when the path does not exist.
+fn path_size_bytes(path: &Path) -> Option<u64> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return Some(metadata.len());
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        total += path_size_bytes(&entry.path()).unwrap_or(0);
+    }
+    Some(total)
 }
 
 /// Refuses to open a slug whose on-disk storage format a single-file binary must

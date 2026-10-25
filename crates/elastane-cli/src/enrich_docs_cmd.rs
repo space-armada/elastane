@@ -1009,6 +1009,59 @@ mod tests {
     }
 
     #[test]
+    fn agent_written_page_sections_are_never_extracted_even_when_the_chunk_filter_names_them() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let doc_chunk = "ingest:doc:specs:a.md:owners";
+        let wiki_chunk = "wiki:page:owners:owners";
+        {
+            let stack = build_stack(dir.path());
+            let layer = stack.get_layer("alice").unwrap();
+            insert_doc_node(layer, doc_chunk, "Alice owns billing.");
+            insert_doc_node(layer, wiki_chunk, "Alice owns billing, says the wiki.");
+        }
+        let stack = build_stack(dir.path());
+
+        // The scan filter is the one the inline ingest enrichment passes: it names the chunks that run wrote.
+        let named: HashSet<String> = [doc_chunk, wiki_chunk].into_iter().map(str::to_owned).collect();
+        let scanned: Vec<String> = scan_layer_chunks(&stack, "alice", Some(&named))
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(scanned, vec![doc_chunk.to_owned()]);
+        let all: Vec<String> = scan_layer_chunks(&stack, "alice", None)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(all, vec![doc_chunk.to_owned()]);
+
+        // The pass itself never calls the provider for the page, so no fact is anchored to it.
+        let rt = runtime();
+        let stub = StubExtraction::new(ownership_result());
+        let counts = enrich_layer(
+            &rt,
+            &stack,
+            "alice",
+            Some(&stub as &dyn ExtractionProvider),
+            Some(&named),
+            false,
+            ENRICH_ACTOR,
+        )
+        .unwrap();
+        assert_eq!(counts.chunks_scanned, 1);
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
+        let layer = stack.get_layer("alice").unwrap();
+        assert!(
+            elastane_engine::facts_derived_from(layer, wiki_chunk)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn only_chunks_filter_restricts_scope() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");

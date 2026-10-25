@@ -180,6 +180,16 @@ pub enum Error {
         guidance: &'static str,
     },
 
+    /// An operation on one node was refused because the node belongs to a page. The page tools move and revive a page as a
+    /// unit, so no single-node path accepts these IDs.
+    #[error("cannot {operation} `{canonical_id}`: it is a page-owned ID. Instead, {remedy}")]
+    PageOwnedOperation {
+        canonical_id: String,
+        /// The refused verb, such as `internalize` or `revive`.
+        operation: &'static str,
+        remedy: &'static str,
+    },
+
     /// The page filter could not decide which layer's version of a page the reader sees.
     #[error("page version lookup failed: {0}")]
     PageVersion(String),
@@ -352,6 +362,20 @@ pub enum Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_owned_operation_display_names_the_verb_the_id_and_the_remedy() {
+        let err = Error::PageOwnedOperation {
+            canonical_id: "wiki:page:notes:intro".to_string(),
+            operation: "internalize",
+            remedy: "publish the whole page with `page_publish`",
+        };
+        assert_eq!(
+            err.to_string(),
+            "cannot internalize `wiki:page:notes:intro`: it is a page-owned ID. \
+             Instead, publish the whole page with `page_publish`"
+        );
+    }
 
     #[test]
     fn lock_held_display_is_operator_readable_without_cli_vocab() {

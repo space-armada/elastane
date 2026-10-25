@@ -23,9 +23,9 @@ use std::collections::HashMap;
 
 use grafeo::Value;
 
-use elastane_core::{Layer, LayerId, PageNamespace, parse_section_id};
+use elastane_core::{Layer, LayerId, PageNamespace, WIKI_PAGE_ID_PREFIX, parse_section_id};
 
-use crate::{LayerStack, Result};
+use crate::{Error, LayerStack, Result};
 
 /// Reserved actor recorded on the `ChangeAction::Delete` timeline entry that
 /// the orphan-scan GC pass produces. Operators wanting "show me ingestion
@@ -200,7 +200,17 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
 ///
 /// Fails loudly, and revives nothing, when a live copy of the ID exists or when several retired copies tie on the
 /// newest retire time.
+///
+/// An agent-written page section is refused. Reviving one section builds a version of the page that never existed:
+/// the section comes back beside the edited text of its siblings. A page is restored as a unit instead.
 pub fn revive_orphan(stack: &LayerStack, layer_id: &str, canonical_id: &str) -> Result<bool> {
+    if canonical_id.starts_with(WIKI_PAGE_ID_PREFIX) {
+        return Err(Error::PageOwnedOperation {
+            canonical_id: canonical_id.to_owned(),
+            operation: "revive",
+            remedy: "restore a prior version of the whole page with `page_restore`",
+        });
+    }
     stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)
 }
 

@@ -77,6 +77,27 @@ fn open_timeline_creates_db_file() {
 }
 
 #[test]
+fn the_timeline_size_is_absent_before_the_database_exists_and_present_once_opened() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut mgr = DatabaseManager::open(tmp.path()).unwrap();
+    assert_eq!(mgr.timeline_size_bytes(), None);
+
+    let _db = mgr.open_timeline().unwrap();
+    assert!(mgr.timeline_size_bytes().is_some(), "the file exists once opened");
+}
+
+#[test]
+fn the_timeline_size_sums_a_legacy_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = DatabaseManager::open(tmp.path()).unwrap();
+    let legacy = tmp.path().join("_timeline.db");
+    std::fs::create_dir_all(legacy.join("wal")).unwrap();
+    std::fs::write(legacy.join("data"), [0u8; 10]).unwrap();
+    std::fs::write(legacy.join("wal").join("log"), [0u8; 5]).unwrap();
+    assert_eq!(mgr.timeline_size_bytes(), Some(15));
+}
+
+#[test]
 fn get_timeline_returns_none_before_open() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = DatabaseManager::open(tmp.path()).unwrap();

@@ -321,6 +321,103 @@ fn source_wins_overwrites_target_version() {
     });
 }
 
+/// Inserts a page section with an optional decree strength.
+fn insert_page_section(layer: &dyn Layer, canonical_id: &str, body: &str, decree: Option<&str>) {
+    let mut props = HashMap::new();
+    props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+    props.insert("body".to_owned(), Value::String(body.into()));
+    props.insert("updated_at".to_owned(), Value::Int64(200));
+    if let Some(strength) = decree {
+        props.insert("_decree_strength".to_owned(), Value::String(strength.into()));
+    }
+    layer.insert_node("Memory", props).unwrap();
+}
+
+fn body_of(layer: &dyn Layer, canonical_id: &str) -> Value {
+    layer
+        .export_subgraph(canonical_id)
+        .unwrap()
+        .properties
+        .get("body")
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn a_binding_decree_on_a_page_section_is_skipped_and_the_target_copy_is_kept() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    for id in ["wiki:page:notes:intro", "ingest:doc:docs:g.md:intro"] {
+        with_layer(source.path(), "alice", |layer| {
+            insert_page_section(layer, id, "source text", Some("binding"));
+        });
+        with_layer(target.path(), "shared", |layer| {
+            insert_page_section(layer, id, "target text", None);
+        });
+    }
+    // A decree that cannot be read is skipped as well, and the target's copy survives the overwrite it would have been.
+    with_layer(source.path(), "alice", |layer| {
+        insert_page_section(layer, "wiki:page:notes:bad", "source text", Some("mandatory"));
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_page_section(layer, "wiki:page:notes:bad", "target text", None);
+    });
+    // An advisory decree, and a plain node, still sync.
+    with_layer(source.path(), "alice", |layer| {
+        insert_page_section(layer, "wiki:page:notes:advisory", "advisory text", Some("advisory"));
+        insert_page_section(layer, "notes:plain", "plain text", Some("binding"));
+    });
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: None,
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    })
+    .unwrap();
+
+    let mut skipped = report.page_decrees_skipped.clone();
+    skipped.sort();
+    assert_eq!(skipped, ["ingest:doc:docs:g.md:intro", "wiki:page:notes:intro"]);
+    assert_eq!(report.page_decrees_malformed, ["wiki:page:notes:bad"]);
+    assert_eq!(report.imported, 2, "the advisory page section and the plain node");
+    assert_eq!(report.overwritten, 0, "no skipped candidate retires the target copy");
+    with_layer(target.path(), "shared", |layer| {
+        for id in [
+            "wiki:page:notes:intro",
+            "ingest:doc:docs:g.md:intro",
+            "wiki:page:notes:bad",
+        ] {
+            assert_eq!(body_of(layer, id), Value::String("target text".into()), "{id}");
+        }
+        assert_eq!(
+            body_of(layer, "wiki:page:notes:advisory"),
+            Value::String("advisory text".into())
+        );
+        // The local peer strips an advisory decree and marks the copy, as the receiving route does.
+        let advisory = layer.export_subgraph("wiki:page:notes:advisory").unwrap();
+        assert!(advisory.properties.keys().all(|k| !k.starts_with("_decree_")));
+        assert_eq!(
+            advisory.properties.get("_provenance_derived_from_decree"),
+            Some(&Value::String("advisory".into()))
+        );
+        // A node that is not page-owned keeps its decree.
+        assert!(
+            layer
+                .export_subgraph("notes:plain")
+                .unwrap()
+                .properties
+                .contains_key("_decree_strength")
+        );
+        assert_eq!(body_of(layer, "notes:plain"), Value::String("plain text".into()));
+    });
+}
+
 #[test]
 fn target_wins_preserves_target_version() {
     let source = tempfile::tempdir().unwrap();

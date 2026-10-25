@@ -14,12 +14,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::OnceLock;
 
-use elastane_core::{DOC_CANONICAL_ID_PREFIX, DecreeStrength, Layer, decree_strength_from, parse_section_id};
+use elastane_core::{
+    DOC_CANONICAL_ID_PREFIX, DecreeStrength, Layer, WIKI_PAGE_ID_PREFIX, decree_strength_from, parse_section_id,
+};
 use elastane_engine::{LayerStack, PageShadowFilter};
 use grafeo::Value;
 use tracing::debug;
 
 use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
+use crate::page_write_service::{PAGE_FRONTMATTER_KEY, layer_page_token};
 
 /// Rows a `page_list` call returns when the caller names no limit.
 pub(crate) const PAGE_LIST_DEFAULT_LIMIT: usize = 50;
@@ -113,6 +116,9 @@ pub(crate) struct PageContext<'a> {
     pub stack: &'a LayerStack,
     /// The layers the request can see.
     pub visible: &'a [String],
+    /// The caller's own writable layer, when the caller has one. A holder entry for it is marked, so a later session
+    /// finds its draft without the reply of the write that made it.
+    pub writable_layer: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +712,10 @@ fn strip_legacy<'b>(body: &'b str, source_file: &str, heading_path: &[String]) -
 pub(crate) struct Holder {
     pub layer: String,
     pub live_sections: usize,
+    /// The layer's version token for the page. Only an agent-written page has one.
+    pub version: Option<String>,
+    /// The layer is the caller's own writable layer.
+    pub writable: bool,
 }
 
 /// A decree section that the chosen version hides.
@@ -753,6 +763,10 @@ pub(crate) struct PageView {
     pub chosen_by: ChosenBy,
     /// Every visible layer with a live section, most authoritative first.
     pub holders: Vec<Holder>,
+    /// The version token of the chosen layer's copy. Only an agent-written page has one.
+    pub version: Option<String>,
+    /// The stored frontmatter block of the chosen copy, without the fences. Only an agent-written page has one.
+    pub frontmatter: Option<String>,
     /// The sections in order. Only the one asked for, when the read named an anchor.
     pub sections: Vec<PageSection>,
     /// The live sections of the chosen version, whether or not they are returned.
@@ -775,6 +789,8 @@ pub(crate) struct PageSummary {
     pub chosen_layer: String,
     pub chosen_by: ChosenBy,
     pub holders: Vec<Holder>,
+    /// The version token of the chosen layer's copy. Only an agent-written page has one.
+    pub version: Option<String>,
     /// Live sections of the chosen version, probably-stale ones included.
     pub section_count: usize,
     pub probably_stale_count: usize,
@@ -800,14 +816,138 @@ pub(crate) struct UndecidablePage {
     pub reason: String,
 }
 
-fn holders_of(versions: &[Version<'_>]) -> Vec<Holder> {
+/// The version token of one layer's copy of a page. `None` for a page the page tools did not write.
+fn copy_version(stack: &LayerStack, layer_id: &str, page_key: &str) -> Result<Option<String>, PageError> {
+    if !page_key.starts_with(WIKI_PAGE_ID_PREFIX) {
+        return Ok(None);
+    }
+    let layer = stack
+        .get_layer(layer_id)
+        .ok_or_else(|| PageError::Storage(format!("layer not found: {layer_id}")))?;
+    layer_page_token(layer, page_key)
+        .map(Some)
+        .map_err(|e| PageError::Storage(e.message()))
+}
+
+fn holders_of(ctx: &PageContext<'_>, page_key: &str, versions: &[Version<'_>]) -> Result<Vec<Holder>, PageError> {
     versions
         .iter()
-        .map(|v| Holder {
-            layer: v.layer.to_owned(),
-            live_sections: v.live_sections(),
+        .map(|v| {
+            Ok(Holder {
+                layer: v.layer.to_owned(),
+                live_sections: v.live_sections(),
+                version: copy_version(ctx.stack, v.layer, page_key)?,
+                writable: ctx.writable_layer == Some(v.layer),
+            })
         })
         .collect()
+}
+
+/// Where a default read of a page goes, and who holds the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageHolding {
+    /// The layer a read with no `layer` picks, and why. `None` when no visible layer holds the page, or when a node of it
+    /// holds a malformed decree and the choice cannot be made.
+    pub chosen: Option<(String, ChosenBy)>,
+    /// Every visible layer with a live section, most authoritative first.
+    pub holders: Vec<Holder>,
+}
+
+/// Reports who holds one page, and which holder a default read picks.
+///
+/// A page write calls this after it writes, to tell the writer where a read goes now. It reads the live sections of
+/// this one page in each visible layer, through the ID range of the page key, so the cost does not grow with the layers.
+pub(crate) fn page_holding(ctx: &PageContext<'_>, page_key: &str) -> Result<PageHolding, PageError> {
+    let ordered = order_visible_layers(ctx.stack, ctx.visible).map_err(PageError::Storage)?;
+    let mut layers = Vec::with_capacity(ordered.len());
+    let mut undecidable = false;
+    for id in &ordered {
+        let layer = ctx
+            .stack
+            .get_layer(id)
+            .ok_or_else(|| PageError::Storage(format!("layer not found: {id}")))?;
+        let (pages, bad) = scan_page_range(layer, page_key).map_err(PageError::Storage)?;
+        undecidable |= bad;
+        layers.push(pages);
+    }
+    let scan = PageScan { layers };
+    let versions = scan.versions(page_key);
+    let chosen = if undecidable {
+        None
+    } else {
+        choose(&versions, None).map(|(i, by)| (versions[i].layer.to_owned(), by))
+    };
+    Ok(PageHolding {
+        chosen,
+        holders: holders_of(ctx, page_key, &versions)?,
+    })
+}
+
+/// Reads the live chunks of one page in one layer, through the ID range of its key.
+///
+/// The second value says a chunk holds a malformed decree, so the version of the page cannot be decided.
+fn scan_page_range(layer: &dyn Layer, page_key: &str) -> Result<(LayerScan, bool), String> {
+    let layer_id = layer.id().as_str().to_owned();
+    let mut params = HashMap::new();
+    params.insert("lo".to_owned(), Value::String(format!("{page_key}:").into()));
+    params.insert("hi".to_owned(), Value::String(format!("{page_key};").into()));
+    let result = layer
+        .execute_query_with_params(
+            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NULL \
+             RETURN n.canonical_id, n._decree_strength",
+            params,
+        )
+        .map_err(|e| format!("layer `{layer_id}` could not be scanned: {e}"))?;
+    let mut rows = Vec::new();
+    let mut undecidable = false;
+    for row in result.rows() {
+        let Some(Value::String(canonical_id)) = row.first() else {
+            continue;
+        };
+        let canonical_id = canonical_id.to_string();
+        let Some(parsed) = parse_section_id(&canonical_id) else {
+            continue;
+        };
+        if parsed.page_key != page_key {
+            continue;
+        }
+        let decree = match row.get(1) {
+            Some(Value::String(strength)) => {
+                let properties = HashMap::from([("_decree_strength".to_owned(), Value::String(strength.clone()))]);
+                match decree_strength_from(&properties) {
+                    Ok(decree) => decree,
+                    Err(_) => {
+                        undecidable = true;
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        rows.push(ChunkRow {
+            anchor: parsed.anchor.to_owned(),
+            ordinal: None,
+            sub_chunk_index: None,
+            last_ingested_at: None,
+            decree,
+            title: None,
+            source_url: None,
+            canonical_id,
+        });
+    }
+    let mut pages = HashMap::new();
+    if !rows.is_empty() {
+        pages.insert(page_key.to_owned(), rows);
+    }
+    Ok((
+        LayerScan {
+            layer_id,
+            pages,
+            unparseable: 0,
+            undecidable: HashMap::new(),
+        },
+        undecidable,
+    ))
 }
 
 /// The decree sections held by every version but the chosen one.
@@ -890,13 +1030,16 @@ pub(crate) fn page_list(
         last_seen = Some(key);
         let plans = plan_sections(versions[chosen].rows);
         let (title, source_url) = page_title_and_url(&plans);
+        let holders = holders_of(ctx, key, &versions)?;
+        let version = holders[chosen].version.clone();
         pages.push(PageSummary {
             page_key: (*key).to_owned(),
             title,
             source_url,
             chosen_layer: versions[chosen].layer.to_owned(),
             chosen_by,
-            holders: holders_of(&versions),
+            holders,
+            version,
             section_count: plans.len(),
             probably_stale_count: plans.iter().filter(|p| p.probably_stale).count(),
             hidden_decree_count: hidden_decrees(&versions, chosen).len(),
@@ -1009,13 +1152,23 @@ pub(crate) fn page_get(
         )));
     }
 
+    let holders = holders_of(ctx, &page_key, &versions)?;
+    let chosen_version = holders[chosen].version.clone();
+    let frontmatter = if chosen_version.is_some() {
+        stored_frontmatter(layer_ref, version.rows)?
+    } else {
+        None
+    };
+
     Ok(PageView {
         page_key,
         title,
         source_url,
         chosen_layer: version.layer.to_owned(),
         chosen_by,
-        holders: holders_of(&versions),
+        holders,
+        version: chosen_version,
+        frontmatter,
         sections,
         section_count,
         probably_stale_count,
@@ -1023,6 +1176,17 @@ pub(crate) fn page_get(
         unparseable_ids: scan.unparseable(),
         whole_page,
     })
+}
+
+/// The frontmatter block an agent-written page stores. Every chunk holds the same block, so one chunk answers for all.
+fn stored_frontmatter(layer: &dyn Layer, rows: &[ChunkRow]) -> Result<Option<String>, PageError> {
+    let Some(row) = rows.iter().min_by(|a, b| a.canonical_id.cmp(&b.canonical_id)) else {
+        return Ok(None);
+    };
+    let subgraph = layer
+        .export_subgraph(&row.canonical_id)
+        .map_err(|e| PageError::Storage(format!("section `{}` could not be read: {e}", row.canonical_id)))?;
+    Ok(text_of(subgraph.properties.get(PAGE_FRONTMATTER_KEY)))
 }
 
 /// A chunk, read in full.
@@ -1329,6 +1493,7 @@ mod tests {
             actor: "tester",
             stack,
             visible: &visible,
+            writable_layer: None,
         };
         page_get(&ctx, target, anchor, layer)
     }
@@ -1339,6 +1504,7 @@ mod tests {
             actor: "tester",
             stack,
             visible: &visible,
+            writable_layer: None,
         };
         page_list(&ctx, layer, after, limit).unwrap()
     }
@@ -1631,14 +1797,97 @@ mod tests {
             vec![
                 Holder {
                     layer: "shared".into(),
-                    live_sections: 1
+                    live_sections: 1,
+                    version: None,
+                    writable: false,
                 },
                 Holder {
                     layer: "team".into(),
-                    live_sections: 2
+                    live_sections: 2,
+                    version: None,
+                    writable: false,
                 },
             ]
         );
+        assert_eq!(view.version, None, "an ingested page has no version token");
+        assert_eq!(view.frontmatter, None);
+    }
+
+    #[test]
+    fn holders_mark_the_writable_layer_and_an_agent_page_carries_a_token_per_layer() {
+        let stack = stack();
+        let page = "wiki:page:notes";
+        put_md(&stack, "shared", &format!("{page}:one"), 0, 0, "Shared one.", 5);
+        put_md(&stack, "alice", &format!("{page}:one"), 0, 0, "Alice one.", 5);
+        put_md(&stack, "alice", &format!("{page}:two"), 1, 0, "Alice two.", 5);
+        put_md(&stack, "alice", &format!("{PAGE}:ingested"), 0, 0, "Ingested.", 5);
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+            writable_layer: Some("alice"),
+        };
+
+        let view = page_get(&ctx, page, None, None).unwrap();
+        assert_eq!(view.chosen_layer, "shared");
+        let marks: Vec<(&str, bool)> = view.holders.iter().map(|h| (h.layer.as_str(), h.writable)).collect();
+        assert_eq!(marks, vec![("shared", false), ("alice", true)]);
+        let shared = view.holders[0].version.clone().expect("a token for the shared copy");
+        let alice = view.holders[1].version.clone().expect("a token for the writable copy");
+        assert!(shared.starts_with("v1:") && alice.starts_with("v1:") && shared != alice);
+        assert_eq!(view.version, Some(shared), "the page carries the chosen layer's token");
+        assert_eq!(view.frontmatter, None, "no frontmatter was stored");
+
+        // Naming the writable layer reads the draft, with its own token.
+        let draft = page_get(&ctx, page, None, Some("alice")).unwrap();
+        assert_eq!(draft.version, Some(alice.clone()));
+        assert_eq!(draft.section_count, 2);
+
+        // The listing carries the same marks and tokens.
+        let listing = page_list(&ctx, None, None, None).unwrap();
+        let row = listing.pages.iter().find(|p| p.page_key == page).unwrap();
+        assert_eq!(row.holders[1].version, Some(alice));
+        assert!(row.holders[1].writable && !row.holders[0].writable);
+
+        // An ingested page has no token, though the writable layer holds it.
+        let ingested = page_get(&ctx, PAGE, None, None).unwrap();
+        assert_eq!(ingested.version, None);
+        assert!(ingested.holders[0].writable && ingested.holders[0].version.is_none());
+    }
+
+    #[test]
+    fn the_holding_of_a_page_names_the_default_layer_and_every_holder() {
+        let stack = stack();
+        let page = "wiki:page:notes";
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+            writable_layer: Some("alice"),
+        };
+
+        let none = page_holding(&ctx, page).unwrap();
+        assert_eq!((none.chosen, none.holders), (None, Vec::new()));
+
+        put_md(&stack, "alice", &format!("{page}:one"), 0, 0, "Alice one.", 5);
+        put_md(&stack, "alice", &format!("{page}:two"), 1, 0, "Alice two.", 5);
+        let own = page_holding(&ctx, page).unwrap();
+        assert_eq!(own.chosen, Some(("alice".to_owned(), ChosenBy::Priority)));
+
+        put_md(&stack, "team", &format!("{page}:one"), 0, 0, "Team one.", 5);
+        // A page whose slug extends this one is not this page.
+        put_md(&stack, "shared", "wiki:page:notes-more:one", 0, 0, "Other.", 5);
+        let shadowed = page_holding(&ctx, page).unwrap();
+        assert_eq!(shadowed.chosen, Some(("team".to_owned(), ChosenBy::Priority)));
+        let held: Vec<(&str, usize, bool)> = shadowed
+            .holders
+            .iter()
+            .map(|h| (h.layer.as_str(), h.live_sections, h.writable))
+            .collect();
+        assert_eq!(held, vec![("team", 1, false), ("alice", 2, true)]);
+        assert!(shadowed.holders.iter().all(|h| h.version.is_some()));
     }
 
     #[test]
@@ -1657,6 +1906,7 @@ mod tests {
             actor: "tester",
             stack: &stack,
             visible: &visible,
+            writable_layer: None,
         };
         let view = page_get(&ctx, PAGE, None, None).unwrap();
         assert_eq!(view.chosen_layer, "beta");
@@ -1747,6 +1997,7 @@ mod tests {
             actor: "tester",
             stack: &stack,
             visible: &visible,
+            writable_layer: None,
         };
         let listing = page_list(&ctx, Some("nowhere"), None, None).unwrap_err();
         assert!(matches!(listing, PageError::Refused(_)));
@@ -1957,6 +2208,7 @@ mod tests {
             actor: "tester",
             stack: &stack,
             visible: &visible,
+            writable_layer: None,
         };
         // The listing names the bad page and keeps the good one.
         let listing = page_list(&ctx, None, None, None).unwrap();

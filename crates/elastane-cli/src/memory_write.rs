@@ -41,6 +41,21 @@ fn reserved_prefix_list() -> String {
         .join(", ")
 }
 
+/// Refuses a change to a section of an agent-written page through a memory tool.
+///
+/// A page is a set of sections that change together. One section changed on its own leaves a page that no write
+/// produced, and the next `page_put` rewrites it from a text that never held that section. The page tools are the only
+/// writers. `memory_clear_decree` is not a memory change in this sense, and does not call this.
+pub(crate) fn refuse_wiki_page_section(canonical_id: &str, tool: &str) -> Result<(), IngestError> {
+    if canonical_id.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
+        return Err(IngestError::Invalid(format!(
+            "`{canonical_id}` is a section of a wiki page, and `{tool}` does not change wiki pages. \
+            Rewrite the page with `page_put`, or remove it with `page_delete`"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a `write_revision` newer than this build speaks.
 ///
 /// An absent revision is accepted, since older clients omit it.
@@ -357,12 +372,13 @@ pub(crate) struct UpdatePlan {
 
 /// Validates the shape of an update request, before any lookup or scan.
 ///
-/// It refuses a revision this server does not know, a request that changes nothing, a
+/// It refuses a revision this server does not know, a wiki page section, a request that changes nothing, a
 /// server-written key in `metadata` or `remove_metadata`, a key named in both, and metadata changes
 /// on an ID with a reserved prefix. An empty `metadata` map or `remove_metadata` list counts as
 /// absent.
 pub(crate) fn plan_update(request: &MemoryUpdateRequest) -> Result<UpdatePlan, IngestError> {
     check_write_revision(Some(request.write_revision))?;
+    refuse_wiki_page_section(&request.canonical_id, "memory_update")?;
 
     let set_keys: HashMap<String, serde_json::Value> = request.metadata.clone().unwrap_or_default();
     let remove_keys: Vec<String> = request.remove_metadata.clone().unwrap_or_default();
@@ -1452,7 +1468,11 @@ mod tests {
 
     #[test]
     fn update_refuses_metadata_changes_on_reserved_ids_but_not_content() {
-        for prefix in RESERVED_CANONICAL_ID_PREFIXES {
+        // A wiki page section is refused whatever the update changes. The next test covers it.
+        for prefix in RESERVED_CANONICAL_ID_PREFIXES
+            .iter()
+            .filter(|p| **p != elastane_core::WIKI_PAGE_ID_PREFIX)
+        {
             let id = format!("{prefix}x");
             let mut request = update_request(&id);
             request.metadata = Some([("k".to_owned(), serde_json::json!(1))].into());
@@ -1466,6 +1486,32 @@ mod tests {
             request.content = Some("edit".to_owned());
             plan_update(&request).unwrap();
         }
+    }
+
+    #[test]
+    fn update_refuses_every_change_to_a_wiki_page_section_and_names_the_page_tools() {
+        for change in [
+            |r: &mut MemoryUpdateRequest| r.content = Some("edit".to_owned()),
+            |r: &mut MemoryUpdateRequest| r.memory_type = Some("episodic".to_owned()),
+            |r: &mut MemoryUpdateRequest| r.decree_strength = Some("binding".to_owned()),
+            |r: &mut MemoryUpdateRequest| r.metadata = Some([("k".to_owned(), serde_json::json!(1))].into()),
+            |r: &mut MemoryUpdateRequest| r.remove_metadata = Some(vec!["k".to_owned()]),
+        ] {
+            let mut request = update_request("wiki:page:notes:intro");
+            change(&mut request);
+            let err = update_err(&request);
+            assert!(
+                err.contains("wiki:page:notes:intro") && err.contains("page_put") && err.contains("page_delete"),
+                "{err}"
+            );
+        }
+        // Only the wiki namespace is refused here. Ingested sections keep the narrower rule.
+        let mut request = update_request("ingest:doc:docs:g.md:s");
+        request.content = Some("edit".to_owned());
+        plan_update(&request).unwrap();
+        assert!(refuse_wiki_page_section("wiki:page:x:y", "memory_delete").is_err());
+        assert!(refuse_wiki_page_section("wiki:other", "memory_delete").is_ok());
+        assert!(refuse_wiki_page_section("notes:wiki:page:x", "memory_delete").is_ok());
     }
 
     #[test]

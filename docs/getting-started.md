@@ -258,10 +258,12 @@ Your agent now has the following MCP tools available:
 - `memory_delete` — delete a single memory by ID
 - `memory_delete_all` — delete all memories in scope (requires explicit confirm)
 - `memory_list` — paginated list of memories
-- `page_list` — list the pages built from ingested documents
+- `page_list` — list pages, from ingested documents and from agents
 - `page_get` — read a whole page, or one section, from a single layer
+- `page_put` — write a whole markdown page into the writable layer
+- `page_delete` — remove a page from the writable layer
 - `memory_history` — timeline entries for a memory
-- `memory_stats` — per-layer counts
+- `memory_stats` — per-layer live and retired counts, by ID namespace
 - `memory_summarize` — LLM-driven memory compaction
 - `elastane_internalize` — copy a memory across layers
 - `elastane_list_tiers` — show the database's tier hierarchy

@@ -66,12 +66,13 @@ use elastane_protocol::{
     MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
     MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
     MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PageChunkDto, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest,
-    PageListResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto,
-    RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest,
-    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    MemoryUpdateRequest, MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse,
+    OrphanCandidateDto, PageChunkDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
+    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePutRequest, PagePutResponse,
+    PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -85,6 +86,10 @@ use crate::oidc::{
 use crate::page_service::{
     Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection, PageVersionFilter, PageView,
     whole_page_refusal,
+};
+use crate::page_write_service::{
+    DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageWriteError, PageWriteTarget, PutStatus,
+    ScanSettings, commit_page_delete, commit_page_put, prepare_page_put,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -374,7 +379,7 @@ fn open_manager(db_dir: &std::path::Path) -> Result<DatabaseManager, String> {
 /// (`action_class ∈ {destroy, admin}` OR `cross_tenant_blast_radius = database`).
 ///
 /// Admin endpoints are independently `always_auth` on [`admin_auth_middleware`];
-/// this list covers the seven data-plane endpoints that fall under the rule.
+/// this list covers the eight data-plane endpoints that fall under the rule.
 ///
 /// Paired with [`INSECURE_OPT_OUT_DATA_PLANE_PATHS`] in [`router`]: each
 /// data-plane endpoint must appear in exactly one of the two arrays. Adding a
@@ -385,6 +390,7 @@ const ALWAYS_AUTH_DATA_PLANE_PATHS: &[&str] = &[
     "/sync/remove-node",
     "/memory/delete",
     "/memory/delete-all",
+    "/page/delete",
     "/sync/get-cursor",
     "/sync/upsert-cursor",
     "/elastane/list-tiers",
@@ -418,6 +424,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/list",
     "/page/list",
     "/page/get",
+    "/page/put",
     "/memory/history",
     "/memory/config",
     "/memory/stats",
@@ -1132,6 +1139,7 @@ pub(crate) async fn router(
         .route("/elastane/list-layers", post(elastane_list_layers))
         .route("/memory/delete", post(memory_delete))
         .route("/memory/delete-all", post(memory_delete_all))
+        .route("/page/delete", post(page_delete))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             data_plane_always_auth_middleware,
@@ -1160,6 +1168,7 @@ pub(crate) async fn router(
         .route("/memory/list", post(memory_list))
         .route("/page/list", post(page_list))
         .route("/page/get", post(page_get))
+        .route("/page/put", post(page_put))
         .route("/memory/history", post(memory_history))
         .route("/ingest/runs/list", post(ingestion_run_list))
         .route("/memory/config", post(memory_config))
@@ -5167,6 +5176,16 @@ async fn timeline_after(
     Ok(Json(TimelineEntriesResponse { entries }))
 }
 
+/// Keeps a decree off a page section that a sync import writes, by the one rule every sync entry point shares.
+///
+/// The sync client skips a refused candidate before it retires the target's copy, so a refusal here guards a request
+/// built by hand.
+fn refuse_or_strip_page_decree(subgraph: &mut elastane_core::Subgraph) -> HandlerResult<()> {
+    let canonical_id = subgraph.canonical_id.clone();
+    elastane_engine::apply_page_decree_rule(subgraph)
+        .map_err(|refusal| (StatusCode::BAD_REQUEST, refusal.message(&canonical_id)))
+}
+
 async fn import_subgraph(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5197,6 +5216,8 @@ async fn import_subgraph(
     // `secret_scan_*` keys and may redact, and the sender's fingerprint
     // knows nothing of either.
     elastane_core::convert_subgraph_fingerprint(&mut request.subgraph);
+
+    refuse_or_strip_page_decree(&mut request.subgraph)?;
 
     if state.sync_scan_enabled {
         let allowlist = crate::secret_scan::build_scan_allowlist(
@@ -6685,6 +6706,7 @@ async fn memory_delete(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryDeleteRequest>,
 ) -> ApiResult<MemoryDeleteResponse> {
+    crate::memory_write::refuse_wiki_page_section(&request.canonical_id, "memory_delete").map_err(map_ingest_error)?;
     let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
@@ -6887,6 +6909,8 @@ fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
             Ok(PageHolderDto {
                 layer: page_layer_id(&h.layer)?,
                 live_sections: h.live_sections,
+                version: h.version,
+                writable: h.writable,
             })
         })
         .collect()
@@ -6929,6 +6953,8 @@ fn page_get_dto(view: PageView) -> HandlerResult<PageGetResponse> {
         chosen_layer: page_layer_id(&view.chosen_layer)?,
         chosen_by: view.chosen_by.as_str().to_owned(),
         holders: page_holders_dto(view.holders)?,
+        version: view.version,
+        page_frontmatter: view.frontmatter,
         sections: view.sections.into_iter().map(page_section_dto).collect(),
         page_key: view.page_key,
         title: view.title,
@@ -6949,6 +6975,7 @@ fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
                 chosen_layer: page_layer_id(&p.chosen_layer)?,
                 chosen_by: p.chosen_by.as_str().to_owned(),
                 holders: page_holders_dto(p.holders)?,
+                version: p.version,
                 page_key: p.page_key,
                 title: p.title,
                 source_url: p.source_url,
@@ -6985,10 +7012,12 @@ async fn page_list(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let actor = resolve_operator_identity(auth).identity;
     let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let writable_layer = principal_writable_layer(&state, &headers, &manager, auth)?.filter(|w| visible.contains(w));
     let ctx = PageContext {
         actor: &actor,
         stack: &stack,
         visible: &visible,
+        writable_layer: writable_layer.as_deref(),
     };
     let listing = crate::page_service::page_list(
         &ctx,
@@ -7014,10 +7043,12 @@ async fn page_get(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let actor = resolve_operator_identity(auth).identity;
     let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let writable_layer = principal_writable_layer(&state, &headers, &manager, auth)?.filter(|w| visible.contains(w));
     let ctx = PageContext {
         actor: &actor,
         stack: &stack,
         visible: &visible,
+        writable_layer: writable_layer.as_deref(),
     };
     let view = crate::page_service::page_get(
         &ctx,
@@ -7053,6 +7084,226 @@ async fn page_get(
         }
     }
     Ok(Json(response))
+}
+
+fn map_page_write_error(error: PageWriteError) -> (StatusCode, String) {
+    let status = match &error {
+        PageWriteError::Invalid(_) => StatusCode::BAD_REQUEST,
+        PageWriteError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+        PageWriteError::VersionMismatch { .. } | PageWriteError::DecreeBlocked(_) => StatusCode::CONFLICT,
+        PageWriteError::NotHeld { .. } => StatusCode::NOT_FOUND,
+        PageWriteError::Embedding(_) | PageWriteError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, error.message())
+}
+
+/// The holder fields of a page write reply: the layer a default read picks now, and every visible holder.
+struct WriteHolding {
+    chosen_layer: Option<LayerId>,
+    chosen_by: Option<String>,
+    holders: Vec<PageHolderDto>,
+    /// Why the holders could not be read after the write landed.
+    holders_error: Option<String>,
+}
+
+/// Reads who holds the page after a write that has landed.
+///
+/// The write is already committed, so a failure here must not answer as a failed write: the caller would retry, or
+/// conclude nothing was written. The reply carries the new token and says in `holders_error` that the holders could not
+/// be read, and the failure is logged.
+fn write_holding(ctx: &PageContext<'_>, page_key: &str) -> WriteHolding {
+    let read = crate::page_service::page_holding(ctx, page_key)
+        .map_err(|e| e.message())
+        .and_then(|holding| {
+            let chosen = match holding.chosen {
+                Some((layer, by)) => Some((
+                    page_layer_id(&layer).map_err(|(_, message)| message)?,
+                    by.as_str().to_owned(),
+                )),
+                None => None,
+            };
+            let holders = page_holders_dto(holding.holders).map_err(|(_, message)| message)?;
+            Ok((chosen, holders))
+        });
+    match read {
+        Ok((chosen, holders)) => {
+            let (chosen_layer, chosen_by) = chosen.unzip();
+            WriteHolding {
+                chosen_layer,
+                chosen_by,
+                holders,
+                holders_error: None,
+            }
+        }
+        Err(message) => {
+            warn!(page_key, error = %message, "a page write landed, but its holders could not be read");
+            WriteHolding {
+                chosen_layer: None,
+                chosen_by: None,
+                holders: Vec::new(),
+                holders_error: Some(format!(
+                    "the write landed, but the layers that hold the page could not be read: {message}. \
+                    Read the page with page_get to see them"
+                )),
+            }
+        }
+    }
+}
+
+fn page_put_response(layer: LayerId, outcome: PagePutOutcome, holding: WriteHolding) -> PagePutResponse {
+    let status = match outcome.status {
+        PutStatus::Written => "written",
+        PutStatus::Unchanged => "unchanged",
+        PutStatus::AlreadyApplied => "already_applied",
+    };
+    PagePutResponse {
+        layer,
+        page_key: outcome.page_key,
+        title: Some(outcome.title),
+        version: outcome.version,
+        status: status.to_owned(),
+        sections_created: outcome.created.len(),
+        sections_updated: outcome.updated.len(),
+        sections_unchanged: outcome.unchanged.len(),
+        sections_retired: outcome.retired.len(),
+        chosen_layer: holding.chosen_layer,
+        chosen_by: holding.chosen_by,
+        holders: holding.holders,
+        holders_error: holding.holders_error,
+    }
+}
+
+fn page_delete_response(layer: LayerId, outcome: PageDeleteOutcome, holding: WriteHolding) -> PageDeleteResponse {
+    let status = match outcome.status {
+        DeleteStatus::Deleted => "deleted",
+        DeleteStatus::AlreadyApplied => "already_applied",
+    };
+    PageDeleteResponse {
+        layer,
+        page_key: outcome.page_key,
+        version: outcome.version,
+        status: status.to_owned(),
+        sections_retired: outcome.retired.len(),
+        chosen_layer: holding.chosen_layer,
+        chosen_by: holding.chosen_by,
+        holders: holding.holders,
+        holders_error: holding.holders_error,
+    }
+}
+
+/// Writes a whole page into the caller's own writable layer. A thin adapter over the page write service.
+///
+/// The layer is the caller's own. The request names none, and the first write into a layer creates it. The text is
+/// scanned, chunked and embedded before the lock is taken, as `memory_add` does. The version check, the writes and the
+/// timeline entries run under the lock, so one `page_put` is atomic against every other write.
+#[tracing::instrument(level = "info", skip_all, name = "page_put", fields(slug = %request.slug, feature = "ingestion"))]
+async fn page_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PagePutRequest>,
+) -> ApiResult<PagePutResponse> {
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+
+    // Resolve the layer, provision it on a first write, and refuse an unauthorized caller before the text is scanned
+    // or embedded.
+    let (layer_id, allowlist_records) = resolve_layer_and_allowlist(&headers, &state, None, auth, true)?;
+    let write_provenance = {
+        let manager = lock_manager(&state)?;
+        check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?
+    };
+    let allowlist = crate::secret_scan::build_scan_allowlist(&allowlist_records, Some(&layer_id), None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let prepared = prepare_page_put(&PagePutInput {
+        slug: &request.slug,
+        markdown: &request.markdown,
+        scan: ScanSettings {
+            allowlist: &allowlist,
+            policy: state.secret_scan_policy,
+            context_chars: state.secret_scan_context_chars,
+        },
+        embedder: state.embedding_provider.as_deref(),
+        embedding_config_id: state.embedding_config_id,
+    })
+    .await
+    .map_err(map_page_write_error)?;
+
+    let mut manager = lock_manager(&state)?;
+    // The audit actor is always server-derived from the verified identity.
+    let actor = resolve_operator_identity(auth).identity;
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(write_provenance);
+
+    let outcome = commit_page_put(
+        &PageWriteTarget {
+            stack: &stack,
+            layer_id: layer_id.as_str(),
+            actor: &actor,
+        },
+        &request.expected_version,
+        &prepared,
+    )
+    .map_err(map_page_write_error)?;
+
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+        writable_layer: Some(layer_id.as_str()),
+    };
+    let holding = write_holding(&ctx, &outcome.page_key);
+    Ok(Json(page_put_response(layer_id, outcome, holding)))
+}
+
+/// Retires every live section of a page in the caller's own writable layer. A thin adapter over the page write service.
+///
+/// It never reaches another layer's copy. A retry after a lost reply reports the delete as already applied only when no
+/// other visible layer holds the page.
+#[tracing::instrument(level = "info", skip_all, name = "page_delete", fields(slug = %request.slug))]
+async fn page_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageDeleteRequest>,
+) -> ApiResult<PageDeleteResponse> {
+    let mut manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+
+    // A delete provisions no layer: a caller with none holds no page.
+    let layer_id = resolve_writable_layer(&headers, &mut manager, &state, None, auth, false)?;
+    let write_provenance = check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+    let actor = resolve_operator_identity(auth).identity;
+
+    let timeline_db = manager.open_timeline().map_err(map_error)?;
+    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
+    stack.set_timeline(Arc::new(timeline));
+    stack.set_write_provenance(write_provenance);
+
+    let outcome = commit_page_delete(
+        &PageWriteTarget {
+            stack: &stack,
+            layer_id: layer_id.as_str(),
+            actor: &actor,
+        },
+        &visible,
+        &request.slug,
+        &request.expected_version,
+    )
+    .map_err(map_page_write_error)?;
+
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+        writable_layer: Some(layer_id.as_str()),
+    };
+    let holding = write_holding(&ctx, &outcome.page_key);
+    Ok(Json(page_delete_response(layer_id, outcome, holding)))
 }
 
 /// Reads a string property off a node's exported properties, if present.
@@ -7780,12 +8031,28 @@ async fn memory_stats(
         total_memories += count;
         let lid = LayerId::new(layer_id)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
-        per_layer.push(LayerStatsDto { layer_id: lid, count });
+        // Retired copies are never purged, so their count per namespace is what shows a rewrite-heavy layer growing.
+        let by_namespace = elastane_engine::namespace_stats::layer_namespace_stats(layer).map_err(map_error)?;
+        per_layer.push(LayerStatsDto {
+            layer_id: lid,
+            count,
+            retired: by_namespace.retired,
+            namespaces: by_namespace
+                .namespaces
+                .into_iter()
+                .map(|n| NamespaceStatsDto {
+                    namespace: n.namespace.to_owned(),
+                    live: n.live,
+                    retired: n.retired,
+                })
+                .collect(),
+        });
     }
 
     Ok(Json(MemoryStatsResponse {
         total_memories,
         per_layer,
+        timeline_bytes: manager.timeline_size_bytes(),
     }))
 }
 
@@ -8014,6 +8281,19 @@ async fn memory_import(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(mut request): Json<MemoryImportRequest>,
 ) -> ApiResult<MemoryImportResponse> {
+    // One imported section would form a version of its page that wins page resolution over the full page in the target
+    // layer, and a carried decree would win the whole page. The root is checked, so an exported fact that points at
+    // chunks still imports.
+    if let Some(remedy) = elastane_core::page_owned_remedy(&request.subgraph.canonical_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`{}` is a section of a page, and importing one section would write a partial page. Instead, {remedy}",
+                request.subgraph.canonical_id
+            ),
+        ));
+    }
+
     // An export from an older instance carries an earlier-rule fingerprint.
     elastane_core::convert_subgraph_fingerprint(&mut request.subgraph);
 
@@ -8402,7 +8682,9 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
         }
         elastane_engine::Error::NotADecree { .. } => StatusCode::CONFLICT,
         elastane_engine::Error::NotCertified { .. } => StatusCode::CONFLICT,
-        elastane_engine::Error::SharedLayerInvalid { .. } => StatusCode::BAD_REQUEST,
+        elastane_engine::Error::SharedLayerInvalid { .. } | elastane_engine::Error::PageOwnedOperation { .. } => {
+            StatusCode::BAD_REQUEST
+        }
         elastane_engine::Error::SharedLayerConflict { .. }
         | elastane_engine::Error::ConfirmationRequired { .. }
         | elastane_engine::Error::NotAnIdentityLayer { .. } => StatusCode::CONFLICT,
@@ -10154,6 +10436,7 @@ mod tests {
                     .route("/elastane/list-layers", post(elastane_list_layers))
                     .route("/memory/delete", post(memory_delete))
                     .route("/memory/delete-all", post(memory_delete_all))
+                    .route("/page/delete", post(page_delete))
                     .layer(axum::middleware::from_fn_with_state(
                         state.clone(),
                         data_plane_always_auth_middleware,
@@ -10182,6 +10465,7 @@ mod tests {
                     .route("/memory/list", post(memory_list))
                     .route("/page/list", post(page_list))
                     .route("/page/get", post(page_get))
+                    .route("/page/put", post(page_put))
                     .route("/memory/history", post(memory_history))
                     .route("/ingest/runs/list", post(ingestion_run_list))
                     .route("/memory/config", post(memory_config))
@@ -11138,6 +11422,774 @@ mod tests {
             serde_json::json!({ "target": "ingest:doc:docs:many.md", "anchor": "s0" }),
         );
         assert_eq!(resp.status(), 200);
+    }
+
+    // ── page writes ─────────────────────────────────────────────────
+
+    const NOTES: &str = "# Notes\n\nIntro text.\n\n## Setup\n\nSetup text.\n";
+
+    fn page_put_body(slug: &str, markdown: &str, expected_version: &str) -> serde_json::Value {
+        serde_json::json!({ "slug": slug, "markdown": markdown, "expected_version": expected_version })
+    }
+
+    /// Puts a page and returns the status with the parsed JSON reply, or the text of a refusal.
+    fn put_page(server: &TestServer, slug: &str, markdown: &str, expected: &str) -> (u16, serde_json::Value) {
+        let resp = post_page(server, "/page/put", page_put_body(slug, markdown, expected));
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    fn get_page(server: &TestServer, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let resp = post_page(server, "/page/get", body);
+        let status = resp.status().as_u16();
+        let text = resp.text().unwrap_or_default();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    #[test]
+    fn page_put_writes_the_callers_own_layer_and_replies_with_the_version_and_every_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let (status, put) = put_page(&server, "notes", NOTES, "absent");
+        assert_eq!(status, 200, "{put}");
+        assert_eq!(put["page_key"], "wiki:page:notes");
+        assert_eq!(put["layer"], "alice");
+        assert_eq!(put["status"], "written");
+        assert_eq!(put["title"], "Notes");
+        assert_eq!(put["sections_created"], 2);
+        assert_eq!(put["sections_retired"], 0);
+        let version = put["version"].as_str().unwrap().to_owned();
+        assert!(version.starts_with("v1:"), "{version}");
+        // Nothing else holds the page, so a read chooses the layer just written.
+        assert_eq!(put["chosen_layer"], "alice");
+        assert_eq!(put["chosen_by"], "priority");
+        assert_eq!(put["holders"].as_array().unwrap().len(), 1);
+        assert_eq!(put["holders"][0]["layer"], "alice");
+        assert_eq!(put["holders"][0]["live_sections"], 2);
+        assert_eq!(put["holders"][0]["writable"], true);
+        assert_eq!(put["holders"][0]["version"], version);
+
+        // The read side returns the same token for the layer, and the sections as written.
+        let (status, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 200, "{page}");
+        assert_eq!(page["version"], version);
+        assert_eq!(page["holders"][0]["version"], version);
+        assert_eq!(page["holders"][0]["writable"], true);
+        let anchors: Vec<&str> = page["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["anchor"].as_str().unwrap())
+            .collect();
+        assert_eq!(anchors, vec!["notes", "notes/setup"]);
+        assert_eq!(page["sections"][1]["text"], "Setup text.");
+
+        // The listing carries the token and the mark too.
+        let resp = post_page(&server, "/page/list", serde_json::json!({}));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages[0].version.as_deref(), Some(version.as_str()));
+        assert!(listing.pages[0].holders[0].writable);
+
+        // Every section write is on the timeline, with the actor the server derived.
+        let resp = post_page(
+            &server,
+            "/memory/history",
+            serde_json::json!({ "canonical_id": "wiki:page:notes:notes/setup" }),
+        );
+        let history: serde_json::Value = resp.json().unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{history}");
+        assert_eq!(entries[0]["layer"], "alice");
+        assert_ne!(entries[0]["actor"], "agent", "the actor is never taken from the caller");
+    }
+
+    #[test]
+    fn page_put_replaces_by_heading_retires_what_a_new_version_drops_and_keeps_an_unchanged_page_still() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let (_, first) = put_page(&server, "notes", NOTES, "absent");
+        let v1 = first["version"].as_str().unwrap().to_owned();
+
+        // The same text with the current version changes nothing and keeps the version.
+        let (status, same) = put_page(&server, "notes", NOTES, &v1);
+        assert_eq!(status, 200, "{same}");
+        assert_eq!(same["status"], "unchanged");
+        assert_eq!(same["version"], v1);
+
+        // A new version that drops the second heading retires it.
+        let (status, second) = put_page(&server, "notes", "# Notes\n\nIntro text, edited.\n", &v1);
+        assert_eq!(status, 200, "{second}");
+        assert_eq!(second["status"], "written");
+        assert_eq!(second["sections_updated"], 1);
+        assert_eq!(second["sections_retired"], 1);
+        let v2 = second["version"].as_str().unwrap().to_owned();
+        assert_ne!(v1, v2);
+        let (_, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(page["section_count"], 1);
+        assert_eq!(page["version"], v2);
+
+        // A first put of a page the layer holds is a conflict, whatever its text.
+        let (status, text) = put_page(&server, "notes", NOTES, "absent");
+        assert_eq!(status, 409, "{text}");
+    }
+
+    #[test]
+    fn page_put_refuses_a_stale_version_naming_the_current_one_and_reports_a_retry_as_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let (_, first) = put_page(&server, "notes", NOTES, "absent");
+        let v1 = first["version"].as_str().unwrap().to_owned();
+        let theirs = "# Notes\n\nTheir intro.\n";
+        let (status, landed) = put_page(&server, "notes", theirs, &v1);
+        assert_eq!(status, 200, "{landed}");
+        let v2 = landed["version"].as_str().unwrap().to_owned();
+
+        // An edit made on v1 with other text is a conflict that names the version to read again.
+        let (status, text) = put_page(&server, "notes", "# Notes\n\nOur intro.\n", &v1);
+        assert_eq!(status, 409, "{text}");
+        let text = text.as_str().unwrap();
+        assert!(text.contains(&v2) && text.contains(&v1), "{text}");
+        assert!(text.contains("Read the page again"), "{text}");
+
+        // The same request as the one that landed is a retry: success, nothing written.
+        let (status, retry) = put_page(&server, "notes", theirs, &v1);
+        assert_eq!(status, 200, "{retry}");
+        assert_eq!(retry["status"], "already_applied");
+        assert_eq!(retry["version"], v2);
+        assert_eq!(retry["sections_created"], 0);
+        assert_eq!(retry["sections_updated"], 0);
+
+        // A first put that already landed is a retry as well.
+        let (status, again) = put_page(&server, "other", NOTES, "absent");
+        assert_eq!(status, 200, "{again}");
+        let (status, again) = put_page(&server, "other", NOTES, "absent");
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(again["status"], "already_applied");
+    }
+
+    #[test]
+    fn page_put_refuses_bad_input_loudly_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+
+        for (slug, markdown, fragment) in [
+            ("C++", NOTES, "wiki:page:C++"),
+            ("notes", "", "empty text"),
+            ("notes", "---\ntitle: Only\n---\n", "no body"),
+            ("notes", "# A\n\none\n\n# A\n\ntwo\n", "one anchor"),
+            ("notes", "---\n_decree_strength: binding\n---\n# A\n\ntext\n", "decree"),
+            ("notes", "---\ntitle: [unclosed\n---\n# A\n\ntext\n", "frontmatter"),
+        ] {
+            let (status, text) = put_page(&server, slug, markdown, "absent");
+            assert_eq!(status, 400, "{slug} {markdown:?}: {text}");
+            assert!(text.as_str().unwrap().contains(fragment), "{fragment}: {text}");
+        }
+        // An oversize page is a 413 that names the bound.
+        let many: String = (0..=crate::page_service::PAGE_MAX_CHUNKS)
+            .map(|n| format!("# S{n}\n\nx\n\n"))
+            .collect();
+        let (status, text) = put_page(&server, "big", &many, "absent");
+        assert_eq!(status, 413, "{text}");
+        assert!(text.as_str().unwrap().contains("chunk limit"), "{text}");
+
+        // The version is required, and the request takes no target layer and no actor.
+        for body in [
+            serde_json::json!({ "slug": "notes", "markdown": NOTES }),
+            serde_json::json!({ "slug": "notes", "markdown": NOTES, "expected_version": "absent", "layer_id": "shared" }),
+            serde_json::json!({ "slug": "notes", "markdown": NOTES, "expected_version": "absent", "actor": "me" }),
+        ] {
+            let resp = post_page(&server, "/page/put", body.clone());
+            assert!(resp.status().is_client_error(), "{body}");
+        }
+        let (status, text) = put_page(&server, "notes", NOTES, "");
+        assert_eq!(status, 400, "{text}");
+        assert!(text.as_str().unwrap().contains("expected_version"), "{text}");
+
+        let (status, _) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 404, "nothing was written");
+    }
+
+    #[test]
+    fn page_get_returns_the_raw_frontmatter_block_beside_the_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let markdown = "---\ntitle: Field Notes\nVersion: 1.10\n---\n# Heading\n\nBody text.\n";
+        let (status, put) = put_page(&server, "notes", markdown, "absent");
+        assert_eq!(status, 200, "{put}");
+        assert_eq!(put["title"], "Field Notes");
+
+        let (_, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(page["page_frontmatter"], "title: Field Notes\nVersion: 1.10");
+        assert_eq!(page["title"], "Field Notes");
+        // A read by anchor carries the block too, so a section read can seed a full rewrite.
+        let (_, section) = get_page(
+            &server,
+            serde_json::json!({ "target": "wiki:page:notes", "anchor": "heading" }),
+        );
+        assert_eq!(section["page_frontmatter"], "title: Field Notes\nVersion: 1.10");
+
+        // Putting the block back changes nothing. A page without frontmatter carries none.
+        let (status, again) = put_page(&server, "notes", markdown, page["version"].as_str().unwrap());
+        assert_eq!(status, 200, "{again}");
+        assert_eq!(again["status"], "unchanged");
+        let (_, plain) = put_page(&server, "plain", NOTES, "absent");
+        assert_eq!(plain["status"], "written");
+        let (_, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:plain" }));
+        assert!(page.get("page_frontmatter").is_none(), "{page}");
+    }
+
+    #[test]
+    fn a_draft_hidden_by_a_shared_copy_is_reported_marked_and_read_by_naming_its_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        // A curator's copy of the same page sits in the layer that outranks the writer's.
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "wiki:page:notes:notes", 0, "Curated intro.");
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let (status, put) = put_page(&server, "notes", NOTES, "absent");
+        assert_eq!(status, 200, "{put}");
+        let draft_version = put["version"].as_str().unwrap().to_owned();
+        // The reply says where a default read goes, which is not the layer written.
+        assert_eq!(put["layer"], "alice");
+        assert_eq!(put["chosen_layer"], "shared");
+        assert_eq!(put["chosen_by"], "priority");
+        let holders = put["holders"].as_array().unwrap();
+        assert_eq!(holders.len(), 2);
+        assert_eq!(holders[0]["layer"], "shared");
+        assert_eq!(holders[0]["live_sections"], 1);
+        assert!(
+            holders[0].get("writable").is_none(),
+            "the curator's layer is not marked"
+        );
+        assert_eq!(holders[1]["layer"], "alice");
+        assert_eq!(holders[1]["live_sections"], 2);
+        assert_eq!(holders[1]["writable"], true);
+        assert_eq!(holders[1]["version"], draft_version);
+
+        // A later session finds the draft on read: the default read shows the curated copy, with the mark.
+        let (_, page) = get_page(&server, serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(page["chosen_layer"], "shared");
+        assert_eq!(page["sections"][0]["text"], "Curated intro.");
+        assert_ne!(page["version"], draft_version, "the token is the chosen layer's");
+        assert_eq!(page["holders"][1]["writable"], true);
+        assert_eq!(page["holders"][1]["version"], draft_version);
+
+        // Naming the writable layer reads the draft, with the token a next put needs.
+        let (_, draft) = get_page(
+            &server,
+            serde_json::json!({ "target": "wiki:page:notes", "layer_id": "alice" }),
+        );
+        assert_eq!(draft["chosen_by"], "explicit");
+        assert_eq!(draft["version"], draft_version);
+        assert_eq!(draft["section_count"], 2);
+        let resp = post_page(&server, "/page/list", serde_json::json!({ "layer_id": "alice" }));
+        let listing: PageListResponse = resp.json().unwrap();
+        assert_eq!(listing.pages[0].version.as_deref(), Some(draft_version.as_str()));
+
+        // The next put on the draft's token lands, and the curated copy is untouched.
+        let (status, next) = put_page(&server, "notes", "# Notes\n\nDraft v2.\n", &draft_version);
+        assert_eq!(status, 200, "{next}");
+        assert_eq!(next["chosen_layer"], "shared");
+        let (_, curated) = get_page(
+            &server,
+            serde_json::json!({ "target": "wiki:page:notes", "layer_id": "shared" }),
+        );
+        assert_eq!(curated["sections"][0]["text"], "Curated intro.");
+        assert_eq!(curated["section_count"], 1);
+
+        // The shared token is no key to the writer's layer.
+        let shared_version = page["version"].as_str().unwrap();
+        let (status, text) = put_page(&server, "notes", "# Notes\n\nOther.\n", shared_version);
+        assert_eq!(status, 409, "{text}");
+    }
+
+    #[test]
+    fn a_memory_update_or_delete_of_a_wiki_page_section_is_refused_and_a_decree_clear_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let post = |path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", &session)
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.text().unwrap_or_default())
+        };
+        let (status, text) = post("/page/put", page_put_body("notes", NOTES, "absent"));
+        assert_eq!(status, 200, "{text}");
+        let page_key_section = "wiki:page:notes:notes/setup";
+
+        for (path, body, tool, remedy) in [
+            (
+                "/memory/update",
+                serde_json::json!({ "canonical_id": page_key_section, "actor": "a", "content": "x" }),
+                "memory_update",
+                "page_put",
+            ),
+            (
+                "/memory/update",
+                serde_json::json!({
+                    "canonical_id": page_key_section, "actor": "a", "decree_strength": "binding"
+                }),
+                "memory_update",
+                "page_put",
+            ),
+            (
+                "/memory/delete",
+                serde_json::json!({ "canonical_id": page_key_section, "actor": "a" }),
+                "memory_delete",
+                "page_delete",
+            ),
+            (
+                "/memory/delete",
+                serde_json::json!({ "canonical_id": page_key_section, "actor": "a", "layer_id": "alice" }),
+                "memory_delete",
+                "page_delete",
+            ),
+        ] {
+            let (status, text) = post(path, body);
+            assert_eq!(status, 400, "{path}: {text}");
+            assert!(
+                text.contains(page_key_section) && text.contains(tool) && text.contains(remedy),
+                "{path}: {text}"
+            );
+        }
+        // The section is untouched by every refused call.
+        let (status, text) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 200, "{text}");
+        assert!(text.contains("Setup text."), "{text}");
+
+        // Clearing a decree stays allowed: on a section without one it is the usual conflict, not the page refusal.
+        let (status, text) = post(
+            "/memory/clear-decree",
+            serde_json::json!({ "canonical_id": page_key_section, "actor": "a" }),
+        );
+        assert_eq!(status, 409, "{text}");
+        assert!(!text.contains("page_put"), "{text}");
+    }
+
+    #[test]
+    fn page_delete_retires_the_callers_copy_and_never_reaches_a_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "wiki:page:curated:intro", 0, "Curated.");
+            insert_page_chunk(layer, "wiki:page:both:intro", 0, "Both, curated.");
+        });
+        let token = store_token_for_identity(dir.path(), "alice@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let session = open_session(&server, &client, &token, "alice@test.com");
+        let post = |path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", &session)
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text)),
+            )
+        };
+
+        let (_, first) = post("/page/put", page_put_body("notes", NOTES, "absent"));
+        let v1 = first["version"].as_str().unwrap().to_owned();
+        let (status, second) = post("/page/put", page_put_body("notes", "# Notes\n\nIntro, edited.\n", &v1));
+        assert_eq!(status, 200, "{second}");
+        let v2 = second["version"].as_str().unwrap().to_owned();
+
+        // A delete on a stale token is a conflict that names the current version.
+        let (status, text) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": v1 }),
+        );
+        assert_eq!(status, 409, "{text}");
+        assert!(text.as_str().unwrap().contains(&v2), "{text}");
+
+        // The delete retires the live sections and replies with who still holds the page.
+        let (status, deleted) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": v2 }),
+        );
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["status"], "deleted");
+        assert_eq!(deleted["layer"], "alice");
+        assert_eq!(deleted["version"], "absent");
+        assert_eq!(deleted["sections_retired"], 1);
+        assert!(deleted.get("chosen_layer").is_none(), "{deleted}");
+        assert_eq!(deleted["holders"], serde_json::json!([]));
+        let (status, _) = post("/page/get", serde_json::json!({ "target": "wiki:page:notes" }));
+        assert_eq!(status, 404);
+
+        // A retry after a lost reply is already applied, and changes nothing.
+        let (status, retry) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": v2 }),
+        );
+        assert_eq!(status, 200, "{retry}");
+        assert_eq!(retry["status"], "already_applied");
+        assert_eq!(retry["sections_retired"], 0);
+
+        // A page only a shared layer holds cannot be deleted from here. The reply names the holder.
+        let (status, text) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "curated", "expected_version": "v1:whatever" }),
+        );
+        assert_eq!(status, 404, "{text}");
+        let text = text.as_str().unwrap();
+        assert!(text.contains("`shared`") && text.contains("own layer only"), "{text}");
+        let (status, curated) = post("/page/get", serde_json::json!({ "target": "wiki:page:curated" }));
+        assert_eq!(status, 200, "the shared copy is still live: {curated}");
+
+        // A page the writer's copy and a shared copy both hold: the delete takes the writer's and leaves the other,
+        // and the retry is refused rather than reported as applied.
+        let (_, both) = post("/page/put", page_put_body("both", "# Intro\n\nMine.\n", "absent"));
+        let mine = both["version"].as_str().unwrap().to_owned();
+        assert_eq!(both["chosen_layer"], "shared");
+        let (status, deleted) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "both", "expected_version": mine }),
+        );
+        assert_eq!(status, 200, "{deleted}");
+        assert_eq!(deleted["chosen_layer"], "shared");
+        assert_eq!(deleted["holders"].as_array().unwrap().len(), 1);
+        assert_eq!(deleted["holders"][0]["layer"], "shared");
+        let (status, text) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "both", "expected_version": mine }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.as_str().unwrap().contains("`shared`"), "{text}");
+
+        // A page nobody holds, a bad slug and a missing version are each refused.
+        let (status, text) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "ghost", "expected_version": "absent" }),
+        );
+        assert_eq!(status, 404, "{text}");
+        assert!(text.as_str().unwrap().contains("check the slug"), "{text}");
+        let (status, _) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "Not Normal", "expected_version": "absent" }),
+        );
+        assert_eq!(status, 400);
+        let (status, _) = post("/page/delete", serde_json::json!({ "slug": "notes" }));
+        assert!(status == 422 || status == 400, "{status}");
+        let (status, _) = post(
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": "absent", "layer_id": "shared" }),
+        );
+        assert!(
+            status == 422 || status == 400,
+            "a delete takes no target layer: {status}"
+        );
+
+        // The delete is on the always-authenticated list: no token, no delete.
+        let resp = client
+            .post(url_of(&server, "/page/delete"))
+            .json(&serde_json::json!({ "slug": "notes", "expected_version": v2 }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+
+    #[test]
+    fn a_write_that_landed_answers_success_when_its_holders_cannot_be_read() {
+        // The visible list names a layer the stack lacks, so the read after the write fails.
+        let stack = elastane_engine::LayerStack::new();
+        let visible = vec!["ghost".to_owned()];
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+            writable_layer: None,
+        };
+        let holding = write_holding(&ctx, "wiki:page:notes");
+        assert!(holding.holders.is_empty() && holding.chosen_layer.is_none());
+        let error = holding.holders_error.expect("the failure is reported, not dropped");
+        assert!(error.contains("the write landed") && error.contains("ghost"), "{error}");
+    }
+
+    #[test]
+    fn page_delete_acts_on_each_principals_own_layer_only() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_user_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let alice_session = open_session(&server, &client, &alice_token, "alice@test.com");
+        let bob_session = open_session(&server, &client, &bob_token, "bob@test.com");
+        let post_as = |token: &str, session: &str, path: &str, body: serde_json::Value| {
+            let resp = client
+                .post(url_of(&server, path))
+                .header("Authorization", format!("Bearer {token}"))
+                .header("x-elastane-session", session)
+                .json(&body)
+                .send()
+                .unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().unwrap_or_default();
+            (
+                status,
+                serde_json::from_str::<serde_json::Value>(&text).unwrap_or(serde_json::Value::String(text)),
+            )
+        };
+
+        let (status, put) = post_as(
+            &alice_token,
+            &alice_session,
+            "/page/put",
+            page_put_body("notes", NOTES, "absent"),
+        );
+        assert_eq!(status, 200, "{put}");
+        assert_eq!(put["layer"], "alice");
+        let version = put["version"].as_str().unwrap().to_owned();
+
+        // Bob's delete reaches bob's layer only. It holds no copy, and alice's page is left alone.
+        let (status, text) = post_as(
+            &bob_token,
+            &bob_session,
+            "/page/delete",
+            serde_json::json!({ "slug": "notes", "expected_version": version }),
+        );
+        assert_eq!(status, 404, "{text}");
+        let (status, page) = post_as(
+            &alice_token,
+            &alice_session,
+            "/page/get",
+            serde_json::json!({ "target": "wiki:page:notes" }),
+        );
+        assert_eq!(status, 200, "{page}");
+    }
+
+    #[test]
+    fn memory_import_refuses_a_page_owned_root_and_names_the_remedy_per_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let import = |canonical_id: &str| {
+            let resp = client
+                .post(format!("{}/memory/import", server.base_url))
+                .json(&serde_json::json!({
+                    "layer_id": "alice",
+                    "actor": "alice",
+                    "subgraph": {
+                        "canonical_id": canonical_id,
+                        "label": "Memory",
+                        "properties": {
+                            "canonical_id": { "String": canonical_id },
+                            "body": { "String": "text" }
+                        },
+                        "edges": []
+                    },
+                }))
+                .send()
+                .unwrap();
+            (resp.status().as_u16(), resp.text().unwrap_or_default())
+        };
+
+        for (id, remedy) in [
+            ("wiki:page:notes:intro", "page_publish"),
+            (
+                "ingest:doc:docs:guide.md:intro",
+                "ingest the source into the target layer",
+            ),
+            ("page:notes", "page path"),
+        ] {
+            let (status, text) = import(id);
+            assert_eq!(status, 400, "{id}: {text}");
+            assert!(text.contains(id) && text.contains(remedy), "{id}: {text}");
+            assert!(
+                export_subgraph_node(&server, &client, "alice", id).is_none(),
+                "{id} was not written"
+            );
+        }
+        // The root decides. A commit node and an ordinary fact still import.
+        for id in ["ingest:commit:repo:abc", "notes:plain"] {
+            let (status, text) = import(id);
+            assert_eq!(status, 200, "{id}: {text}");
+            assert!(export_subgraph_node(&server, &client, "alice", id).is_some());
+        }
+    }
+
+    #[test]
+    fn sync_import_refuses_a_binding_decree_on_a_page_section_and_strips_an_advisory_one() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let import = |canonical_id: &str, decree: Option<&str>| {
+            let mut properties = serde_json::json!({
+                "canonical_id": { "String": canonical_id },
+                "body": { "String": "text" }
+            });
+            if let Some(strength) = decree {
+                properties["_decree_strength"] = serde_json::json!({ "String": strength });
+                properties["_decree_by"] = serde_json::json!({ "String": "curator" });
+            }
+            let resp = client
+                .post(format!("{}/sync/import-subgraph", server.base_url))
+                .json(&serde_json::json!({
+                    "layer_id": "alice",
+                    "subgraph": {
+                        "canonical_id": canonical_id,
+                        "label": "Memory",
+                        "properties": properties,
+                        "edges": []
+                    },
+                    "metadata": {}
+                }))
+                .send()
+                .unwrap();
+            (resp.status().as_u16(), resp.text().unwrap_or_default())
+        };
+
+        // A binding decree on a page-owned root is refused, and nothing is written.
+        for id in ["wiki:page:notes:intro", "ingest:doc:docs:guide.md:intro", "page:notes"] {
+            let (status, text) = import(id, Some("binding"));
+            assert_eq!(status, 400, "{id}: {text}");
+            assert!(
+                text.contains("binding decree") && text.contains("memory_clear_decree"),
+                "{id}: {text}"
+            );
+            assert!(export_subgraph_node(&server, &client, "alice", id).is_none());
+        }
+
+        // A decree that cannot be read is refused the same way.
+        let (status, text) = import("wiki:page:notes:bad", Some("mandatory"));
+        assert_eq!(status, 400, "{text}");
+        assert!(
+            text.contains("cannot be read") && text.contains("_decree_strength"),
+            "{text}"
+        );
+        assert!(export_subgraph_node(&server, &client, "alice", "wiki:page:notes:bad").is_none());
+
+        // An advisory decree is stripped and the copy is marked, as internalize marks its copies.
+        let (status, text) = import("wiki:page:notes:advisory", Some("advisory"));
+        assert_eq!(status, 200, "{text}");
+        let stored = export_subgraph_node(&server, &client, "alice", "wiki:page:notes:advisory").unwrap();
+        let keys: Vec<&String> = stored["properties"].as_object().unwrap().keys().collect();
+        assert!(keys.iter().all(|k| !k.starts_with("_decree_")), "{keys:?}");
+        assert_eq!(
+            stored["properties"]["_provenance_derived_from_decree"]["String"],
+            "advisory"
+        );
+
+        // A page section with no decree, and any other node with a binding one, replicate as they are.
+        let (status, text) = import("wiki:page:notes:plain", None);
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = import("notes:decreed", Some("binding"));
+        assert_eq!(status, 200, "{text}");
+        let stored = export_subgraph_node(&server, &client, "alice", "notes:decreed").unwrap();
+        assert_eq!(stored["properties"]["_decree_strength"]["String"], "binding");
+    }
+
+    #[test]
+    fn internalize_refuses_a_page_owned_id_and_names_the_remedy() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "wiki:page:notes:intro", 0, "Curated.");
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Ingested.");
+            insert_node(layer, "fact-1", "plain fact", None);
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let internalize = |id: &str| {
+            let resp = client
+                .post(format!("{}/internalize", server.base_url))
+                .json(&serde_json::json!({
+                    "canonical_id": id,
+                    "source_layer_id": "shared",
+                    "target_layer_id": "alice",
+                    "actor": "alice",
+                    "text_override": null
+                }))
+                .send()
+                .unwrap();
+            (resp.status().as_u16(), resp.text().unwrap_or_default())
+        };
+
+        let (status, text) = internalize("wiki:page:notes:intro");
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("page_publish") && text.contains("internalize"), "{text}");
+        let (status, text) = internalize("ingest:doc:docs:guide.md:intro");
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("ingest the source"), "{text}");
+        assert!(
+            export_subgraph_node(&server, &client, "alice", "wiki:page:notes:intro").is_none(),
+            "no section was copied"
+        );
+        // An ordinary node still internalizes.
+        let (status, text) = internalize("fact-1");
+        assert_eq!(status, 200, "{text}");
+    }
+
+    #[test]
+    fn memory_stats_counts_live_and_retired_nodes_per_namespace_and_reports_the_timeline_size() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Ingested.");
+            insert_node(layer, "plain-note", "plain", None);
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+        let (_, first) = put_page(&server, "notes", NOTES, "absent");
+        let v1 = first["version"].as_str().unwrap().to_owned();
+        // An edit retires the changed section's earlier copy, and a dropped section is retired too.
+        let (status, _) = put_page(&server, "notes", "# Notes\n\nIntro, edited.\n", &v1);
+        assert_eq!(status, 200);
+
+        let resp = post_page(&server, "/memory/stats", serde_json::json!({}));
+        assert_eq!(resp.status(), 200);
+        let stats: MemoryStatsResponse = resp.json().unwrap();
+        let rows = |layer: &str| -> Vec<(String, u64, u64)> {
+            stats
+                .per_layer
+                .iter()
+                .find(|l| l.layer_id.as_str() == layer)
+                .unwrap()
+                .namespaces
+                .iter()
+                .map(|n| (n.namespace.clone(), n.live, n.retired))
+                .collect()
+        };
+        assert_eq!(
+            rows("shared"),
+            vec![("ingest:doc:".to_owned(), 1, 0), ("other".to_owned(), 1, 0)]
+        );
+        assert_eq!(rows("alice"), vec![("wiki:page:".to_owned(), 1, 2)]);
+        let alice = stats.per_layer.iter().find(|l| l.layer_id.as_str() == "alice").unwrap();
+        assert_eq!(alice.retired, 2);
+        assert!(stats.timeline_bytes.unwrap_or(0) > 0, "{:?}", stats.timeline_bytes);
     }
 
     #[test]
@@ -19375,12 +20427,12 @@ mod tests {
             always.is_disjoint(&opt_out),
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
-        assert_eq!(always.len(), 7, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 29, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(always.len(), 8, "always-auth data-plane set size drifted");
+        assert_eq!(opt_out.len(), 30, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            36,
-            "total data-plane endpoint count drifted from audited surface (36)"
+            38,
+            "total data-plane endpoint count drifted from audited surface (38)"
         );
     }
 

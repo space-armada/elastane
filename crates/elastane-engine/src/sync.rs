@@ -9,7 +9,10 @@ use reqwest::blocking::Client;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use elastane_core::{ImportMetadata, Layer, LayerId, Subgraph, SyncCursor, SyncMetadata};
+use elastane_core::{
+    DecreeStrength, ImportMetadata, Layer, LayerId, Subgraph, SyncCursor, SyncMetadata, decree_strength_from,
+    is_page_owned_id,
+};
 use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, InsertEdgeRequest, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
     LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse,
@@ -85,7 +88,83 @@ pub struct SyncReport {
     pub deleted: usize,
     pub edges_imported: usize,
     pub dropped_edges: Vec<(String, String)>,
+    /// Page-owned nodes the run left alone because the source copy holds a binding decree. The target's copy is
+    /// untouched. See [`PAGE_DECREE_SKIP_REMEDY`].
+    pub page_decrees_skipped: Vec<String>,
+    /// Page-owned nodes the run left alone because the source copy holds a `_decree_strength` that cannot be read. The
+    /// target's copy is untouched. See [`PAGE_DECREE_MALFORMED_REMEDY`].
+    pub page_decrees_malformed: Vec<String>,
 }
+
+/// Why a page-owned node may not be written with the decree it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageDecreeRefusal {
+    /// The node holds a binding decree.
+    Binding,
+    /// The node's `_decree_strength` is not a strength. The message says what is wrong.
+    Malformed(String),
+}
+
+impl PageDecreeRefusal {
+    /// The refusal as a sentence about `canonical_id`, ending with what to do.
+    pub fn message(&self, canonical_id: &str) -> String {
+        match self {
+            Self::Binding => format!(
+                "`{canonical_id}` is a page section with a binding decree. A decree on a page section would win the \
+                whole page and refuse every lower write to it, so it is not imported. To import it, {PAGE_DECREE_SKIP_REMEDY}"
+            ),
+            Self::Malformed(why) => format!(
+                "`{canonical_id}` is a page section with a decree that cannot be read ({why}), so it is not imported. \
+                To import it, {PAGE_DECREE_MALFORMED_REMEDY}"
+            ),
+        }
+    }
+}
+
+/// Keeps a decree off a page-owned node that a sync import writes.
+///
+/// A decree on one page section wins its whole page and refuses every lower write to it. A binding decree, or one that
+/// cannot be read, is refused. An advisory decree is stripped, and the copy is marked `derived_from_decree`, the rule
+/// internalize follows. A node that is not page-owned is left as it is. Every sync entry point calls this one rule: the
+/// receiving route and the local peer, and the client reads the same verdict through [`page_decree_refusal`].
+pub fn apply_page_decree_rule(subgraph: &mut Subgraph) -> std::result::Result<(), PageDecreeRefusal> {
+    if let Some(refusal) = page_decree_refusal(subgraph) {
+        return Err(refusal);
+    }
+    if !is_page_owned_id(&subgraph.canonical_id) {
+        return Ok(());
+    }
+    if let Ok(Some(strength)) = decree_strength_from(&subgraph.properties) {
+        subgraph.properties.retain(|k, _| !k.starts_with("_decree_"));
+        subgraph.properties.insert(
+            "_provenance_derived_from_decree".to_owned(),
+            Value::String(strength.as_str().into()),
+        );
+    }
+    Ok(())
+}
+
+/// The refusal [`apply_page_decree_rule`] would make, without changing the node.
+pub fn page_decree_refusal(subgraph: &Subgraph) -> Option<PageDecreeRefusal> {
+    if !is_page_owned_id(&subgraph.canonical_id) {
+        return None;
+    }
+    match decree_strength_from(&subgraph.properties) {
+        Ok(Some(DecreeStrength::Binding)) => Some(PageDecreeRefusal::Binding),
+        Ok(_) => None,
+        Err(e) => Some(PageDecreeRefusal::Malformed(e.to_string())),
+    }
+}
+
+/// What an operator does about a skipped page-owned node whose decree cannot be read.
+pub const PAGE_DECREE_MALFORMED_REMEDY: &str =
+    "fix the `_decree_strength` at the source, or clear the decree with `memory_clear_decree`";
+
+/// What an operator does about a skipped page-owned node with a binding decree.
+///
+/// A decree on a page section wins the whole page and refuses every lower write to it. Clearing the decree at the
+/// source is itself a change, so a later incremental sync picks the node up.
+pub const PAGE_DECREE_SKIP_REMEDY: &str = "clear the decree at the source with `memory_clear_decree`, and see the legacy-decree report for every page section that holds one";
 
 struct SyncCandidate {
     subgraph: Subgraph,
@@ -181,6 +260,15 @@ impl SyncPeer for LocalSyncPeer {
         // as received, before the layer rewrites anything.
         let mut subgraph = subgraph.clone();
         elastane_core::convert_subgraph_fingerprint(&mut subgraph);
+        // The client skips a refused node before it gets here. A caller that did not is refused, not trusted.
+        apply_page_decree_rule(&mut subgraph).map_err(|refusal| Error::PageOwnedOperation {
+            canonical_id: subgraph.canonical_id.clone(),
+            operation: "import",
+            remedy: match refusal {
+                PageDecreeRefusal::Binding => PAGE_DECREE_SKIP_REMEDY,
+                PageDecreeRefusal::Malformed(_) => PAGE_DECREE_MALFORMED_REMEDY,
+            },
+        })?;
         self.layer(layer)?.import_subgraph(&subgraph, metadata)?;
         Ok(())
     }
@@ -640,6 +728,22 @@ fn import_candidates(
     candidates: Vec<SyncCandidate>,
     report: &mut SyncReport,
 ) -> Result<()> {
+    // A binding decree on a page-owned root would win its whole page and refuse every lower write to it, and one that
+    // cannot be read would make the page's version undecidable. The check comes before any `remove_node`, since an
+    // overwrite retires the target's copy first and a refusal at import time would lose that copy and abort the run
+    // ahead of the cursor.
+    let mut kept = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        match page_decree_refusal(&candidate.subgraph) {
+            None => kept.push(candidate),
+            Some(PageDecreeRefusal::Binding) => report.page_decrees_skipped.push(candidate.subgraph.canonical_id),
+            Some(PageDecreeRefusal::Malformed(_)) => {
+                report.page_decrees_malformed.push(candidate.subgraph.canonical_id)
+            }
+        }
+    }
+    let candidates = kept;
+
     for candidate in &candidates {
         if candidate.overwrite_target {
             target.remove_node(target_layer, &candidate.subgraph.canonical_id)?;

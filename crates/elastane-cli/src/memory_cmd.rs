@@ -1172,14 +1172,41 @@ async fn cmd_stats(transport: &Transport, session_id: Option<&str>, output: Outp
     match output {
         OutputFormat::Json | OutputFormat::Jsonl => print_json(&response),
         OutputFormat::Table => {
-            let headers = &["LAYER", "COUNT"];
+            let headers = &["LAYER", "COUNT", "RETIRED"];
             let rows: Vec<Vec<String>> = response
                 .per_layer
                 .iter()
-                .map(|l| vec![l.layer_id.as_str().to_owned(), l.count.to_string()])
+                .map(|l| {
+                    vec![
+                        l.layer_id.as_str().to_owned(),
+                        l.count.to_string(),
+                        l.retired.to_string(),
+                    ]
+                })
                 .collect();
             print_table(headers, &rows);
+            let by_namespace: Vec<Vec<String>> = response
+                .per_layer
+                .iter()
+                .flat_map(|l| {
+                    l.namespaces.iter().map(|n| {
+                        vec![
+                            l.layer_id.as_str().to_owned(),
+                            n.namespace.clone(),
+                            n.live.to_string(),
+                            n.retired.to_string(),
+                        ]
+                    })
+                })
+                .collect();
+            if !by_namespace.is_empty() {
+                println!();
+                print_table(&["LAYER", "NAMESPACE", "LIVE", "RETIRED"], &by_namespace);
+            }
             eprintln!("\nTotal: {}", response.total_memories);
+            if let Some(bytes) = response.timeline_bytes {
+                eprintln!("Timeline database: {bytes} bytes");
+            }
         }
     }
     Ok(())
