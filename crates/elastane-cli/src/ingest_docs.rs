@@ -357,24 +357,13 @@ fn split_oversized(content: &str, heading_stack: &[(String, u8)], max_tokens: us
     chunks
 }
 
-/// Where a section ends: at the next heading line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SectionEnds {
-    /// Looks back for the last `#` before the next heading's content. A section before a heading deeper than level 1
-    /// keeps one `#` of that heading, and one before a heading whose title holds a `#` ends inside the title. Stored
-    /// ingest bodies and the IDs hashed from them carry this, so ingest keeps it.
-    Legacy,
-    /// Ends at the start of the next heading line, as the parser reports it. A page the agent writes reads back as it
-    /// was written.
-    Exact,
-}
-
 /// Split markdown text into heading-bounded sections using pulldown-cmark.
 ///
 /// `pulldown-cmark` handles code fences natively, so `#` inside fenced blocks
-/// is not mistaken for a heading. Each returned section carries its raw content
-/// plus the paragraph-split sub-chunks that keep it within the token budget.
-fn parse_sections(text: &str, max_tokens: usize, ends: SectionEnds) -> Vec<ParsedSection> {
+/// is not mistaken for a heading. Each section ends at the start of the next
+/// heading's line. Each returned section carries its raw content plus the
+/// paragraph-split sub-chunks that keep it within the token budget.
+fn parse_sections(text: &str, max_tokens: usize) -> Vec<ParsedSection> {
     // We parse with pulldown-cmark to identify heading boundaries, but store
     // the original text per section so the enriched body preserves formatting.
     // Strategy: scan events to find the byte offsets of headings, then slice
@@ -404,8 +393,6 @@ fn parse_sections(text: &str, max_tokens: usize, ends: SectionEnds) -> Vec<Parse
             Event::Start(Tag::Heading { level, .. }) => {
                 in_heading = true;
                 current_heading_level = heading_level_to_u8(level);
-                // A heading in a block quote or a list item starts after its `> ` or `- ` marker. The cut is at the
-                // start of the line, so the marker does not stay on the section before.
                 // A heading in a block quote or a list item starts after its `> ` or `- ` marker. The cut is at the
                 // start of the line, so the marker does not stay on the section before.
                 current_heading_start = text[..range.start].rfind('\n').map_or(0, |newline| newline + 1);
@@ -441,15 +428,7 @@ fn parse_sections(text: &str, max_tokens: usize, ends: SectionEnds) -> Vec<Parse
     let first_content_end = if headings.is_empty() {
         text.len()
     } else {
-        // The heading line starts some bytes before `content_start`.
-        // We find the start of the heading line by looking for '#' backwards.
-        let h = &headings[0];
-        match ends {
-            SectionEnds::Exact => h.line_start,
-            // Find the start of the heading line: walk back from content_start
-            // past the newline and the heading text.
-            SectionEnds::Legacy => text[..h.content_start].rfind('#').unwrap_or(h.content_start),
-        }
+        headings[0].line_start
     };
 
     let pre_content = text[..first_content_end].trim();
@@ -466,12 +445,7 @@ fn parse_sections(text: &str, max_tokens: usize, ends: SectionEnds) -> Vec<Parse
     // Process each heading section.
     for (i, heading) in headings.iter().enumerate() {
         let section_end = if i + 1 < headings.len() {
-            // Find start of next heading line.
-            let next = &headings[i + 1];
-            match ends {
-                SectionEnds::Exact => next.line_start,
-                SectionEnds::Legacy => text[..next.content_start].rfind('#').unwrap_or(next.content_start),
-            }
+            headings[i + 1].line_start
         } else {
             text.len()
         };
@@ -806,17 +780,7 @@ pub(crate) fn chunk_markdown_body(
     max_tokens: usize,
     enrich: impl Fn(&[String], &str) -> String,
 ) -> Vec<SourceSection> {
-    chunk_markdown_body_with(body, max_tokens, SectionEnds::Legacy, enrich)
-}
-
-/// [`chunk_markdown_body`] with the section ends chosen by the caller.
-pub(crate) fn chunk_markdown_body_with(
-    body: &str,
-    max_tokens: usize,
-    ends: SectionEnds,
-    enrich: impl Fn(&[String], &str) -> String,
-) -> Vec<SourceSection> {
-    let parsed = parse_sections(body, max_tokens, ends);
+    let parsed = parse_sections(body, max_tokens);
     let mut sections: Vec<SourceSection> = Vec::with_capacity(parsed.len());
     for (ordinal, section) in parsed.into_iter().enumerate() {
         let sub_total = section.sub_contents.len();
@@ -2963,7 +2927,7 @@ mod tests {
     #[test]
     fn parse_basic_headings() {
         let text = "# Introduction\n\nHello world.\n\n## Subsection\n\nDetails here.\n\n# Another\n\nMore.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Legacy);
+        let sections = parse_sections(text, 800);
         assert_eq!(sections.len(), 3);
         assert_eq!(sections[0].heading_hierarchy, vec!["Introduction"]);
         assert!(sections[0].raw_content.contains("Hello world."));
@@ -2978,7 +2942,7 @@ mod tests {
     #[test]
     fn parse_content_before_first_heading() {
         let text = "Preamble text.\n\n# First Heading\n\nContent.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Legacy);
+        let sections = parse_sections(text, 800);
         assert_eq!(sections.len(), 2);
         assert!(sections[0].heading_hierarchy.is_empty());
         assert!(sections[0].raw_content.contains("Preamble text."));
@@ -2988,7 +2952,7 @@ mod tests {
     #[test]
     fn parse_code_fence_hash_not_heading() {
         let text = "# Heading\n\n```\n# This is not a heading\nsome code\n```\n\nAfter fence.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Legacy);
+        let sections = parse_sections(text, 800);
         assert_eq!(sections.len(), 1);
         assert!(sections[0].raw_content.contains("# This is not a heading"));
         assert!(sections[0].raw_content.contains("After fence."));
@@ -2997,7 +2961,7 @@ mod tests {
     #[test]
     fn parse_nested_headings_maintain_hierarchy() {
         let text = "# A\n\n## B\n\n### C\n\nDeep.\n\n## D\n\nBack to h2.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Legacy);
+        let sections = parse_sections(text, 800);
         // Empty-content heading sections (A, B) are skipped.
         let c = sections.iter().find(|s| s.raw_content.contains("Deep.")).unwrap();
         assert_eq!(c.heading_hierarchy, vec!["A", "B", "C"]);
@@ -3009,37 +2973,50 @@ mod tests {
     fn parse_oversized_splits_at_paragraphs() {
         let text =
             "# Big Section\n\nParagraph one has several words here.\n\nParagraph two also has several words here.\n";
-        let sections = parse_sections(text, 5, SectionEnds::Legacy); // Very low token limit.
+        let sections = parse_sections(text, 5); // Very low token limit.
         assert_eq!(sections.len(), 1);
         assert!(sections[0].sub_contents.len() > 1);
     }
 
     #[test]
-    fn legacy_section_ends_keep_a_hash_of_the_next_deeper_heading() {
-        // Stored ingest bodies, and the IDs hashed from them, carry this. Ingest keeps it.
+    fn section_ends_keep_no_mark_of_the_next_deeper_heading() {
         let text = "# A\n\nOne.\n\n## B\n\nTwo.\n\n### C#\n\nThree.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Legacy);
+        let sections = parse_sections(text, 800);
         let bodies: Vec<&str> = sections.iter().map(|s| s.raw_content.as_str()).collect();
-        assert_eq!(bodies, ["One.\n\n#", "Two.\n\n### C", "Three."]);
+        assert_eq!(bodies, ["One.", "Two.", "Three."]);
     }
 
     #[test]
-    fn exact_section_ends_leave_no_container_marker_on_the_section_before() {
-        for marker in ["> ", "- ", "  - ", "> > "] {
-            let text = format!("Before.\n\n{marker}# Inner\n\n{marker}Inside.\n\n# After\n\nEnd.\n");
-            let sections = parse_sections(&text, 800, SectionEnds::Exact);
-            assert_eq!(sections[0].raw_content, "Before.", "marker {marker:?}");
-        }
-        // The section before a heading in a block quote or list item.
-        let text = "# A\n\nOne.\n\n> ## B\n\n> Two.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Exact);
+    fn section_ends_leave_no_blockquote_marker_on_the_section_before() {
+        let text = "# A\n\nOne.\n\n> # H\n\n> Two.\n";
+        let sections = parse_sections(text, 800);
         assert_eq!(sections[0].raw_content, "One.");
     }
 
     #[test]
-    fn exact_section_ends_stop_at_the_next_heading_line() {
+    fn section_ends_leave_no_list_marker_on_the_section_before() {
+        let text = "# A\n\nOne.\n\n- # H\n\n  Two.\n";
+        let sections = parse_sections(text, 800);
+        assert_eq!(sections[0].raw_content, "One.");
+    }
+
+    #[test]
+    fn section_ends_leave_no_container_marker_on_the_section_before() {
+        for marker in ["> ", "- ", "  - ", "> > "] {
+            let text = format!("Before.\n\n{marker}# Inner\n\n{marker}Inside.\n\n# After\n\nEnd.\n");
+            let sections = parse_sections(&text, 800);
+            assert_eq!(sections[0].raw_content, "Before.", "marker {marker:?}");
+        }
+        // The section before a heading in a block quote or list item.
+        let text = "# A\n\nOne.\n\n> ## B\n\n> Two.\n";
+        let sections = parse_sections(text, 800);
+        assert_eq!(sections[0].raw_content, "One.");
+    }
+
+    #[test]
+    fn section_ends_stop_at_the_next_heading_line() {
         let text = "Preamble.\n\n## A\n\nOne.\n\n## B\n\nTwo.\n\n### C#\n\nThree.\n\nSetext\n======\n\nFour.\n";
-        let sections = parse_sections(text, 800, SectionEnds::Exact);
+        let sections = parse_sections(text, 800);
         let bodies: Vec<&str> = sections.iter().map(|s| s.raw_content.as_str()).collect();
         assert_eq!(bodies, ["Preamble.", "One.", "Two.", "Three.", "Four."]);
         assert_eq!(sections[3].heading_hierarchy, vec!["B", "C#"]);

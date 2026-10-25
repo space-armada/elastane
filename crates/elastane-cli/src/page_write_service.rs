@@ -43,8 +43,8 @@ use sha2::{Digest, Sha256};
 use crate::CliError;
 use crate::copy_policy::quoted_layers;
 use crate::ingest_docs::{
-    DEFAULT_CHUNK_MAX_TOKENS, Frontmatter, SectionEnds, chunk_markdown_body_with, parse_frontmatter_block,
-    split_frontmatter_block, string_props,
+    DEFAULT_CHUNK_MAX_TOKENS, Frontmatter, chunk_markdown_body, parse_frontmatter_block, split_frontmatter_block,
+    string_props,
 };
 use crate::memory_ingest::IngestError;
 use crate::memory_write::{MemoryDraft, compose_properties, gate_metadata_keys, scan_write};
@@ -301,9 +301,7 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
     let title = page_title(&frontmatter, body, input.slug);
 
     // Sections end at the next heading line, so a page reads back as it was written.
-    let sections = chunk_markdown_body_with(body, DEFAULT_CHUNK_MAX_TOKENS, SectionEnds::Exact, |_, sub| {
-        sub.to_owned()
-    });
+    let sections = chunk_markdown_body(body, DEFAULT_CHUNK_MAX_TOKENS, |_, sub| sub.to_owned());
     if sections.is_empty() {
         return Err(invalid(format!(
             "page {page_key} has headings and no text under them. Write some text under a heading"

@@ -84,6 +84,7 @@ Operations:
 - [Ingesting an external wiki](docs/operations/wiki-connector-setup.md)
 - [Migrating to a new embedding model](docs/operations/embedding-migration.md)
 - [Migrating to deterministic ingest IDs](docs/operations/migrate-to-deterministic-ids.md)
+- [Re-ingesting after the section cut change](docs/operations/reingest-after-section-cut-change.md)
 
 Observability:
 
