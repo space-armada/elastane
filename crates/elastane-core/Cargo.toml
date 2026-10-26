@@ -21,9 +21,11 @@ sha2 = "0.10"
 thiserror.workspace = true
 tracing.workspace = true
 # The page slug and anchor recipe stores IDs, so its Unicode tables are pinned exactly. A bump changes stored anchors.
+# NFC comes from a vendored, frozen copy of unicode-normalization 0.1.24. A pin on the upstream crate would block any
+# other crate that needs a newer 0.1.x, since Cargo unifies those.
 unicode-case-mapping = "=1.0.0"
 unicode-general-category = "=1.1.0"
-unicode-normalization = "=0.1.24"
+elastane-unicode16-nfc = { path = "../elastane-unicode16-nfc" }
 uuid.workspace = true
 
 [dev-dependencies]

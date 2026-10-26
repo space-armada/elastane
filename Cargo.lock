@@ -1339,6 +1339,7 @@ name = "elastane-core"
 version = "0.1.0"
 dependencies = [
  "elastane-secret-scanner",
+ "elastane-unicode16-nfc",
  "gethostname",
  "grafeo",
  "grafeo-common",
@@ -1352,7 +1353,6 @@ dependencies = [
  "tracing",
  "unicode-case-mapping",
  "unicode-general-category",
- "unicode-normalization",
  "uuid",
 ]
 
@@ -1488,6 +1488,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "elastane-unicode16-nfc"
+version = "0.1.0"
+dependencies = [
+ "tinyvec",
 ]
 
 [[package]]

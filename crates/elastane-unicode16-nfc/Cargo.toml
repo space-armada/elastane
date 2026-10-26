@@ -1,0 +1,13 @@
+[package]
+name = "elastane-unicode16-nfc"
+version = "0.1.0"
+edition.workspace = true
+description = "Unicode 16 NFC, vendored from unicode-normalization 0.1.24 and frozen"
+license = "MIT OR Apache-2.0"
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tinyvec = { version = "1", features = ["alloc"] }

@@ -6,8 +6,9 @@
 //!
 //! The recipe decides stored IDs, so its character tables must not move with the toolchain. `char::to_lowercase` and
 //! `char::is_alphanumeric` follow the Unicode version of the Rust standard library, which changes between releases.
-//! This module reads three crates instead, each pinned to an exact version in `Cargo.toml`: one for NFC, one for
-//! lowercase mapping and one for the general category. [`UNICODE_TABLE_VERSIONS`] reports the Unicode version each one
+//! This module reads three crates instead: one for NFC, one for lowercase mapping and one for the general category.
+//! The NFC crate is a vendored, frozen copy in this workspace. The other two are pinned to an exact version in
+//! `Cargo.toml`. [`UNICODE_TABLE_VERSIONS`] reports the Unicode version each one
 //! was generated from, and a test pins them. A dependency bump that moves a table fails that test.
 //!
 //! Letters are the general categories `L*`. Digits are `Nd`, `Nl` and `No`. Combining marks (`Mn`, `Mc`, `Me`) are
@@ -15,9 +16,9 @@
 //! Arabic harakat. A mark belongs to the character before it. A mark that follows a separator, or opens the text,
 //! has nothing to belong to and is dropped like a separator.
 
+use elastane_unicode16_nfc::nfc;
 use unicode_case_mapping::to_lowercase;
 use unicode_general_category::{GeneralCategory, get_general_category};
-use unicode_normalization::UnicodeNormalization;
 
 /// The Unicode version each pinned table was generated from.
 pub struct UnicodeTableVersions {
@@ -29,9 +30,9 @@ pub struct UnicodeTableVersions {
 /// The Unicode versions behind [`slug_segment`].
 pub const UNICODE_TABLE_VERSIONS: UnicodeTableVersions = UnicodeTableVersions {
     normalization: (
-        unicode_normalization::UNICODE_VERSION.0 as u64,
-        unicode_normalization::UNICODE_VERSION.1 as u64,
-        unicode_normalization::UNICODE_VERSION.2 as u64,
+        elastane_unicode16_nfc::UNICODE_VERSION.0 as u64,
+        elastane_unicode16_nfc::UNICODE_VERSION.1 as u64,
+        elastane_unicode16_nfc::UNICODE_VERSION.2 as u64,
     ),
     case_mapping: unicode_case_mapping::UNICODE_VERSION,
     general_category: unicode_general_category::UNICODE_VERSION,
@@ -79,12 +80,12 @@ fn push_lowercase(c: char, out: &mut String) {
 /// The result is empty when the text holds no letter or digit. The result is its own fixed point.
 pub fn slug_segment(text: &str) -> String {
     let mut lowered = String::with_capacity(text.len());
-    for c in text.nfc() {
+    for c in nfc(text.chars()) {
         push_lowercase(c, &mut lowered);
     }
     let mut out = String::with_capacity(lowered.len());
     let mut after_separator = true;
-    for c in lowered.nfc() {
+    for c in nfc(lowered.chars()) {
         if is_letter_or_digit(c) {
             out.push(c);
             after_separator = false;
@@ -101,7 +102,7 @@ pub fn slug_segment(text: &str) -> String {
     if out.ends_with('-') {
         out.pop();
     }
-    out.nfc().collect()
+    nfc(out.chars()).collect()
 }
 
 #[cfg(test)]
