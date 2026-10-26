@@ -503,13 +503,13 @@ pub(crate) fn resolve_route(
     // The identity target is written as the principal's own layer. A registered layer in another tier would send an
     // identity-target run to a shared layer, so refuse it. A layer that does not exist yet is created by the
     // get-or-create seam in the identity tier.
-    if let Some(own) = facts.layers.iter().find(|layer| layer.layer_id == *facts.own_layer) {
-        if own.tier != *identity_tier {
-            return Err(RouteRefusal::Internal(format!(
-                "the principal's own layer `{}` is in tier `{}`, not the identity tier `{identity_tier}`",
-                own.layer_id, own.tier
-            )));
-        }
+    if let Some(own) = facts.layers.iter().find(|layer| layer.layer_id == *facts.own_layer)
+        && own.tier != *identity_tier
+    {
+        return Err(RouteRefusal::Internal(format!(
+            "the principal's own layer `{}` is in tier `{}`, not the identity tier `{identity_tier}`",
+            own.layer_id, own.tier
+        )));
     }
 
     let (tier, rule) = match source {

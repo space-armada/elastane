@@ -9,6 +9,9 @@ rust-version.workspace = true
 name = "elastane"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 askama = { workspace = true, optional = true }
 async-trait.workspace = true

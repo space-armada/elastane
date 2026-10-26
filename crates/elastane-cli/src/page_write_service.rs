@@ -1850,15 +1850,16 @@ pub(crate) async fn rescan_moved_sections(
             )));
         }
         let mut hits = Vec::new();
-        if let Some((action, json)) = &section.scan {
-            if *action == "redacted" && Some(*action) == current_action {
-                hits = secret_scan::parse_persisted_hits(json).ok_or_else(|| {
-                    PageWriteError::Storage(format!(
-                        "section `{}` of {label} holds scan hits that cannot be read",
-                        section.canonical_id
-                    ))
-                })?;
-            }
+        if let Some((action, json)) = &section.scan
+            && *action == "redacted"
+            && Some(*action) == current_action
+        {
+            hits = secret_scan::parse_persisted_hits(json).ok_or_else(|| {
+                PageWriteError::Storage(format!(
+                    "section `{}` of {label} holds scan hits that cannot be read",
+                    section.canonical_id
+                ))
+            })?;
         }
         hits.extend(result.hits);
         section.scan = secret_scan::persisted_scan_properties(&hits, scan.policy);
@@ -2186,10 +2187,10 @@ pub(crate) fn commit_page_rename(
     let live_old: Vec<&PageCopy> = old.live().collect();
     if live_old.is_empty() {
         let holders = other_holders(target, visible, &old_key)?;
-        if holders.is_empty() {
-            if let Some(applied) = applied_rename(layer, target, &names, &old, &new, expected_version)? {
-                return Ok(applied);
-            }
+        if holders.is_empty()
+            && let Some(applied) = applied_rename(layer, target, &names, &old, &new, expected_version)?
+        {
+            return Ok(applied);
         }
         return Err(PageWriteError::NotHeld {
             action: "rename",
@@ -2454,13 +2455,13 @@ fn has_supersedes_edge(
 fn check_instances_unambiguous(page_key: &str, copies: &[PageCopy]) -> Result<(), PageWriteError> {
     let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
     for copy in copies {
-        if let Some(at) = copy.inserted_at {
-            if !seen.insert((copy.canonical_id.as_str(), at)) {
-                return Err(PageWriteError::Storage(format!(
-                    "page {page_key} holds two copies of `{}` stamped {at}",
-                    copy.canonical_id
-                )));
-            }
+        if let Some(at) = copy.inserted_at
+            && !seen.insert((copy.canonical_id.as_str(), at))
+        {
+            return Err(PageWriteError::Storage(format!(
+                "page {page_key} holds two copies of `{}` stamped {at}",
+                copy.canonical_id
+            )));
         }
     }
     Ok(())

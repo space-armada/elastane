@@ -496,10 +496,10 @@ pub(crate) async fn resolve_remote(
     setup: &RunSetup,
     catch_up: Option<&CatchUpQuery>,
 ) -> CliResult<RemoteRoute> {
-    if let Some(tier) = unconfigured_target_tier(setup) {
-        if !is_identity_tier_remote(transport, session_id, tier).await {
-            return Err(missing_config_error(kind, setup, tier));
-        }
+    if let Some(tier) = unconfigured_target_tier(setup)
+        && !is_identity_tier_remote(transport, session_id, tier).await
+    {
+        return Err(missing_config_error(kind, setup, tier));
     }
 
     let request = RouteResolveRequest {

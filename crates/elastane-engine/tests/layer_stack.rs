@@ -1808,12 +1808,11 @@ fn find_entity_name(result: &LayeredQueryResult, canonical_id: &str) -> Option<S
         .position(|c| c == "n.canonical_id" || c == "canonical_id")?;
     let name_col = result.columns.iter().position(|c| c == "n.name" || c == "name")?;
     for entity in &result.entities {
-        if let Value::String(cid) = &entity.row[cid_col] {
-            if cid.as_str() == canonical_id {
-                if let Value::String(name) = &entity.row[name_col] {
-                    return Some(name.to_string());
-                }
-            }
+        if let Value::String(cid) = &entity.row[cid_col]
+            && cid.as_str() == canonical_id
+            && let Value::String(name) = &entity.row[name_col]
+        {
+            return Some(name.to_string());
         }
     }
     None

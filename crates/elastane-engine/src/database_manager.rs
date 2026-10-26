@@ -521,12 +521,12 @@ impl DatabaseManager {
             });
         }
 
-        if let Some(parent) = parent_layer_id {
-            if registry.get_layer(parent)?.is_none() {
-                return Err(Error::Core(elastane_core::Error::ParentLayerNotFound {
-                    id: parent.as_str().to_owned(),
-                }));
-            }
+        if let Some(parent) = parent_layer_id
+            && registry.get_layer(parent)?.is_none()
+        {
+            return Err(Error::Core(elastane_core::Error::ParentLayerNotFound {
+                id: parent.as_str().to_owned(),
+            }));
         }
 
         let layer_id = elastane_core::shared_layer_id(tier, selectors);

@@ -252,10 +252,10 @@ pub(crate) fn extract_links_in_slices(
 
     let mut grouped: Vec<Vec<LinkEntry>> = vec![Vec::new(); slices.len()];
     for (start, entry) in found {
-        if let Some(n) = slices.iter().position(|s| s.start <= start && start < s.end) {
-            if !grouped[n].contains(&entry) {
-                grouped[n].push(entry);
-            }
+        if let Some(n) = slices.iter().position(|s| s.start <= start && start < s.end)
+            && !grouped[n].contains(&entry)
+        {
+            grouped[n].push(entry);
         }
     }
     Ok(grouped)
@@ -340,15 +340,15 @@ fn percent_decode(text: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Some(byte) = std::str::from_utf8(&bytes[i + 1..i + 3])
                 .ok()
                 .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(byte);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;

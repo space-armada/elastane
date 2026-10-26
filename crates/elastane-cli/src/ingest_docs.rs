@@ -555,12 +555,12 @@ fn resolve_source_system(flag: Option<&str>, config_path: &Path) -> CliResult<Op
             return checked(trimmed).map(Some);
         }
     }
-    if config_path.exists() {
-        if let Some(system) = project_config::load_ingest_source_system(config_path)? {
-            let trimmed = system.trim();
-            if !trimmed.is_empty() {
-                return checked(trimmed).map(Some);
-            }
+    if config_path.exists()
+        && let Some(system) = project_config::load_ingest_source_system(config_path)?
+    {
+        let trimmed = system.trim();
+        if !trimmed.is_empty() {
+            return checked(trimmed).map(Some);
         }
     }
     Ok(None)
@@ -2153,14 +2153,14 @@ pub(crate) fn persist_documents_local(
         Some(layer_id) => layer_id.clone(),
         None => {
             let ensured = ensure_target_layer(&mut manager, true)?;
-            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
-                if !json {
-                    println!(
-                        "Created writable layer `{}` in tier `{}`.",
-                        layer_id.as_str(),
-                        tier.as_str()
-                    );
-                }
+            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured
+                && !json
+            {
+                println!(
+                    "Created writable layer `{}` in tier `{}`.",
+                    layer_id.as_str(),
+                    tier.as_str()
+                );
             }
             ensured.layer_id().clone()
         }

@@ -86,13 +86,13 @@ impl EmbeddingProvider for MockProvider {
             }
             results.push(vec);
 
-            if let Some(cb) = progress {
-                if let ControlFlow::Break(()) = cb(EmbedProgress {
+            if let Some(cb) = progress
+                && let ControlFlow::Break(()) = cb(EmbedProgress {
                     completed: i + 1,
                     total: texts.len(),
-                }) {
-                    return Err(elastane_inference::Error::Cancelled);
-                }
+                })
+            {
+                return Err(elastane_inference::Error::Cancelled);
             }
         }
         Ok(results)

@@ -1215,11 +1215,11 @@ pub(crate) fn enforce_metadata_scan(
             for (label, (path, path_hits)) in by_path {
                 let original = text_of(metadata, &path);
                 let (redacted, redaction_tuples) = redact_text(&original, &path_hits);
-                if let PathSeg::Key(key) = &path[0] {
-                    if let Some(current) = metadata.get(key) {
-                        let rebuilt = with_string_at(current, &path[1..], &redacted);
-                        metadata.insert(key.clone(), rebuilt);
-                    }
+                if let PathSeg::Key(key) = &path[0]
+                    && let Some(current) = metadata.get(key)
+                {
+                    let rebuilt = with_string_at(current, &path[1..], &redacted);
+                    metadata.insert(key.clone(), rebuilt);
                 }
                 for t in redaction_tuples {
                     tuples.push(MemoryRedactionTuple {

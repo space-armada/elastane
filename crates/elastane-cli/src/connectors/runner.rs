@@ -464,10 +464,10 @@ fn report_local(result: &LocalPersistResult, target: Option<&TargetReport>, json
 
 /// Names the resolved target in a JSON report. A run against a server that predates routing has none.
 fn add_target(report: &mut serde_json::Value, target: Option<&TargetReport>) {
-    if let (Some(target), Some(map)) = (target, report.as_object_mut()) {
-        if let Ok(value) = serde_json::to_value(target) {
-            map.insert("target".to_string(), value);
-        }
+    if let (Some(target), Some(map)) = (target, report.as_object_mut())
+        && let Ok(value) = serde_json::to_value(target)
+    {
+        map.insert("target".to_string(), value);
     }
 }
 

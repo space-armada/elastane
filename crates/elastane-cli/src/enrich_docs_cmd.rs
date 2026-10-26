@@ -407,10 +407,10 @@ pub(crate) fn scan_layer_chunks(
         if !cid.starts_with(DOC_NODE_PREFIX) {
             continue;
         }
-        if let Some(filter) = only_chunks {
-            if !filter.contains(&cid) {
-                continue;
-            }
+        if let Some(filter) = only_chunks
+            && !filter.contains(&cid)
+        {
+            continue;
         }
         let body = match row.get(1) {
             Some(Value::String(s)) => s.to_string(),

@@ -120,13 +120,13 @@ impl EmbeddingProvider for DirectedProvider {
         progress: Option<&ProgressCallback>,
     ) -> elastane_inference::Result<Vec<Vec<f32>>> {
         let out: Vec<Vec<f32>> = texts.iter().map(|t| Self::embed_one(t)).collect();
-        if let Some(cb) = progress {
-            if let ControlFlow::Break(()) = cb(EmbedProgress {
+        if let Some(cb) = progress
+            && let ControlFlow::Break(()) = cb(EmbedProgress {
                 completed: texts.len(),
                 total: texts.len(),
-            }) {
-                return Err(elastane_inference::Error::Cancelled);
-            }
+            })
+        {
+            return Err(elastane_inference::Error::Cancelled);
         }
         Ok(out)
     }

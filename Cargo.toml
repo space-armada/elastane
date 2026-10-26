@@ -6,7 +6,11 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 license = "MIT"
-rust-version = "1.98.1"
+rust-version = "1.99"
+
+[workspace.lints.clippy]
+# async_trait expands a Result-returning trait method to a must_use boxed future. Clippy then flags the macro's own attribute, where there is nothing to remove.
+double_must_use = "allow"
 
 [workspace.dependencies]
 askama = "0.16"

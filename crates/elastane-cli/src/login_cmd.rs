@@ -568,10 +568,10 @@ fn identity_from_id_token(id_token: &str) -> Option<String> {
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     for key in ["email", "preferred_username", "sub"] {
-        if let Some(value) = claims.get(key).and_then(|v| v.as_str()) {
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
+        if let Some(value) = claims.get(key).and_then(|v| v.as_str())
+            && !value.is_empty()
+        {
+            return Some(value.to_string());
         }
     }
     None

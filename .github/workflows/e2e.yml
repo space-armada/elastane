@@ -22,7 +22,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
 
       - name: Cache cargo artifacts

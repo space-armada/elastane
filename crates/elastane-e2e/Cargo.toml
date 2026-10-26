@@ -9,6 +9,9 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 assert_cmd = "2"
 elastane-core = { path = "../elastane-core" }

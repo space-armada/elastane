@@ -194,10 +194,10 @@ impl OidcValidator {
 
         // The JWT library validates `exp`/`nbf` but not `iat`. Reject a token
         // stamped further into the future than the configured skew allows.
-        if let Some(iat) = claims.iat {
-            if iat > now_epoch_secs() + cfg.leeway_secs as i64 {
-                return Err(OidcError::IssuedInFuture);
-            }
+        if let Some(iat) = claims.iat
+            && iat > now_epoch_secs() + cfg.leeway_secs as i64
+        {
+            return Err(OidcError::IssuedInFuture);
         }
 
         // Hard-max accepted lifetime (defense-in-depth on the short-lived-token
@@ -214,10 +214,10 @@ impl OidcValidator {
         // Emergency revocation: a token carrying a `jti` is rejected if that
         // `jti` is on the issuer's denylist. Tokens without a `jti` cannot be
         // revoked by lookup and rely on the short-lived-token posture.
-        if let Some(jti) = claims.jti.as_deref() {
-            if denylist.is_revoked(&cfg.issuer, jti)? {
-                return Err(OidcError::Revoked);
-            }
+        if let Some(jti) = claims.jti.as_deref()
+            && denylist.is_revoked(&cfg.issuer, jti)?
+        {
+            return Err(OidcError::Revoked);
         }
 
         // Apply the issuer's claim-mapping rules: select and qualify the identity
@@ -274,11 +274,11 @@ impl OidcValidator {
 
             // The endpoint we called belongs to this issuer; if the response echoes
             // an `iss`, it must agree, guarding against a misconfigured endpoint.
-            if let Some(iss) = resp.claims.get("iss").and_then(Value::as_str) {
-                if iss != cfg.issuer {
-                    last_error = Some(OidcError::UntrustedIssuer(iss.to_string()));
-                    continue;
-                }
+            if let Some(iss) = resp.claims.get("iss").and_then(Value::as_str)
+                && iss != cfg.issuer
+            {
+                last_error = Some(OidcError::UntrustedIssuer(iss.to_string()));
+                continue;
             }
 
             // Enforce the audience when required, mirroring the local-JWT path.

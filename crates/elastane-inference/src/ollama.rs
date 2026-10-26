@@ -103,10 +103,10 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
             completed += chunk.len();
             all_embeddings.extend(embeddings);
 
-            if let Some(callback) = progress {
-                if let ControlFlow::Break(()) = callback(EmbedProgress { completed, total }) {
-                    return Err(Error::Cancelled);
-                }
+            if let Some(callback) = progress
+                && let ControlFlow::Break(()) = callback(EmbedProgress { completed, total })
+            {
+                return Err(Error::Cancelled);
             }
         }
 
@@ -314,14 +314,14 @@ pub fn resolve_host(value: Option<&str>) -> String {
 }
 
 fn split_host_port(hostport: &str, default_port: u16) -> (String, u16) {
-    if let Some(rest) = hostport.strip_prefix('[') {
-        if let Some((host, after)) = rest.split_once(']') {
-            let port = after
-                .strip_prefix(':')
-                .and_then(|port| port.parse().ok())
-                .unwrap_or(default_port);
-            return (format!("[{host}]"), port);
-        }
+    if let Some(rest) = hostport.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|port| port.parse().ok())
+            .unwrap_or(default_port);
+        return (format!("[{host}]"), port);
     }
 
     match hostport.rsplit_once(':') {

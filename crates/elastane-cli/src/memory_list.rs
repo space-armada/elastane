@@ -84,10 +84,10 @@ pub(crate) fn page(mut memories: Vec<MemoryListItem>, request: &MemoryListReques
     let total_count = memories.len();
 
     // Reject explicit requests above the hard max.
-    if let Some(limit) = request.limit {
-        if limit > HARD_MAX {
-            return Err(format!("limit must not exceed {HARD_MAX}"));
-        }
+    if let Some(limit) = request.limit
+        && limit > HARD_MAX
+    {
+        return Err(format!("limit must not exceed {HARD_MAX}"));
     }
 
     // The page for an old-form cursor runs past `limit` until it has passed

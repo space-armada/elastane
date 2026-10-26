@@ -3825,17 +3825,18 @@ fn decree_winner_priorities<'a>(
                 .canonical_id
                 .as_deref()
                 .is_some_and(|cid| page_key_of(cid).is_some());
-        if is_decree && !in_page {
-            if let Some(cid) = &hit.canonical_id {
-                winners
-                    .entry(cid.clone())
-                    .and_modify(|best| {
-                        if priority < *best {
-                            *best = priority;
-                        }
-                    })
-                    .or_insert(priority);
-            }
+        if is_decree
+            && !in_page
+            && let Some(cid) = &hit.canonical_id
+        {
+            winners
+                .entry(cid.clone())
+                .and_modify(|best| {
+                    if priority < *best {
+                        *best = priority;
+                    }
+                })
+                .or_insert(priority);
         }
     }
     Ok(winners)

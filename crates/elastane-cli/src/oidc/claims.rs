@@ -77,10 +77,10 @@ pub fn extract_identity(cfg: &IssuerConfig, claims: &Map<String, Value>) -> Resu
 /// contains its value wins; otherwise [`PrincipalType::Interactive`].
 pub fn derive_principal_type(cfg: &IssuerConfig, claims: &Map<String, Value>) -> PrincipalType {
     for rule in &cfg.principal_type_rules {
-        if let Some(value) = claims.get(&rule.claim) {
-            if normalize(value, None).iter().any(|v| v == &rule.value) {
-                return rule.principal_type;
-            }
+        if let Some(value) = claims.get(&rule.claim)
+            && normalize(value, None).iter().any(|v| v == &rule.value)
+        {
+            return rule.principal_type;
         }
     }
     PrincipalType::Interactive

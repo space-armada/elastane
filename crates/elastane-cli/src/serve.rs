@@ -1982,12 +1982,12 @@ or restart with --insecure to allow unauthenticated data-plane requests";
 /// fallback, so a directly-presented token still works (bootstrap, tests, or a
 /// proxy that rewrites into `Authorization`). Empty values are treated as absent.
 fn extract_bearer_token(bearer_header: Option<&str>, headers: &HeaderMap) -> Option<String> {
-    if let Some(name) = bearer_header {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let token = value.trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
+    if let Some(name) = bearer_header
+        && let Some(value) = headers.get(name).and_then(|v| v.to_str().ok())
+    {
+        let token = value.trim();
+        if !token.is_empty() {
+            return Some(token.to_string());
         }
     }
 
@@ -2034,19 +2034,19 @@ async fn validate_bearer_and_attach(state: &AppState, request: &mut Request) -> 
 /// is rejected outright rather than retried against the registry. On failure the
 /// returned response is the same 401 the header path would emit.
 async fn resolve_bearer_token(state: &AppState, token: &str) -> Result<AuthenticatedUser, axum::response::Response> {
-    if let Some(oidc) = &state.oidc {
-        if looks_like_jwt(token) {
-            let denylist = RegistryDenylist {
-                manager: state.manager.clone(),
-            };
-            return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
-                Ok(user) => Ok(user),
-                Err(e) => {
-                    debug!(error = %e, "OIDC token validation failed");
-                    Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
-                }
-            };
-        }
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => Ok(user),
+            Err(e) => {
+                debug!(error = %e, "OIDC token validation failed");
+                Err(locked_or_generic_unauthorized(state, "invalid or expired token"))
+            }
+        };
     }
 
     let token_hash = hash_token(token);
@@ -2078,12 +2078,12 @@ async fn resolve_bearer_token(state: &AppState, token: &str) -> Result<Authentic
     // introspection-mode issuer can validate. Static keys are matched above first,
     // so a real API key is never sent to an IdP. Tried only when an introspector is
     // configured, so JWT-only / static-only deployments are unaffected.
-    if let Some(oidc) = &state.oidc {
-        if let Some(introspector) = &oidc.introspector {
-            match oidc.validator.introspect(token, introspector.as_ref()).await {
-                Ok(user) => return Ok(user),
-                Err(e) => debug!(error = %e, "OIDC introspection failed"),
-            }
+    if let Some(oidc) = &state.oidc
+        && let Some(introspector) = &oidc.introspector
+    {
+        match oidc.validator.introspect(token, introspector.as_ref()).await {
+            Ok(user) => return Ok(user),
+            Err(e) => debug!(error = %e, "OIDC introspection failed"),
         }
     }
 
@@ -2238,12 +2238,11 @@ fn inject_ui_session(request: &mut Request, data_session_id: &str, user: Authent
 /// Drops a browser session and its backing read-scope session.
 #[cfg(feature = "ui")]
 fn drop_ui_session(state: &AppState, cookie_id: &str) {
-    if let Ok(mut ui) = state.ui_sessions.write() {
-        if let Some(sess) = ui.remove(cookie_id) {
-            if let Ok(mut data) = state.sessions.write() {
-                data.remove(&sess.data_session_id);
-            }
-        }
+    if let Ok(mut ui) = state.ui_sessions.write()
+        && let Some(sess) = ui.remove(cookie_id)
+        && let Ok(mut data) = state.sessions.write()
+    {
+        data.remove(&sess.data_session_id);
     }
 }
 
@@ -2281,10 +2280,8 @@ fn ui_login_redirect_or_401(request: &Request, secure: bool, clear_cookie: bool)
         )
             .into_response()
     };
-    if clear_cookie {
-        if let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
-            resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
-        }
+    if clear_cookie && let Ok(value) = axum::http::HeaderValue::from_str(&clear_session_cookie(secure)) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, value);
     }
     resp
 }
@@ -2436,25 +2433,25 @@ async fn admin_auth_middleware(
     // configured issuers and reaches the admin plane only if its derived
     // principal_type is Admin (the per-issuer opt-in elevation). A JWT-shaped
     // token never falls through to the static lookup.
-    if let Some(oidc) = &state.oidc {
-        if looks_like_jwt(&token) {
-            let denylist = RegistryDenylist {
-                manager: state.manager.clone(),
-            };
-            return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
-                Ok(user) => {
-                    if !user.principal_type.is_admin() {
-                        return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
-                    }
-                    request.extensions_mut().insert(user);
-                    next.run(request).await
+    if let Some(oidc) = &state.oidc
+        && looks_like_jwt(&token)
+    {
+        let denylist = RegistryDenylist {
+            manager: state.manager.clone(),
+        };
+        return match oidc.validator.validate(&token, oidc.fetcher.as_ref(), &denylist).await {
+            Ok(user) => {
+                if !user.principal_type.is_admin() {
+                    return (StatusCode::FORBIDDEN, "admin privileges required").into_response();
                 }
-                Err(e) => {
-                    debug!(error = %e, "OIDC admin token validation failed");
-                    (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
-                }
-            };
-        }
+                request.extensions_mut().insert(user);
+                next.run(request).await
+            }
+            Err(e) => {
+                debug!(error = %e, "OIDC admin token validation failed");
+                (StatusCode::UNAUTHORIZED, "invalid or revoked token").into_response()
+            }
+        };
     }
 
     let token_hash = hash_token(&token);
@@ -8006,10 +8003,10 @@ pub(crate) fn collect_ingestion_runs(
             let props = &subgraph.properties;
 
             let run_uuid = prop_string(props, "run_uuid").unwrap_or_default();
-            if let Some(ref wanted) = request.run_uuid {
-                if &run_uuid != wanted {
-                    continue;
-                }
+            if let Some(ref wanted) = request.run_uuid
+                && &run_uuid != wanted
+            {
+                continue;
             }
 
             let started_at = match props.get("started_at") {
@@ -8051,17 +8048,17 @@ pub(crate) fn collect_ingestion_runs(
             .then(a.canonical_id.cmp(&b.canonical_id))
     });
 
-    if let Some(ref cursor) = request.after {
-        if let Some(pos) = runs.iter().position(|r| r.canonical_id == *cursor) {
-            runs.drain(..=pos);
-        }
+    if let Some(ref cursor) = request.after
+        && let Some(pos) = runs.iter().position(|r| r.canonical_id == *cursor)
+    {
+        runs.drain(..=pos);
     }
 
     const HARD_MAX: usize = 1000;
-    if let Some(limit) = request.limit {
-        if limit > HARD_MAX {
-            return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
-        }
+    if let Some(limit) = request.limit
+        && limit > HARD_MAX
+    {
+        return Err((StatusCode::BAD_REQUEST, format!("limit must not exceed {HARD_MAX}")));
     }
 
     let has_more = match request.limit {

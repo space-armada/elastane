@@ -984,14 +984,14 @@ fn run_local(
         Some(layer_id) => layer_id.clone(),
         None => {
             let ensured = ensure_target_layer(&mut manager)?;
-            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
-                if !json {
-                    println!(
-                        "Created writable layer `{}` in tier `{}`.",
-                        layer_id.as_str(),
-                        tier.as_str()
-                    );
-                }
+            if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured
+                && !json
+            {
+                println!(
+                    "Created writable layer `{}` in tier `{}`.",
+                    layer_id.as_str(),
+                    tier.as_str()
+                );
             }
             ensured.layer_id().clone()
         }

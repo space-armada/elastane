@@ -74,13 +74,13 @@ impl EmbeddingProvider for FakeEmbeddingProvider {
         self.seen_kinds.lock().unwrap().push(kind);
         let vectors: Vec<Vec<f32>> = texts.iter().map(|text| self.embed_one(text)).collect();
 
-        if let Some(callback) = progress {
-            if let ControlFlow::Break(()) = callback(EmbedProgress {
+        if let Some(callback) = progress
+            && let ControlFlow::Break(()) = callback(EmbedProgress {
                 completed: texts.len(),
                 total: texts.len(),
-            }) {
-                return Err(Error::Cancelled);
-            }
+            })
+        {
+            return Err(Error::Cancelled);
         }
 
         Ok(vectors)

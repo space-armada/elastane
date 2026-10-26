@@ -144,13 +144,13 @@ mod tests {
                 return Err(Error::EmptyInput);
             }
 
-            if let Some(callback) = progress {
-                if let ControlFlow::Break(()) = callback(EmbedProgress {
+            if let Some(callback) = progress
+                && let ControlFlow::Break(()) = callback(EmbedProgress {
                     completed: 1,
                     total: texts.len(),
-                }) {
-                    return Err(Error::Cancelled);
-                }
+                })
+            {
+                return Err(Error::Cancelled);
             }
 
             Ok(texts.iter().map(|text| vec![text.len() as f32]).collect())

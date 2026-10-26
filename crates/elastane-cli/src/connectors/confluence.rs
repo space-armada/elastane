@@ -573,19 +573,19 @@ fn join_url(base: &str, path: &str) -> String {
 /// the body-fetch path classify a permission denial the same way either arrives.
 fn classify_api_error(value: &Value) -> Option<(Option<u16>, String)> {
     // The v2/v1 array form: `{ "errors": [ { "title": "...", "status": 400 } ] }`.
-    if let Some(errors) = value.get("errors").and_then(|v| v.as_array()) {
-        if let Some(first) = errors.first() {
-            let title = first
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no detail provided");
-            let status = first.get("status").and_then(Value::as_i64);
-            let message = match status {
-                Some(code) => format!("Confluence API error {code}: {title}"),
-                None => format!("Confluence API error: {title}"),
-            };
-            return Some((status.and_then(|c| u16::try_from(c).ok()), message));
-        }
+    if let Some(errors) = value.get("errors").and_then(|v| v.as_array())
+        && let Some(first) = errors.first()
+    {
+        let title = first
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("no detail provided");
+        let status = first.get("status").and_then(Value::as_i64);
+        let message = match status {
+            Some(code) => format!("Confluence API error {code}: {title}"),
+            None => format!("Confluence API error: {title}"),
+        };
+        return Some((status.and_then(|c| u16::try_from(c).ok()), message));
     }
     // The legacy scalar form: `{ "statusCode": 401, "message": "..." }`.
     if let Some(message) = value.get("message").and_then(|v| v.as_str()) {

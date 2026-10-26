@@ -404,20 +404,20 @@ pub(crate) async fn post_json_status(
             // On a 401, a configured credential command re-mints the token and
             // the request is retried once, so an expired or revoked token does
             // not end an interactive session.
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                if let Some(refresher) = refresher {
-                    let new_token = refresher.refresh().await?;
-                    *bearer_token.lock().await = Some(new_token.clone());
-                    let retry = send(Some(new_token))
-                        .await
-                        .map_err(|e| format!("request failed: {e}"))?;
-                    let retry_status = retry.status();
-                    let retry_body = retry.bytes().await.map_err(|e| format!("read response body: {e}"))?;
-                    if !retry_status.is_success() {
-                        return Err(PostFailure::http(retry_status, &retry_body));
-                    }
-                    return Ok(retry_body);
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                && let Some(refresher) = refresher
+            {
+                let new_token = refresher.refresh().await?;
+                *bearer_token.lock().await = Some(new_token.clone());
+                let retry = send(Some(new_token))
+                    .await
+                    .map_err(|e| format!("request failed: {e}"))?;
+                let retry_status = retry.status();
+                let retry_body = retry.bytes().await.map_err(|e| format!("read response body: {e}"))?;
+                if !retry_status.is_success() {
+                    return Err(PostFailure::http(retry_status, &retry_body));
                 }
+                return Ok(retry_body);
             }
 
             let body = response.bytes().await.map_err(|e| format!("read response body: {e}"))?;

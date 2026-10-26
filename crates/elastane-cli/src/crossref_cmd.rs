@@ -238,12 +238,11 @@ fn extract_links(body: &str) -> Vec<Link> {
     let mut out: Vec<Link> = Vec::new();
 
     for event in Parser::new(body) {
-        if let Event::Start(Tag::Link { dest_url, .. }) = event {
-            if let Some(link) = classify_markdown_dest(&dest_url) {
-                if seen.insert(link.clone()) {
-                    out.push(link);
-                }
-            }
+        if let Event::Start(Tag::Link { dest_url, .. }) = event
+            && let Some(link) = classify_markdown_dest(&dest_url)
+            && seen.insert(link.clone())
+        {
+            out.push(link);
         }
     }
 
@@ -385,10 +384,10 @@ fn resolve(link: &Link, citing: &DocChunk, index: &PageIndex) -> Resolution {
 /// never downgraded to a placeholder).
 fn resolve_to_page(page: &Page, fragment: Option<&str>, citing: &DocChunk) -> Resolution {
     // Same-page (TOC / self) links are not cross-references.
-    if let (Some(dir), Some(file)) = (&citing.source_dir, &citing.source_file) {
-        if page.path_key == (dir.clone(), file.clone()) {
-            return Resolution::Skip;
-        }
+    if let (Some(dir), Some(file)) = (&citing.source_dir, &citing.source_file)
+        && page.path_key == (dir.clone(), file.clone())
+    {
+        return Resolution::Skip;
     }
 
     let target_cid = fragment
