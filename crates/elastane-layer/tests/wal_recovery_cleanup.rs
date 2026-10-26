@@ -1,8 +1,8 @@
 //! The open path drops records orphaned by an earlier unclean exit.
 //!
-//! Grafeo replays the sidecar log on open but leaves it in place. A later commit marker then
-//! commits the orphans too, if a second unclean exit follows. `elastane_core::open_database` closes
-//! and reopens a recovered database to prevent that. These tests re-run the two-crash sequence from
+//! Grafeo replays the sidecar log on open. `elastane_core::open_database` then closes and reopens a
+//! recovered database, so it starts from a checkpoint with no sidecar. These tests re-run the
+//! two-crash sequence from
 //! `grafeo_wal_crash_recovery.rs` through that open function. Each child process ends with `abort()`,
 //! so no drop runs.
 
@@ -19,7 +19,8 @@ const ROLE_VAR: &str = "ELASTANE_WAL_CLEANUP_ROLE";
 const DIR_VAR: &str = "ELASTANE_WAL_CLEANUP_DIR";
 const SIGABRT: i32 = 6;
 const FINISHED_EARLY: i32 = 3;
-const SEEDED_NODES: usize = 3_000;
+/// Enough that one `SET` spans several log frames, so a child can die between two of them.
+const SEEDED_NODES: usize = 30_000;
 const KILL_AFTER_LOG_BYTES: u64 = 2048;
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -147,13 +148,10 @@ fn child_main(role: &str, dir: &Path) -> ! {
 /// Seeds `SEEDED_NODES` nodes, then closes cleanly so the log is checkpointed away.
 fn seed_nodes(dir: &Path) {
     let db = open(dir);
-    let mut session = db.session();
-    session.begin_transaction().expect("begin");
-    for i in 0..SEEDED_NODES {
-        session.execute(&format!("INSERT (:N {{i: {i}}})")).expect("insert");
-    }
-    session.commit().expect("commit the seed");
-    drop(session);
+    let patterns: Vec<String> = (0..SEEDED_NODES).map(|i| format!("(:N {{i: {i}}})")).collect();
+    db.session()
+        .execute(&format!("INSERT {}", patterns.join(", ")))
+        .expect("insert the seed");
     drop(db);
 }
 
@@ -252,5 +250,5 @@ fn committed_work_survives_the_cleanup_and_the_log_starts_empty() {
     let db = open(&dir);
     assert_eq!(count(&db, "MATCH (n:Kept) RETURN count(n)"), 1);
     // The reopened handle starts a fresh log, so no recovered record remains in it.
-    assert_eq!(db.wal().map_or(0, |wal| wal.record_count()), 0);
+    assert_eq!(db.wal().map_or(0, |wal| wal.records_written()), 0);
 }

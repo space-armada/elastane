@@ -1394,7 +1394,7 @@ fn upsert_node_records_update_timeline_entry_on_real_change() {
 fn copies_property(layer: &dyn Layer, canonical_id: &str, key: &str) -> Vec<Value> {
     let result = layer
         .execute_query(&format!(
-            "MATCH (n {{canonical_id: '{canonical_id}'}}) RETURN n.inserted_at, n.{key} ORDER BY n.inserted_at"
+            "MATCH (n {{canonical_id: '{canonical_id}'}}) RETURN n.inserted_at AS stamp, n.{key} AS stored ORDER BY stamp"
         ))
         .unwrap();
     result.rows().iter().map(|row| row[1].clone()).collect()

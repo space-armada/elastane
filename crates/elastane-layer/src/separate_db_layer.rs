@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
-use grafeo_common::types::PropertyKey;
+use grafeo_common::types::{PropertyKey, ReadView};
 
 use grafeo_core::graph::GraphStore;
 use grafeo_core::index::text::{FusionMethod, fuse_results};
@@ -114,17 +114,22 @@ impl SeparateDbLayer {
 
     /// Resolves raw search hits into [`SearchHit`] values, filtering out
     /// soft-deleted nodes and truncating to `k` results.
-    fn resolve_hits(&self, raw: impl IntoIterator<Item = (NodeId, f64)>, k: usize) -> Vec<SearchHit> {
+    fn resolve_hits(
+        &self,
+        raw: impl IntoIterator<Item = (NodeId, f64)>,
+        k: usize,
+    ) -> elastane_core::Result<Vec<SearchHit>> {
         let retired_key = PropertyKey::new("retired_at");
         let canonical_key = PropertyKey::new("canonical_id");
-        let store = self.db.store();
+        let store = self.db.store()?;
+        let view = self.read_view();
 
         let mut hits = Vec::with_capacity(k);
         for (node_id, score) in raw {
             if hits.len() >= k {
                 break;
             }
-            let Some(node) = store.get_node(node_id) else {
+            let Some(node) = store.node(node_id, view)? else {
                 continue;
             };
             if node.properties.get(&retired_key).is_some() {
@@ -150,7 +155,14 @@ impl SeparateDbLayer {
                 properties,
             });
         }
-        hits
+        Ok(hits)
+    }
+
+    /// The view every direct read of this layer uses: committed data as of the current epoch.
+    ///
+    /// This is the view grafeo's own direct reads (`get_node`) take.
+    fn read_view(&self) -> ReadView {
+        ReadView::committed(self.db.current_epoch())
     }
 
     /// The node IDs of the live nodes that match `filter`.
@@ -166,7 +178,7 @@ impl SeparateDbLayer {
     ///
     /// Takes every match from the index and then intersects. BM25 scores come from index-wide
     /// statistics, so a filter never changes a node's score. Returns `None` when the text index
-    /// is missing.
+    /// is missing, and an error when the store cannot be read.
     fn text_leg(
         &self,
         label: &str,
@@ -174,12 +186,14 @@ impl SeparateDbLayer {
         query: &str,
         fetch: usize,
         allowlist: &HashSet<NodeId>,
-    ) -> Option<Vec<(NodeId, f64)>> {
-        let index = self.db.store().get_text_index(label, property)?;
+    ) -> elastane_core::Result<Option<Vec<(NodeId, f64)>>> {
+        let Some(index) = self.db.store()?.get_text_index(label, property) else {
+            return Ok(None);
+        };
         let mut matches = index.read().search_with_threshold(query, f64::NEG_INFINITY);
         matches.retain(|(id, _)| allowlist.contains(id));
         matches.truncate(fetch);
-        Some(matches)
+        Ok(Some(matches))
     }
 
     /// The nearest vectors to `query`, as `(node, distance)` pairs.
@@ -196,7 +210,8 @@ impl SeparateDbLayer {
         ef: Option<usize>,
         allowlist: Option<&HashSet<NodeId>>,
     ) -> elastane_core::Result<Option<Vec<(NodeId, f32)>>> {
-        let store = self.db.store();
+        let store = self.db.store()?;
+        let view = self.read_view();
         let Some(index) = store.get_vector_index(label, property) else {
             return Ok(None);
         };
@@ -219,37 +234,37 @@ impl SeparateDbLayer {
         let beam = ef.unwrap_or(config.ef);
         let score_exactly = || {
             let key = PropertyKey::new(property);
-            let mut scored: Vec<(NodeId, f32)> = allowlist
-                .iter()
-                .filter(|id| index.contains(**id))
-                .filter_map(|id| match store.get_node_property(*id, &key) {
-                    Some(Value::Vector(v)) if v.len() == config.dimensions => {
-                        Some((*id, compute_distance(query, &v, config.metric)))
-                    }
-                    _ => None,
-                })
-                .collect();
+            let mut scored: Vec<(NodeId, f32)> = Vec::new();
+            for id in allowlist.iter().filter(|id| index.contains(**id)) {
+                if let Some(Value::Vector(v)) = store.node_property(*id, key.as_str(), view)?
+                    && v.len() == config.dimensions
+                {
+                    scored.push((*id, compute_distance(query, &v, config.metric)));
+                }
+            }
             scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             scored.truncate(fetch);
-            scored
+            Ok::<_, elastane_core::Error>(scored)
         };
         if allowlist.len() <= exact_scoring_threshold(beam, config.m_max, index.len()) {
-            return Ok(Some(score_exactly()));
+            return Ok(Some(score_exactly()?));
         }
 
         // The vector store is pinned to RAM (see `open_database`), so a plain property accessor
         // sees every vector.
-        let graph: &dyn GraphStore = &**store;
-        let accessor = PropertyVectorAccessor::new(graph, property);
+        let graph: &dyn GraphStore = &*store;
+        let accessor = PropertyVectorAccessor::new(graph, property, view);
         let found = match ef {
             Some(ef) => index.search_with_ef_and_filter(query, fetch, ef, allowlist, &accessor),
             None => index.search_with_filter(query, fetch, allowlist, &accessor),
         };
+        // The accessor keeps a read the store could not do as an absent vector. Fail on it here.
+        accessor.check()?;
         // The walk is a post-filter beam. A cluster of excluded nodes nearer than the beam is wide
         // can trap it, and it then comes back short or empty. Score the whole allowlist exactly
         // when that happens.
         if found.len() < fetch.min(allowlist.len()) {
-            return Ok(Some(score_exactly()));
+            return Ok(Some(score_exactly()?));
         }
         Ok(Some(found))
     }
@@ -738,28 +753,29 @@ impl Layer for SeparateDbLayer {
     }
 
     fn matching_nodes(&self, label: &str, filter: &MetadataFilter) -> elastane_core::Result<Vec<NodeMatch>> {
-        let store = self.db.store();
-        let retired_key = PropertyKey::new("retired_at");
-        let canonical_key = PropertyKey::new("canonical_id");
-        let tests: Vec<(PropertyKey, &FilterCondition)> = filter
-            .conditions()
-            .map(|(key, condition)| (PropertyKey::new(key), condition))
-            .collect();
+        let store = self.db.store()?;
+        let view = self.read_view();
+        let tests: Vec<(&str, &FilterCondition)> = filter.conditions().collect();
 
         let mut matches = Vec::new();
-        for node_id in store.nodes_by_label(label) {
-            if store.get_node_property(node_id, &retired_key).is_some() {
+        for node_id in store.nodes_by_label(label, view)? {
+            if store.node_property(node_id, "retired_at", view)?.is_some() {
                 continue;
             }
-            let all_pass = tests.iter().all(|(key, condition)| {
-                store
-                    .get_node_property(node_id, key)
-                    .is_some_and(|stored| condition.matches(&stored))
-            });
+            let mut all_pass = true;
+            for (key, condition) in &tests {
+                let passes = store
+                    .node_property(node_id, key, view)?
+                    .is_some_and(|stored| condition.matches(&stored));
+                if !passes {
+                    all_pass = false;
+                    break;
+                }
+            }
             if !all_pass {
                 continue;
             }
-            let canonical_id = match store.get_node_property(node_id, &canonical_key) {
+            let canonical_id = match store.node_property(node_id, "canonical_id", view)? {
                 Some(Value::String(s)) => Some(s.to_string()),
                 _ => None,
             };
@@ -783,12 +799,12 @@ impl Layer for SeparateDbLayer {
             // An absent index is loud here, as it is in the unfiltered call into grafeo.
             None => return Err(missing_index_error("vector", label, property).into()),
         };
-        Ok(self.resolve_hits(raw.into_iter().map(|(id, dist)| (id, f64::from(dist))), k))
+        self.resolve_hits(raw.into_iter().map(|(id, dist)| (id, f64::from(dist))), k)
     }
 
     fn text_search(&self, label: &str, property: &str, query: &str, k: usize) -> elastane_core::Result<Vec<SearchHit>> {
-        let raw = self.db.text_search(label, property, query, k * 2)?;
-        Ok(self.resolve_hits(raw, k))
+        let raw = self.db.text_search(label, property, query, k * 2, None)?;
+        self.resolve_hits(raw, k)
     }
 
     fn text_search_filtered(
@@ -800,14 +816,14 @@ impl Layer for SeparateDbLayer {
         filter: &MetadataFilter,
     ) -> elastane_core::Result<Vec<SearchHit>> {
         // The index check comes first, so a filter that matches nothing cannot hide a missing index.
-        if self.db.store().get_text_index(label, property).is_none() {
+        if self.db.store()?.get_text_index(label, property).is_none() {
             return Err(missing_index_error("text", label, property).into());
         }
         let allowlist = self.allowlist(label, filter)?;
         let raw = self
-            .text_leg(label, property, query, k * 2, &allowlist)
+            .text_leg(label, property, query, k * 2, &allowlist)?
             .unwrap_or_default();
-        Ok(self.resolve_hits(raw, k))
+        self.resolve_hits(raw, k)
     }
 
     fn hybrid_search(
@@ -837,8 +853,9 @@ impl Layer for SeparateDbLayer {
             Some(query_vector),
             k * 2,
             grafeo_fusion,
+            None,
         )?;
-        Ok(self.resolve_hits(raw, k))
+        self.resolve_hits(raw, k)
     }
 
     fn hybrid_search_explained(
@@ -878,11 +895,11 @@ impl Layer for SeparateDbLayer {
         let allowlist = filter.map(|f| self.allowlist(label, f)).transpose()?;
         let text_results = match &allowlist {
             Some(allowlist) => self
-                .text_leg(label, text_property, query_text, k * 4, allowlist)
+                .text_leg(label, text_property, query_text, k * 4, allowlist)?
                 .unwrap_or_default(),
             None => self
                 .db
-                .text_search(label, text_property, query_text, k * 4)
+                .text_search(label, text_property, query_text, k * 4, None)
                 .unwrap_or_default(),
         };
         let vector_results = self
@@ -966,7 +983,7 @@ impl Layer for SeparateDbLayer {
             );
         }
 
-        let hits = self.resolve_hits(fused.iter().copied(), k);
+        let hits = self.resolve_hits(fused.iter().copied(), k)?;
         Ok(hits
             .into_iter()
             .filter_map(|hit| {
@@ -989,7 +1006,7 @@ impl Layer for SeparateDbLayer {
     }
 
     fn remove_vector_index(&self, label: &str, property: &str) -> elastane_core::Result<bool> {
-        Ok(self.db.drop_vector_index(label, property))
+        Ok(self.db.drop_vector_index(label, property)?)
     }
 
     fn rebuild_vector_index(&self, label: &str, property: &str) -> elastane_core::Result<()> {

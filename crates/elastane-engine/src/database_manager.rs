@@ -634,7 +634,10 @@ impl DatabaseManager {
             .map_err(|e| Error::Core(e.into()))?
             .rows()
             .len();
-        let held = db.node_count().saturating_sub(sentinels);
+        let held = db
+            .node_count()
+            .map_err(|e| Error::Core(e.into()))?
+            .saturating_sub(sentinels);
         if held > 0 {
             return Err(Error::SharedLayerConflict {
                 reason: format!("layer `{layer_id}` holds {held} node(s). Only a layer with no data can be removed"),

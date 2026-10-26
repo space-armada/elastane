@@ -348,8 +348,13 @@ fn dir_size(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
+/// Opens a legacy source read-only.
+///
+/// A read-write open of a WAL-directory database would migrate it in place, which replaces the
+/// directory with a file and moves the original aside. A read-only open reads it where it is and
+/// changes nothing, so a failed conversion leaves the source as it was.
 fn open_db(path: &Path) -> Result<GrafeoDB> {
-    elastane_core::open_database(path).map_err(|e| Error::DatabaseOpenFailed {
+    elastane_core::open_database_read_only(path).map_err(|e| Error::DatabaseOpenFailed {
         path: path.display().to_string(),
         reason: e.to_string(),
     })

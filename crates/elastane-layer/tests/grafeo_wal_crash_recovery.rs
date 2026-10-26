@@ -1,23 +1,21 @@
 //! What a layer database holds after its process dies with no drop running.
 //!
 //! Grafeo's own crash points are in-process panics. A panic unwinds, the session drop writes an
-//! abort marker, and dropping the database checkpoints and removes the write-ahead log. A test built
+//! abort marker, and dropping the database checkpoints the write-ahead log. A test built
 //! on them never sees a torn log. These tests re-execute this test binary as a child process, and the
 //! child calls `abort()`. Nothing is dropped, the way a kill leaves it.
 //!
 //! Databases are opened with Grafeo directly, not through `elastane_core::open_database`. That is a
 //! single `.grafeo` file with a sidecar `.grafeo.wal` directory and the default durability mode, as
 //! the server configures it. The elastane open function cleans up after a recovered open, which
-//! would hide the defects these tests pin.
+//! would hide a regression in the engine's own recovery.
 //!
-//! The ignored tests show known defects in the storage engine. They assert the behavior a database
-//! should have, so they fail today. Run them on demand, for example after a Grafeo upgrade:
-//! `cargo test -p elastane-layer --test grafeo_wal_crash_recovery -- --include-ignored`
+//! The tests pin the engine's recovery and error reporting, so a Grafeo upgrade that regresses
+//! either one fails here.
 
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -30,7 +28,10 @@ const SIGABRT: i32 = 6;
 /// The exit code of a child whose work finished before it could be killed.
 const FINISHED_EARLY: i32 = 3;
 /// Nodes the split-statement tests seed. One `SET` then writes one record per node.
-const SEEDED_NODES: usize = 3_000;
+///
+/// The log writes a statement's records as one group of frames of about 64 KiB. The count is high
+/// enough that the `SET` spans several frames, so the child can be killed between two of them.
+const SEEDED_NODES: usize = 30_000;
 /// The child kills itself once the log has grown this far during the statement.
 const KILL_AFTER_LOG_BYTES: u64 = 2048;
 
@@ -40,8 +41,8 @@ fn db_path(dir: &Path) -> PathBuf {
 
 /// Opens with Grafeo directly, so the engine's own recovery shows.
 ///
-/// `elastane_core::open_database` cleans up after a recovered open and hides the first defect. These
-/// tests pin the engine's behavior for a Grafeo upgrade. `wal_recovery_cleanup.rs` covers elastane's.
+/// `elastane_core::open_database` cleans up after a recovered open and would hide a recovery
+/// regression. These tests pin the engine's behavior for a Grafeo upgrade. `wal_recovery_cleanup.rs` covers elastane's.
 fn open(dir: &Path) -> GrafeoDB {
     GrafeoDB::with_config(grafeo::Config::persistent(db_path(dir))).expect("open the layer database")
 }
@@ -145,9 +146,8 @@ fn child_main(role: &str, dir: &Path) -> ! {
             let mut session = db.session();
             session.begin_transaction().expect("begin");
             insert(&session, "INSERT (:Kept {name: 'first'})");
-            let log = break_log(&db, dir);
+            break_log(&db);
             let second = session.execute("INSERT (:Dropped {name: 'second'})");
-            fix_log(&log);
             let commit = session.commit();
             fs::write(
                 dir.join("outcome"),
@@ -161,9 +161,8 @@ fn child_main(role: &str, dir: &Path) -> ! {
             let mut session = db.session();
             session.begin_transaction().expect("begin");
             insert(&session, "INSERT (:Lost {name: 'lost'})");
-            let log = break_log(&db, dir);
+            break_log(&db);
             let commit = session.commit();
-            fix_log(&log);
             fs::write(dir.join("outcome"), format!("commit_ok={}", commit.is_ok())).expect("write the outcome");
             std::process::abort();
         }
@@ -171,19 +170,13 @@ fn child_main(role: &str, dir: &Path) -> ! {
     }
 }
 
-/// Makes the next log write fail, through public calls and file permissions only.
+/// Makes every later log write fail, through a public call only.
 ///
-/// Closing the active log makes the next write reopen it. The reopen fails on a read-only file. As
-/// root the reopen succeeds and the tests that use this pass without showing anything.
-fn break_log(db: &GrafeoDB, dir: &Path) -> PathBuf {
-    let log = active_log(dir);
-    db.wal().expect("the database has a log").close_active_log();
-    fs::set_permissions(&log, fs::Permissions::from_mode(0o444)).expect("make the log read-only");
-    log
-}
-
-fn fix_log(log: &Path) {
-    fs::set_permissions(log, fs::Permissions::from_mode(0o644)).expect("make the log writable");
+/// Closing the log releases its files and poisons the writer, so each later group fails until the
+/// database is reopened. This stands in for a disk that stops taking writes. The caller of a write
+/// that hits it must be told.
+fn break_log(db: &GrafeoDB) {
+    db.wal().expect("the database has a log").close();
 }
 
 /// Returns the role and directory when this process is a child, else `None`.
@@ -196,13 +189,8 @@ fn child_role() -> Option<(String, PathBuf)> {
 /// Seeds `SEEDED_NODES` nodes, then closes cleanly so the log is checkpointed away.
 fn seed_nodes(dir: &Path) {
     let db = open(dir);
-    let mut session = db.session();
-    session.begin_transaction().expect("begin");
-    for i in 0..SEEDED_NODES {
-        insert(&session, &format!("INSERT (:N {{i: {i}}})"));
-    }
-    session.commit().expect("commit the seed");
-    drop(session);
+    let patterns: Vec<String> = (0..SEEDED_NODES).map(|i| format!("(:N {{i: {i}}})")).collect();
+    insert(&db.session(), &format!("INSERT {}", patterns.join(", ")));
     drop(db);
 }
 
@@ -248,8 +236,9 @@ fn a_statement_killed_midway_is_gone_after_one_crash() {
     assert_eq!(count(&db, "MATCH (n:N) WHERE n.v IS NOT NULL RETURN count(n)"), 0);
 }
 
+/// Records an unfinished transaction left in the log stay uncommitted after a later commit and a
+/// second crash. Recovery seals the torn tail, so the later commit marker never adopts them.
 #[test]
-#[ignore = "shows a known storage engine defect: recovery replays an earlier crash's orphans after a later commit"]
 fn an_open_transaction_stays_gone_after_a_second_crash() {
     if let Some((role, dir)) = child_role() {
         child_main(&role, &dir);
@@ -268,8 +257,9 @@ fn an_open_transaction_stays_gone_after_a_second_crash() {
     );
 }
 
+/// The records of a statement killed midway stay uncommitted after a later commit and a second
+/// crash.
 #[test]
-#[ignore = "shows a known storage engine defect: recovery replays an earlier crash's orphans after a later commit"]
 fn a_statement_killed_midway_stays_gone_after_a_second_crash() {
     if let Some((role, dir)) = child_role() {
         child_main(&role, &dir);
@@ -286,8 +276,8 @@ fn a_statement_killed_midway_stays_gone_after_a_second_crash() {
     assert_eq!(partial, 0, "{partial} of {SEEDED_NODES} nodes carry a half-applied SET");
 }
 
+/// A write the log could not take is never reported as a success that then loses data.
 #[test]
-#[ignore = "shows a known storage engine defect: a failed log write for a data record is not reported"]
 fn a_dropped_data_record_is_reported_to_the_caller() {
     if let Some((role, dir)) = child_role() {
         child_main(&role, &dir);
@@ -295,6 +285,11 @@ fn a_dropped_data_record_is_reported_to_the_caller() {
     let dir = scratch_dir("drop_record");
     crash("a_dropped_data_record_is_reported_to_the_caller", "drop_record", &dir);
     let outcome = fs::read_to_string(dir.join("outcome")).expect("the child wrote its outcome");
+    // The injection must have taken effect, and the child must have seen it.
+    assert_ne!(
+        outcome, "statement_ok=true commit_ok=true",
+        "the log was closed, yet the child saw no error from the statement or the commit"
+    );
 
     let db = open(&dir);
     let kept = count(&db, "MATCH (n:Kept) RETURN count(n)");
@@ -309,8 +304,8 @@ fn a_dropped_data_record_is_reported_to_the_caller() {
     }
 }
 
+/// A commit the log could not take is never reported as a success that then loses the commit.
 #[test]
-#[ignore = "shows a known storage engine defect: a failed log write for the commit marker is not reported"]
 fn a_dropped_commit_marker_is_reported_to_the_caller() {
     if let Some((role, dir)) = child_role() {
         child_main(&role, &dir);
@@ -318,6 +313,10 @@ fn a_dropped_commit_marker_is_reported_to_the_caller() {
     let dir = scratch_dir("drop_marker");
     crash("a_dropped_commit_marker_is_reported_to_the_caller", "drop_marker", &dir);
     let outcome = fs::read_to_string(dir.join("outcome")).expect("the child wrote its outcome");
+    assert_eq!(
+        outcome, "commit_ok=false",
+        "the log was closed, yet the child saw no error from the commit"
+    );
 
     let db = open(&dir);
     let lost = count(&db, "MATCH (n:Lost) RETURN count(n)");

@@ -1,7 +1,7 @@
 //! Integration tests for multi-process database behavior.
 //!
 //! These tests spawn child processes to verify that:
-//! 1. Grafeo allows (or rejects) concurrent opens of the same database path
+//! 1. Grafeo rejects concurrent opens of the same database path
 //! 2. `DatabaseManager`'s advisory lock prevents a second process from managing
 //!    the same project directory
 
@@ -18,7 +18,7 @@ fn test_binary() -> std::path::PathBuf {
 // ── Grafeo dual-open behavior ───────────────────────────────────
 
 /// Child entry point: opens a GrafeoDB at the path given by `GRAFEO_TEST_DB_PATH`
-/// and writes to it. Exits 0 on success, non-zero on error.
+/// and writes to it. Panics when the open fails.
 #[test]
 fn grafeo_child_open_db() {
     let Some(db_path) = std::env::var_os("GRAFEO_TEST_DB_PATH") else {
@@ -27,20 +27,19 @@ fn grafeo_child_open_db() {
     };
 
     let db = grafeo::GrafeoDB::open(std::path::Path::new(&db_path)).expect("child: failed to open database");
-
     let session = db.session();
     session
         .execute("INSERT (:ChildNode {name: 'from_child'})")
         .expect("child: failed to insert");
 }
 
-/// Documents that Grafeo **allows** two OS processes to open the same database
-/// path concurrently.
+/// Documents that Grafeo **rejects** a second OS process that opens a database
+/// path another process holds open for writing.
 ///
-/// Observed: `GrafeoDB::open()` succeeds in both parent and child, and both can
-/// write independently. This means Grafeo does NOT enforce single-process access
-/// at the database level. Elastane's `DatabaseManager` advisory lock is therefore
-/// the only protection against multi-process corruption.
+/// Observed: `GrafeoDB::open()` succeeds in the parent. The child fails with an
+/// error that says the database file cannot be locked. Elastane's
+/// `DatabaseManager` advisory lock still guards the whole project directory,
+/// which holds more than one database file.
 #[test]
 fn grafeo_dual_open_same_path() {
     let tmp = tempfile::tempdir().unwrap();
@@ -70,12 +69,15 @@ fn grafeo_dual_open_same_path() {
     eprintln!("child stdout: {stdout}");
     eprintln!("child stderr: {stderr}");
 
-    // Grafeo allows concurrent opens — the child succeeds. This is the observed
-    // behavior that motivates our advisory lock in DatabaseManager.
+    // Grafeo locks the database file — the child fails.
     assert!(
-        output.status.success(),
-        "expected child to succeed opening database (Grafeo allows concurrent opens), \
-         but it failed. stdout={stdout} stderr={stderr}"
+        !output.status.success(),
+        "expected child to fail opening a database the parent holds, \
+         but it succeeded. stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("cannot be locked"),
+        "the child's error should say the file cannot be locked: {stderr}"
     );
 }
 

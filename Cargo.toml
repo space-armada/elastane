@@ -16,7 +16,7 @@ double_must_use = "allow"
 askama = "0.16"
 async-trait = "0.1"
 base64 = "0.22"
-grafeo = { version = "0.5", default-features = false, features = [
+grafeo = { version = "0.6", default-features = false, features = [
     "gql",
     "lpg",
     "cdc",
@@ -27,8 +27,8 @@ grafeo = { version = "0.5", default-features = false, features = [
     "parallel",
     "tracing",
 ] }
-grafeo-common = "0.5"
-grafeo-core = { version = "0.5", default-features = false, features = ["hybrid-search", "text-index"] }
+grafeo-common = "0.6"
+grafeo-core = { version = "0.6", default-features = false, features = ["hybrid-search", "text-index"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 jsonschema = { version = "0.46", default-features = false }
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }

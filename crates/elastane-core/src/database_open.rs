@@ -28,18 +28,24 @@ pub fn spill_dir_for(db_path: &Path) -> PathBuf {
 /// Opens a persistent database read-write with the vector store pinned to RAM.
 ///
 /// A sidecar write-ahead log beside the file means the last process did not
-/// close cleanly. Grafeo replays that log on open but leaves it in place, and
-/// its recovery treats the next commit marker as the commit of every record
-/// before it. Records orphaned by one unclean exit would then replay as
-/// committed after a second one. So a recovered open is closed cleanly and
-/// opened again. The clean close folds the committed records into the file and
-/// removes the sidecar, which drops the orphans before any new write.
+/// close cleanly. Grafeo replays that log on open and seals a torn tail with an
+/// abort marker, so records an unclean exit left uncommitted stay uncommitted
+/// after a second one. Older Grafeo versions left the log in place and let the
+/// next commit marker adopt those records. This function still closes a
+/// recovered open cleanly and opens it again. The clean close folds the
+/// committed records into the file, so the database starts from a checkpoint
+/// and does not depend on the seal.
+///
+/// A sidecar can outlive a clean close. Grafeo keeps the log segments that the
+/// next incremental backup reads, so a database with a backup chain has a
+/// sidecar after every normal exit. The sidecar alone therefore does not prove
+/// an unclean exit. It costs a close and a reopen at most, and the close is not
+/// checked for removing the sidecar.
 ///
 /// The caller must hold the project's advisory lock. That lock is a separate
 /// file, so it stays held across the close and the reopen here.
 ///
-/// This does not cover an unclean exit while the returned handle is open. It
-/// does not cover failed log writes, which Grafeo swallows.
+/// This does not cover an unclean exit while the returned handle is open.
 pub fn open_database(db_path: &Path) -> Result<GrafeoDB> {
     let had_sidecar = sidecar_wal_for(db_path).exists();
     let db = open_with(db_path, Config::persistent(db_path))?;
@@ -56,13 +62,6 @@ pub fn open_database(db_path: &Path) -> Result<GrafeoDB> {
     };
     db.close().map_err(|e| cleanup_failed(format!("close failed: {e}")))?;
     drop(db);
-    let sidecar = sidecar_wal_for(db_path);
-    if sidecar.exists() {
-        return Err(cleanup_failed(format!(
-            "the sidecar log `{}` survived a clean close",
-            sidecar.display()
-        )));
-    }
     open_with(db_path, Config::persistent(db_path)).map_err(|e| cleanup_failed(format!("reopen failed: {e}")))
 }
 
@@ -125,7 +124,8 @@ mod tests {
         assert!(db.buffer_manager().is_force_ram("section:VectorStore"));
 
         let embedding = vec![0.1_f32, 0.2, 0.3];
-        db.create_node_with_props(&["Memory"], [("embedding", grafeo::Value::from(embedding.as_slice()))]);
+        db.create_node_with_props(&["Memory"], [("embedding", grafeo::Value::from(embedding.as_slice()))])
+            .unwrap();
         drop(db);
 
         let spill = spill_dir_for(&path);

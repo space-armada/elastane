@@ -58,9 +58,10 @@ struct PendingNode {
 /// retired ones included, and refuses to build over mixed widths. A cleared node claims no
 /// vector space, so it is pending again if it is ever un-retired.
 ///
-/// A real run ends by building the layer's vector index at the provider's width. The index
-/// is not persisted, so this checks that the stored vectors are uniform. It fails loudly
-/// when they are not. `rebuild_index` additionally forces a rebuild of the built index.
+/// A real run ends by building the layer's vector index at the provider's width. A width
+/// change drops the built index first, because a built index refuses a write of another
+/// width. The final build checks that the stored vectors are uniform. It fails loudly when
+/// they are not. `rebuild_index` additionally forces a rebuild of the built index.
 pub async fn reembed_layer(
     layer: &dyn Layer,
     provider: &dyn EmbeddingProvider,
@@ -96,6 +97,12 @@ pub async fn reembed_layer(
     }
 
     let retired_cleared = clear_stale_retired(layer, config.target_config_id)?;
+
+    if dimension_change {
+        // A built index refuses a write of another width. Drop it here. The run ends by building
+        // it again at the new width.
+        layer.remove_vector_index("Memory", "embedding")?;
+    }
 
     if !pending.is_empty() {
         // Collect texts for batch embedding.
@@ -355,12 +362,12 @@ mod tests {
 
     #[test]
     fn extract_count_from_int64() {
-        let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![Value::Int64(42)]]);
+        let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![Value::Int64(42)]]).unwrap();
         assert_eq!(extract_count(&result), 42);
     }
 
     fn count_result(cell: Value) -> grafeo::QueryResult {
-        grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![cell]])
+        grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![vec![cell]]).unwrap()
     }
 
     #[test]
@@ -368,11 +375,12 @@ mod tests {
         assert_eq!(strict_count(&count_result(Value::Int64(7))).unwrap(), 7);
         assert!(strict_count(&count_result(Value::Int64(-1))).is_err());
         assert!(strict_count(&count_result(Value::String("7".into()))).is_err());
-        assert!(strict_count(&grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![])).is_err());
+        assert!(strict_count(&grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![]).unwrap()).is_err());
         let two_rows = grafeo::QueryResult::from_rows(
             vec!["count(n)".to_owned()],
             vec![vec![Value::Int64(1)], vec![Value::Int64(2)]],
-        );
+        )
+        .unwrap();
         assert!(strict_count(&two_rows).is_err());
     }
 
@@ -405,7 +413,7 @@ mod tests {
 
     #[test]
     fn extract_count_empty_result() {
-        let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![]);
+        let result = grafeo::QueryResult::from_rows(vec!["count(n)".to_owned()], vec![]).unwrap();
         assert_eq!(extract_count(&result), 0);
     }
 }

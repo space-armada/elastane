@@ -1,79 +1,49 @@
 //! Integration tests for the WAL-directory → single-file storage migration.
 //!
-//! New installs are born single-file, so these tests fabricate a legacy
-//! WAL-directory slug by hand: a `_registry.db` directory whose `_LayerEntry`
-//! filenames point at `<md5>.db` layer directories, plus a `_timeline.db`.
+//! Grafeo 0.6 no longer creates WAL-directory databases, so these tests copy a
+//! legacy slug written by Grafeo 0.5.42 from `tests/fixtures/legacy_slug`. See
+//! the README there for how it was made.
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 
-use elastane_core::{LayerId, LayerRegistry, TierConfigMap, TierHierarchy, TierName};
+use elastane_core::LayerId;
 use elastane_engine::{DatabaseManager, MigrationOutcome, SlugStorage, migrate_to_single_file, probe_slug_storage};
-use grafeo::{GrafeoDB, Value};
 
-fn hierarchy(tiers: &[&str]) -> TierHierarchy {
-    let names: Vec<TierName> = tiers.iter().map(|t| TierName::new(*t).unwrap()).collect();
-    TierHierarchy::new(names).unwrap()
-}
-
-/// A fabricated legacy layer: its id and its `<md5>.db` filename.
+/// A legacy layer in the fixture: its id and its `<md5>.db` filename.
 struct LegacyLayer {
     id: LayerId,
     db_filename: String,
 }
 
-/// Builds a legacy WAL-directory slug under `dir`: a `_registry.db` with two
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Copies the legacy WAL-directory slug under `dir`: a `_registry.db` with two
 /// layers whose filenames end in `.db`, the matching `<md5>.db` layer
 /// directories (each holding one `Memory` node), and a `_timeline.db`.
 fn make_legacy_slug(dir: &Path) -> Vec<LegacyLayer> {
-    let registry = LayerRegistry::from_db(Arc::new(GrafeoDB::open(dir.join("_registry.db")).unwrap()));
-    let h = hierarchy(&["shared", "user"]);
-    registry.store_hierarchy(&h, &TierConfigMap::new()).unwrap();
-
-    let mut layers = Vec::new();
-    for (id_str, name, tier_str) in [("shared", "Shared", "shared"), ("alice", "Alice", "user")] {
-        let id = LayerId::new(id_str).unwrap();
-        let tier = TierName::new(tier_str).unwrap();
-        let reg = registry
-            .register_layer(&id, name, &tier, None, &BTreeMap::new())
-            .unwrap();
-
-        // register_layer mints a single-file `<md5>.grafeo` name; rewrite the
-        // stored filename to the legacy `<md5>.db` form for the fixture.
-        let db_filename = format!("{}.db", reg.filename.strip_suffix(".grafeo").unwrap());
-        let session = registry.db().session();
-        let mut params = HashMap::new();
-        params.insert("p0".to_owned(), Value::String(id.as_str().into()));
-        params.insert("p1".to_owned(), Value::String(db_filename.as_str().into()));
-        session
-            .execute_with_params(
-                "MATCH (n:_LayerEntry WHERE n.layer_id = $p0) SET n.filename = $p1",
-                params,
-            )
-            .unwrap();
-
-        // Create the layer database as a `.db` WAL directory with one node.
-        let layer_db = GrafeoDB::open(dir.join(&db_filename)).unwrap();
-        layer_db
-            .session()
-            .execute_with_params(
-                "INSERT (:Memory {layer: $p0})",
-                HashMap::from([("p0".to_owned(), Value::String(id_str.into()))]),
-            )
-            .unwrap();
-        drop(layer_db);
-
-        layers.push(LegacyLayer { id, db_filename });
-    }
-
-    // Timeline database (created lazily in production; present in legacy slugs).
-    let timeline = GrafeoDB::open(dir.join("_timeline.db")).unwrap();
-    timeline.session().execute("INSERT (:_TimelineEntry {seq: 1})").unwrap();
-    drop(timeline);
-
-    drop(registry);
-    layers
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy_slug");
+    copy_dir(&fixture, dir);
+    [
+        ("shared", "9e81e7b963c71363e2fb3eefcfecfc0e.db"),
+        ("alice", "6384e2b2184bcbf58eccf10ca7a6563c.db"),
+    ]
+    .into_iter()
+    .map(|(id, db_filename)| LegacyLayer {
+        id: LayerId::new(id).unwrap(),
+        db_filename: db_filename.to_owned(),
+    })
+    .collect()
 }
 
 fn count_db_dirs(dir: &Path) -> usize {
@@ -103,6 +73,13 @@ fn migrate_converts_wal_directory_to_single_file() {
     assert!(dir.join("_timeline.grafeo").exists());
     assert!(!dir.join("_timeline.db").exists());
     assert_eq!(count_db_dirs(dir), 0, "no `.db` directories should remain");
+    // The sources are read where they are, so Grafeo's in-place migration never runs.
+    let kept_copies = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".pre-0.6"))
+        .count();
+    assert_eq!(kept_copies, 0, "no `.pre-0.6` copies should appear");
 
     for layer in &layers {
         let single = format!("{}.grafeo", layer.db_filename.strip_suffix(".db").unwrap());
