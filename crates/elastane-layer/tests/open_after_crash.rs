@@ -1,10 +1,9 @@
-//! The open path drops records orphaned by an earlier unclean exit.
+//! Elastane's open path stays safe across unclean exits.
 //!
-//! Grafeo replays the sidecar log on open. `elastane_core::open_database` then closes and reopens a
-//! recovered database, so it starts from a checkpoint with no sidecar. These tests re-run the
-//! two-crash sequence from
-//! `grafeo_wal_crash_recovery.rs` through that open function. Each child process ends with `abort()`,
-//! so no drop runs.
+//! `grafeo_wal_crash_recovery.rs` pins the engine's recovery on a raw open. These tests re-run its
+//! crash sequences through `elastane_core::open_database`. They guard against a change to the open
+//! sequence, such as caching or a custom open step, that would undo the engine's recovery. Each
+//! child process ends with `abort()`, so no drop runs.
 
 #![cfg(unix)]
 
@@ -15,8 +14,8 @@ use std::process::{Command, Output};
 
 use grafeo::{GrafeoDB, Value};
 
-const ROLE_VAR: &str = "ELASTANE_WAL_CLEANUP_ROLE";
-const DIR_VAR: &str = "ELASTANE_WAL_CLEANUP_DIR";
+const ROLE_VAR: &str = "ELASTANE_OPEN_CRASH_ROLE";
+const DIR_VAR: &str = "ELASTANE_OPEN_CRASH_DIR";
 const SIGABRT: i32 = 6;
 const FINISHED_EARLY: i32 = 3;
 /// Enough that one `SET` spans several log frames, so a child can die between two of them.
@@ -38,7 +37,7 @@ fn open(dir: &Path) -> GrafeoDB {
 }
 
 fn scratch_dir(test: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("wal_cleanup_{test}"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("open_crash_{test}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create the scratch directory");
     dir
@@ -172,7 +171,6 @@ fn a_first_transaction_killed_on_an_empty_database_leaves_it_openable() {
     let db = open(&dir);
     assert_eq!(count(&db, "MATCH (n:Orphan) RETURN count(n)"), 0);
     drop(db);
-    assert!(!sidecar(&dir).exists(), "a clean close leaves no log behind");
     let db = open(&dir);
     assert_eq!(count(&db, "MATCH (n:Orphan) RETURN count(n)"), 0);
 }
@@ -235,20 +233,14 @@ fn a_statement_killed_midway_stays_gone_after_a_second_crash() {
 }
 
 #[test]
-fn committed_work_survives_the_cleanup_and_the_log_starts_empty() {
+fn committed_work_survives_a_crash() {
     if let Some((role, dir)) = child_role() {
         child_main(&role, &dir);
     }
     let dir = scratch_dir("committed");
-    crash(
-        "committed_work_survives_the_cleanup_and_the_log_starts_empty",
-        "commit_one",
-        &dir,
-    );
+    crash("committed_work_survives_a_crash", "commit_one", &dir);
     assert!(sidecar(&dir).exists(), "the killed child leaves its log behind");
 
     let db = open(&dir);
     assert_eq!(count(&db, "MATCH (n:Kept) RETURN count(n)"), 1);
-    // The reopened handle starts a fresh log, so no recovered record remains in it.
-    assert_eq!(db.wal().map_or(0, |wal| wal.records_written()), 0);
 }

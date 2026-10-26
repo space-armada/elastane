@@ -42,7 +42,7 @@ fn db_path(dir: &Path) -> PathBuf {
 /// Opens with Grafeo directly, so the engine's own recovery shows.
 ///
 /// `elastane_core::open_database` cleans up after a recovered open and would hide a recovery
-/// regression. These tests pin the engine's behavior for a Grafeo upgrade. `wal_recovery_cleanup.rs` covers elastane's.
+/// regression. These tests pin the engine's behavior for a Grafeo upgrade. `open_after_crash.rs` covers elastane's open path.
 fn open(dir: &Path) -> GrafeoDB {
     GrafeoDB::with_config(grafeo::Config::persistent(db_path(dir))).expect("open the layer database")
 }

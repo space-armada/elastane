@@ -28,53 +28,20 @@ pub fn spill_dir_for(db_path: &Path) -> PathBuf {
 /// Opens a persistent database read-write with the vector store pinned to RAM.
 ///
 /// A sidecar write-ahead log beside the file means the last process did not
-/// close cleanly. Grafeo replays that log on open and seals a torn tail with an
-/// abort marker, so records an unclean exit left uncommitted stay uncommitted
-/// after a second one. Older Grafeo versions left the log in place and let the
-/// next commit marker adopt those records. This function still closes a
-/// recovered open cleanly and opens it again. The clean close folds the
-/// committed records into the file, so the database starts from a checkpoint
-/// and does not depend on the seal.
+/// close cleanly, or that a backup chain still needs the log. Grafeo replays the
+/// log on open and seals a torn tail with an abort marker. Records an unclean
+/// exit left uncommitted therefore stay uncommitted after a second one.
 ///
-/// A sidecar can outlive a clean close. Grafeo keeps the log segments that the
-/// next incremental backup reads, so a database with a backup chain has a
-/// sidecar after every normal exit. The sidecar alone therefore does not prove
-/// an unclean exit. It costs a close and a reopen at most, and the close is not
-/// checked for removing the sidecar.
-///
-/// The caller must hold the project's advisory lock. That lock is a separate
-/// file, so it stays held across the close and the reopen here.
+/// The caller must hold the project's advisory lock.
 ///
 /// This does not cover an unclean exit while the returned handle is open.
 pub fn open_database(db_path: &Path) -> Result<GrafeoDB> {
-    let had_sidecar = sidecar_wal_for(db_path).exists();
-    let db = open_with(db_path, Config::persistent(db_path))?;
-    if !had_sidecar {
-        return Ok(db);
-    }
-    tracing::info!(
-        db_path = %db_path.display(),
-        "recovered a database from its write-ahead log; closing and reopening it to drop orphaned records",
-    );
-    let cleanup_failed = |reason: String| Error::WalRecoveryCleanupFailed {
-        db_path: db_path.display().to_string(),
-        reason,
-    };
-    db.close().map_err(|e| cleanup_failed(format!("close failed: {e}")))?;
-    drop(db);
-    open_with(db_path, Config::persistent(db_path)).map_err(|e| cleanup_failed(format!("reopen failed: {e}")))
+    open_with(db_path, Config::persistent(db_path))
 }
 
 /// Opens a persistent database read-only with the vector store pinned to RAM.
 pub fn open_database_read_only(db_path: &Path) -> Result<GrafeoDB> {
     open_with(db_path, Config::read_only(db_path))
-}
-
-/// The sidecar write-ahead log directory for the single-file database at `db_path`.
-fn sidecar_wal_for(db_path: &Path) -> PathBuf {
-    let mut path = db_path.as_os_str().to_owned();
-    path.push(".wal");
-    PathBuf::from(path)
 }
 
 fn open_with(db_path: &Path, config: Config) -> Result<GrafeoDB> {
