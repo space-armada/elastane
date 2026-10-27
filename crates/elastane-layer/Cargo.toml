@@ -17,6 +17,10 @@ thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+# The facade does not expose the engine's failure and crash injection hooks.
+# Enabling them here turns them on for every crate built in the same test run.
+grafeo-engine = { workspace = true, features = ["testing-crash-injection"] }
+libc = "0.2"
 serde_json.workspace = true
 
 [[bench]]

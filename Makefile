@@ -1,4 +1,4 @@
-.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
+.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust bench-page-writes wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
 
 # Where cargo writes build output. Honors CARGO_TARGET_DIR when it is exported.
 CARGO_TARGET_DIR ?= target
@@ -119,6 +119,9 @@ bench-rust: ## Run Rust benchmarks
 
 bench-pages: ## Time page_list and the page version token (ignored tests; not part of make test)
 	cargo test -p elastane-cli --release page_bench -- --ignored --nocapture
+
+bench-page-writes: ## Time a page-sized layer write as many commits and as one transaction (ignored test; not part of make test)
+	cargo test -p elastane-layer --release --test page_write_bench -- --ignored --nocapture
 
 wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
 	cargo bench -p elastane-e2e --bench wiki_eval
