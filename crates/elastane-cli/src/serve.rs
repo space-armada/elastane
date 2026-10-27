@@ -11402,9 +11402,8 @@ mod tests {
         let target = tempfile::tempdir().unwrap();
         init_db(source.path(), "alice");
         init_db(target.path(), "shared");
-        with_layer(source.path(), "alice", |layer| {
-            insert_node(layer, "zig-1", "zig", Some(300));
-        });
+        timeline_insert_node(source.path(), "alice", "zig-1", "zig", Some(300));
+        let token = store_test_token(target.path());
 
         let source_server = spawn_server(source.path().to_path_buf());
         let target_server = spawn_server(target.path().to_path_buf());
@@ -11416,7 +11415,7 @@ mod tests {
             source_layer: LayerId::new("alice").unwrap(),
             target: SyncEndpoint::Remote {
                 base_url: target_server.base_url.clone(),
-                bearer_token: None,
+                bearer_token: Some(token),
             },
             target_layer: LayerId::new("shared").unwrap(),
             rule_id: None,
@@ -11428,12 +11427,25 @@ mod tests {
         assert_eq!(report.imported, 1);
 
         // Drop servers to release the advisory locks before verifying via direct DB access.
+        let source_url = source_server.base_url.clone();
+        let target_url = target_server.base_url.clone();
         drop(source_server);
         drop(target_server);
 
         with_layer(target.path(), "shared", |layer| {
             assert!(layer.node_by_canonical_id("zig-1").unwrap().is_some());
         });
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let cursor = manager
+            .get_sync_cursor(
+                &source_url,
+                &LayerId::new("alice").unwrap(),
+                &target_url,
+                &LayerId::new("shared").unwrap(),
+            )
+            .unwrap()
+            .expect("remote full sync saves its checkpoint");
+        assert_eq!(cursor.last_entry_id, 1);
     }
 
     fn insert_searchable_node(layer: &dyn Layer, canonical_id: &str, body: &str) {

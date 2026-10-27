@@ -20,6 +20,127 @@
 
 use elastane_e2e::{Project, ServeChild, doc_tree, tempdir};
 
+fn provision_sync_layer(project: &Project, directory: &std::path::Path) {
+    doc_tree(directory, &[("seed.md", "# Seed\n\nA sync fixture.")]);
+    project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            directory.to_str().unwrap(),
+            "--instance",
+            &format!("local://{}", project.slug()),
+            "--json",
+        ])
+        .assert()
+        .success();
+}
+
+#[test]
+fn configured_sync_once_keeps_running_after_a_rule_fails() {
+    let tmp = tempdir();
+    let source = Project::bootstrap_with_slug(tmp.path(), "source");
+    let target = Project::bootstrap_with_slug(tmp.path(), "target");
+    provision_sync_layer(&source, &tmp.path().join("source-docs"));
+    provision_sync_layer(&target, &tmp.path().join("target-docs"));
+    let config = tmp.path().join("sync.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[sync]]
+id = "broken"
+from = { instance = "local://source", layer = "missing" }
+to = { instance = "local://target", layer = "e2e" }
+schedule = "daily"
+[[sync]]
+id = "working"
+from = { instance = "local://source", layer = "e2e" }
+to = { instance = "local://target", layer = "e2e" }
+schedule = "daily"
+"#,
+    )
+    .unwrap();
+    let result = source
+        .cmd()
+        .args([
+            "sync",
+            "--run-config",
+            "--config",
+            config.to_str().unwrap(),
+            "--once",
+            "--json",
+        ])
+        .assert()
+        .failure();
+    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(output["reports"][0]["rule_id"], "working");
+    assert_eq!(output["errors"][0]["rule_id"], "broken");
+    assert!(output["reports"][0]["report"]["scanned"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn configured_sync_full_selects_rules_and_bypasses_the_schedule() {
+    let tmp = tempdir();
+    let source = Project::bootstrap_with_slug(tmp.path(), "source");
+    let target = Project::bootstrap_with_slug(tmp.path(), "target");
+    provision_sync_layer(&source, &tmp.path().join("source-docs"));
+    provision_sync_layer(&target, &tmp.path().join("target-docs"));
+    let config = tmp.path().join("sync.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[sync]]
+id = "broken"
+from = { instance = "local://source", layer = "missing" }
+to = { instance = "local://target", layer = "e2e" }
+schedule = "daily"
+[[sync]]
+id = "working"
+from = { instance = "local://source", layer = "e2e" }
+to = { instance = "local://target", layer = "e2e" }
+schedule = "daily"
+"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let result = source
+            .cmd()
+            .args([
+                "sync",
+                "--run-config",
+                "--config",
+                config.to_str().unwrap(),
+                "--full",
+                "--rule",
+                "working",
+                "--json",
+            ])
+            .assert()
+            .success();
+        let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(output["reports"].as_array().unwrap().len(), 1);
+        assert_eq!(output["reports"][0]["rule_id"], "working");
+        assert!(output["reports"][0]["report"]["scanned"].as_u64().unwrap() > 0);
+        assert!(output["errors"].as_array().unwrap().is_empty());
+    }
+    let result = source
+        .cmd()
+        .args([
+            "sync",
+            "--run-config",
+            "--config",
+            config.to_str().unwrap(),
+            "--full",
+            "--json",
+        ])
+        .assert()
+        .failure();
+    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(output["errors"][0]["rule_id"], "broken");
+    assert_eq!(output["reports"][0]["rule_id"], "working");
+}
+
 #[test]
 fn sync_copies_node_from_project_a_to_project_b() {
     let tmp = tempdir();

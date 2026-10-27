@@ -79,7 +79,7 @@ pub struct SyncOptions {
 }
 
 /// Summary of a completed sync operation.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct SyncReport {
     pub scanned: usize,
     pub imported: usize,
@@ -493,16 +493,37 @@ pub fn sync_layers(request: &SyncRequest) -> Result<SyncReport> {
     target.ensure_layer_exists(&request.target_layer)?;
 
     match request.mode {
-        SyncMode::Full => sync_full(
-            source.as_mut(),
-            &request.source_layer,
-            target.as_mut(),
-            &request.target_layer,
-            request.rule_id.clone(),
-            request.conflict,
-        ),
+        SyncMode::Full => sync_full_with_cursor(source.as_mut(), target.as_mut(), request),
         SyncMode::Incremental => sync_incremental(source.as_mut(), target.as_mut(), request),
     }
+}
+
+fn sync_full_with_cursor(
+    source: &mut dyn SyncPeer,
+    target: &mut dyn SyncPeer,
+    request: &SyncRequest,
+) -> Result<SyncReport> {
+    let source_instance = source.instance_id().to_owned();
+    let target_instance = target.instance_id().to_owned();
+    let checkpoint = latest_checkpoint(source, &request.source_layer)?;
+    let report = sync_full(
+        source,
+        &request.source_layer,
+        target,
+        &request.target_layer,
+        request.rule_id.clone(),
+        request.conflict,
+    )?;
+    persist_sync_cursor(
+        target,
+        &source_instance,
+        &request.source_layer,
+        &target_instance,
+        &request.target_layer,
+        checkpoint.0,
+        checkpoint.1,
+    )?;
+    Ok(report)
 }
 
 /// Reads the persisted sync cursor for a source/target pair.
@@ -596,39 +617,25 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
     {
         return Err(Error::InvalidSyncCursor {
             reason: format!(
-                "stored cursor {} is ahead of source layer `{}` latest entry {}; rerun a full sync",
-                cursor.last_entry_id, request.source_layer, latest_entry_id
+                "stored cursor {} is ahead of source layer `{}` latest entry {}; {}",
+                cursor.last_entry_id,
+                request.source_layer,
+                latest_entry_id,
+                full_sync_recovery_command(request)
             ),
         });
     }
 
     if cursor.is_none() {
-        let report = sync_full(
-            source,
-            &request.source_layer,
-            target,
-            &request.target_layer,
-            request.rule_id.clone(),
-            request.conflict,
-        )?;
-        persist_sync_cursor(
-            target,
-            &source_instance,
-            &request.source_layer,
-            &target_instance,
-            &request.target_layer,
-            latest_entry_id,
-            latest_entry_timestamp_ms(source, &request.source_layer, latest_entry_id)?,
-        )?;
-        return Ok(report);
+        return sync_full_with_cursor(source, target, request);
     }
 
     let cursor = cursor.expect("checked is_some above");
     let entries = source.query_layer_after_entry_id(&request.source_layer, cursor.last_entry_id)?;
-    let latest_timestamp_ms = entries
+    let checkpoint = entries
         .last()
-        .map(entry_timestamp_ms)
-        .unwrap_or(cursor.last_timestamp_ms);
+        .map(|entry| (entry.id, entry_timestamp_ms(entry)))
+        .unwrap_or((cursor.last_entry_id, cursor.last_timestamp_ms));
     let collapsed = collapse_entries(entries)?;
     let mut report = SyncReport::default();
     let mut candidates = Vec::new();
@@ -644,8 +651,10 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
         if entry.entity_kind != EntityKind::Node {
             return Err(Error::InvalidSyncCursor {
                 reason: format!(
-                    "incremental sync encountered unsupported edge changelog entry {} for entity `{}`; rerun a full sync",
-                    entry.id, entry.entity_id
+                    "incremental sync encountered unsupported edge changelog entry {} for entity `{}`; {}",
+                    entry.id,
+                    entry.entity_id,
+                    full_sync_recovery_command(request)
                 ),
             });
         }
@@ -659,8 +668,10 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
                     .export_subgraph(&request.source_layer, &entry.entity_id)
                     .map_err(|_| Error::InvalidSyncCursor {
                         reason: format!(
-                            "source changelog entry {} references missing active node `{}`; rerun a full sync",
-                            entry.id, entry.entity_id
+                            "source changelog entry {} references missing active node `{}`; {}",
+                            entry.id,
+                            entry.entity_id,
+                            full_sync_recovery_command(request)
                         ),
                     })?;
                 let target_subgraph = target.export_optional_subgraph(&request.target_layer, &entry.entity_id)?;
@@ -683,8 +694,8 @@ fn sync_incremental(source: &mut dyn SyncPeer, target: &mut dyn SyncPeer, reques
         &request.source_layer,
         &target_instance,
         &request.target_layer,
-        collapsed_last_entry_id(source, &request.source_layer, cursor.last_entry_id)?,
-        latest_timestamp_ms,
+        checkpoint.0,
+        checkpoint.1,
     )?;
 
     Ok(report)
@@ -807,20 +818,47 @@ fn sync_import_metadata(source_instance: &str, source_layer: LayerId, rule_id: O
     }
 }
 
-fn collapsed_last_entry_id(source: &mut dyn SyncPeer, layer: &LayerId, default: u64) -> Result<u64> {
-    Ok(source.latest_layer_entry_id(layer)?.unwrap_or(default))
-}
-
-fn latest_entry_timestamp_ms(source: &mut dyn SyncPeer, layer: &LayerId, latest_entry_id: u64) -> Result<i64> {
+fn latest_checkpoint(source: &mut dyn SyncPeer, layer: &LayerId) -> Result<(u64, i64)> {
+    let latest_entry_id = source.latest_layer_entry_id(layer)?.unwrap_or(0);
     if latest_entry_id == 0 {
-        return Ok(0);
+        return Ok((0, 0));
     }
 
-    Ok(source
+    source
         .query_layer_after_entry_id(layer, latest_entry_id.saturating_sub(1))?
-        .first()
-        .map(entry_timestamp_ms)
-        .unwrap_or(0))
+        .into_iter()
+        .find(|entry| entry.id == latest_entry_id)
+        .map(|entry| (entry.id, entry_timestamp_ms(&entry)))
+        .ok_or_else(|| Error::InvalidSyncCursor {
+            reason: format!("source layer `{layer}` is missing its latest timeline entry {latest_entry_id}"),
+        })
+}
+
+fn full_sync_recovery_command(request: &SyncRequest) -> String {
+    fn quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    let command = if let Some(rule_id) = &request.rule_id {
+        format!("elastane sync --run-config --full --rule {}", quote(rule_id))
+    } else {
+        match (&request.source, &request.target) {
+            (SyncEndpoint::Local { db_dir: source }, SyncEndpoint::Local { db_dir: target }) => format!(
+                "elastane sync --full --source-db-dir {} --source-layer {} --target-db-dir {} --target-layer {} --conflict {}",
+                quote(&source.display().to_string()),
+                quote(request.source_layer.as_str()),
+                quote(&target.display().to_string()),
+                quote(request.target_layer.as_str()),
+                match request.conflict {
+                    SyncConflictStrategy::SourceWins => "source-wins",
+                    SyncConflictStrategy::TargetWins => "target-wins",
+                    SyncConflictStrategy::NewestWins => "newest-wins",
+                }
+            ),
+            _ => "elastane sync --run-config --full --rule <rule-id>".to_owned(),
+        }
+    };
+    format!("rerun a full sync with `{command}`")
 }
 
 fn collapse_entries(entries: Vec<ChangelogEntry>) -> Result<Vec<ChangelogEntry>> {
@@ -911,4 +949,154 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct AdvancingPeer {
+        instance: String,
+        entries: Vec<ChangelogEntry>,
+        cursor: Option<SyncCursor>,
+    }
+
+    impl AdvancingPeer {
+        fn entry(id: u64) -> ChangelogEntry {
+            ChangelogEntry {
+                id,
+                timestamp: UNIX_EPOCH + Duration::from_millis(id * 100),
+                actor: "test".into(),
+                layer: LayerId::new("test").unwrap(),
+                action: ChangeAction::Create,
+                entity_kind: EntityKind::Node,
+                entity_id: format!("node-{id}"),
+                before: None,
+                after: None,
+                provenance: None,
+            }
+        }
+    }
+
+    impl SyncPeer for AdvancingPeer {
+        fn instance_id(&self) -> &str {
+            &self.instance
+        }
+        fn ensure_layer_exists(&mut self, _: &LayerId) -> Result<()> {
+            Ok(())
+        }
+        fn list_canonical_ids(&mut self, _: &LayerId) -> Result<Vec<String>> {
+            Ok(self.entries.iter().map(|e| e.entity_id.clone()).collect())
+        }
+        fn export_subgraph(&mut self, _: &LayerId, id: &str) -> Result<Subgraph> {
+            self.entries.push(Self::entry(self.entries.len() as u64 + 1));
+            Ok(Subgraph {
+                canonical_id: id.to_owned(),
+                label: "Concept".into(),
+                properties: HashMap::new(),
+                edges: Vec::new(),
+            })
+        }
+        fn export_optional_subgraph(&mut self, _: &LayerId, _: &str) -> Result<Option<Subgraph>> {
+            Ok(None)
+        }
+        fn latest_layer_entry_id(&mut self, _: &LayerId) -> Result<Option<u64>> {
+            Ok(self.entries.last().map(|e| e.id))
+        }
+        fn query_layer_after_entry_id(&mut self, _: &LayerId, after: u64) -> Result<Vec<ChangelogEntry>> {
+            Ok(self.entries.iter().filter(|e| e.id > after).cloned().collect())
+        }
+        fn import_subgraph(&mut self, _: &LayerId, _: &Subgraph, _: &ImportMetadata) -> Result<()> {
+            Ok(())
+        }
+        fn insert_edge(&mut self, _: &LayerId, _: &str, _: &elastane_core::SubgraphEdge) -> Result<()> {
+            Ok(())
+        }
+        fn remove_node(&mut self, _: &LayerId, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn get_sync_cursor(&mut self, _: &str, _: &LayerId, _: &str, _: &LayerId) -> Result<Option<SyncCursor>> {
+            Ok(self.cursor.clone())
+        }
+        fn upsert_sync_cursor(&mut self, cursor: &SyncCursor) -> Result<()> {
+            self.cursor = Some(cursor.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn incremental_cursor_does_not_skip_entries_created_during_import() {
+        let layer = LayerId::new("test").unwrap();
+        let mut source = AdvancingPeer {
+            instance: "source".into(),
+            entries: vec![AdvancingPeer::entry(1), AdvancingPeer::entry(2)],
+            cursor: None,
+        };
+        let mut target = AdvancingPeer {
+            instance: "target".into(),
+            entries: Vec::new(),
+            cursor: Some(SyncCursor {
+                source_db_dir: "source".into(),
+                source_layer: layer.clone(),
+                target_db_dir: "target".into(),
+                target_layer: layer.clone(),
+                last_entry_id: 1,
+                last_timestamp_ms: 100,
+                updated_at_ms: 100,
+            }),
+        };
+        let request = SyncRequest {
+            source: SyncEndpoint::Local {
+                db_dir: "source".into(),
+            },
+            source_layer: layer.clone(),
+            target: SyncEndpoint::Local {
+                db_dir: "target".into(),
+            },
+            target_layer: layer,
+            rule_id: Some("rule".into()),
+            conflict: SyncConflictStrategy::SourceWins,
+            mode: SyncMode::Incremental,
+        };
+        let report = sync_incremental(&mut source, &mut target, &request).unwrap();
+        assert_eq!(report.imported, 1);
+        assert_eq!(source.entries.last().unwrap().id, 3);
+        let cursor = target.cursor.unwrap();
+        assert_eq!(cursor.last_entry_id, 2);
+        assert_eq!(cursor.last_timestamp_ms, 200);
+    }
+
+    #[test]
+    fn full_cursor_is_captured_before_the_scan_advances_the_source() {
+        let layer = LayerId::new("test").unwrap();
+        let mut source = AdvancingPeer {
+            instance: "source".into(),
+            entries: vec![AdvancingPeer::entry(1)],
+            cursor: None,
+        };
+        let mut target = AdvancingPeer {
+            instance: "target".into(),
+            entries: Vec::new(),
+            cursor: None,
+        };
+        let request = SyncRequest {
+            source: SyncEndpoint::Local {
+                db_dir: "source".into(),
+            },
+            source_layer: layer.clone(),
+            target: SyncEndpoint::Local {
+                db_dir: "target".into(),
+            },
+            target_layer: layer,
+            rule_id: Some("rule".into()),
+            conflict: SyncConflictStrategy::SourceWins,
+            mode: SyncMode::Full,
+        };
+        sync_full_with_cursor(&mut source, &mut target, &request).unwrap();
+        assert_eq!(source.entries.last().unwrap().id, 2);
+        let cursor = target.cursor.unwrap();
+        assert_eq!(cursor.last_entry_id, 1);
+        assert_eq!(cursor.last_timestamp_ms, 100);
+    }
 }

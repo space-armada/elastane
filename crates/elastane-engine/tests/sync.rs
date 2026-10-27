@@ -603,6 +603,56 @@ fn sync_errors_for_same_database_directory() {
 }
 
 #[test]
+fn full_sync_persists_the_source_checkpoint_before_incremental_replay() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    stack_insert_node(source.path(), "alice", "go-1", "golang", None);
+
+    let mut options = SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: Some("personal-to-work".to_owned()),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    };
+    sync_local_layers(&options).unwrap();
+
+    {
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let cursor = manager
+            .get_sync_cursor(
+                &source.path().canonicalize().unwrap().display().to_string(),
+                &options.source_layer,
+                &target.path().canonicalize().unwrap().display().to_string(),
+                &options.target_layer,
+            )
+            .unwrap()
+            .expect("full sync persists its checkpoint");
+        assert_eq!(cursor.last_entry_id, 1);
+        let mut source_manager = DatabaseManager::open_existing(source.path()).unwrap();
+        let timeline = Timeline::from_db(source_manager.open_timeline().unwrap()).unwrap();
+        let entries = timeline.query_layer_after_entry_id(&options.source_layer, 0).unwrap();
+        assert_eq!(
+            cursor.last_timestamp_ms,
+            entries[0]
+                .timestamp
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        );
+    }
+
+    options.mode = SyncMode::Incremental;
+    let report = sync_local_layers(&options).unwrap();
+    assert_eq!(report.scanned, 0);
+    assert_eq!(report.imported, 0);
+}
+
+#[test]
 fn incremental_sync_without_cursor_falls_back_to_full_and_persists_cursor() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();

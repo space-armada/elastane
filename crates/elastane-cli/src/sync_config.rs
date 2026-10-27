@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use elastane_core::LayerId;
 use elastane_engine::{SyncConflictStrategy, SyncEndpoint, SyncMode, SyncRequest};
@@ -96,6 +97,33 @@ impl SyncRule {
 
 pub(crate) fn default_sync_config_path() -> PathBuf {
     instance::expand_tilde(DEFAULT_SYNC_CONFIG_PATH)
+}
+
+pub(crate) fn lock_sync_rule(directory: &Path, rule_id: &str) -> CliResult<fs::File> {
+    fs::create_dir_all(directory).map_err(|e| CliError::ConfigRead {
+        path: directory.display().to_string(),
+        reason: format!("cannot create sync lock directory: {e}"),
+    })?;
+    let key = format!("{:x}", Sha256::digest(rule_id.as_bytes()));
+    let path = directory.join(format!("{key}.lock"));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| CliError::ConfigRead {
+            path: path.display().to_string(),
+            reason: format!("cannot open sync rule lock: {e}"),
+        })?;
+    fs2::FileExt::try_lock_exclusive(&file).map_err(|e| CliError::Validation {
+        reason: if e.kind() == std::io::ErrorKind::WouldBlock {
+            format!("sync rule `{rule_id}` is already running; wait for that run to finish, then retry")
+        } else {
+            format!("cannot lock sync rule `{rule_id}` at `{}`: {e}", path.display())
+        },
+    })?;
+    Ok(file)
 }
 
 pub(crate) fn load_sync_rules(path: &Path) -> CliResult<Vec<SyncRule>> {
@@ -278,6 +306,20 @@ pub(crate) fn resolve_instance_uri(instance: &str) -> CliResult<SyncEndpoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_locks_exclude_the_same_rule_and_release_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let first = lock_sync_rule(&locks, "../../arbitrary rule").unwrap();
+        let error = lock_sync_rule(&locks, "../../arbitrary rule").unwrap_err();
+        assert!(error.to_string().contains("already running"));
+        let other = lock_sync_rule(&locks, "other-rule").unwrap();
+        assert_eq!(fs::read_dir(&locks).unwrap().count(), 2);
+        drop(first);
+        let _again = lock_sync_rule(&locks, "../../arbitrary rule").unwrap();
+        drop(other);
+    }
 
     #[test]
     fn parses_sync_rules_with_default_conflict_and_custom_interval() {

@@ -161,7 +161,7 @@ enum Command {
     /// Perform a one-time full sync between two local database layers.
     Sync {
         /// Run config-driven recurring sync rules from sync.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["source_db_dir", "source_layer", "target_db_dir", "target_layer", "incremental"])]
         run_config: bool,
 
         /// Override the sync config file path (defaults to ~/.config/elastane/sync.toml).
@@ -169,8 +169,16 @@ enum Command {
         config: Option<PathBuf>,
 
         /// When used with --run-config, execute due rules once and exit.
-        #[arg(long)]
+        #[arg(long, requires = "run_config")]
         once: bool,
+
+        /// Scan the full source, ignoring configured rule schedules, then exit.
+        #[arg(long, conflicts_with = "incremental")]
+        full: bool,
+
+        /// Select a configured rule for --full. Repeat to select more than one.
+        #[arg(long = "rule", requires_all = ["run_config", "full"])]
+        rules: Vec<String>,
 
         /// Source database directory.
         #[arg(long)]
@@ -1558,6 +1566,8 @@ fn run(cli: Cli) -> CliResult<()> {
             run_config,
             config,
             once,
+            full,
+            rules,
             source_db_dir,
             source_layer,
             target_db_dir,
@@ -1567,7 +1577,7 @@ fn run(cli: Cli) -> CliResult<()> {
             json,
         } => {
             if run_config {
-                cmd_sync_run_config(config.as_deref(), once)
+                cmd_sync_run_config(config.as_deref(), once, full, &rules, json)
             } else {
                 let source_db_dir = require_sync_arg(source_db_dir, "--source-db-dir")?;
                 let source_layer = require_sync_arg(source_layer, "--source-layer")?;
@@ -4134,71 +4144,151 @@ fn print_page_decree_skips(prefix: &str, report: &elastane_engine::SyncReport) {
     }
 }
 
-fn cmd_sync_run_config(config_path: Option<&Path>, once: bool) -> CliResult<()> {
+#[derive(Serialize)]
+struct SyncRuleReport {
+    rule_id: String,
+    report: elastane_engine::SyncReport,
+}
+
+#[derive(Serialize)]
+struct SyncRuleFailure {
+    rule_id: String,
+    error: String,
+}
+
+#[derive(Default, Serialize)]
+struct SyncRuleBatch {
+    reports: Vec<SyncRuleReport>,
+    errors: Vec<SyncRuleFailure>,
+}
+
+fn cmd_sync_run_config(
+    config_path: Option<&Path>,
+    once: bool,
+    full: bool,
+    selected: &[String],
+    json: bool,
+) -> CliResult<()> {
     let path = config_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_sync_config_path);
-    let rules = load_sync_rules(&path)?;
-
-    if once {
-        let reports = run_due_sync_rules_once(&rules)?;
-        println!("Executed {} sync rule(s).", reports.len());
-        for (rule, report) in reports {
-            println!(
-                "[{}] scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
-                rule.id,
-                report.scanned,
-                report.imported,
-                report.skipped,
-                report.overwritten,
-                report.deleted,
-                report.edges_imported,
-                report.dropped_edges.len()
-            );
-            print_page_decree_skips(&format!("[{}] ", rule.id), &report);
-        }
-        return Ok(());
+    let mut rules = load_sync_rules(&path)?;
+    let unknown: Vec<_> = selected
+        .iter()
+        .filter(|id| !rules.iter().any(|rule| &rule.id == *id))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(CliError::Validation {
+            reason: format!(
+                "unknown sync rule(s) in `{}`: {}",
+                path.display(),
+                unknown.into_iter().cloned().collect::<Vec<_>>().join(", ")
+            ),
+        });
     }
+    if !selected.is_empty() {
+        rules.retain(|rule| selected.contains(&rule.id));
+    }
+    let lock_directory = default_sync_config_path()
+        .parent()
+        .expect("default config path has a parent")
+        .join("sync-locks");
 
-    println!(
-        "Running recurring sync with {} rule(s) from {}",
-        rules.len(),
-        path.display()
-    );
+    if !once && !full && !json {
+        println!(
+            "Running recurring sync with {} rule(s) from {}",
+            rules.len(),
+            path.display()
+        );
+    }
     loop {
-        for (rule, report) in run_due_sync_rules_once(&rules)? {
-            println!(
-                "[{}] scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
-                rule.id,
-                report.scanned,
-                report.imported,
-                report.skipped,
-                report.overwritten,
-                report.deleted,
-                report.edges_imported,
-                report.dropped_edges.len()
-            );
-            print_page_decree_skips(&format!("[{}] ", rule.id), &report);
+        let batch = run_sync_rules_once(&rules, &path, &lock_directory, full);
+        print_sync_rule_batch(&batch, json)?;
+        if once || full {
+            return if batch.errors.is_empty() {
+                Ok(())
+            } else {
+                Err(CliError::Validation {
+                    reason: format!("{} sync rule(s) failed; see the rule errors above", batch.errors.len()),
+                })
+            };
         }
         thread::sleep(Duration::from_secs(60));
     }
 }
 
-fn run_due_sync_rules_once(rules: &[SyncRule]) -> CliResult<Vec<(SyncRule, elastane_engine::SyncReport)>> {
+fn print_sync_rule_batch(batch: &SyncRuleBatch, json: bool) -> CliResult<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(batch).map_err(|e| CliError::Server {
+                reason: format!("failed to serialize sync rule reports as JSON: {e}"),
+            })?
+        );
+        return Ok(());
+    }
+    println!("Executed {} sync rule(s).", batch.reports.len());
+    for result in &batch.reports {
+        let report = &result.report;
+        println!(
+            "[{}] scanned: {}, imported: {}, skipped: {}, overwritten: {}, deleted: {}, edges imported: {}, dropped edges: {}",
+            result.rule_id,
+            report.scanned,
+            report.imported,
+            report.skipped,
+            report.overwritten,
+            report.deleted,
+            report.edges_imported,
+            report.dropped_edges.len()
+        );
+        print_page_decree_skips(&format!("[{}] ", result.rule_id), report);
+    }
+    Ok(())
+}
+
+fn run_sync_rules_once(rules: &[SyncRule], config_path: &Path, lock_directory: &Path, full: bool) -> SyncRuleBatch {
     let now_ms = now_millis();
-    let mut reports = Vec::new();
+    let mut batch = SyncRuleBatch::default();
 
     for rule in rules {
-        if !sync_rule_is_due(rule, now_ms)? {
-            continue;
+        let result = (|| -> CliResult<Option<elastane_engine::SyncReport>> {
+            let _lock = sync_config::lock_sync_rule(lock_directory, &rule.id)?;
+            if !full && !sync_rule_is_due(rule, now_ms)? {
+                return Ok(None);
+            }
+            let mut request = rule.sync_request()?;
+            if full {
+                request.mode = SyncMode::Full;
+            }
+            Ok(Some(sync_layers(&request)?))
+        })();
+
+        match result {
+            Ok(Some(report)) => batch.reports.push(SyncRuleReport {
+                rule_id: rule.id.clone(),
+                report,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                let message = format!(
+                    "{error}. Check this rule's source, target and credentials in `{}`, then retry it with elastane sync --run-config --config {} --full --rule {}",
+                    config_path.display(),
+                    shell_quote(&config_path.display().to_string()),
+                    shell_quote(&rule.id)
+                );
+                error!(rule_id = %rule.id, error = %message, "sync rule failed");
+                batch.errors.push(SyncRuleFailure {
+                    rule_id: rule.id.clone(),
+                    error: message,
+                });
+            }
         }
-
-        let request = rule.sync_request()?;
-        let report = sync_layers(&request)?;
-        reports.push((rule.clone(), report));
     }
+    batch
+}
 
-    Ok(reports)
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn sync_rule_is_due(rule: &SyncRule, now_ms: i64) -> CliResult<bool> {
@@ -5308,6 +5398,40 @@ mod tests {
         match cli.command {
             Command::Sync { incremental, .. } => assert!(incremental),
             other => panic!("expected sync command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_full_sync_with_multiple_configured_rules() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "sync",
+            "--run-config",
+            "--full",
+            "--rule",
+            "one",
+            "--rule",
+            "two",
+            "--json",
+        ]);
+        match cli.command {
+            Command::Sync { full, rules, json, .. } => {
+                assert!(full);
+                assert!(json);
+                assert_eq!(rules, ["one", "two"]);
+            }
+            other => panic!("expected sync command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_rejects_ambiguous_sync_modes_and_unscoped_rules() {
+        for args in [
+            vec!["elastane", "sync", "--full", "--incremental"],
+            vec!["elastane", "sync", "--rule", "one"],
+            vec!["elastane", "sync", "--run-config", "--incremental"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
         }
     }
 
