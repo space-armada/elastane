@@ -29,7 +29,7 @@ pub fn spill_dir_for(db_path: &Path) -> PathBuf {
 ///
 /// A sidecar write-ahead log beside the file means the last process did not
 /// close cleanly, or that a backup chain still needs the log. Grafeo replays the
-/// log on open and seals a torn tail with an abort marker. Records an unclean
+/// log on open, then truncates a torn tail and fsyncs the cut. Records an unclean
 /// exit left uncommitted therefore stay uncommitted after a second one.
 ///
 /// The caller must hold the project's advisory lock.
