@@ -67,6 +67,18 @@ pub struct SyncInsertEdgeRequest {
     pub layer_id: LayerId,
     pub canonical_id: String,
     pub sync_stamp: elastane_core::SyncProvenanceFilter,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<elastane_core::SyncEdgeCompletion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncImportRequest {
+    pub layer_id: LayerId,
+    pub subgraph: Subgraph,
+    pub metadata: ImportMetadata,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_incoming_edges: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4258,9 +4270,38 @@ mod sync_extension_tests {
             layer_id: LayerId::new("b").unwrap(),
             canonical_id: "n".into(),
             sync_stamp: filter,
+            completion: None,
         })
         .unwrap();
         assert!(serde_json::from_value::<InsertEdgeRequest>(stamp).is_err());
+        let completion = serde_json::to_value(SyncInsertEdgeRequest {
+            layer_id: LayerId::new("b").unwrap(),
+            canonical_id: "n".into(),
+            sync_stamp: elastane_core::SyncProvenanceFilter {
+                source_db_id: "db".into(),
+                source_instance: "source".into(),
+                source_layer: LayerId::new("a").unwrap(),
+            },
+            completion: Some(elastane_core::SyncEdgeCompletion {
+                inserted_at: Some(1),
+                edges: Vec::new(),
+            }),
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<InsertEdgeRequest>(completion).is_err());
+        let import = serde_json::to_value(SyncImportRequest {
+            layer_id: LayerId::new("b").unwrap(),
+            subgraph: Subgraph {
+                canonical_id: "n".into(),
+                label: "Concept".into(),
+                properties: HashMap::new(),
+                edges: Vec::new(),
+            },
+            metadata: ImportMetadata::empty(),
+            copy_incoming_edges: true,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<LayerImportRequest>(import).is_err());
         let removal = serde_json::to_value(SyncRemoveRequest {
             layer_id: LayerId::new("b").unwrap(),
             canonical_id: "n".into(),

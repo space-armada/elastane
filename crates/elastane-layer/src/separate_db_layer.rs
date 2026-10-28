@@ -299,6 +299,7 @@ impl SeparateDbLayer {
         properties: HashMap<String, Value>,
         ends: EdgeEnds,
     ) -> elastane_core::Result<()> {
+        let edge_type = quote_property_key(edge_type);
         let mut params = HashMap::new();
         params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
         params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
@@ -352,7 +353,7 @@ enum EdgeEnds {
 ///
 /// They describe a node's content. An edit that changes what consensus
 /// compares makes them false, so a write drops them. Keep in step with
-/// `import_subgraph` below. A test fails when a written key is in neither list.
+/// `elastane_core::build_import_properties`. A test fails when a written key is in neither list.
 pub const AGREEMENT_PROVENANCE_KEYS: &[&str] = &[
     "_provenance_agreeing_layers",
     "_provenance_dissenting_layers",
@@ -360,12 +361,7 @@ pub const AGREEMENT_PROVENANCE_KEYS: &[&str] = &[
     "_provenance_materialization_type",
 ];
 
-/// The layer a page section was published from.
-pub const PROVENANCE_PUBLISHED_FROM_LAYER: &str = "_provenance_published_from_layer";
-/// Who published a page section.
-pub const PROVENANCE_PUBLISHED_BY: &str = "_provenance_published_by";
-/// When a page section was published, in epoch milliseconds.
-pub const PROVENANCE_PUBLISHED_AT: &str = "_provenance_published_at";
+pub use elastane_core::{PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER};
 
 /// `_provenance_*` keys that record where a node came from.
 ///
@@ -476,6 +472,7 @@ impl Layer for SeparateDbLayer {
             "inserted_at".to_owned(),
             Value::Int64(write_time.unwrap_or_else(now_epoch_millis)),
         );
+        properties.remove(elastane_core::SYNC_EDGES_COMPLETE);
 
         let mut prop_parts = Vec::new();
         let mut params = HashMap::new();
@@ -608,7 +605,10 @@ impl Layer for SeparateDbLayer {
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
         params.insert(
             "retired".to_owned(),
-            Value::Int64(write_time.unwrap_or_else(now_epoch_millis)),
+            Value::Int64(match write_time {
+                Some(time) => time,
+                None => self.next_write_time(canonical_id, None)?,
+            }),
         );
 
         let session = self.db.session();
@@ -1021,143 +1021,9 @@ impl Layer for SeparateDbLayer {
     }
 
     fn import_subgraph(&self, subgraph: &Subgraph, metadata: &ImportMetadata) -> elastane_core::Result<ImportResult> {
-        let mut props = subgraph.properties.clone();
-        props.insert(
-            "canonical_id".to_owned(),
-            Value::String(subgraph.canonical_id.clone().into()),
-        );
-
-        if let Some(provenance) = &metadata.provenance {
-            props.insert(
-                "_provenance_origin_layer".to_owned(),
-                Value::String(provenance.origin_layer.as_str().into()),
-            );
-            props.insert(
-                "_provenance_created_by".to_owned(),
-                Value::String(provenance.created_by.clone().into()),
-            );
-            props.insert("_provenance_created_at".to_owned(), Value::Int64(provenance.created_at));
-            if let Some(ref layer_id) = provenance.promoted_from {
-                props.insert(
-                    "_provenance_promoted_from".to_owned(),
-                    Value::String(layer_id.as_str().into()),
-                );
-            }
-            if let Some(ref by) = provenance.promoted_by {
-                props.insert("_provenance_promoted_by".to_owned(), Value::String(by.clone().into()));
-            }
-            if let Some(ref layer_id) = provenance.demoted_from {
-                props.insert(
-                    "_provenance_demoted_from".to_owned(),
-                    Value::String(layer_id.as_str().into()),
-                );
-            }
-            if let Some(ref by) = provenance.demoted_by {
-                props.insert("_provenance_demoted_by".to_owned(), Value::String(by.clone().into()));
-            }
-            if let Some(ref entity_id) = provenance.internalized_from_entity {
-                props.insert(
-                    "_provenance_internalized_from_entity".to_owned(),
-                    Value::String(entity_id.clone().into()),
-                );
-            }
-            if let Some(ref layer_id) = provenance.internalized_from_layer {
-                props.insert(
-                    "_provenance_internalized_from_layer".to_owned(),
-                    Value::String(layer_id.as_str().into()),
-                );
-            }
-            if let Some(at) = provenance.internalized_at {
-                props.insert("_provenance_internalized_at".to_owned(), Value::Int64(at));
-            }
-            if let Some(ref by) = provenance.internalized_by {
-                props.insert(
-                    "_provenance_internalized_by".to_owned(),
-                    Value::String(by.clone().into()),
-                );
-            }
-            if let Some(at) = provenance.transferred_at {
-                props.insert("_provenance_transferred_at".to_owned(), Value::Int64(at));
-            }
-            if !provenance.agreeing_layers.is_empty() {
-                let val = provenance
-                    .agreeing_layers
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                props.insert("_provenance_agreeing_layers".to_owned(), Value::String(val.into()));
-            }
-            if !provenance.dissenting_layers.is_empty() {
-                let val = provenance
-                    .dissenting_layers
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                props.insert("_provenance_dissenting_layers".to_owned(), Value::String(val.into()));
-            }
-            if !provenance.materialized_from.is_empty() {
-                let val = provenance
-                    .materialized_from
-                    .iter()
-                    .map(|id| id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                props.insert("_provenance_materialized_from".to_owned(), Value::String(val.into()));
-            }
-            if let Some(ref mtype) = provenance.materialization_type {
-                props.insert(
-                    "_provenance_materialization_type".to_owned(),
-                    Value::String(mtype.clone().into()),
-                );
-            }
-            if let Some(ref strength) = provenance.derived_from_decree {
-                props.insert(
-                    "_provenance_derived_from_decree".to_owned(),
-                    Value::String(strength.clone().into()),
-                );
-            }
-            if let Some(ref layer_id) = provenance.published_from_layer {
-                props.insert(
-                    PROVENANCE_PUBLISHED_FROM_LAYER.to_owned(),
-                    Value::String(layer_id.as_str().into()),
-                );
-            }
-            if let Some(ref by) = provenance.published_by {
-                props.insert(PROVENANCE_PUBLISHED_BY.to_owned(), Value::String(by.clone().into()));
-            }
-            if let Some(at) = provenance.published_at {
-                props.insert(PROVENANCE_PUBLISHED_AT.to_owned(), Value::Int64(at));
-            }
-        }
-
-        if let Some(sync) = &metadata.sync {
-            props.remove("_provenance_sync_source_db_id");
-            if let Some(id) = &sync.source_db_id {
-                props.insert("_provenance_sync_source_db_id".into(), Value::String(id.clone().into()));
-            }
-            props.insert(
-                "_provenance_sync_source_instance".to_owned(),
-                Value::String(sync.source_instance.clone().into()),
-            );
-            props.insert(
-                "_provenance_sync_source_layer".to_owned(),
-                Value::String(sync.source_layer.as_str().into()),
-            );
-            if let Some(rule_id) = &sync.rule_id {
-                props.insert(
-                    "_provenance_sync_rule_id".to_owned(),
-                    Value::String(rule_id.clone().into()),
-                );
-            }
-            props.insert(
-                "_provenance_sync_imported_at".to_owned(),
-                Value::Int64(sync.imported_at),
-            );
-        }
-
-        self.insert_node(&subgraph.label, props)?;
+        let props = elastane_core::build_import_properties(subgraph, metadata);
+        let write_time = self.next_write_time(&subgraph.canonical_id, None)?;
+        self.insert_node_at(&subgraph.label, props, Some(write_time))?;
 
         let mut edges_imported = 0;
         let mut dropped_edges = Vec::new();

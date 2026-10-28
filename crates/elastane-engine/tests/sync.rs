@@ -19,6 +19,430 @@ fn hierarchy() -> TierHierarchy {
     .unwrap()
 }
 
+#[test]
+fn sync_repairs_interrupted_edges_and_respects_completion() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "a", "a", None);
+        insert_node(layer, "b", "b", None);
+        layer.insert_edge("a", "b", "RELATES_TO", HashMap::new()).unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        layer.remove_edge("a", "b", "RELATES_TO").unwrap();
+        layer
+            .execute_query("MATCH (n {canonical_id: 'a'}) REMOVE n._sync_edges_complete")
+            .unwrap();
+    });
+    options.conflict = SyncConflictStrategy::TargetWins;
+    let preview = elastane_engine::sync_local_layers_with_options(
+        &options,
+        elastane_engine::SyncRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.edge_repairs, vec!["a"]);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.export_subgraph("a").unwrap().edges.is_empty())
+    });
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 1);
+        layer.remove_edge("a", "b", "RELATES_TO").unwrap();
+    });
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.export_subgraph("a").unwrap().edges.is_empty());
+    });
+}
+
+#[test]
+fn sync_edge_repair_keeps_page_decree_refusals_untouched() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    let id = "wiki:page:notes:intro";
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, id, "section", None);
+        insert_node(layer, "b", "b", None);
+        layer.insert_edge(id, "b", "RELATES_TO", HashMap::new()).unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    with_layer(source.path(), "alice", |layer| {
+        layer
+            .execute_query("MATCH (n {canonical_id: 'wiki:page:notes:intro'}) SET n._decree_strength = 'binding'")
+            .unwrap();
+    });
+    with_layer(target.path(), "shared", |layer| {
+        layer.remove_edge(id, "b", "RELATES_TO").unwrap();
+        layer
+            .execute_query("MATCH (n {canonical_id: 'wiki:page:notes:intro'}) REMOVE n._sync_edges_complete")
+            .unwrap();
+    });
+    options.conflict = SyncConflictStrategy::TargetWins;
+    let report = sync_local_layers(&options).unwrap();
+    assert_eq!(report.page_decrees_skipped, vec![id]);
+    assert!(report.edge_repairs.is_empty());
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.export_subgraph(id).unwrap().edges.is_empty())
+    });
+}
+
+#[test]
+fn sync_leaves_native_and_other_source_edges_untouched() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        for id in ["native", "other", "b"] {
+            insert_node(layer, id, id, None);
+        }
+        for id in ["native", "other"] {
+            layer.insert_edge(id, "b", "RELATES_TO", HashMap::new()).unwrap();
+        }
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "native", "native", None);
+        insert_node(layer, "other", "other", None);
+        layer.execute_query("MATCH (n {canonical_id: 'other'}) SET n._provenance_sync_source_db_id = 'another', n._provenance_sync_source_layer = 'alice'").unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    options.conflict = SyncConflictStrategy::TargetWins;
+    let report = sync_local_layers(&options).unwrap();
+    assert!(report.edge_repairs.is_empty());
+    with_layer(target.path(), "shared", |layer| {
+        for id in ["native", "other"] {
+            assert!(layer.export_subgraph(id).unwrap().edges.is_empty());
+        }
+    });
+}
+
+#[test]
+fn sync_edge_completion_is_property_aware_and_pins_live_copies() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "a", "a", None);
+        insert_node(layer, "b", "b", None);
+        for kind in ["one", "two"] {
+            layer
+                .insert_edge(
+                    "a",
+                    "b",
+                    "RELATES_TO",
+                    HashMap::from([("relation_type".into(), Value::String(kind.into()))]),
+                )
+                .unwrap();
+        }
+    });
+    let options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    sync_local_layers(&options).unwrap();
+    let source_db_id = DatabaseManager::open_existing(source.path())
+        .unwrap()
+        .database_id()
+        .unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let copy = layer.export_subgraph("a").unwrap();
+        assert_eq!(copy.edges.len(), 2);
+        let completion = elastane_core::SyncEdgeCompletion {
+            inserted_at: match copy.properties.get("inserted_at") {
+                Some(Value::Int64(at)) => Some(*at),
+                _ => None,
+            },
+            edges: copy.edges,
+        };
+        let filter = elastane_core::SyncProvenanceFilter {
+            source_db_id,
+            source_instance: source.path().display().to_string(),
+            source_layer: LayerId::new("alice").unwrap(),
+        };
+        elastane_engine::complete_sync_edges(layer, "a", &filter, &completion).unwrap();
+        assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 2);
+        let retired_new_edges = layer
+            .execute_query("MATCH (a)-[r]->(b) WHERE a.retired_at IS NOT NULL AND b.retired_at IS NULL RETURN type(r)")
+            .unwrap();
+        assert_eq!(retired_new_edges.rows().len(), 0);
+        let stale = elastane_core::SyncEdgeCompletion {
+            inserted_at: Some(-1),
+            edges: Vec::new(),
+        };
+        assert!(elastane_engine::complete_sync_edges(layer, "a", &filter, &stale).is_err());
+        layer
+            .execute_query("MATCH (n {canonical_id: 'a'}) REMOVE n._sync_edges_complete")
+            .unwrap();
+        let mut interrupted = completion.clone();
+        interrupted.edges.push(elastane_core::SubgraphEdge {
+            target_canonical_id: "missing".into(),
+            edge_type: "RELATES_TO".into(),
+            properties: HashMap::new(),
+        });
+        assert!(elastane_engine::complete_sync_edges(layer, "a", &filter, &interrupted).is_err());
+        assert!(
+            !layer
+                .export_subgraph("a")
+                .unwrap()
+                .properties
+                .contains_key(elastane_core::SYNC_EDGES_COMPLETE)
+        );
+        elastane_engine::complete_sync_edges(layer, "a", &filter, &completion).unwrap();
+        assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 2);
+    });
+}
+
+#[test]
+fn sync_repairs_legacy_copies_without_insertion_stamps() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        for id in ["a", "b"] {
+            insert_node(layer, id, id, None);
+        }
+        layer.insert_edge("a", "b", "RELATES_TO", HashMap::new()).unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        layer.remove_edge("a", "b", "RELATES_TO").unwrap();
+        layer
+            .execute_query("MATCH (n) REMOVE n.inserted_at, n._sync_edges_complete")
+            .unwrap();
+    });
+    options.conflict = SyncConflictStrategy::TargetWins;
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        assert_eq!(layer.export_subgraph("a").unwrap().edges.len(), 1)
+    });
+}
+
+#[test]
+fn sync_preserves_peer_incoming_edges_without_retargeting_retired_lineage() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| insert_node(layer, "a", "new", None));
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "a", "old", None);
+        insert_node(layer, "native", "native", None);
+        for kind in [
+            "SUPERSEDES",
+            "MERGED_FROM",
+            "REPLACES",
+            "DERIVED_FROM",
+            "RELATES_TO",
+            "RELATES_TO",
+        ] {
+            layer.insert_edge("native", "a", kind, HashMap::new()).unwrap();
+        }
+        layer.remove_node("a").unwrap();
+    });
+    sync_local_layers(&full_options(source.path(), target.path())).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let mut kinds: Vec<_> = layer
+            .export_subgraph("native")
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|edge| edge.edge_type)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["DERIVED_FROM", "RELATES_TO"]);
+        let history = layer.execute_query("MATCH (s {canonical_id: 'native'})-[r]->(n {canonical_id: 'a'}) WHERE n.retired_at IS NOT NULL RETURN type(r)").unwrap();
+        assert_eq!(history.rows().len(), 6);
+    });
+}
+
+#[test]
+fn sync_keeps_future_copy_spans_ordered_across_overwrites() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| insert_node(layer, "a", "new", None));
+    let future = elastane_core::now_epoch_millis() + 60_000;
+    with_layer(target.path(), "shared", |layer| {
+        layer
+            .insert_node_at(
+                "Concept",
+                HashMap::from([("canonical_id".into(), Value::String("a".into()))]),
+                Some(future),
+            )
+            .unwrap();
+        layer.remove_node_at("a", Some(future + 1)).unwrap();
+    });
+    let options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let copies = layer
+            .execute_query(
+                "MATCH (n {canonical_id: 'a'}) WHERE n.retired_at IS NOT NULL RETURN n.inserted_at, n.retired_at",
+            )
+            .unwrap();
+        assert_eq!(copies.rows().len(), 2);
+        for row in copies.rows() {
+            let [Value::Int64(inserted), Value::Int64(retired)] = row.as_slice() else {
+                panic!("missing copy span")
+            };
+            assert!(retired >= inserted, "retired {retired} before insertion {inserted}");
+        }
+    });
+}
+
+#[test]
+fn sync_refuses_exhausted_copy_timestamps_without_inserting_a_duplicate_pin() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| insert_node(layer, "a", "new", None));
+    with_layer(target.path(), "shared", |layer| {
+        layer
+            .insert_node_at(
+                "Concept",
+                HashMap::from([("canonical_id".into(), Value::String("a".into()))]),
+                Some(i64::MAX - 1),
+            )
+            .unwrap();
+        layer.remove_node_at("a", Some(i64::MAX)).unwrap();
+    });
+    let error = sync_local_layers(&full_options(source.path(), target.path())).unwrap_err();
+    assert!(error.to_string().contains("cannot advance write time"), "{error}");
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("a").unwrap().is_none())
+    });
+}
+
+fn incoming_failure_retry(conflict: SyncConflictStrategy) {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| insert_node(layer, "a", "new", None));
+    let source_db_id = DatabaseManager::open_existing(source.path())
+        .unwrap()
+        .database_id()
+        .unwrap();
+    let metadata = elastane_core::ImportMetadata {
+        provenance: None,
+        sync: Some(elastane_core::SyncMetadata {
+            source_db_id: Some(source_db_id),
+            source_instance: source.path().canonicalize().unwrap().display().to_string(),
+            source_layer: LayerId::new("alice").unwrap(),
+            rule_id: Some("rule".into()),
+            imported_at: 1,
+        }),
+    };
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "a", "old", None);
+        layer
+            .insert_node_at(
+                "Concept",
+                HashMap::from([("canonical_id".into(), Value::String("native".into()))]),
+                Some(1),
+            )
+            .unwrap();
+        layer.insert_edge("native", "a", "RELATES_TO", HashMap::new()).unwrap();
+        layer.remove_node("a").unwrap();
+        layer
+            .execute_query("INSERT (:Concept {canonical_id: 'native', inserted_at: 1, duplicate: true})")
+            .unwrap();
+        let result = elastane_engine::import_sync_subgraph(
+            layer,
+            &elastane_core::Subgraph {
+                canonical_id: "a".into(),
+                label: "Concept".into(),
+                properties: HashMap::new(),
+                edges: Vec::new(),
+            },
+            &metadata,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        layer
+            .execute_query("MATCH (n {canonical_id: 'native'}) WHERE n.duplicate = true DELETE n")
+            .unwrap();
+    });
+    let mut options = full_options(source.path(), target.path());
+    options.conflict = conflict;
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        assert_eq!(layer.export_subgraph("native").unwrap().edges.len(), 1)
+    });
+}
+
+#[test]
+fn sync_incoming_failure_then_target_wins_retry_preserves_native_edges() {
+    incoming_failure_retry(SyncConflictStrategy::TargetWins);
+}
+
+#[test]
+fn sync_incoming_failure_then_source_wins_retry_preserves_native_edges() {
+    incoming_failure_retry(SyncConflictStrategy::SourceWins);
+}
+
+#[test]
+fn sync_supports_delimited_peer_edge_types() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        for id in ["a", "b"] {
+            insert_node(layer, id, id, None);
+        }
+        layer.execute_query("MATCH (a {canonical_id: 'a'}), (b {canonical_id: 'b'}) INSERT (a)-[:`peer relation`]->(b), (a)-[:`odd``kind`]->(b)").unwrap();
+    });
+    sync_local_layers(&full_options(source.path(), target.path())).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let mut kinds: Vec<_> = layer
+            .export_subgraph("a")
+            .unwrap()
+            .edges
+            .into_iter()
+            .map(|edge| edge.edge_type)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["odd`kind", "peer relation"]);
+    });
+}
+
+#[test]
+fn sync_overwrite_preserves_incoming_edges_on_the_new_copy() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| insert_node(layer, "a", "new", None));
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "a", "old", None);
+        insert_node(layer, "native", "native", None);
+        layer.insert_edge("native", "a", "RELATES_TO", HashMap::new()).unwrap();
+    });
+    sync_local_layers(&full_options(source.path(), target.path())).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        assert_eq!(layer.export_subgraph("native").unwrap().edges.len(), 1);
+        let copies = layer
+            .execute_query("MATCH (n {canonical_id: 'native'})-[r]->(t {canonical_id: 'a'}) RETURN t.retired_at")
+            .unwrap();
+        assert_eq!(copies.rows().len(), 2);
+    });
+}
+
 fn source_key(source: &std::path::Path, manager: &DatabaseManager, rule: &str) -> elastane_core::SyncKey {
     let source_db_id = DatabaseManager::open_existing(source).unwrap().database_id().unwrap();
     elastane_core::SyncKey {

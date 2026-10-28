@@ -57,23 +57,23 @@ use elastane_protocol::{
     GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
     IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport,
     IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
-    LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
-    LayerStatsDto, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse,
-    ListTiersRequest, ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
-    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
-    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
-    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
-    MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
-    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
-    MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
-    PageChunkDto, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
-    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse,
-    PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse,
-    PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
-    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
-    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
-    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    LayerExistsResponse, LayerGrantDto, LayerInfoDto, LayerNodeRequest, LayerRequest, LayerStatsDto,
+    LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse, ListTiersRequest,
+    ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest, MemoryConfigResponse,
+    MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse, MemoryExportRequest,
+    MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest, MemoryHistoryResponse,
+    MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
+    MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
+    MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
+    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageChunkDto, PageCitationDto,
+    PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
+    PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
+    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
+    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
+    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
+    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
+    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -5344,7 +5344,7 @@ async fn import_subgraph(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(mut request): Json<LayerImportRequest>,
+    Json(mut request): Json<elastane_protocol::SyncImportRequest>,
 ) -> ApiResult<AckResponse> {
     // Authorize and load any allowlist records before scanning, so the
     // manager lock does not span the (potentially off-thread) scan loop.
@@ -5438,9 +5438,13 @@ async fn import_subgraph(
             format!("layer `{}` not found", request.layer_id.as_str()),
         )
     })?;
-    layer
-        .import_subgraph(&request.subgraph, &request.metadata)
-        .map_err(map_core_error)?;
+    if request.copy_incoming_edges {
+        elastane_engine::import_sync_subgraph(layer, &request.subgraph, &request.metadata).map_err(map_error)?;
+    } else {
+        layer
+            .import_subgraph(&request.subgraph, &request.metadata)
+            .map_err(map_core_error)?;
+    }
     drop(stack);
 
     // Sync import is an on-write surface too: fire the gated materialization
@@ -5476,6 +5480,10 @@ async fn insert_edge(
         let layer = stack
             .get_layer(request.layer_id.as_str())
             .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id)))?;
+        if let Some(completion) = &request.completion {
+            elastane_engine::complete_sync_edges(layer, &request.canonical_id, &request.sync_stamp, completion)
+                .map_err(map_error)?;
+        }
         layer
             .stamp_sync_source(&request.canonical_id, &request.sync_stamp)
             .map_err(map_core_error)?;
@@ -11468,6 +11476,29 @@ mod tests {
         init_db(source.path(), "alice");
         init_db(target.path(), "shared");
         timeline_insert_node(source.path(), "alice", "zig-1", "zig", Some(300));
+        timeline_insert_node(source.path(), "alice", "zig-2", "zig2", Some(300));
+        with_layer(source.path(), "alice", |layer| {
+            for relation in ["one", "two"] {
+                layer
+                    .insert_edge(
+                        "zig-1",
+                        "zig-2",
+                        "RELATES_TO",
+                        HashMap::from([("relation_type".into(), Value::String(relation.into()))]),
+                    )
+                    .unwrap();
+            }
+            layer
+                .execute_query("MATCH (n) SET n._sync_edges_complete = true")
+                .unwrap();
+        });
+        with_layer(target.path(), "shared", |layer| {
+            insert_node(layer, "zig-1", "old", None);
+            insert_node(layer, "native", "native", None);
+            layer
+                .insert_edge("native", "zig-1", "RELATES_TO", HashMap::new())
+                .unwrap();
+        });
         let token = store_test_token(target.path());
 
         let source_server = spawn_server(source.path().to_path_buf());
@@ -11489,7 +11520,8 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(report.imported, 1);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.edges_imported, 2);
 
         // Drop servers to release the advisory locks before verifying via direct DB access.
         drop(source_server);
@@ -11497,6 +11529,16 @@ mod tests {
 
         with_layer(target.path(), "shared", |layer| {
             assert!(layer.node_by_canonical_id("zig-1").unwrap().is_some());
+            assert_eq!(layer.export_subgraph("zig-1").unwrap().edges.len(), 2);
+            assert_eq!(layer.export_subgraph("native").unwrap().edges.len(), 1);
+            assert_eq!(
+                layer
+                    .export_subgraph("zig-2")
+                    .unwrap()
+                    .properties
+                    .get(elastane_core::SYNC_EDGES_COMPLETE),
+                Some(&Value::Bool(true))
+            );
         });
         let manager = DatabaseManager::open_existing(target.path()).unwrap();
         let cursor = manager
@@ -11512,7 +11554,7 @@ mod tests {
             })
             .unwrap()
             .expect("remote full sync saves its checkpoint");
-        assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 1);
+        assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 2);
     }
 
     #[test]
@@ -16920,11 +16962,12 @@ mod tests {
         let server = spawn_server(dir.path().to_path_buf());
         let client = reqwest::blocking::Client::new();
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "layer_id": "alice",
             "actor": "alice",
             "subgraph": certified_subgraph_json("exported-certified", "db failover"),
         });
+        payload["subgraph"]["properties"][elastane_core::SYNC_EDGES_COMPLETE] = serde_json::json!({"Bool": true});
         let resp = client
             .post(format!("{}/memory/import", server.base_url))
             .json(&payload)
@@ -16933,6 +16976,7 @@ mod tests {
         assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
 
         let stored = export_subgraph_node(&server, &client, "alice", "exported-certified").unwrap();
+        assert!(stored["properties"].get(elastane_core::SYNC_EDGES_COMPLETE).is_none());
         assert!(stored_certification_is_current(&stored));
     }
 

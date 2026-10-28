@@ -14,9 +14,8 @@ use elastane_core::{
     SyncMetadata, SyncProvenanceFilter, decree_strength_from, is_page_owned_id,
 };
 use elastane_protocol::{
-    AckResponse, CanonicalIdsResponse, InsertEdgeRequest, LatestEntryResponse, LayerExistsResponse, LayerImportRequest,
-    LayerNodeRequest, LayerRequest, LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse,
-    TimelineEntriesResponse,
+    AckResponse, CanonicalIdsResponse, LatestEntryResponse, LayerExistsResponse, LayerNodeRequest, LayerRequest,
+    LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse, TimelineEntriesResponse,
 };
 use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, Timeline};
 
@@ -97,6 +96,7 @@ pub struct SyncReport {
     pub removed_ids: Vec<String>,
     pub imported_ids: Vec<String>,
     pub overwritten_ids: Vec<String>,
+    pub edge_repairs: Vec<String>,
     pub kept_removals: Vec<String>,
     pub scanned: usize,
     pub imported: usize,
@@ -205,7 +205,13 @@ trait SyncPeer {
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
     fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()>;
-    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()>;
+    fn complete_edges(
+        &mut self,
+        layer: &LayerId,
+        canonical_id: &str,
+        source: &SyncProvenanceFilter,
+        completion: &elastane_core::SyncEdgeCompletion,
+    ) -> Result<()>;
     fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool>;
 }
 
@@ -320,17 +326,19 @@ impl SyncPeer for LocalSyncPeer {
                 PageDecreeRefusal::Malformed(_) => PAGE_DECREE_MALFORMED_REMEDY,
             },
         })?;
-        self.layer(layer)?.import_subgraph(&subgraph, metadata)?;
+        crate::import_sync_subgraph(self.layer(layer)?, &subgraph, metadata)?;
         Ok(())
     }
 
-    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()> {
-        self.layer(layer)?.insert_edge(
-            canonical_id,
-            &edge.target_canonical_id,
-            &edge.edge_type,
-            edge.properties.clone(),
-        )?;
+    fn complete_edges(
+        &mut self,
+        layer: &LayerId,
+        canonical_id: &str,
+        source: &SyncProvenanceFilter,
+        completion: &elastane_core::SyncEdgeCompletion,
+    ) -> Result<()> {
+        crate::complete_sync_edges(self.layer(layer)?, canonical_id, source, completion)?;
+        self.layer(layer)?.stamp_sync_source(canonical_id, source)?;
         Ok(())
     }
 
@@ -442,6 +450,7 @@ impl SyncPeer for RemoteSyncPeer {
                 layer_id: layer.clone(),
                 canonical_id: id.into(),
                 sync_stamp: source.clone(),
+                completion: None,
             },
         )?;
         Ok(())
@@ -558,22 +567,30 @@ impl SyncPeer for RemoteSyncPeer {
     fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
         let _: AckResponse = self.post(
             "sync/import-subgraph",
-            &LayerImportRequest {
+            &elastane_protocol::SyncImportRequest {
                 layer_id: layer.clone(),
                 subgraph: subgraph.clone(),
                 metadata: metadata.clone(),
+                copy_incoming_edges: true,
             },
         )?;
         Ok(())
     }
 
-    fn insert_edge(&mut self, layer: &LayerId, canonical_id: &str, edge: &elastane_core::SubgraphEdge) -> Result<()> {
+    fn complete_edges(
+        &mut self,
+        layer: &LayerId,
+        canonical_id: &str,
+        source: &SyncProvenanceFilter,
+        completion: &elastane_core::SyncEdgeCompletion,
+    ) -> Result<()> {
         let _: AckResponse = self.post(
             "sync/insert-edge",
-            &InsertEdgeRequest {
+            &elastane_protocol::SyncInsertEdgeRequest {
                 layer_id: layer.clone(),
                 canonical_id: canonical_id.to_owned(),
-                edge: edge.clone(),
+                sync_stamp: source.clone(),
+                completion: Some(completion.clone()),
             },
         )?;
         Ok(())
@@ -609,6 +626,7 @@ pub fn sync_layers_with_options(request: &SyncRequest, options: SyncRunOptions) 
 
 struct SyncPlan {
     candidates: Vec<SyncCandidate>,
+    repairs: Vec<Subgraph>,
     restamps: Vec<String>,
     removals: Vec<String>,
     report: SyncReport,
@@ -670,12 +688,33 @@ fn consider_import(
         }
         SyncDecision::Skip => {
             plan.report.skipped += 1;
-            if let Some(target) = target
-                && property_string(target, "_provenance_sync_source_db_id").is_none()
-                && property_string(target, "_provenance_sync_source_instance") == Some(filter.source_instance.as_str())
-                && property_string(target, "_provenance_sync_source_layer") == Some(filter.source_layer.as_str())
-            {
-                plan.restamps.push(source.canonical_id);
+            if let Some(target) = target {
+                let legacy = property_string(target, "_provenance_sync_source_db_id").is_none()
+                    && property_string(target, "_provenance_sync_source_instance")
+                        == Some(filter.source_instance.as_str());
+                let owned = property_string(target, "_provenance_sync_source_layer")
+                    == Some(filter.source_layer.as_str())
+                    && (legacy
+                        || property_string(target, "_provenance_sync_source_db_id")
+                            == Some(filter.source_db_id.as_str()));
+                if owned && !target.properties.contains_key(elastane_core::SYNC_EDGES_COMPLETE) {
+                    match page_decree_refusal(&source) {
+                        Some(PageDecreeRefusal::Binding) => {
+                            plan.report.page_decrees_skipped.push(source.canonical_id);
+                            return;
+                        }
+                        Some(PageDecreeRefusal::Malformed(_)) => {
+                            plan.report.page_decrees_malformed.push(source.canonical_id);
+                            return;
+                        }
+                        None => {}
+                    }
+                    plan.report.edge_repairs.push(source.canonical_id.clone());
+                    plan.repairs.push(source.clone());
+                }
+                if legacy && owned {
+                    plan.restamps.push(source.canonical_id);
+                }
             }
         }
     }
@@ -746,6 +785,7 @@ fn run_sync(
     let mut saved = head;
     let mut plan = SyncPlan {
         candidates: Vec::new(),
+        repairs: Vec::new(),
         restamps: Vec::new(),
         removals: Vec::new(),
         report: SyncReport {
@@ -877,7 +917,9 @@ fn run_sync(
         target,
         &request.target_layer,
         &metadata,
+        &filter,
         plan.candidates,
+        plan.repairs,
         &mut plan.report,
     )?;
     for id in plan.restamps {
@@ -983,7 +1025,9 @@ fn import_candidates(
     target: &mut dyn SyncPeer,
     target_layer: &LayerId,
     metadata: &ImportMetadata,
+    filter: &SyncProvenanceFilter,
     candidates: Vec<SyncCandidate>,
+    repairs: Vec<Subgraph>,
     report: &mut SyncReport,
 ) -> Result<()> {
     // A binding decree on a page-owned root would win its whole page and refuse every lower write to it, and one that
@@ -1014,13 +1058,19 @@ fn import_candidates(
         report.imported += 1;
     }
 
-    for candidate in &candidates {
-        for edge in &candidate.subgraph.edges {
+    for subgraph in candidates
+        .iter()
+        .map(|candidate| &candidate.subgraph)
+        .chain(repairs.iter())
+    {
+        let copy = target.export_subgraph(target_layer, &subgraph.canonical_id)?;
+        let mut edges = Vec::new();
+        for edge in &subgraph.edges {
             if target
                 .export_optional_subgraph(target_layer, &edge.target_canonical_id)?
                 .is_some()
             {
-                target.insert_edge(target_layer, &candidate.subgraph.canonical_id, edge)?;
+                edges.push(edge.clone());
                 report.edges_imported += 1;
             } else {
                 report
@@ -1028,6 +1078,18 @@ fn import_candidates(
                     .push((edge.target_canonical_id.clone(), edge.edge_type.clone()));
             }
         }
+        target.complete_edges(
+            target_layer,
+            &subgraph.canonical_id,
+            filter,
+            &elastane_core::SyncEdgeCompletion {
+                inserted_at: match copy.properties.get("inserted_at") {
+                    Some(Value::Int64(at)) => Some(*at),
+                    _ => None,
+                },
+                edges,
+            },
+        )?;
     }
 
     Ok(())
@@ -1265,7 +1327,13 @@ mod tests {
         fn import_subgraph(&mut self, _: &LayerId, _: &Subgraph, _: &ImportMetadata) -> Result<()> {
             Ok(())
         }
-        fn insert_edge(&mut self, _: &LayerId, _: &str, _: &elastane_core::SubgraphEdge) -> Result<()> {
+        fn complete_edges(
+            &mut self,
+            _: &LayerId,
+            _: &str,
+            _: &SyncProvenanceFilter,
+            _: &elastane_core::SyncEdgeCompletion,
+        ) -> Result<()> {
             Ok(())
         }
         fn remove_node(&mut self, _: &LayerId, _: &str) -> Result<bool> {

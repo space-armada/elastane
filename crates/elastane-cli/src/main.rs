@@ -4104,6 +4104,7 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             removed_ids: &'a [String],
             imported_ids: &'a [String],
             overwritten_ids: &'a [String],
+            edge_repairs: &'a [String],
             kept_removals: &'a [String],
             page_decrees_skipped: &'a [String],
             page_decrees_malformed: &'a [String],
@@ -4133,6 +4134,7 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             removed_ids: &report.removed_ids,
             imported_ids: &report.imported_ids,
             overwritten_ids: &report.overwritten_ids,
+            edge_repairs: &report.edge_repairs,
             kept_removals: &report.kept_removals,
             page_decrees_skipped: &report.page_decrees_skipped,
             page_decrees_malformed: &report.page_decrees_malformed,
@@ -4179,6 +4181,7 @@ fn print_sync_changes(prefix: &str, report: &elastane_engine::SyncReport) {
     for (action, ids) in [
         ("import", &report.imported_ids),
         ("overwrite", &report.overwritten_ids),
+        ("repair edges", &report.edge_repairs),
         ("remove", &report.removed_ids),
         ("kept removal candidate", &report.kept_removals),
     ] {

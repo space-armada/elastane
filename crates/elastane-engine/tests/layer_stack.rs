@@ -6747,6 +6747,9 @@ fn internalize_copies_node_to_target() {
 
     let shared = stack.get_layer("shared").unwrap();
     insert_named_node(shared, "int-1", "Concept", "shared fact");
+    shared
+        .execute_query("MATCH (n {canonical_id: 'int-1'}) SET n._sync_edges_complete = true")
+        .unwrap();
 
     let result = stack.internalize("int-1", "shared", "private", "alice", None).unwrap();
     assert_eq!(result.canonical_id, "int-1");
@@ -6754,6 +6757,13 @@ fn internalize_copies_node_to_target() {
     // Node exists in target.
     let private = stack.get_layer("private").unwrap();
     assert!(private.node_by_canonical_id("int-1").unwrap().is_some());
+    assert!(
+        !private
+            .export_subgraph("int-1")
+            .unwrap()
+            .properties
+            .contains_key(elastane_core::SYNC_EDGES_COMPLETE)
+    );
 }
 
 #[test]

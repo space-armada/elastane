@@ -15,7 +15,7 @@ use elastane_core::{
     ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
     NEVER_CARRIED_KEYS, NodeInstance, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy,
     RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName, content_fingerprint,
-    decompose_fusion_contributions, is_page_owned_id, now_epoch_millis, page_key_of,
+    decompose_fusion_contributions, is_page_owned_id, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
@@ -31,11 +31,7 @@ use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
 /// per ID, and keeps each `retired_at` above the copy's own `inserted_at` and any earlier retire time. A requested time
 /// that already clears the latest stamp is used as given.
 fn rewrite_time(layer: &dyn Layer, canonical_id: &str, requested: Option<i64>) -> Result<i64> {
-    let wanted = requested.unwrap_or_else(now_epoch_millis);
-    Ok(match layer.latest_write_time(canonical_id)? {
-        Some(latest) => wanted.max(latest + 1),
-        None => wanted,
-    })
+    Ok(layer.next_write_time(canonical_id, requested)?)
 }
 
 /// Refuses a page-owned ID. This is the one check behind every manual, rematerialization and cascade entry.

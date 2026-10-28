@@ -14,11 +14,14 @@ pub const BODY_DERIVED_KEYS: &[&str] = &["body", "embedding", "embedding_config_
 /// Keys stamped by ingestion. Only an upsert sets them. An update carries them.
 pub const INGESTION_STAMP_KEYS: &[&str] = &["last_ingested_at"];
 
+/// The marker that sync sets after completing one copy's outgoing edges.
+pub const SYNC_EDGES_COMPLETE: &str = "_sync_edges_complete";
+
 /// Keys no write carries. A retired node is gone, not edited.
 ///
 /// `inserted_at` stamps when a copy was inserted. A rewrite inserts a new copy, which takes its own stamp. A copy's
 /// live span runs from `inserted_at` to `retired_at`.
-pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at", "inserted_at"];
+pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at", "inserted_at", SYNC_EDGES_COMPLETE];
 
 /// Other server-written keys. A write carries them unless the request names a
 /// value.

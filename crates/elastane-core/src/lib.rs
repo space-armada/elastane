@@ -10,6 +10,7 @@ mod context;
 mod database_open;
 mod error;
 mod id_prefix;
+mod import_properties;
 mod json_value;
 mod layer;
 mod metadata_filter;
@@ -67,8 +68,8 @@ pub use routing::{
 };
 pub use server_keys::{
     BODY_DERIVED_KEYS, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
-    RECOMPUTED_KEY_PREFIXES, RECOMPUTED_KEYS, RESERVED_KEY_PREFIX, SECRET_SCAN_KEY_PREFIX, ServerKeyClass,
-    is_recomputed_key, is_server_written_key, server_key_class,
+    RECOMPUTED_KEY_PREFIXES, RECOMPUTED_KEYS, RESERVED_KEY_PREFIX, SECRET_SCAN_KEY_PREFIX, SYNC_EDGES_COMPLETE,
+    ServerKeyClass, is_recomputed_key, is_server_written_key, server_key_class,
 };
 pub use templates::StarterTemplate;
 pub use types::{
@@ -79,8 +80,12 @@ pub use types::{
     ExpansionRequest, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, GraphExpansionConfig, HitClassification,
     HitExplain, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
     MaterializationStrategy, PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy,
-    RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncMetadata, TextQuery,
-    TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from, content_fingerprint,
-    convert_subgraph_fingerprint, converted_fingerprint, decompose_fusion_contributions, decree_strength_from,
-    legacy_content_fingerprint, recovered_fingerprint, reverted_fingerprint,
+    RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncEdgeCompletion,
+    SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from,
+    content_fingerprint, convert_subgraph_fingerprint, converted_fingerprint, decompose_fusion_contributions,
+    decree_strength_from, legacy_content_fingerprint, recovered_fingerprint, reverted_fingerprint,
+};
+
+pub use import_properties::{
+    PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER, build_import_properties,
 };
