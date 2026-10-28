@@ -325,7 +325,9 @@ impl DatabaseManager {
                 reason: e.to_string(),
             })?,
         );
-        Ok(LayerRegistry::from_db(db))
+        let registry = LayerRegistry::from_db(db);
+        registry.ensure_database_id()?;
+        Ok(registry)
     }
 
     /// Opens every layer database recorded in the registry, keyed by
@@ -839,6 +841,112 @@ impl DatabaseManager {
     /// Returns the layer registry, or `None` if opened without one.
     pub fn registry(&self) -> Option<&LayerRegistry> {
         self.registry.as_ref()
+    }
+
+    /// The stable registry identity of this database.
+    pub fn database_id(&self) -> Result<String> {
+        Ok(self
+            .registry
+            .as_ref()
+            .ok_or(Error::RegistryNotLoaded)?
+            .ensure_database_id()?)
+    }
+
+    /// Gives a copied database its own source identity. Existing provenance stays unchanged.
+    pub fn regenerate_database_id(&self) -> Result<String> {
+        Ok(self
+            .registry
+            .as_ref()
+            .ok_or(Error::RegistryNotLoaded)?
+            .regenerate_database_id()?)
+    }
+
+    /// Retires a sync copy and records its deletion when an actor is supplied.
+    ///
+    /// Timeline failure does not undo retirement. Legacy and overwrite callers omit the actor to avoid publishing
+    /// a delete beside a replacement live copy.
+    pub fn retire_sync_node(&mut self, layer: &LayerId, id: &str, actor: Option<&str>) -> Result<bool> {
+        use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+
+        let stack = self.build_layer_stack()?;
+        let removed = stack
+            .get_layer(layer.as_str())
+            .ok_or_else(|| Error::LayerNotFound { id: layer.to_string() })?
+            .remove_node(id)?;
+        if removed && let Some(actor) = actor {
+            let recorded = (|| -> Result<()> {
+                Timeline::from_db(self.open_timeline()?)?.record(
+                    actor,
+                    layer,
+                    ChangeAction::Delete,
+                    EntityKind::Node,
+                    id,
+                    None,
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })();
+            if let Err(error) = recorded {
+                tracing::warn!(%error, canonical_id = id, "sync deletion timeline write failed");
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn get_database_sync_cursor(
+        &self,
+        key: &elastane_core::SyncKey,
+    ) -> Result<Option<elastane_core::DatabaseSyncCursor>> {
+        let key = format!("cursor:{}", serde_json::to_string(key)?);
+        self.registry
+            .as_ref()
+            .ok_or(Error::RegistryNotLoaded)?
+            .sync_state(&key)?
+            .map(|value| serde_json::from_str(&value).map_err(Error::from))
+            .transpose()
+    }
+
+    pub fn get_sync_watermark(&self, source: &str, layer: &LayerId) -> Result<Option<elastane_core::SyncCheckpoint>> {
+        let key = format!("watermark:{}", serde_json::to_string(&(source, layer))?);
+        let value = self
+            .registry
+            .as_ref()
+            .ok_or(Error::RegistryNotLoaded)?
+            .sync_state(&key)?;
+        match value {
+            Some(value) => Ok(serde_json::from_str(&value)?),
+            None => Ok(None),
+        }
+    }
+
+    /// Saves the stream cursor and advances the shared source watermark, unless explicitly reset after a fork.
+    pub fn save_database_sync_cursor(&self, cursor: &elastane_core::DatabaseSyncCursor, reset: bool) -> Result<()> {
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let old = self.get_sync_watermark(&cursor.key.source_db_id, &cursor.key.source_layer)?;
+        let next = cursor.checkpoint.as_ref().filter(|p| p.entry_id != 0);
+        if reset || next.is_some_and(|next| old.as_ref().is_none_or(|old| next.entry_id > old.entry_id)) {
+            let key = format!(
+                "watermark:{}",
+                serde_json::to_string(&(&cursor.key.source_db_id, &cursor.key.source_layer))?
+            );
+            registry.set_sync_state(&key, &serde_json::to_string(&next)?)?;
+        }
+        let key = format!("cursor:{}", serde_json::to_string(&cursor.key)?);
+        registry.set_sync_state(&key, &serde_json::to_string(cursor)?)?;
+        Ok(())
+    }
+
+    /// Opens a timeline only if the database already has one.
+    pub fn existing_timeline(&mut self) -> Result<Option<Arc<GrafeoDB>>> {
+        if self.timeline_db.is_some()
+            || self.base_dir.join(TIMELINE_FILENAME).exists()
+            || self.base_dir.join(LEGACY_TIMELINE_FILENAME).exists()
+        {
+            Ok(Some(self.open_timeline()?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Returns the persisted sync cursor for a source/target pair.

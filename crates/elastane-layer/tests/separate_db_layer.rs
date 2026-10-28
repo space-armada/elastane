@@ -813,6 +813,7 @@ fn import_subgraph_adds_sync_metadata_without_inventing_derivation_provenance() 
         &ImportMetadata {
             provenance: None,
             sync: Some(elastane_core::SyncMetadata {
+                source_db_id: None,
                 source_instance: "local://personal".to_string(),
                 source_layer: LayerId::new("alice").unwrap(),
                 rule_id: Some("personal-to-shared".to_string()),

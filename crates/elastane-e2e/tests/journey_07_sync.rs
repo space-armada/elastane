@@ -238,3 +238,72 @@ fn sync_copies_node_from_project_a_to_project_b() {
         .success();
     drop(serve_b);
 }
+
+#[test]
+fn configured_full_preview_leaves_rule_due_and_recovery_requires_selection() {
+    let tmp = tempdir();
+    let source = Project::bootstrap_with_slug(tmp.path(), "source");
+    let target = Project::bootstrap_with_slug(tmp.path(), "target");
+    provision_sync_layer(&source, &tmp.path().join("source-docs"));
+    provision_sync_layer(&target, &tmp.path().join("target-docs"));
+    let config = tmp.path().join("sync.toml");
+    std::fs::write(
+        &config,
+        r#"
+[[sync]]
+id = "preview"
+from = { instance = "local://source", layer = "e2e" }
+to = { instance = "local://target", layer = "e2e" }
+schedule = "daily"
+"#,
+    )
+    .unwrap();
+    for flag in ["--force", "--accept-fork"] {
+        let result = source
+            .cmd()
+            .args([
+                "sync",
+                "--run-config",
+                "--config",
+                config.to_str().unwrap(),
+                "--full",
+                flag,
+            ])
+            .assert()
+            .failure();
+        assert!(String::from_utf8_lossy(&result.get_output().stderr).contains("require --rule"));
+    }
+    let result = source
+        .cmd()
+        .args([
+            "sync",
+            "--run-config",
+            "--config",
+            config.to_str().unwrap(),
+            "--full",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let preview: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    let report = &preview["reports"][0]["report"];
+    assert_eq!(report["dry_run"], true);
+    assert!(!report["imported_ids"].as_array().unwrap().is_empty());
+    let result = source
+        .cmd()
+        .args([
+            "sync",
+            "--run-config",
+            "--config",
+            config.to_str().unwrap(),
+            "--once",
+            "--json",
+        ])
+        .assert()
+        .success();
+    let applied: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(applied["reports"][0]["rule_id"], "preview");
+    assert_eq!(applied["reports"][0]["report"]["dry_run"], false);
+    source.cmd().args(["db", "regenerate-id", "source"]).assert().success();
+}

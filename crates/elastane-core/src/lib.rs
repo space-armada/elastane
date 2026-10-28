@@ -19,8 +19,10 @@ mod policy;
 mod registry;
 mod routing;
 mod server_keys;
+mod sync_state;
 mod templates;
 mod types;
+pub use sync_state::{DatabaseSyncCursor, SyncCheckpoint, SyncKey, SyncProvenanceFilter};
 
 pub use activation::{
     ActivationContext, PathLanguageContext, ProjectActivationConfig, ResolvedActivation, resolve_activation,

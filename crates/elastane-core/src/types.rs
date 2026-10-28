@@ -452,6 +452,9 @@ impl Provenance {
 /// Sync-specific provenance envelope for cross-database imports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncMetadata {
+    /// Stable source database identity; absent on legacy imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_db_id: Option<String>,
     /// Source instance identifier or URI used for the sync import.
     pub source_instance: String,
     /// Source layer that exported the entity.

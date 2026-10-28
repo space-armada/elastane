@@ -19,6 +19,17 @@ fn hierarchy() -> TierHierarchy {
     .unwrap()
 }
 
+fn source_key(source: &std::path::Path, manager: &DatabaseManager, rule: &str) -> elastane_core::SyncKey {
+    let source_db_id = DatabaseManager::open_existing(source).unwrap().database_id().unwrap();
+    elastane_core::SyncKey {
+        source_db_id,
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_id: manager.database_id().unwrap(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: (rule != "one-shot").then(|| rule.to_owned()),
+    }
+}
+
 fn init_db(dir: &std::path::Path, layer_id: &str) {
     let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
     let id = LayerId::new(layer_id).unwrap();
@@ -624,20 +635,15 @@ fn full_sync_persists_the_source_checkpoint_before_incremental_replay() {
     {
         let manager = DatabaseManager::open_existing(target.path()).unwrap();
         let cursor = manager
-            .get_sync_cursor(
-                &source.path().canonicalize().unwrap().display().to_string(),
-                &options.source_layer,
-                &target.path().canonicalize().unwrap().display().to_string(),
-                &options.target_layer,
-            )
+            .get_database_sync_cursor(&source_key(source.path(), &manager, "personal-to-work"))
             .unwrap()
             .expect("full sync persists its checkpoint");
-        assert_eq!(cursor.last_entry_id, 1);
+        assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 1);
         let mut source_manager = DatabaseManager::open_existing(source.path()).unwrap();
         let timeline = Timeline::from_db(source_manager.open_timeline().unwrap()).unwrap();
         let entries = timeline.query_layer_after_entry_id(&options.source_layer, 0).unwrap();
         assert_eq!(
-            cursor.last_timestamp_ms,
+            cursor.checkpoint.as_ref().unwrap().timestamp_ms,
             entries[0]
                 .timestamp
                 .duration_since(std::time::UNIX_EPOCH)
@@ -681,15 +687,10 @@ fn incremental_sync_without_cursor_falls_back_to_full_and_persists_cursor() {
 
     let manager = DatabaseManager::open_with_registry(target.path(), hierarchy()).unwrap();
     let cursor = manager
-        .get_sync_cursor(
-            &source.path().canonicalize().unwrap().display().to_string(),
-            &LayerId::new("alice").unwrap(),
-            &target.path().canonicalize().unwrap().display().to_string(),
-            &LayerId::new("shared").unwrap(),
-        )
+        .get_database_sync_cursor(&source_key(source.path(), &manager, "one-shot"))
         .unwrap()
         .unwrap();
-    assert_eq!(cursor.last_entry_id, 2);
+    assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 2);
 }
 
 #[test]
@@ -810,7 +811,7 @@ fn incremental_sync_target_wins_preserves_deleted_target() {
 }
 
 #[test]
-fn incremental_sync_newest_wins_compares_delete_timestamp_to_target_version() {
+fn incremental_sync_newest_wins_compares_delete_timestamp_to_target_copy_write_time() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();
     init_db(source.path(), "alice");
@@ -818,7 +819,13 @@ fn incremental_sync_newest_wins_compares_delete_timestamp_to_target_version() {
 
     stack_insert_node(source.path(), "alice", "newest", "source", Some(100));
     with_layer(target.path(), "shared", |layer| {
-        insert_node(layer, "newest", "target", Some(i64::MAX))
+        insert_node(layer, "newest", "target", Some(i64::MAX));
+        layer
+            .execute_query_with_params(
+                "MATCH (n {canonical_id: 'newest'}) SET n.inserted_at = $time",
+                HashMap::from([("time".into(), Value::Int64(i64::MAX))]),
+            )
+            .unwrap();
     });
 
     sync_local_layers(&SyncOptions {
@@ -914,15 +921,19 @@ fn incremental_sync_fails_loudly_when_cursor_is_ahead_of_source_timeline() {
 
     let manager = DatabaseManager::open_with_registry(target.path(), hierarchy()).unwrap();
     manager
-        .upsert_sync_cursor(&elastane_core::SyncCursor {
-            source_db_dir: source.path().canonicalize().unwrap().display().to_string(),
-            source_layer: LayerId::new("alice").unwrap(),
-            target_db_dir: target.path().canonicalize().unwrap().display().to_string(),
-            target_layer: LayerId::new("shared").unwrap(),
-            last_entry_id: 999,
-            last_timestamp_ms: 0,
-            updated_at_ms: 0,
-        })
+        .save_database_sync_cursor(
+            &elastane_core::DatabaseSyncCursor {
+                key: source_key(source.path(), &manager, "one-shot"),
+                checkpoint: Some(elastane_core::SyncCheckpoint {
+                    entry_id: 999,
+                    timestamp_ms: 0,
+                    action: "Delete".into(),
+                    entity_id: "gone".into(),
+                }),
+                updated_at_ms: 0,
+            },
+            false,
+        )
         .unwrap();
     drop(manager);
 
@@ -938,4 +949,381 @@ fn incremental_sync_fails_loudly_when_cursor_is_ahead_of_source_timeline() {
     .unwrap_err();
 
     assert!(matches!(err, Error::InvalidSyncCursor { .. }));
+}
+
+#[test]
+fn full_sync_repairs_source_removals_without_touching_native_nodes() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "removed", "old", None)
+    });
+    let options = SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: None,
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    };
+    sync_local_layers(&options).unwrap();
+    with_layer(source.path(), "alice", |layer| {
+        layer.remove_node("removed").unwrap();
+    });
+    with_layer(target.path(), "shared", |layer| {
+        insert_node(layer, "native", "keep", None)
+    });
+    let report = sync_local_layers(&options).unwrap();
+    assert_eq!(report.deleted, 1);
+    with_layer(target.path(), "shared", |layer| {
+        assert!(layer.node_by_canonical_id("removed").unwrap().is_none());
+        assert!(layer.node_by_canonical_id("native").unwrap().is_some());
+    });
+}
+
+fn full_options(source: &std::path::Path, target: &std::path::Path) -> SyncOptions {
+    SyncOptions {
+        source_db_dir: source.to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: Some("rule".into()),
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    }
+}
+
+#[test]
+fn full_removal_cap_and_preview_leave_imports_cursor_and_watermark_unchanged() {
+    use elastane_engine::{SyncRunOptions, sync_local_layers_with_options};
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        for id in 0..20 {
+            insert_node(layer, &format!("node-{id}"), "old", None);
+        }
+    });
+    let options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    with_layer(source.path(), "alice", |layer| {
+        for id in 0..3 {
+            layer.remove_node(&format!("node-{id}")).unwrap();
+        }
+        insert_node(layer, "new", "new", None);
+    });
+    let before = {
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let key = source_key(source.path(), &manager, "rule");
+        (
+            manager.get_database_sync_cursor(&key).unwrap(),
+            manager
+                .get_sync_watermark(&key.source_db_id, &key.source_layer)
+                .unwrap(),
+        )
+    };
+    let error = sync_local_layers(&options).unwrap_err().to_string();
+    assert!(error.contains("cap 2"), "{error}");
+    assert!(error.contains("--dry-run"));
+    assert!(error.contains("--force"));
+    let preview = sync_local_layers_with_options(
+        &options,
+        SyncRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(preview.removed_ids.len(), 3);
+    assert!(preview.imported_ids.contains(&"new".into()));
+    with_layer(target.path(), "shared", |layer| {
+        assert_eq!(layer.list_canonical_ids().unwrap().len(), 20);
+        assert!(layer.node_by_canonical_id("new").unwrap().is_none());
+    });
+    {
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let key = source_key(source.path(), &manager, "rule");
+        assert_eq!(manager.get_database_sync_cursor(&key).unwrap(), before.0);
+        assert_eq!(
+            manager
+                .get_sync_watermark(&key.source_db_id, &key.source_layer)
+                .unwrap(),
+            before.1
+        );
+    }
+    let report = sync_local_layers_with_options(
+        &options,
+        SyncRunOptions {
+            force: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.deleted, 3);
+    let mut manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let entries = timeline.query_layer_after_entry_id(&options.target_layer, 0).unwrap();
+    assert_eq!(entries.len(), 3);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.actor == "sync:rule" && entry.action == elastane_timeline::ChangeAction::Delete)
+    );
+}
+
+#[test]
+fn removal_strategies_compare_the_target_copy_write_time() {
+    for (strategy, expected) in [
+        (SyncConflictStrategy::SourceWins, 1),
+        (SyncConflictStrategy::TargetWins, 0),
+        (SyncConflictStrategy::NewestWins, 1),
+    ] {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_db(source.path(), "alice");
+        init_db(target.path(), "shared");
+        with_layer(source.path(), "alice", |layer| {
+            insert_node(layer, "gone", "old", Some(i64::MAX))
+        });
+        let mut options = full_options(source.path(), target.path());
+        sync_local_layers(&options).unwrap();
+        with_layer(source.path(), "alice", |layer| {
+            layer.remove_node_at("gone", Some(i64::MAX)).unwrap();
+        });
+        options.conflict = strategy;
+        assert_eq!(sync_local_layers(&options).unwrap().deleted, expected);
+    }
+}
+
+#[test]
+fn legacy_copies_need_deletion_evidence_and_only_matching_skips_get_restamped() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    let options = full_options(source.path(), target.path());
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "live", "keep", None);
+        insert_node(layer, "deleted", "gone", None);
+        layer.remove_node("deleted").unwrap();
+    });
+    let instance = source.path().canonicalize().unwrap().display().to_string();
+    with_layer(target.path(), "shared", |layer| {
+        for id in ["live", "deleted", "unknown"] {
+            let props = HashMap::from([
+                ("canonical_id".into(), Value::String(id.into())),
+                (
+                    "_provenance_sync_source_instance".into(),
+                    Value::String(instance.clone().into()),
+                ),
+                ("_provenance_sync_source_layer".into(), Value::String("alice".into())),
+            ]);
+            layer.insert_node("Concept", props).unwrap();
+        }
+    });
+    let report = sync_local_layers(&options).unwrap();
+    assert_eq!(report.deleted, 1);
+    assert_eq!(report.kept_removals, vec!["unknown"]);
+    let mut options = options;
+    options.conflict = SyncConflictStrategy::TargetWins;
+    sync_local_layers(&options).unwrap();
+    with_layer(target.path(), "shared", |layer| {
+        let copy = layer.export_subgraph("live").unwrap();
+        assert!(copy.properties.contains_key("_provenance_sync_source_db_id"));
+        assert!(layer.node_by_canonical_id("unknown").unwrap().is_some());
+    });
+}
+
+#[test]
+fn fork_watermark_guards_other_rules_before_writes_and_accept_fork_resets_it() {
+    use elastane_engine::{SyncRunOptions, sync_local_layers_with_options};
+    for field in ["timestamp_ms", "action", "entity_id"] {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_db(source.path(), "alice");
+        init_db(target.path(), "shared");
+        stack_insert_node(source.path(), "alice", "first", "one", None);
+        let mut options = full_options(source.path(), target.path());
+        sync_local_layers(&options).unwrap();
+        {
+            let mut manager = DatabaseManager::open_existing(source.path()).unwrap();
+            let db = manager.open_timeline().unwrap();
+            let value = if field == "timestamp_ms" {
+                Value::Int64(1)
+            } else {
+                Value::String(if field == "action" { "Delete" } else { "other" }.into())
+            };
+            db.session()
+                .execute_with_params(
+                    &format!("MATCH (n:ChangelogEntry) SET n.{field} = $value"),
+                    HashMap::from([("value".into(), value)]),
+                )
+                .unwrap();
+        }
+        with_layer(source.path(), "alice", |layer| insert_node(layer, "new", "new", None));
+        options.rule_id = Some("other-rule".into());
+        let error = sync_local_layers(&options).unwrap_err().to_string();
+        assert!(error.contains("timeline fork"), "{error}");
+        assert!(error.contains("regenerate-id"));
+        assert!(error.contains("--accept-fork"));
+        with_layer(target.path(), "shared", |layer| {
+            assert!(layer.node_by_canonical_id("new").unwrap().is_none())
+        });
+        let report = sync_local_layers_with_options(
+            &options,
+            SyncRunOptions {
+                accept_fork: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.imported, 2);
+        sync_local_layers(&options).unwrap();
+    }
+}
+
+#[test]
+fn source_database_id_stays_stable_and_rules_do_not_share_cursors() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    let first = DatabaseManager::open_existing(source.path())
+        .unwrap()
+        .database_id()
+        .unwrap();
+    assert_eq!(
+        DatabaseManager::open_existing(source.path())
+            .unwrap()
+            .database_id()
+            .unwrap(),
+        first
+    );
+    stack_insert_node(source.path(), "alice", "first", "one", None);
+    let mut options = full_options(source.path(), target.path());
+    sync_local_layers(&options).unwrap();
+    options.mode = SyncMode::Incremental;
+    options.rule_id = None;
+    assert_eq!(sync_local_layers(&options).unwrap().scanned, 1);
+    options.rule_id = Some("rule".into());
+    assert_eq!(sync_local_layers(&options).unwrap().scanned, 0);
+    options.rule_id = Some("one-shot".into());
+    assert_eq!(sync_local_layers(&options).unwrap().scanned, 1);
+    let manager = DatabaseManager::open_existing(source.path()).unwrap();
+    assert_ne!(manager.regenerate_database_id().unwrap(), first);
+}
+
+#[test]
+fn watermark_only_advances_and_zero_is_no_watermark() {
+    use elastane_core::{DatabaseSyncCursor, SyncCheckpoint};
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    let manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let key = source_key(source.path(), &manager, "rule");
+    let cursor = |id| DatabaseSyncCursor {
+        key: key.clone(),
+        checkpoint: Some(SyncCheckpoint {
+            entry_id: id,
+            timestamp_ms: id as i64,
+            action: "Create".into(),
+            entity_id: "a".into(),
+        }),
+        updated_at_ms: 0,
+    };
+    manager.save_database_sync_cursor(&cursor(4), false).unwrap();
+    manager.save_database_sync_cursor(&cursor(3), false).unwrap();
+    assert_eq!(
+        manager
+            .get_sync_watermark(&key.source_db_id, &key.source_layer)
+            .unwrap()
+            .unwrap()
+            .entry_id,
+        4
+    );
+    manager.save_database_sync_cursor(&cursor(0), false).unwrap();
+    assert_eq!(
+        manager
+            .get_sync_watermark(&key.source_db_id, &key.source_layer)
+            .unwrap()
+            .unwrap()
+            .entry_id,
+        4
+    );
+    manager.save_database_sync_cursor(&cursor(0), true).unwrap();
+    assert!(
+        manager
+            .get_sync_watermark(&key.source_db_id, &key.source_layer)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn newest_delete_keeps_missing_write_time_and_uses_legacy_import_time() {
+    for legacy_time in [None, Some(0)] {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_db(source.path(), "alice");
+        init_db(target.path(), "shared");
+        stack_insert_node(source.path(), "alice", "gone", "old", Some(i64::MAX));
+        let mut options = full_options(source.path(), target.path());
+        sync_local_layers(&options).unwrap();
+        with_layer(target.path(), "shared", |layer| {
+            layer
+                .execute_query_with_params(
+                    "MATCH (n {canonical_id: 'gone'}) SET n.inserted_at = null, n._provenance_sync_imported_at = $time",
+                    HashMap::from([("time".into(), legacy_time.map_or(Value::Null, Value::Int64))]),
+                )
+                .unwrap();
+        });
+        stack_remove_node(source.path(), "alice", "gone");
+        options.conflict = SyncConflictStrategy::NewestWins;
+        options.mode = SyncMode::Incremental;
+        let report = sync_local_layers(&options).unwrap();
+        assert_eq!(report.deleted, usize::from(legacy_time.is_some()));
+        if legacy_time.is_none() {
+            assert_eq!(report.kept_removals, vec!["gone"]);
+        }
+    }
+}
+
+#[test]
+fn preview_does_not_create_a_source_timeline_or_target_cursor() {
+    use elastane_engine::{SyncRunOptions, sync_local_layers_with_options};
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    let options = full_options(source.path(), target.path());
+    let source_id = DatabaseManager::open_existing(source.path())
+        .unwrap()
+        .database_id()
+        .unwrap();
+    assert!(!source.path().join("_timeline.grafeo").exists());
+    sync_local_layers_with_options(
+        &options,
+        SyncRunOptions {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!source.path().join("_timeline.grafeo").exists());
+    assert!(!target.path().join("_timeline.grafeo").exists());
+    let manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let key = source_key(source.path(), &manager, "rule");
+    assert_eq!(key.source_db_id, source_id);
+    assert!(manager.get_database_sync_cursor(&key).unwrap().is_none());
+    assert!(
+        manager
+            .get_sync_watermark(&source_id, &options.source_layer)
+            .unwrap()
+            .is_none()
+    );
 }

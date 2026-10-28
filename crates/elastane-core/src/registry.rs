@@ -1586,6 +1586,57 @@ impl LayerRegistry {
         result.rows().iter().map(|row| allowlist_record_from_row(row)).collect()
     }
 
+    /// Returns the stable identity, minting it only for a registry without one.
+    pub fn ensure_database_id(&self) -> Result<String> {
+        if let Some(id) = self.sync_state("database-id")? {
+            return Ok(id);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.set_sync_state("database-id", &id)?;
+        self.sync_state("database-id")?
+            .ok_or_else(|| crate::Error::InvalidSyncState {
+                reason: "database identity was not persisted".into(),
+            })
+    }
+
+    pub fn regenerate_database_id(&self) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.set_sync_state("database-id", &id)?;
+        Ok(id)
+    }
+
+    /// Reads registry-owned sync metadata under the database manager's lock.
+    pub fn sync_state(&self, key: &str) -> Result<Option<String>> {
+        let result = self.db.session().execute_with_params(
+            "MATCH (n:_DatabaseSyncState {key: $key}) RETURN n.value",
+            HashMap::from([("key".into(), Value::String(key.into()))]),
+        )?;
+        match result.rows().first().and_then(|r| r.first()) {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.to_string())),
+            _ => Err(crate::Error::InvalidSyncState {
+                reason: format!("invalid value for {key}"),
+            }),
+        }
+    }
+
+    /// Inserts or updates one sync metadata record without deleting its old value first.
+    pub fn set_sync_state(&self, key: &str, value: &str) -> Result<()> {
+        let exists = self.sync_state(key)?.is_some();
+        self.db.session().execute_with_params(
+            if exists {
+                "MATCH (n:_DatabaseSyncState {key: $key}) SET n.value = $value"
+            } else {
+                "INSERT (:_DatabaseSyncState {key: $key, value: $value})"
+            },
+            HashMap::from([
+                ("key".into(), Value::String(key.into())),
+                ("value".into(), Value::String(value.into())),
+            ]),
+        )?;
+        Ok(())
+    }
+
     // ── Sync cursor operations ─────────────────────────────────────
 
     /// Returns the persisted sync cursor for a source/target pair, if present.

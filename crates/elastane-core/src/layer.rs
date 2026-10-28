@@ -72,6 +72,57 @@ pub trait Layer: Send + Sync {
     /// Excludes soft-deleted nodes.
     fn list_canonical_ids(&self) -> Result<Vec<String>>;
 
+    /// Lists live copies owned by this source, including matching unstamped legacy copies.
+    fn sync_canonical_ids(&self, source: &crate::SyncProvenanceFilter) -> Result<Vec<String>> {
+        let rows = self.execute_query_with_params(
+            "MATCH (n) WHERE n.retired_at IS NULL AND n.canonical_id IS NOT NULL AND n._provenance_sync_source_layer = $layer AND (n._provenance_sync_source_db_id = $db OR (n._provenance_sync_source_db_id IS NULL AND n._provenance_sync_source_instance = $instance)) RETURN n.canonical_id",
+            HashMap::from([("layer".into(), Value::String(source.source_layer.as_str().into())), ("db".into(), Value::String(source.source_db_id.clone().into())), ("instance".into(), Value::String(source.source_instance.clone().into()))]),
+        )?;
+        Ok(rows
+            .rows()
+            .iter()
+            .filter_map(|r| match r.first() {
+                Some(Value::String(id)) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Returns deletion evidence only for IDs without a live source copy.
+    fn sync_retired_times(&self, ids: &[String]) -> Result<std::collections::BTreeMap<String, i64>> {
+        let mut times = std::collections::BTreeMap::new();
+        for id in ids {
+            if self.node_by_canonical_id(id)?.is_some() {
+                continue;
+            }
+            let rows = self.execute_query_with_params(
+                "MATCH (n {canonical_id: $id}) RETURN n.retired_at",
+                HashMap::from([("id".into(), Value::String(id.clone().into()))]),
+            )?;
+            if let Some(time) = rows
+                .rows()
+                .iter()
+                .filter_map(|r| match r.first() {
+                    Some(Value::Int64(t)) => Some(*t),
+                    _ => None,
+                })
+                .max()
+            {
+                times.insert(id.clone(), time);
+            }
+        }
+        Ok(times)
+    }
+
+    /// Stamps only a matching legacy live copy, preserving ownership of native and other-source copies.
+    fn stamp_sync_source(&self, id: &str, source: &crate::SyncProvenanceFilter) -> Result<()> {
+        self.execute_query_with_params(
+            "MATCH (n {canonical_id: $id}) WHERE n.retired_at IS NULL AND n._provenance_sync_source_db_id IS NULL AND n._provenance_sync_source_instance = $instance AND n._provenance_sync_source_layer = $layer SET n._provenance_sync_source_db_id = $db",
+            HashMap::from([("id".into(), Value::String(id.into())), ("instance".into(), Value::String(source.source_instance.clone().into())), ("layer".into(), Value::String(source.source_layer.as_str().into())), ("db".into(), Value::String(source.source_db_id.clone().into()))]),
+        )?;
+        Ok(())
+    }
+
     /// Returns the total number of nodes in this layer.
     ///
     /// Excludes soft-deleted nodes.

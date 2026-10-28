@@ -10,6 +10,74 @@ use elastane_core::{
 use elastane_timeline::ChangelogEntry;
 use serde::{Deserialize, Serialize};
 
+/// Full-sync listing extensions are opt-in so legacy response shapes stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncListRequest {
+    pub layer_id: LayerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<elastane_core::SyncProvenanceFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_candidates: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub database_id: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncListResponse {
+    pub canonical_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<BTreeMap<String, i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncTimelineRequest {
+    pub layer_id: LayerId,
+    #[serde(default)]
+    pub after_entry_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_entry_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseCursorLookupRequest {
+    pub key: elastane_core::SyncKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DatabaseCursorResponse {
+    pub cursor: Option<elastane_core::DatabaseSyncCursor>,
+    pub watermark: Option<elastane_core::SyncCheckpoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseCursorUpsertRequest {
+    pub cursor: elastane_core::DatabaseSyncCursor,
+    pub reset_watermark: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncInsertEdgeRequest {
+    pub layer_id: LayerId,
+    pub canonical_id: String,
+    pub sync_stamp: elastane_core::SyncProvenanceFilter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncRemoveRequest {
+    pub layer_id: LayerId,
+    pub canonical_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_delete: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayerRequest {
@@ -4119,5 +4187,101 @@ mod tests {
         assert!(!serde_json::to_string(&plain).unwrap().contains("write_revision"));
         // Unknown fields still fail loudly.
         assert!(serde_json::from_str::<MemoryAddRequest>(r#"{"content":"x","actor":"me","bogus":1}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sync_extension_tests {
+    use super::*;
+    use elastane_core::{DatabaseSyncCursor, SyncKey, SyncProvenanceFilter};
+
+    fn key() -> SyncKey {
+        SyncKey {
+            source_db_id: "source".into(),
+            source_layer: LayerId::new("a").unwrap(),
+            target_db_id: "target".into(),
+            target_layer: LayerId::new("b").unwrap(),
+            rule_id: None,
+        }
+    }
+
+    #[test]
+    fn sync_extensions_trip_old_request_parsers_and_omit_unrequested_responses() {
+        let filter = SyncProvenanceFilter {
+            source_db_id: "source".into(),
+            source_instance: "local://source".into(),
+            source_layer: LayerId::new("a").unwrap(),
+        };
+        for request in [
+            SyncListRequest {
+                layer_id: LayerId::new("a").unwrap(),
+                provenance: Some(filter.clone()),
+                retired_candidates: None,
+                database_id: false,
+            },
+            SyncListRequest {
+                layer_id: LayerId::new("a").unwrap(),
+                provenance: None,
+                retired_candidates: Some(vec!["gone".into()]),
+                database_id: false,
+            },
+            SyncListRequest {
+                layer_id: LayerId::new("a").unwrap(),
+                provenance: None,
+                retired_candidates: None,
+                database_id: true,
+            },
+        ] {
+            assert!(serde_json::from_value::<LayerRequest>(serde_json::to_value(request).unwrap()).is_err());
+        }
+        let cursor = DatabaseSyncCursor {
+            key: key(),
+            checkpoint: None,
+            updated_at_ms: 0,
+        };
+        let upsert = serde_json::to_value(DatabaseCursorUpsertRequest {
+            cursor,
+            reset_watermark: false,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<SyncCursor>(upsert).is_err());
+        let lookup = serde_json::to_value(DatabaseCursorLookupRequest { key: key() }).unwrap();
+        assert!(serde_json::from_value::<SyncCursorLookupRequest>(lookup).is_err());
+        let timeline = serde_json::to_value(SyncTimelineRequest {
+            layer_id: LayerId::new("a").unwrap(),
+            after_entry_id: 0,
+            exact_entry_id: Some(1),
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<LayerTimelineAfterRequest>(timeline).is_err());
+        let stamp = serde_json::to_value(SyncInsertEdgeRequest {
+            layer_id: LayerId::new("b").unwrap(),
+            canonical_id: "n".into(),
+            sync_stamp: filter,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<InsertEdgeRequest>(stamp).is_err());
+        let removal = serde_json::to_value(SyncRemoveRequest {
+            layer_id: LayerId::new("b").unwrap(),
+            canonical_id: "n".into(),
+            record_delete: true,
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<LayerNodeRequest>(removal).is_err());
+        let response = serde_json::to_value(SyncListResponse {
+            canonical_ids: vec![],
+            retired_at: None,
+            database_id: None,
+        })
+        .unwrap();
+        assert_eq!(response, serde_json::json!({"canonical_ids": []}));
+        let malformed = serde_json::json!({"key": key(), "typo": true});
+        assert!(serde_json::from_value::<DatabaseCursorLookupRequest>(malformed).is_err());
+        assert!(
+            serde_json::from_value::<DatabaseCursorUpsertRequest>(
+                serde_json::json!({"cursor": {}, "reset_watermark": false})
+            )
+            .is_err()
+        );
     }
 }

@@ -64,12 +64,14 @@ fn full_provenance() -> Provenance {
 
 fn full_sync() -> SyncMetadata {
     let sync = SyncMetadata {
+        source_db_id: Some("source-db".into()),
         source_instance: "local://other".to_string(),
         source_layer: lid("peer"),
         rule_id: Some("rule-1".to_string()),
         imported_at: 4,
     };
     let SyncMetadata {
+        source_db_id: _,
         source_instance: _,
         source_layer: _,
         rule_id: _,

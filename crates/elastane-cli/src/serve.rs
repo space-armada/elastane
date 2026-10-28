@@ -51,29 +51,29 @@ use elastane_protocol::{
     AdminSharedLayerCreateRequest, AdminSharedLayerCreateResponse, AdminSharedLayerDeleteRequest,
     AdminSharedLayerDeleteResponse, AdminSharedLayerListResponse, AdminTokenCreateRequest, AdminTokenCreateResponse,
     AdminTokenListResponse, AdminTokenRevokeRequest, AdminTokenRevokeResponse, AggregateDirectionDto,
-    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CanonicalIdsResponse, CertifyRequest,
-    CertifyResponse, ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto,
-    FilteredLayer, GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse,
-    GraphNodeDto, GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse,
-    IdentityMappingDto, IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse,
-    IngestionRunReport, IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse,
-    LatestEntryResponse, LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest,
-    LayerRequest, LayerStatsDto, LayerTimelineAfterRequest, LineageCandidateDto, LineageEmbeddingCandidateDto,
-    ListLayersRequest, ListLayersResponse, ListTiersRequest, ListTiersResponse, LoginHintDto, LoginHintsResponse,
-    MaterializeTierConfigDto, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MemoryConfigRequest, MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest,
-    MemoryDeleteResponse, MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse,
-    MemoryHistoryRequest, MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem,
-    MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest,
-    MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse,
-    MemoryUpdateRequest, MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse,
-    OrphanCandidateDto, PageChunkDto, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest,
-    PageGetResponse, PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest,
-    PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest,
-    PageRestoreResponse, PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto,
-    RemovedNodeResponse, RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest,
-    SessionCreateResponse, SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest,
-    SyncCursorResponse, TierInfoDto, TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    AggregateEntryDto, AllowlistEntryDto, AnchorKindDto, AttributeMappingDto, CertifyRequest, CertifyResponse,
+    ChainRoundDto, ClearDecreeRequest, ClearDecreeResponse, DbBackupOutcomeDto, DroppedLineageEdgeDto, FilteredLayer,
+    GraphAggregateRequest, GraphAggregateResponse, GraphNeighborsRequest, GraphNeighborsResponse, GraphNodeDto,
+    GraphOrphansRequest, GraphOrphansResponse, GraphPathDto, GraphPathRequest, GraphPathResponse, IdentityMappingDto,
+    IdpIssuerDto, IdpRevocationDto, IngestionRunListRequest, IngestionRunListResponse, IngestionRunReport,
+    IngestionRunSummary, InsertEdgeRequest, InternalizeRequest, InternalizeResponse, LatestEntryResponse,
+    LayerExistsResponse, LayerGrantDto, LayerImportRequest, LayerInfoDto, LayerNodeRequest, LayerRequest,
+    LayerStatsDto, LineageCandidateDto, LineageEmbeddingCandidateDto, ListLayersRequest, ListLayersResponse,
+    ListTiersRequest, ListTiersResponse, LoginHintDto, LoginHintsResponse, MaterializeTierConfigDto,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MemoryConfigRequest,
+    MemoryConfigResponse, MemoryDeleteAllRequest, MemoryDeleteAllResponse, MemoryDeleteRequest, MemoryDeleteResponse,
+    MemoryExportRequest, MemoryExportResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
+    MemoryHistoryResponse, MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest,
+    MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse,
+    MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest,
+    MemoryUpdateResponse, NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto,
+    PageChunkDto, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
+    PageHiddenDecreeDto, PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse,
+    PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse,
+    PageSectionDto, PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -5243,18 +5243,34 @@ async fn layer_exists(
 
 async fn list_canonical_ids(
     State(state): State<AppState>,
-    Json(request): Json<LayerRequest>,
-) -> ApiResult<CanonicalIdsResponse> {
+    Json(request): Json<elastane_protocol::SyncListRequest>,
+) -> ApiResult<elastane_protocol::SyncListResponse> {
     let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("layer `{}` not found", request.layer_id.as_str()),
-        )
-    })?;
-    let canonical_ids = layer.list_canonical_ids().map_err(map_core_error)?;
-    Ok(Json(CanonicalIdsResponse { canonical_ids }))
+    let layer = stack
+        .get_layer(request.layer_id.as_str())
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id)))?;
+    let canonical_ids = match &request.provenance {
+        Some(source) => layer.sync_canonical_ids(source),
+        None => layer.list_canonical_ids(),
+    }
+    .map_err(map_core_error)?;
+    let retired_at = request
+        .retired_candidates
+        .as_ref()
+        .map(|ids| layer.sync_retired_times(ids))
+        .transpose()
+        .map_err(map_core_error)?;
+    let database_id = request
+        .database_id
+        .then(|| manager.database_id())
+        .transpose()
+        .map_err(map_error)?;
+    Ok(Json(elastane_protocol::SyncListResponse {
+        canonical_ids,
+        retired_at,
+        database_id,
+    }))
 }
 
 async fn export_subgraph(
@@ -5284,24 +5300,33 @@ async fn latest_entry_id(
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<LatestEntryResponse> {
     let mut manager = lock_manager(&state)?;
-    let timeline = Timeline::from_db(manager.open_timeline().map_err(map_error)?)
-        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let latest_entry_id = timeline
-        .latest_layer_entry_id(&request.layer_id)
-        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let latest_entry_id = if let Some(db) = manager.existing_timeline().map_err(map_error)? {
+        Timeline::from_db(db)
+            .and_then(|timeline| timeline.latest_layer_entry_id(&request.layer_id))
+            .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?
+    } else {
+        None
+    };
     Ok(Json(LatestEntryResponse { latest_entry_id }))
 }
 
 async fn timeline_after(
     State(state): State<AppState>,
-    Json(request): Json<LayerTimelineAfterRequest>,
+    Json(request): Json<elastane_protocol::SyncTimelineRequest>,
 ) -> ApiResult<TimelineEntriesResponse> {
     let mut manager = lock_manager(&state)?;
-    let timeline = Timeline::from_db(manager.open_timeline().map_err(map_error)?)
-        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let entries = timeline
-        .query_layer_after_entry_id(&request.layer_id, request.after_entry_id)
-        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let Some(db) = manager.existing_timeline().map_err(map_error)? else {
+        return Ok(Json(TimelineEntriesResponse { entries: Vec::new() }));
+    };
+    let timeline = Timeline::from_db(db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let entries = if let Some(id) = request.exact_entry_id {
+        timeline
+            .layer_entry(&request.layer_id, id)
+            .map(|entry| entry.into_iter().collect())
+    } else {
+        timeline.query_layer_after_entry_id(&request.layer_id, request.after_entry_id)
+    }
+    .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     Ok(Json(TimelineEntriesResponse { entries }))
 }
 
@@ -5438,8 +5463,26 @@ async fn insert_edge(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<InsertEdgeRequest>,
+    Json(value): Json<serde_json::Value>,
 ) -> ApiResult<AckResponse> {
+    let stamp = value.get("sync_stamp").is_some();
+    if stamp {
+        let request: elastane_protocol::SyncInsertEdgeRequest =
+            serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let manager = lock_manager(&state)?;
+        let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+        check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        let layer = stack
+            .get_layer(request.layer_id.as_str())
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id)))?;
+        layer
+            .stamp_sync_source(&request.canonical_id, &request.sync_stamp)
+            .map_err(map_core_error)?;
+        return Ok(Json(AckResponse { ok: true }));
+    }
+    let request: InsertEdgeRequest =
+        serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
@@ -5465,44 +5508,63 @@ async fn remove_node(
     State(state): State<AppState>,
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
-    Json(request): Json<LayerNodeRequest>,
+    Json(request): Json<elastane_protocol::SyncRemoveRequest>,
 ) -> ApiResult<RemovedNodeResponse> {
-    let manager = lock_manager(&state)?;
+    let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("layer `{}` not found", request.layer_id.as_str()),
-        )
-    })?;
-    let removed = layer.remove_node(&request.canonical_id).map_err(map_core_error)?;
+    let actor = request
+        .record_delete
+        .then(|| format!("sync:{}", resolve_operator_identity(auth).identity));
+    let removed = manager
+        .retire_sync_node(&request.layer_id, &request.canonical_id, actor.as_deref())
+        .map_err(map_error)?;
     Ok(Json(RemovedNodeResponse { removed }))
 }
 
 async fn get_cursor(
     State(state): State<AppState>,
-    Json(request): Json<SyncCursorLookupRequest>,
-) -> ApiResult<SyncCursorResponse> {
+    Json(value): Json<serde_json::Value>,
+) -> ApiResult<serde_json::Value> {
     let manager = lock_manager(&state)?;
-    let cursor = manager
-        .get_sync_cursor(
-            &request.source_instance,
-            &request.source_layer,
-            &request.target_instance,
-            &request.target_layer,
-        )
-        .map_err(map_error)?;
-    Ok(Json(SyncCursorResponse { cursor }))
+    let response = if value.get("key").is_some() {
+        let request: elastane_protocol::DatabaseCursorLookupRequest =
+            serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let cursor = manager.get_database_sync_cursor(&request.key).map_err(map_error)?;
+        let watermark = manager
+            .get_sync_watermark(&request.key.source_db_id, &request.key.source_layer)
+            .map_err(map_error)?;
+        serde_json::to_value(elastane_protocol::DatabaseCursorResponse { cursor, watermark })
+    } else {
+        let request: SyncCursorLookupRequest =
+            serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let cursor = manager
+            .get_sync_cursor(
+                &request.source_instance,
+                &request.source_layer,
+                &request.target_instance,
+                &request.target_layer,
+            )
+            .map_err(map_error)?;
+        serde_json::to_value(SyncCursorResponse { cursor })
+    }
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(response))
 }
 
-async fn upsert_cursor(
-    State(state): State<AppState>,
-    Json(cursor): Json<elastane_core::SyncCursor>,
-) -> ApiResult<AckResponse> {
+async fn upsert_cursor(State(state): State<AppState>, Json(value): Json<serde_json::Value>) -> ApiResult<AckResponse> {
     let manager = lock_manager(&state)?;
-    manager.upsert_sync_cursor(&cursor).map_err(map_error)?;
+    if value.get("cursor").is_some() || value.get("reset_watermark").is_some() {
+        let request: elastane_protocol::DatabaseCursorUpsertRequest =
+            serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        manager
+            .save_database_sync_cursor(&request.cursor, request.reset_watermark)
+            .map_err(map_error)?;
+    } else {
+        let cursor: elastane_core::SyncCursor =
+            serde_json::from_value(value).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        manager.upsert_sync_cursor(&cursor).map_err(map_error)?;
+    }
     Ok(Json(AckResponse { ok: true }))
 }
 
@@ -11223,7 +11285,6 @@ mod tests {
         assert_eq!(second.imported, 1);
 
         // Drop server to release the advisory lock before verifying via direct DB access.
-        let base_url = server.base_url.clone();
         drop(server);
 
         with_layer(target.path(), "shared", |layer| {
@@ -11233,15 +11294,19 @@ mod tests {
 
         let manager = DatabaseManager::open_with_registry(target.path(), hierarchy()).unwrap();
         let cursor = manager
-            .get_sync_cursor(
-                &source.path().canonicalize().unwrap().display().to_string(),
-                &LayerId::new("alice").unwrap(),
-                &base_url,
-                &LayerId::new("shared").unwrap(),
-            )
+            .get_database_sync_cursor(&elastane_core::SyncKey {
+                source_db_id: DatabaseManager::open_existing(source.path())
+                    .unwrap()
+                    .database_id()
+                    .unwrap(),
+                source_layer: LayerId::new("alice").unwrap(),
+                target_db_id: manager.database_id().unwrap(),
+                target_layer: LayerId::new("shared").unwrap(),
+                rule_id: None,
+            })
             .unwrap()
             .unwrap();
-        assert_eq!(cursor.last_entry_id, 2);
+        assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 2);
     }
 
     fn init_two_layer_db(dir: &Path) {
@@ -11427,8 +11492,6 @@ mod tests {
         assert_eq!(report.imported, 1);
 
         // Drop servers to release the advisory locks before verifying via direct DB access.
-        let source_url = source_server.base_url.clone();
-        let target_url = target_server.base_url.clone();
         drop(source_server);
         drop(target_server);
 
@@ -11437,15 +11500,103 @@ mod tests {
         });
         let manager = DatabaseManager::open_existing(target.path()).unwrap();
         let cursor = manager
-            .get_sync_cursor(
-                &source_url,
-                &LayerId::new("alice").unwrap(),
-                &target_url,
-                &LayerId::new("shared").unwrap(),
-            )
+            .get_database_sync_cursor(&elastane_core::SyncKey {
+                source_db_id: DatabaseManager::open_existing(source.path())
+                    .unwrap()
+                    .database_id()
+                    .unwrap(),
+                source_layer: LayerId::new("alice").unwrap(),
+                target_db_id: manager.database_id().unwrap(),
+                target_layer: LayerId::new("shared").unwrap(),
+                rule_id: None,
+            })
             .unwrap()
             .expect("remote full sync saves its checkpoint");
-        assert_eq!(cursor.last_entry_id, 1);
+        assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 1);
+    }
+
+    #[test]
+    fn remote_full_removal_uses_database_identity_after_source_url_changes() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        init_db(source.path(), "alice");
+        init_db(target.path(), "shared");
+        with_layer(source.path(), "alice", |layer| {
+            insert_node(layer, "gone", "old", None);
+            insert_node(layer, "keep", "keep", None);
+        });
+        let token = store_test_token(target.path());
+        let source_server = spawn_server(source.path().to_path_buf());
+        let target_server = spawn_server(target.path().to_path_buf());
+        let mut request = SyncRequest {
+            source: SyncEndpoint::Remote {
+                base_url: source_server.base_url.clone(),
+                bearer_token: None,
+            },
+            source_layer: LayerId::new("alice").unwrap(),
+            target: SyncEndpoint::Remote {
+                base_url: target_server.base_url.clone(),
+                bearer_token: Some(token.clone()),
+            },
+            target_layer: LayerId::new("shared").unwrap(),
+            rule_id: Some("remote".into()),
+            conflict: SyncConflictStrategy::SourceWins,
+            mode: SyncMode::Full,
+        };
+        assert_eq!(sync_layers(&request).unwrap().imported, 2);
+        drop(source_server);
+        with_layer(source.path(), "alice", |layer| {
+            layer.remove_node("gone").unwrap();
+        });
+        let source_server = spawn_server(source.path().to_path_buf());
+        request.source = SyncEndpoint::Remote {
+            base_url: source_server.base_url.clone(),
+            bearer_token: None,
+        };
+        let report = sync_layers(&request).unwrap();
+        assert_eq!(report.removed_ids, vec!["gone"]);
+        let client = reqwest::blocking::Client::new();
+        let listing: serde_json::Value = client
+            .post(format!("{}/sync/list-canonical-ids", source_server.base_url))
+            .json(&serde_json::json!({"layer_id":"alice", "retired_candidates":["gone"], "database_id":true}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert!(listing["database_id"].is_string());
+        assert!(listing["retired_at"]["gone"].is_i64());
+        let old_cursor = elastane_core::SyncCursor {
+            source_db_dir: "old-source".into(),
+            source_layer: LayerId::new("alice").unwrap(),
+            target_db_dir: "old-target".into(),
+            target_layer: LayerId::new("shared").unwrap(),
+            last_entry_id: 3,
+            last_timestamp_ms: 4,
+            updated_at_ms: 5,
+        };
+        client
+            .post(format!("{}/sync/upsert-cursor", target_server.base_url))
+            .bearer_auth(&token)
+            .json(&old_cursor)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let legacy: serde_json::Value = client.post(format!("{}/sync/get-cursor", target_server.base_url)).bearer_auth(&token)
+            .json(&serde_json::json!({"source_instance":"old-source", "source_layer":"alice", "target_instance":"old-target", "target_layer":"shared"})).send().unwrap().error_for_status().unwrap().json().unwrap();
+        assert_eq!(legacy, serde_json::json!({"cursor": old_cursor}));
+        drop(source_server);
+        drop(target_server);
+        let mut manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+        let entries = timeline
+            .query_layer_after_entry_id(&LayerId::new("shared").unwrap(), 0)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, elastane_timeline::ChangeAction::Delete);
+        assert!(entries[0].actor.starts_with("sync:"));
     }
 
     fn insert_searchable_node(layer: &dyn Layer, canonical_id: &str, body: &str) {

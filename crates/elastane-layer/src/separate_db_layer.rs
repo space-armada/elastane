@@ -388,6 +388,7 @@ pub const ORIGIN_PROVENANCE_KEYS: &[&str] = &[
     PROVENANCE_PUBLISHED_FROM_LAYER,
     PROVENANCE_PUBLISHED_BY,
     PROVENANCE_PUBLISHED_AT,
+    "_provenance_sync_source_db_id",
     "_provenance_sync_source_instance",
     "_provenance_sync_source_layer",
     "_provenance_sync_rule_id",
@@ -1132,6 +1133,10 @@ impl Layer for SeparateDbLayer {
         }
 
         if let Some(sync) = &metadata.sync {
+            props.remove("_provenance_sync_source_db_id");
+            if let Some(id) = &sync.source_db_id {
+                props.insert("_provenance_sync_source_db_id".into(), Value::String(id.clone().into()));
+            }
             props.insert(
                 "_provenance_sync_source_instance".to_owned(),
                 Value::String(sync.source_instance.clone().into()),

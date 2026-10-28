@@ -349,6 +349,19 @@ impl Timeline {
         self.execute_query(&query, params)
     }
 
+    /// Looks up one layer event without reading the rest of its timeline.
+    pub fn layer_entry(&self, layer: &LayerId, id: u64) -> Result<Option<ChangelogEntry>> {
+        let params = HashMap::from([
+            ("layer".into(), Value::String(layer.as_str().into())),
+            ("id".into(), Value::Int64(id as i64)),
+        ]);
+        let query = format!(
+            "MATCH (n:ChangelogEntry WHERE n.layer = $layer AND n.entry_id = $id) RETURN {}",
+            RETURN_COLUMNS
+        );
+        Ok(self.execute_query(&query, params)?.into_iter().next())
+    }
+
     /// Returns the latest changelog entry ID for the given layer, if any.
     pub fn latest_layer_entry_id(&self, layer: &LayerId) -> Result<Option<u64>> {
         let mut params = HashMap::new();

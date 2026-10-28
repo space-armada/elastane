@@ -21,6 +21,8 @@ fn lock_holder_suffix(holder: Option<u32>) -> String {
 /// Errors produced by `elastane-engine`.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("sync state serialization failed: {0}")]
+    SyncState(#[from] serde_json::Error),
     /// An error propagated from `elastane-core`.
     #[error(transparent)]
     Core(#[from] elastane_core::Error),

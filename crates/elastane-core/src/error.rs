@@ -6,6 +6,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Errors produced by `elastane-core`.
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("invalid sync state: {reason}")]
+    InvalidSyncState { reason: String },
     /// The requested layer does not exist.
     #[error("layer not found: {id}")]
     LayerNotFound { id: String },
