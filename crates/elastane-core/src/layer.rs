@@ -200,6 +200,14 @@ pub trait Layer: Send + Sync {
     /// intentionally point at soft-marked targets.
     fn remove_edge(&self, from_canonical_id: &str, to_canonical_id: &str, edge_type: &str) -> Result<u64>;
 
+    /// Hard-deletes every directed edge of type `edge_type` that leaves the live copy of `from_canonical_id` for
+    /// `to_canonical_id`.
+    ///
+    /// [`Self::remove_edge`] matches every copy of each end. This keeps the edges that sit on a retired copy of the
+    /// source, since an edge there is history and not part of the live graph. The target is matched by canonical ID
+    /// alone. Returns the number of edges removed, `0` when the source has no live copy.
+    fn remove_edge_from_live(&self, from_canonical_id: &str, to_canonical_id: &str, edge_type: &str) -> Result<u64>;
+
     /// Soft-deletes the live copy of a node by setting a `retired_at` timestamp property.
     ///
     /// Only the live copy is stamped. An upsert that changes content leaves the old copy retired beside the new

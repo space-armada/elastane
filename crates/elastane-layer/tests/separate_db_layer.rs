@@ -647,6 +647,32 @@ fn insert_edge_between_live_pins_both_ends_to_the_live_copy() {
     );
 }
 
+#[test]
+fn remove_edge_from_live_keeps_the_edges_of_a_retired_source_copy() {
+    let l = layer("remove_edge_live", 0);
+    l.insert("INSERT (:Item {canonical_id: 'x', gen: 1, retired_at: 100})")
+        .unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'y'})").unwrap();
+    // The bare insert attaches an edge to the retired copy of `x` too.
+    l.insert_edge("x", "y", "LINK", HashMap::new()).unwrap();
+    l.insert("INSERT (:Item {canonical_id: 'x', gen: 2})").unwrap();
+    l.insert_edge_between_live("x", "y", "LINK", HashMap::new()).unwrap();
+
+    assert_eq!(l.remove_edge_from_live("x", "y", "LINK").unwrap(), 1);
+
+    let edges = l
+        .execute_query("MATCH (a {canonical_id: 'x'})-[r:LINK]->(b) RETURN a.gen")
+        .unwrap();
+    assert_eq!(edges.row_count(), 1, "the retired copy keeps its edge");
+    assert_eq!(edges.rows()[0][0], grafeo::Value::Int64(1));
+
+    assert_eq!(
+        l.remove_edge_from_live("x", "y", "LINK").unwrap(),
+        0,
+        "nothing left to remove"
+    );
+}
+
 // ── export_subgraph ─────────────────────────────────────────────
 
 #[test]

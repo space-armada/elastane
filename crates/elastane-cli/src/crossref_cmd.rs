@@ -1,40 +1,25 @@
 //! `elastane db crossref` — deterministic cross-reference seeding pass.
 //!
-//! Local-only direct-DB maintenance: a bulk sweep over ingested doc `Memory`
-//! nodes that emits content → referent `REFERENCES` edges from two deterministic
-//! (no-LLM) signals:
+//! Local-only direct-DB maintenance: a bulk sweep over ingested doc `Memory` nodes that emits content → referent
+//! `REFERENCES` edges from **stable reference tokens**. A token is the structural *shape* of an external ID
+//! (`\b[A-Z][A-Z0-9]*-\d+\b` — JIRA `FOO-123`, `RFC-2119`, …). The referent is a placeholder `Reference` node keyed
+//! `ref:{slug}:{layer}`. No reference vocabulary is hardcoded; the captured key (`FOO`, `RFC`) is data.
 //!
-//! 1. **Stable reference tokens** — the structural *shape* of an external ID
-//!    (`\b[A-Z][A-Z0-9]*-\d+\b` — JIRA `FOO-123`, `RFC-2119`, …). The referent is
-//!    a placeholder `Reference` node keyed `ref:{slug}:{layer}`. No reference
-//!    vocabulary is hardcoded; the captured key (`FOO`, `RFC`) is data.
-//! 2. **Inter-page links** — markdown relative links `[text](other.md#frag)` and
-//!    wiki-links `[[page-id]]` between ingested pages. These resolve to the
-//!    *actual* ingested target page node, so the edge is
-//!    `(citing chunk Memory) -[:REFERENCES]-> (target page chunk Memory)`. A link
-//!    whose target is not in the corpus falls back to the same placeholder
-//!    `Reference` node, so every recognized reference yields an edge.
+//! Inter-page links are not seeded here. Ingest records them on each section as `cites`, and `page_backlinks`
+//! resolves them at read time. Older runs of this pass wrote link edges. Each run first removes those edges from every
+//! live chunk that already carries `cites`, so links stay visible until the new key exists. It then seeds tokens, and
+//! retires the link-only placeholders that no live node points at any more.
 //!
-//! The referent placeholder is a `Reference` node, not an `Entity`: it carries a
-//! distinct label so it stays invisible to the entity-resolution ladder (which
-//! scopes to `MATCH (n:Entity …)` and would otherwise fuse near-identical tokens
-//! like `FOO-1`/`FOO-2`), the same label-scoping inertness the graph already
-//! relies on. Placeholder identity is global-by-default (per-token, per-layer);
-//! two docs citing the same token join through one shared placeholder. Mirrors
-//! `gc_cmd.rs` for per-layer iteration and the local DB open.
-//!
-//! Link resolution is intentionally deterministic: a page is a set of section
-//! chunks with no single "page node", so a link resolves to a synthesized
-//! *representative* chunk (lowest section ordinal, then lowest canonical ID).
-//! Targets match only on exact identity (path or page ID), never on a fuzzy
-//! title slug, so the pass never invents a join that re-routes when a page is
-//! retitled.
+//! The referent placeholder is a `Reference` node, not an `Entity`: it carries a distinct label so it stays invisible
+//! to the entity-resolution ladder (which scopes to `MATCH (n:Entity …)` and would otherwise fuse near-identical
+//! tokens like `FOO-1`/`FOO-2`), the same label-scoping inertness the graph already relies on. Placeholder identity is
+//! global-by-default (per-token, per-layer); two docs citing the same token join through one shared placeholder.
+//! Mirrors `gc_cmd.rs` for per-layer iteration and the local DB open.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, Layer, normalize_relative_path};
+use elastane_core::{DOC_CANONICAL_ID_PREFIX as DOC_NODE_PREFIX, Layer};
 use grafeo::Value;
-use pulldown_cmark::{Event, Parser, Tag};
 use regex::Regex;
 use tracing::warn;
 
@@ -83,346 +68,15 @@ fn reference_canonical_id(token: &str, layer_id: &str) -> String {
     format!("ref:{}:{}", slug_heading(token), layer_id)
 }
 
-// ---------------------------------------------------------------------------
-// Doc-chunk scan model + page index
-// ---------------------------------------------------------------------------
-
-/// One scanned `ingest:doc:` chunk with the source coordinates needed to group
-/// chunks into pages and resolve inter-page links. Metadata fields are
-/// `Option` because older or test-inserted nodes may predate the metadata
-/// contract; a chunk missing them is still token-scanned but cannot be a link
-/// target or a relative-link origin.
+/// One scanned `ingest:doc:` chunk. `has_cites` is true when the chunk carries a `cites` list, even an empty one.
 #[derive(Debug, Clone)]
 struct DocChunk {
     canonical_id: String,
     body: String,
-    source_dir: Option<String>,
-    source_file: Option<String>,
-    source_system: Option<String>,
-    source_page_id: Option<String>,
-    section_anchor: Option<String>,
-    /// Section position within the document, parsed from the stored string
-    /// (`ordinal` persists as text). `None` when absent or unparseable.
-    ordinal: Option<u64>,
+    has_cites: bool,
 }
 
-/// A page identified by its path coordinates, with the chunks needed to resolve
-/// a link to a concrete node.
-#[derive(Debug, Clone)]
-struct Page {
-    /// `(source_dir, source_file)` — always present for an indexed page.
-    path_key: (String, String),
-    /// Deterministic representative chunk: lowest section ordinal, then lowest
-    /// canonical ID. The node a whole-page link resolves to.
-    rep_cid: String,
-    /// `section_anchor` → canonical ID for every chunk of the page, for
-    /// best-effort `#fragment` refinement.
-    anchors: HashMap<String, String>,
-}
-
-/// Per-layer lookup from a link target to the page that owns it.
-#[derive(Debug, Default)]
-struct PageIndex {
-    pages: Vec<Page>,
-    /// `(source_dir, relative_path)` → page index.
-    by_path: HashMap<(String, String), usize>,
-    /// `(source_system, source_page_id)` → page index.
-    by_page_id: HashMap<(String, String), usize>,
-}
-
-impl PageIndex {
-    fn page_at_path(&self, dir: &str, rel: &str) -> Option<&Page> {
-        self.by_path
-            .get(&(dir.to_string(), rel.to_string()))
-            .map(|&i| &self.pages[i])
-    }
-
-    fn page_at_page_id(&self, system: &str, page_id: &str) -> Option<&Page> {
-        self.by_page_id
-            .get(&(system.to_string(), page_id.to_string()))
-            .map(|&i| &self.pages[i])
-    }
-}
-
-/// Group scanned chunks into pages and index them for link resolution.
-///
-/// Chunks are grouped by their `(source_dir, source_file)` path key — the one
-/// coordinate every ingested chunk carries — so a page with an external page ID
-/// is still reachable by a relative path link. The representative chunk is the
-/// lowest `(ordinal, canonical_id)`: `ordinal` orders sections within the page
-/// (parsed numerically so `"2"` precedes `"10"`), and the canonical ID breaks
-/// ties deterministically, so even a page of ordinal-less chunks resolves
-/// stably.
-///
-/// `source_dir` is the first segment of the path-form doc ID, marker included. That is a repo or corpus key, or the
-/// directory basename for legacy IDs. Two repos that hold the same path index two pages.
-fn build_page_index(chunks: &[DocChunk]) -> PageIndex {
-    // Gather chunks per path key, preserving everything needed for the rep pick
-    // and anchor map.
-    let mut groups: HashMap<(String, String), Vec<&DocChunk>> = HashMap::new();
-    for chunk in chunks {
-        let (Some(dir), Some(file)) = (&chunk.source_dir, &chunk.source_file) else {
-            continue;
-        };
-        groups.entry((dir.clone(), file.clone())).or_default().push(chunk);
-    }
-
-    let mut index = PageIndex::default();
-    for (path_key, members) in groups {
-        let rep_cid = members
-            .iter()
-            .min_by(|a, b| {
-                a.ordinal
-                    .unwrap_or(u64::MAX)
-                    .cmp(&b.ordinal.unwrap_or(u64::MAX))
-                    .then_with(|| a.canonical_id.cmp(&b.canonical_id))
-            })
-            .map(|c| c.canonical_id.clone())
-            .expect("group is non-empty");
-
-        let mut anchors: HashMap<String, String> = HashMap::new();
-        for chunk in &members {
-            if let Some(anchor) = &chunk.section_anchor {
-                anchors
-                    .entry(anchor.clone())
-                    .or_insert_with(|| chunk.canonical_id.clone());
-            }
-        }
-
-        // A page ID, when present, agrees across the page's chunks; take the
-        // first that carries one.
-        let page_id_key = members
-            .iter()
-            .find_map(|c| match (&c.source_system, &c.source_page_id) {
-                (Some(system), Some(pid)) => Some((system.clone(), pid.clone())),
-                _ => None,
-            });
-
-        let page_idx = index.pages.len();
-        index.pages.push(Page {
-            path_key: path_key.clone(),
-            rep_cid,
-            anchors,
-        });
-        index.by_path.insert(path_key, page_idx);
-        if let Some(key) = page_id_key {
-            index.by_page_id.insert(key, page_idx);
-        }
-    }
-    index
-}
-
-// ---------------------------------------------------------------------------
-// Inter-page link extraction
-// ---------------------------------------------------------------------------
-
-/// A recognized inter-page reference in a chunk body.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Link {
-    /// A markdown relative link `[text](dest#fragment)`; `dest` is the
-    /// path portion (query stripped), `fragment` the optional heading anchor.
-    Markdown { dest: String, fragment: Option<String> },
-    /// A wiki-link `[[target]]` (alias and fragment already stripped).
-    Wiki { target: String },
-}
-
-/// Recognize inter-page links in a chunk body, in first-seen order, deduped.
-///
-/// Markdown links are read from the parsed event stream (so code spans and
-/// fenced blocks are excluded, and `Tag::Image` destinations are ignored).
-/// Only local `.md` destinations survive classification; external schemes,
-/// anchor-only links, images, and non-`.md` targets are dropped. Wiki-links are
-/// matched by shape over the raw body, the same way stable-reference tokens are.
-fn extract_links(body: &str) -> Vec<Link> {
-    let mut seen: HashSet<Link> = HashSet::new();
-    let mut out: Vec<Link> = Vec::new();
-
-    for event in Parser::new(body) {
-        if let Event::Start(Tag::Link { dest_url, .. }) = event
-            && let Some(link) = classify_markdown_dest(&dest_url)
-            && seen.insert(link.clone())
-        {
-            out.push(link);
-        }
-    }
-
-    for target in extract_wiki_targets(body) {
-        let link = Link::Wiki { target };
-        if seen.insert(link.clone()) {
-            out.push(link);
-        }
-    }
-
-    out
-}
-
-/// Classify a markdown link destination, keeping only local `.md` references.
-///
-/// Returns `None` (drop, no edge) for external schemes (`http://`, `mailto:`,
-/// …), anchor-only links (`#frag`), empty destinations, and non-`.md` targets
-/// (images, attachments). A surviving destination keeps its path portion (query
-/// string stripped) and an optional `#fragment`.
-fn classify_markdown_dest(dest: &str) -> Option<Link> {
-    let dest = dest.trim();
-    if dest.is_empty() {
-        return None;
-    }
-    // Anchor-only link: same page, never a cross-reference.
-    if dest.starts_with('#') {
-        return None;
-    }
-    // A scheme (`mailto:`, `http:`, …) has a `:` before any `/`. Relative `.md`
-    // paths never do, so this cleanly drops external links.
-    let first_slash = dest.find('/').unwrap_or(dest.len());
-    if dest[..first_slash].contains(':') {
-        return None;
-    }
-
-    let (path, fragment) = match dest.split_once('#') {
-        Some((p, f)) => (p, (!f.is_empty()).then(|| f.to_string())),
-        None => (dest, None),
-    };
-    // Strip a query string, then re-check emptiness.
-    let path = path.split('?').next().unwrap_or(path);
-    if path.is_empty() {
-        return None;
-    }
-    if !path.to_ascii_lowercase().ends_with(".md") {
-        return None;
-    }
-
-    Some(Link::Markdown {
-        dest: path.to_string(),
-        fragment,
-    })
-}
-
-/// Extract `[[target]]` / `[[target|alias]]` wiki-link targets by shape, deduped
-/// in first-seen order. Alias and any `#fragment` are stripped; whitespace is
-/// trimmed.
-fn extract_wiki_targets(body: &str) -> Vec<String> {
-    let shape = Regex::new(r"\[\[([^\]]+)\]\]").expect("static wiki-link shape");
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-    for caps in shape.captures_iter(body) {
-        let inner = &caps[1];
-        // Drop alias (`target|alias`) and fragment (`target#frag`).
-        let target = inner.split('|').next().unwrap_or(inner);
-        let target = target.split('#').next().unwrap_or(target).trim();
-        if target.is_empty() {
-            continue;
-        }
-        if seen.insert(target.to_string()) {
-            out.push(target.to_string());
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Link resolution
-// ---------------------------------------------------------------------------
-
-/// Outcome of resolving one [`Link`] against the page index.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Resolution {
-    /// Target is an ingested page; the canonical ID is a real chunk node.
-    Page(String),
-    /// Target is not in the corpus; mint/join a placeholder keyed on this token.
-    Placeholder(String),
-    /// Not an edge: an intra-page link or a self-reference.
-    Skip,
-}
-
-/// Resolve one link from `citing` to a [`Resolution`].
-///
-/// Markdown links normalize against the citing file and look up by path.
-/// Wiki-links match, exact only, by page ID then by path (with and without a
-/// `.md` suffix). A hit on the citing chunk's own page is suppressed as
-/// intra-page noise; a miss falls back to a placeholder keyed on the raw token.
-fn resolve(link: &Link, citing: &DocChunk, index: &PageIndex) -> Resolution {
-    match link {
-        Link::Markdown { dest, fragment } => {
-            let (Some(dir), Some(file)) = (&citing.source_dir, &citing.source_file) else {
-                // Caller gates on path coordinates, so this is unreachable in
-                // practice; without them a relative path cannot be resolved.
-                let _ = dest;
-                return Resolution::Skip;
-            };
-            let Some(rel) = normalize_relative_path(file, dest) else {
-                return Resolution::Placeholder(dest.clone());
-            };
-            match index.page_at_path(dir, &rel) {
-                Some(page) => resolve_to_page(page, fragment.as_deref(), citing),
-                None => Resolution::Placeholder(rel),
-            }
-        }
-        Link::Wiki { target } => {
-            // Exact identity match only: page ID first, then path (± `.md`).
-            let page = citing
-                .source_system
-                .as_deref()
-                .and_then(|system| index.page_at_page_id(system, target))
-                .or_else(|| {
-                    citing.source_dir.as_deref().and_then(|dir| {
-                        index
-                            .page_at_path(dir, target)
-                            .or_else(|| index.page_at_path(dir, &format!("{target}.md")))
-                    })
-                });
-            match page {
-                Some(page) => resolve_to_page(page, None, citing),
-                None => Resolution::Placeholder(target.clone()),
-            }
-        }
-    }
-}
-
-/// Map a resolved page to a concrete target chunk, suppressing intra-page and
-/// self links. A `#fragment` refines to the matching section chunk when exactly
-/// one matches; otherwise the page representative is used (a real-page hit is
-/// never downgraded to a placeholder).
-fn resolve_to_page(page: &Page, fragment: Option<&str>, citing: &DocChunk) -> Resolution {
-    // Same-page (TOC / self) links are not cross-references.
-    if let (Some(dir), Some(file)) = (&citing.source_dir, &citing.source_file)
-        && page.path_key == (dir.clone(), file.clone())
-    {
-        return Resolution::Skip;
-    }
-
-    let target_cid = fragment
-        .and_then(|frag| refine_to_section(page, frag))
-        .unwrap_or_else(|| page.rep_cid.clone());
-
-    if target_cid == citing.canonical_id {
-        return Resolution::Skip;
-    }
-    Resolution::Page(target_cid)
-}
-
-/// Best-effort match of a markdown `#fragment` to a section chunk of the page.
-///
-/// A markdown fragment is a GitHub-style heading slug, while a section anchor is
-/// a `/`-joined heading hierarchy, so the fragment is compared against the
-/// anchor's last segment. Returns the chunk only on a unique match.
-fn refine_to_section(page: &Page, fragment: &str) -> Option<String> {
-    let want = slug_heading(fragment);
-    if want.is_empty() {
-        return None;
-    }
-    let mut matches = page
-        .anchors
-        .iter()
-        .filter(|(anchor, _)| anchor.rsplit('/').next().map(slug_heading).as_deref() == Some(want.as_str()))
-        .map(|(_, cid)| cid.clone());
-    let first = matches.next()?;
-    match matches.next() {
-        Some(_) => None, // Ambiguous; fall back to the representative.
-        None => Some(first),
-    }
-}
-
-/// Per-layer outcome of the seeding pass.
+/// Per-layer outcome of the pass.
 #[derive(Debug, Default, Clone, Copy)]
 struct LayerCounts {
     docs_scanned: u64,
@@ -430,19 +84,24 @@ struct LayerCounts {
     edges_created: u64,
     edges_already_linked: u64,
     referents_minted: u64,
-    /// Inter-page link edges resolved to a real ingested page node.
-    link_page_edges: u64,
-    /// Inter-page link edges that fell back to a placeholder (target absent).
-    link_placeholder_edges: u64,
+    /// Outgoing link edges removed from live chunks that carry `cites`.
+    link_edges_removed: u64,
+    /// Link-only placeholders retired once no live node points at them.
+    placeholders_retired: u64,
 }
 
 pub(crate) fn cmd_db_crossref(
     name: &str,
     layer_filter: Option<&str>,
     all_layers: bool,
-    links: bool,
+    no_links: bool,
     dry_run: bool,
 ) -> CliResult<()> {
+    if no_links {
+        eprintln!("warning: --no-links has no effect. Crossref no longer seeds page links.");
+    }
+    println!("Page links now come from ingest and are read with `page_backlinks`. Crossref seeds stable tokens only.");
+
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
     let stack = manager.build_layer_stack()?;
@@ -463,15 +122,15 @@ pub(crate) fn cmd_db_crossref(
     let mut layers_processed: u64 = 0;
 
     for layer_id in &targets {
-        let counts = seed_layer(&stack, layer_id, links, dry_run)?;
+        let counts = seed_layer(&stack, layer_id, dry_run)?;
         layers_processed += 1;
         total.docs_scanned += counts.docs_scanned;
         total.references_found += counts.references_found;
         total.edges_created += counts.edges_created;
         total.edges_already_linked += counts.edges_already_linked;
         total.referents_minted += counts.referents_minted;
-        total.link_page_edges += counts.link_page_edges;
-        total.link_placeholder_edges += counts.link_placeholder_edges;
+        total.link_edges_removed += counts.link_edges_removed;
+        total.placeholders_retired += counts.placeholders_retired;
 
         let verb = if dry_run { "would create" } else { "created" };
         println!(
@@ -482,10 +141,12 @@ pub(crate) fn cmd_db_crossref(
             counts.edges_already_linked,
             counts.referents_minted,
         );
-        if links {
+        if counts.link_edges_removed > 0 || counts.placeholders_retired > 0 {
+            let verb = if dry_run { "would remove" } else { "removed" };
+            let retire = if dry_run { "would retire" } else { "retired" };
             println!(
-                "         links: {verb} {} page->page edge(s), {} placeholder edge(s)",
-                counts.link_page_edges, counts.link_placeholder_edges,
+                "         page-link edges: {verb} {}, {retire} {} placeholder(s)",
+                counts.link_edges_removed, counts.placeholders_retired,
             );
         }
     }
@@ -501,31 +162,32 @@ pub(crate) fn cmd_db_crossref(
             total.edges_created, total.edges_already_linked, total.referents_minted,
         );
     }
-    if links {
+    if total.link_edges_removed > 0 || total.placeholders_retired > 0 {
+        let (removed, retired) = if dry_run {
+            ("would remove", "would retire")
+        } else {
+            ("removed", "retired")
+        };
         println!(
-            "Inter-page links: {} resolved to a page, {} placeholder.",
-            total.link_page_edges, total.link_placeholder_edges,
+            "Old page-link edges: {removed} {}, {retired} {} placeholder(s).",
+            total.link_edges_removed, total.placeholders_retired,
         );
     }
     Ok(())
 }
 
-/// Scans one layer's live doc `Memory` nodes and emits `REFERENCES` edges.
+/// Runs the pass over one layer.
 ///
-/// Two deterministic signals feed the same edge type: stable-reference tokens
-/// (always) seed edges to placeholder `Reference` nodes, and — when `links` is
-/// set — inter-page links seed edges to the real ingested target page (or a
-/// placeholder when the target is absent). Idempotent: a placeholder is minted
-/// only when absent, and an edge inserted only when no matching `REFERENCES`
-/// edge already exists (`insert_edge` is a bare INSERT with no dedup). When
-/// `dry_run` is set, nothing is written; an in-memory set tracks would-be mints
-/// so the reported counts stay accurate.
-fn seed_layer(
-    stack: &elastane_engine::LayerStack,
-    layer_id: &str,
-    links: bool,
-    dry_run: bool,
-) -> CliResult<LayerCounts> {
+/// Three steps, in order. First, the live chunks that carry `cites` lose their outgoing `REFERENCES` edges, except
+/// the ones that token seeding would write. Second, token seeding mints placeholders and edges for every live doc
+/// chunk. Third, a placeholder with an empty `key` is retired when no live node points at it. The third step runs
+/// after the second, so a token edge written to the same placeholder keeps it. The first and third steps run only in
+/// a layer where a live chunk carries `cites`.
+///
+/// Idempotent: a placeholder is minted only when absent, and an edge inserted only when no matching `REFERENCES`
+/// edge already exists between the live copies (`insert_edge` is a bare INSERT with no dedup). When `dry_run` is
+/// set, nothing is written, and in-memory sets track what would change so the counts stay accurate.
+fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool) -> CliResult<LayerCounts> {
     let mut counts = LayerCounts::default();
     // Placeholder cids known to exist (already present, just minted, or — in
     // dry-run — already counted as would-mint), so the same token is not
@@ -539,8 +201,7 @@ fn seed_layer(
         };
         let result = layer.execute_query(
             "MATCH (n:Memory) WHERE n.retired_at IS NULL \
-             RETURN n.canonical_id, n.body, n.source_directory, n.source_file, \
-             n.source_system, n.source_page_id, n.section_anchor, n.ordinal",
+             RETURN n.canonical_id, n.body, n.cites",
         )?;
         let mut chunks: Vec<DocChunk> = Vec::new();
         for row in result.rows() {
@@ -554,24 +215,22 @@ fn seed_layer(
             chunks.push(DocChunk {
                 canonical_id: cid,
                 body: string_col(row.get(1)).unwrap_or_default(),
-                source_dir: string_col(row.get(2)),
-                source_file: string_col(row.get(3)),
-                source_system: string_col(row.get(4)),
-                source_page_id: string_col(row.get(5)),
-                section_anchor: string_col(row.get(6)),
-                // `ordinal` persists as a string; parse for numeric ordering.
-                ordinal: string_col(row.get(7)).and_then(|s| s.parse::<u64>().ok()),
+                has_cites: matches!(row.get(2), Some(Value::List(_))),
             });
         }
         chunks
     };
 
-    let index = if links {
-        build_page_index(&chunks)
+    // The migration acts only in a layer where a live chunk already carries `cites`.
+    let migrate = chunks.iter().any(|c| c.has_cites);
+    let removed = if migrate {
+        remove_link_edges(stack, layer_id, &chunks, dry_run, &mut counts)?
     } else {
-        PageIndex::default()
+        RemovedLinkEdges { pairs: HashSet::new() }
     };
 
+    // Every referent that token seeding gives an edge, whether the edge exists or would be written.
+    let mut token_targets: HashSet<String> = HashSet::new();
     for chunk in &chunks {
         for reference in extract_references(&chunk.body) {
             counts.references_found += 1;
@@ -587,48 +246,125 @@ fn seed_layer(
                 &mut counts,
             )?;
             let layer = stack.get_layer(layer_id).expect("layer present");
-            // Token edges are accounted only by the shared edge counters.
             emit_edge(layer, &chunk.canonical_id, &ref_cid, dry_run, &mut counts)?;
+            token_targets.insert(ref_cid);
         }
-
-        // Link resolution needs the citing chunk's own path coordinates to
-        // normalize relative links; a chunk that predates the metadata contract
-        // is token-scanned only.
-        if links && chunk.source_dir.is_some() && chunk.source_file.is_some() {
-            for link in extract_links(&chunk.body) {
-                match resolve(&link, chunk, &index) {
-                    Resolution::Skip => {}
-                    Resolution::Page(target_cid) => {
-                        let layer = stack.get_layer(layer_id).expect("layer present");
-                        if emit_edge(layer, &chunk.canonical_id, &target_cid, dry_run, &mut counts)? {
-                            counts.link_page_edges += 1;
-                        }
-                    }
-                    Resolution::Placeholder(token) => {
-                        let ref_cid = reference_canonical_id(&token, layer_id);
-                        ensure_placeholder(
-                            stack,
-                            layer_id,
-                            &ref_cid,
-                            &token,
-                            "",
-                            dry_run,
-                            &mut known_refs,
-                            &mut counts,
-                        )?;
-                        let layer = stack.get_layer(layer_id).expect("layer present");
-                        if emit_edge(layer, &chunk.canonical_id, &ref_cid, dry_run, &mut counts)? {
-                            counts.link_placeholder_edges += 1;
-                        }
-                    }
-                }
-            }
-        }
-
         counts.docs_scanned += 1;
     }
 
+    if migrate {
+        retire_orphan_placeholders(stack, layer_id, &removed, &token_targets, dry_run, &mut counts)?;
+    }
+
     Ok(counts)
+}
+
+/// The link edges the pass removed (or, in dry-run, would remove): `(source chunk, target)` pairs.
+struct RemovedLinkEdges {
+    pairs: HashSet<(String, String)>,
+}
+
+/// Removes the outgoing `REFERENCES` edges of every live chunk that carries `cites`, except the edges to the
+/// referents its own tokens name.
+///
+/// Those token edges are exactly what token seeding would write, so keeping them leaves the final graph as if every
+/// edge were removed and the tokens re-seeded. It also keeps a second run from rewriting them. A chunk without
+/// `cites` keeps every edge. Only the live copy of a chunk loses edges: an edge on a retired copy is history, and
+/// removing it would also reach copies this pass has no reason to touch. The removal writes through the raw layer,
+/// as the edge insert does, so it leaves no timeline entry.
+fn remove_link_edges(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    chunks: &[DocChunk],
+    dry_run: bool,
+    counts: &mut LayerCounts,
+) -> CliResult<RemovedLinkEdges> {
+    let mut removed = RemovedLinkEdges { pairs: HashSet::new() };
+    let layer = stack.get_layer(layer_id).expect("layer present");
+
+    let mut outgoing: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let result = layer.execute_query(&format!(
+        "MATCH (a:Memory)-[r:{REFERENCES_EDGE_TYPE}]->(b) WHERE a.retired_at IS NULL \
+         RETURN a.canonical_id, b.canonical_id"
+    ))?;
+    for row in result.rows() {
+        if let (Some(from), Some(to)) = (string_col(row.first()), string_col(row.get(1))) {
+            outgoing.entry(from).or_default().insert(to);
+        }
+    }
+
+    for chunk in chunks.iter().filter(|c| c.has_cites) {
+        let Some(targets) = outgoing.get(&chunk.canonical_id) else {
+            continue;
+        };
+        let keep: HashSet<String> = extract_references(&chunk.body)
+            .iter()
+            .map(|r| reference_canonical_id(&r.token, layer_id))
+            .collect();
+        for to in targets.iter().filter(|to| !keep.contains(*to)) {
+            if !dry_run {
+                layer.remove_edge_from_live(&chunk.canonical_id, to, REFERENCES_EDGE_TYPE)?;
+            }
+            counts.link_edges_removed += 1;
+            removed.pairs.insert((chunk.canonical_id.clone(), to.clone()));
+        }
+    }
+    Ok(removed)
+}
+
+/// Retires every link-only placeholder that no live node points at.
+///
+/// A placeholder qualifies only when its `key` is the empty string, which marks one minted for a link target. A
+/// token placeholder carries its key segment and is never retired here. The candidates are all such placeholders in
+/// the layer, not only the ones that lost an edge in this run. A re-ingest leaves its edges on a retired copy, and an
+/// interrupted run leaves the placeholder after the edges are gone. A placeholder that a token pointed at, or that a
+/// live node outside the migrated chunks still points at, stays. In dry-run the removed edges are still in the graph,
+/// so the removal set and the token targets are subtracted from what the queries return.
+fn retire_orphan_placeholders(
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
+    removed: &RemovedLinkEdges,
+    token_targets: &HashSet<String>,
+    dry_run: bool,
+    counts: &mut LayerCounts,
+) -> CliResult<()> {
+    let layer = stack.get_layer(layer_id).expect("layer present");
+    let nodes = layer.execute_query(&format!(
+        "MATCH (n:{REFERENCE_LABEL}) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.key"
+    ))?;
+    let candidates: BTreeSet<String> = nodes
+        .rows()
+        .iter()
+        .filter(|row| matches!(row.get(1), Some(Value::String(key)) if key.is_empty()))
+        .filter_map(|row| string_col(row.first()))
+        .filter(|cid| !token_targets.contains(cid))
+        .collect();
+
+    for target in &candidates {
+        let mut params = HashMap::new();
+        params.insert("c".to_owned(), Value::String(target.as_str().into()));
+
+        let incoming = layer.execute_query_with_params(
+            &format!(
+                "MATCH (a)-[r:{REFERENCES_EDGE_TYPE}]->(b:{REFERENCE_LABEL} {{canonical_id: $c}}) \
+                 WHERE a.retired_at IS NULL AND b.retired_at IS NULL RETURN a.canonical_id"
+            ),
+            params,
+        )?;
+        let still_pointed_at = incoming
+            .rows()
+            .iter()
+            .any(|row| string_col(row.first()).is_some_and(|from| !removed.pairs.contains(&(from, target.clone()))));
+        if still_pointed_at {
+            continue;
+        }
+
+        counts.placeholders_retired += 1;
+        if !dry_run {
+            stack.remove_node(layer_id, target, CROSSREF_ACTOR)?;
+        }
+    }
+    Ok(())
 }
 
 /// Read a string-typed query column, returning `None` for any other type.
@@ -641,8 +377,7 @@ fn string_col(value: Option<&Value>) -> Option<String> {
 
 /// Mint the placeholder `Reference` node for `ref_cid` if it is not already
 /// known to exist, tracking it in `known_refs` so the same token is not
-/// re-checked across chunks. `key` is the leading token segment for
-/// stable-reference tokens, empty for link-target placeholders.
+/// re-checked across chunks. `key` is the leading token segment.
 #[allow(clippy::too_many_arguments)]
 fn ensure_placeholder(
     stack: &elastane_engine::LayerStack,
@@ -675,26 +410,24 @@ fn ensure_placeholder(
     Ok(())
 }
 
-/// Emit the content → referent edge if it does not already exist. Returns
-/// `true` when a new edge was created (or, in dry-run, would be), so the caller
-/// can attribute it to a category counter. Updates the shared edge counters.
+/// Emit the content → referent edge if it does not already exist. Updates the shared edge counters.
 fn emit_edge(
     layer: &dyn Layer,
     from_cid: &str,
     to_cid: &str,
     dry_run: bool,
     counts: &mut LayerCounts,
-) -> CliResult<bool> {
+) -> CliResult<()> {
     if reference_edge_exists(layer, from_cid, to_cid)? {
         counts.edges_already_linked += 1;
-        return Ok(false);
+        return Ok(());
     }
     counts.edges_created += 1;
     if !dry_run {
         // Pinned to the live copies. A bare insert also attaches the edge to every retired copy of either end.
         layer.insert_edge_between_live(from_cid, to_cid, REFERENCES_EDGE_TYPE, HashMap::new())?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Probes for an existing `REFERENCES` edge from the live copy of `doc_cid` to the live copy of `ref_cid`.
@@ -854,7 +587,7 @@ mod tests {
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false, false).unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
         assert_eq!(counts.docs_scanned, 1);
         assert_eq!(counts.references_found, 2);
         assert_eq!(counts.edges_created, 2);
@@ -891,7 +624,7 @@ mod tests {
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false, false).unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
         assert_eq!(counts.referents_minted, 1, "one shared placeholder for BAR-9");
         assert_eq!(counts.edges_created, 2, "each doc links to it");
 
@@ -925,12 +658,12 @@ mod tests {
         {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false, false).unwrap();
+            seed_layer(&stack, "alice", false).unwrap();
         }
         let second = {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false, false).unwrap()
+            seed_layer(&stack, "alice", false).unwrap()
         };
         assert_eq!(second.edges_created, 0);
         assert_eq!(second.edges_already_linked, 1);
@@ -957,7 +690,7 @@ mod tests {
         {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false, false).unwrap();
+            seed_layer(&stack, "alice", false).unwrap();
         }
 
         // A re-ingest that changes the content retires the old copy and inserts a fresh one with no edges.
@@ -971,7 +704,7 @@ mod tests {
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let second = seed_layer(&stack, "alice", false, false).unwrap();
+        let second = seed_layer(&stack, "alice", false).unwrap();
         assert_eq!(second.edges_created, 1, "the live copy needs its own edge");
         assert_eq!(second.edges_already_linked, 0, "the retired copy's edge does not count");
 
@@ -990,7 +723,7 @@ mod tests {
         assert_eq!(live.rows().len(), 1, "exactly one edge from the live copy");
 
         // The edge now exists on the live copy, so a further run adds nothing.
-        let third = seed_layer(&stack, "alice", false, false).unwrap();
+        let third = seed_layer(&stack, "alice", false).unwrap();
         assert_eq!(third.edges_created, 0, "a further run is idempotent");
         assert_eq!(third.edges_already_linked, 1);
     }
@@ -1011,7 +744,7 @@ mod tests {
         let counts = {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false, true).unwrap()
+            seed_layer(&stack, "alice", true).unwrap()
         };
         assert_eq!(counts.edges_created, 2, "dry-run reports would-be edges");
         assert_eq!(counts.referents_minted, 2, "dry-run reports would-be mints");
@@ -1041,626 +774,302 @@ mod tests {
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false, false).unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
         assert_eq!(counts.docs_scanned, 0);
         assert_eq!(counts.edges_created, 0);
     }
 
     // -------------------------------------------------------------------
-    // classify_markdown_dest / extract_wiki_targets / extract_links
+    // Page-link edge migration (temp-DB)
     // -------------------------------------------------------------------
 
-    #[test]
-    fn classifies_local_md_links_and_fragments() {
-        assert_eq!(
-            classify_markdown_dest("other.md"),
-            Some(Link::Markdown {
-                dest: "other.md".into(),
-                fragment: None
-            })
-        );
-        assert_eq!(
-            classify_markdown_dest("other.md#setup"),
-            Some(Link::Markdown {
-                dest: "other.md".into(),
-                fragment: Some("setup".into())
-            })
-        );
-        // Query string stripped; fragment kept.
-        assert_eq!(
-            classify_markdown_dest("other.md?v=1#setup"),
-            Some(Link::Markdown {
-                dest: "other.md".into(),
-                fragment: Some("setup".into())
-            })
-        );
-    }
+    const GUIDE: &str = "ingest:doc:docs:guide.md:_root";
+    const OTHER: &str = "ingest:doc:docs:other.md:_root";
+    const LINK_ONLY: &str = "ref:nope-md:alice";
 
-    #[test]
-    fn drops_external_anchor_image_and_non_md_dests() {
-        for dest in [
-            "http://example.com/x.md",
-            "https://example.com",
-            "mailto:a@b.com",
-            "#section-only",
-            "",
-            "logo.png",
-            "data.csv",
-        ] {
-            assert_eq!(classify_markdown_dest(dest), None, "should drop `{dest}`");
-        }
-    }
-
-    #[test]
-    fn extracts_wiki_targets_stripping_alias_and_fragment() {
-        assert_eq!(extract_wiki_targets("see [[other-page]] now"), vec!["other-page"]);
-        assert_eq!(extract_wiki_targets("[[Target|see here]]"), vec!["Target"]);
-        assert_eq!(extract_wiki_targets("[[ spaced ]]"), vec!["spaced"]);
-        assert_eq!(extract_wiki_targets("[[page#frag]]"), vec!["page"]);
-        // Deduped in first-seen order.
-        assert_eq!(extract_wiki_targets("[[a]] and [[a]] and [[b]]"), vec!["a", "b"]);
-    }
-
-    #[test]
-    fn extract_links_reads_markdown_and_wiki() {
-        let links = extract_links("[Other](other.md#setup) and [[wiki-page]]");
-        assert_eq!(
-            links,
-            vec![
-                Link::Markdown {
-                    dest: "other.md".into(),
-                    fragment: Some("setup".into())
-                },
-                Link::Wiki {
-                    target: "wiki-page".into()
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn markdown_link_inside_code_fence_is_ignored() {
-        // pulldown-cmark does not emit a Link event for text inside a fence.
-        let links = extract_links("```\n[x](other.md)\n```\n");
-        assert!(
-            !links.iter().any(|l| matches!(l, Link::Markdown { .. })),
-            "fenced link must not parse: {links:?}"
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // build_page_index + resolve (pure)
-    // -------------------------------------------------------------------
-
-    fn doc_chunk(cid: &str, dir: &str, file: &str, anchor: &str, ordinal: Option<u64>) -> DocChunk {
-        DocChunk {
-            canonical_id: cid.into(),
-            body: String::new(),
-            source_dir: Some(dir.into()),
-            source_file: Some(file.into()),
-            source_system: None,
-            source_page_id: None,
-            section_anchor: Some(anchor.into()),
-            ordinal,
-        }
-    }
-
-    #[test]
-    fn page_index_picks_lowest_ordinal_representative() {
-        // Numeric ordinal ordering: "2" must precede "10".
-        let chunks = vec![
-            doc_chunk("ingest:doc:docs:p.md:s10", "docs", "p.md", "s10", Some(10)),
-            doc_chunk("ingest:doc:docs:p.md:_root", "docs", "p.md", "_root", Some(0)),
-            doc_chunk("ingest:doc:docs:p.md:s2", "docs", "p.md", "s2", Some(2)),
-        ];
-        let index = build_page_index(&chunks);
-        let page = index.page_at_path("docs", "p.md").unwrap();
-        assert_eq!(page.rep_cid, "ingest:doc:docs:p.md:_root");
-    }
-
-    #[test]
-    fn page_index_breaks_ordinal_ties_and_handles_ordinal_less_pages() {
-        let chunks = vec![
-            doc_chunk("ingest:doc:docs:p.md:b", "docs", "p.md", "b", None),
-            doc_chunk("ingest:doc:docs:p.md:a", "docs", "p.md", "a", None),
-        ];
-        let index = build_page_index(&chunks);
-        let page = index.page_at_path("docs", "p.md").unwrap();
-        // Lowest canonical_id wins when ordinals are absent/equal.
-        assert_eq!(page.rep_cid, "ingest:doc:docs:p.md:a");
-    }
-
-    #[test]
-    fn page_index_indexes_page_id_form_and_skips_metadata_less() {
-        let mut with_pid = doc_chunk("ingest:doc:wiki:42:_root", "docs", "p.md", "_root", Some(0));
-        with_pid.source_system = Some("wiki".into());
-        with_pid.source_page_id = Some("42".into());
-        let metadata_less = DocChunk {
-            canonical_id: "ingest:doc:legacy".into(),
-            body: String::new(),
-            source_dir: None,
-            source_file: None,
-            source_system: None,
-            source_page_id: None,
-            section_anchor: None,
-            ordinal: None,
-        };
-        let index = build_page_index(&[with_pid, metadata_less]);
-        assert!(index.page_at_page_id("wiki", "42").is_some());
-        assert!(index.page_at_path("docs", "p.md").is_some());
-        assert_eq!(index.pages.len(), 1, "metadata-less chunk is not indexed");
-    }
-
-    #[test]
-    fn resolve_markdown_hits_representative_and_refines_fragment() {
-        let chunks = vec![
-            doc_chunk("ingest:doc:docs:other.md:_root", "docs", "other.md", "_root", Some(0)),
-            doc_chunk("ingest:doc:docs:other.md:setup", "docs", "other.md", "setup", Some(1)),
-        ];
-        let index = build_page_index(&chunks);
-        let citing = doc_chunk("ingest:doc:docs:guide.md:_root", "docs", "guide.md", "_root", Some(0));
-
-        // Whole-page link → representative chunk.
-        let whole = Link::Markdown {
-            dest: "other.md".into(),
-            fragment: None,
-        };
-        assert_eq!(
-            resolve(&whole, &citing, &index),
-            Resolution::Page("ingest:doc:docs:other.md:_root".into())
-        );
-
-        // Fragment refines to the matching section chunk.
-        let frag = Link::Markdown {
-            dest: "other.md".into(),
-            fragment: Some("setup".into()),
-        };
-        assert_eq!(
-            resolve(&frag, &citing, &index),
-            Resolution::Page("ingest:doc:docs:other.md:setup".into())
-        );
-
-        // Unknown fragment falls back to the representative (never a placeholder).
-        let bad_frag = Link::Markdown {
-            dest: "other.md".into(),
-            fragment: Some("does-not-exist".into()),
-        };
-        assert_eq!(
-            resolve(&bad_frag, &citing, &index),
-            Resolution::Page("ingest:doc:docs:other.md:_root".into())
-        );
-    }
-
-    #[test]
-    fn pages_of_two_repos_with_one_path_stay_apart_and_links_stay_in_the_repo() {
-        // `source_directory` is the first segment of the path-form ID, marker included. Two repos that both hold
-        // `docs/other.md` therefore index two pages, and a relative link resolves inside the citing repo.
-        let web = "@repo/github.com/o/web";
-        let api = "@repo/github.com/o/api";
-        let chunks = vec![
-            doc_chunk(
-                &format!("ingest:doc:{web}:docs/other.md:_root"),
-                web,
-                "docs/other.md",
-                "_root",
-                Some(0),
-            ),
-            doc_chunk(
-                &format!("ingest:doc:{api}:docs/other.md:_root"),
-                api,
-                "docs/other.md",
-                "_root",
-                Some(0),
-            ),
-        ];
-        let index = build_page_index(&chunks);
-        assert_eq!(index.pages.len(), 2, "one page per repo");
-
-        let link = Link::Markdown {
-            dest: "other.md".into(),
-            fragment: None,
-        };
-        let from_web = doc_chunk(
-            &format!("ingest:doc:{web}:docs/guide.md:_root"),
-            web,
-            "docs/guide.md",
-            "_root",
-            Some(0),
-        );
-        assert_eq!(
-            resolve(&link, &from_web, &index),
-            Resolution::Page(format!("ingest:doc:{web}:docs/other.md:_root"))
-        );
-        let from_api = doc_chunk(
-            &format!("ingest:doc:{api}:docs/guide.md:_root"),
-            api,
-            "docs/guide.md",
-            "_root",
-            Some(0),
-        );
-        assert_eq!(
-            resolve(&link, &from_api, &index),
-            Resolution::Page(format!("ingest:doc:{api}:docs/other.md:_root"))
-        );
-    }
-
-    #[test]
-    fn resolve_miss_falls_back_to_placeholder() {
-        let index = build_page_index(&[]);
-        let citing = doc_chunk("ingest:doc:docs:guide.md:_root", "docs", "guide.md", "_root", Some(0));
-        let link = Link::Markdown {
-            dest: "nope.md".into(),
-            fragment: None,
-        };
-        assert_eq!(
-            resolve(&link, &citing, &index),
-            Resolution::Placeholder("nope.md".into())
-        );
-    }
-
-    #[test]
-    fn resolve_same_page_link_is_skipped() {
-        let chunks = vec![doc_chunk(
-            "ingest:doc:docs:guide.md:_root",
-            "docs",
-            "guide.md",
-            "_root",
-            Some(0),
-        )];
-        let index = build_page_index(&chunks);
-        let citing = doc_chunk("ingest:doc:docs:guide.md:intro", "docs", "guide.md", "intro", Some(1));
-        let link = Link::Markdown {
-            dest: "guide.md".into(),
-            fragment: None,
-        };
-        assert_eq!(resolve(&link, &citing, &index), Resolution::Skip);
-    }
-
-    #[test]
-    fn resolve_wiki_link_matches_page_id_then_path() {
-        let mut by_pid = doc_chunk("ingest:doc:wiki:42:_root", "docs", "p.md", "_root", Some(0));
-        by_pid.source_system = Some("wiki".into());
-        by_pid.source_page_id = Some("42".into());
-        let by_path = doc_chunk("ingest:doc:docs:other.md:_root", "docs", "other.md", "_root", Some(0));
-        let index = build_page_index(&[by_pid, by_path]);
-
-        let mut citing = doc_chunk("ingest:doc:wiki:1:_root", "docs", "guide.md", "_root", Some(0));
-        citing.source_system = Some("wiki".into());
-        citing.source_page_id = Some("1".into());
-
-        // Page-id match.
-        let pid = Link::Wiki { target: "42".into() };
-        assert_eq!(
-            resolve(&pid, &citing, &index),
-            Resolution::Page("ingest:doc:wiki:42:_root".into())
-        );
-
-        // Path match, with and without the `.md` suffix.
-        let bare = Link::Wiki { target: "other".into() };
-        assert_eq!(
-            resolve(&bare, &citing, &index),
-            Resolution::Page("ingest:doc:docs:other.md:_root".into())
-        );
-        let with_ext = Link::Wiki {
-            target: "other.md".into(),
-        };
-        assert_eq!(
-            resolve(&with_ext, &citing, &index),
-            Resolution::Page("ingest:doc:docs:other.md:_root".into())
-        );
-    }
-
-    #[test]
-    fn resolve_wiki_link_does_not_join_on_title_slug() {
-        // A page exists at `setup-guide.md`; a `[[Setup Guide]]` token slugs to
-        // the same value but must NOT join — exact identity only.
-        let chunks = vec![doc_chunk(
-            "ingest:doc:docs:setup-guide.md:_root",
-            "docs",
-            "setup-guide.md",
-            "_root",
-            Some(0),
-        )];
-        let index = build_page_index(&chunks);
-        let citing = doc_chunk("ingest:doc:docs:guide.md:_root", "docs", "guide.md", "_root", Some(0));
-        let link = Link::Wiki {
-            target: "Setup Guide".into(),
-        };
-        assert_eq!(
-            resolve(&link, &citing, &index),
-            Resolution::Placeholder("Setup Guide".into())
-        );
-    }
-
-    // -------------------------------------------------------------------
-    // seed_layer link resolution (temp-DB)
-    // -------------------------------------------------------------------
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_chunk(
-        layer: &dyn Layer,
-        cid: &str,
-        body: &str,
-        dir: &str,
-        file: &str,
-        anchor: &str,
-        ordinal: u64,
-        system: Option<&str>,
-        page_id: Option<&str>,
-    ) {
+    fn insert_chunk(layer: &dyn Layer, cid: &str, body: &str, has_cites: bool) {
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(cid.into()));
         props.insert("body".to_owned(), Value::String(body.into()));
-        props.insert("source_directory".to_owned(), Value::String(dir.into()));
-        props.insert("source_file".to_owned(), Value::String(file.into()));
-        props.insert("section_anchor".to_owned(), Value::String(anchor.into()));
-        // `ordinal` persists as a string, matching the ingestion contract.
-        props.insert("ordinal".to_owned(), Value::String(ordinal.to_string().into()));
-        if let Some(s) = system {
-            props.insert("source_system".to_owned(), Value::String(s.into()));
-        }
-        if let Some(p) = page_id {
-            props.insert("source_page_id".to_owned(), Value::String(p.into()));
+        if has_cites {
+            props.insert("cites".to_owned(), Value::List(Vec::<Value>::new().into()));
         }
         layer.insert_node("Memory", props).unwrap();
     }
 
-    fn references_to(layer: &dyn Layer, from_cid: &str, to_cid: &str) -> bool {
+    /// A placeholder as the old link half minted it: an empty `key`.
+    fn insert_link_placeholder(layer: &dyn Layer, cid: &str) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(cid.into()));
+        props.insert("name".to_owned(), Value::String("nope.md".into()));
+        props.insert("key".to_owned(), Value::String("".into()));
+        layer.insert_node(REFERENCE_LABEL, props).unwrap();
+    }
+
+    fn link(layer: &dyn Layer, from: &str, to: &str) {
+        assert!(
+            layer
+                .insert_edge_between_live(from, to, REFERENCES_EDGE_TYPE, HashMap::new())
+                .unwrap()
+        );
+    }
+
+    fn live_reference_edge(layer: &dyn Layer, from: &str, to: &str) -> bool {
+        reference_edge_exists(layer, from, to).unwrap()
+    }
+
+    fn live_placeholder_exists(layer: &dyn Layer, cid: &str) -> bool {
         let mut params = HashMap::new();
-        params.insert("d".to_owned(), Value::String(from_cid.into()));
-        params.insert("e".to_owned(), Value::String(to_cid.into()));
+        params.insert("c".to_owned(), Value::String(cid.into()));
         let result = layer
             .execute_query_with_params(
-                &format!(
-                    "MATCH (a {{canonical_id: $d}})-[r:{REFERENCES_EDGE_TYPE}]->(b {{canonical_id: $e}}) RETURN type(r)"
-                ),
+                &format!("MATCH (n:{REFERENCE_LABEL} {{canonical_id: $c}}) WHERE n.retired_at IS NULL RETURN n.key"),
                 params,
             )
             .unwrap();
         !result.rows().is_empty()
     }
 
-    #[test]
-    fn seeds_real_page_edge_for_markdown_link() {
-        let dir = tempfile::tempdir().unwrap();
-        init_db(dir.path(), "alice");
+    /// A layer holding old link edges: `GUIDE` links to `OTHER` and to the link-only placeholder, and cites `FOO-1`.
+    fn old_link_graph(dir: &Path, guide_has_cites: bool) {
+        init_db(dir, "alice");
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer("alice").unwrap();
+        insert_chunk(
+            l,
+            GUIDE,
+            "Implements FOO-1; see [Other](other.md) and [gone](nope.md).",
+            guide_has_cites,
+        );
+        insert_chunk(l, OTHER, "Other page.", true);
+        insert_link_placeholder(l, LINK_ONLY);
+        link(l, GUIDE, OTHER);
+        link(l, GUIDE, LINK_ONLY);
+    }
 
-        let guide = "ingest:doc:docs:guide.md:_root";
-        let other = "ingest:doc:docs:other.md:_root";
-        {
-            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            let l = stack.get_layer("alice").unwrap();
-            insert_chunk(
-                l,
-                guide,
-                "See [Other](other.md).",
-                "docs",
-                "guide.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-            insert_chunk(l, other, "Other page.", "docs", "other.md", "_root", 0, None, None);
-        }
+    #[test]
+    fn a_chunk_without_cites_keeps_its_link_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), false);
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", true, false).unwrap();
-        assert_eq!(counts.link_page_edges, 1, "resolved to the real page");
-        assert_eq!(counts.link_placeholder_edges, 0, "no placeholder minted");
-        assert_eq!(counts.referents_minted, 0);
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 0);
+        assert_eq!(counts.placeholders_retired, 0);
 
         let l = stack.get_layer("alice").unwrap();
-        assert!(references_to(l, guide, other), "guide -> other page edge");
+        assert!(live_reference_edge(l, GUIDE, OTHER));
+        assert!(live_reference_edge(l, GUIDE, LINK_ONLY));
+        assert!(live_placeholder_exists(l, LINK_ONLY));
         assert!(
-            !reference_node_exists(l, &reference_canonical_id("other.md", "alice")),
-            "a real-page hit must not mint a placeholder"
+            live_reference_edge(l, GUIDE, &reference_canonical_id("FOO-1", "alice")),
+            "its token edge is still seeded"
         );
     }
 
     #[test]
-    fn seeds_wiki_link_and_placeholder_for_dangling() {
+    fn a_chunk_with_cites_loses_its_link_edges_and_keeps_its_token_edges() {
         let dir = tempfile::tempdir().unwrap();
-        init_db(dir.path(), "alice");
+        old_link_graph(dir.path(), true);
 
-        let guide = "ingest:doc:docs:guide.md:_root";
-        let other = "ingest:doc:docs:other.md:_root";
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 2);
+        assert_eq!(counts.edges_created, 1, "the token edge");
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(!live_reference_edge(l, GUIDE, OTHER));
+        assert!(!live_reference_edge(l, GUIDE, LINK_ONLY));
+        assert!(live_reference_edge(l, GUIDE, &reference_canonical_id("FOO-1", "alice")));
+        assert_eq!(count_reference_edges(l, GUIDE), 1);
+    }
+
+    #[test]
+    fn a_link_placeholder_with_no_live_incoming_edge_is_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.placeholders_retired, 1);
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(!live_placeholder_exists(l, LINK_ONLY));
+        assert!(reference_node_exists(l, LINK_ONLY), "retired, not deleted");
+        assert!(
+            live_placeholder_exists(l, &reference_canonical_id("FOO-1", "alice")),
+            "a token placeholder is never retired"
+        );
+    }
+
+    #[test]
+    fn a_link_placeholder_that_a_live_node_still_points_at_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
         {
             let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             let l = stack.get_layer("alice").unwrap();
-            insert_chunk(
-                l,
-                guide,
-                "[[other]] and [gone](nope.md).",
-                "docs",
-                "guide.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-            insert_chunk(l, other, "Other page.", "docs", "other.md", "_root", 0, None, None);
+            // A chunk the migration does not reach still links to it.
+            insert_chunk(l, "ingest:doc:docs:old.md:_root", "[gone](nope.md)", false);
+            link(l, "ingest:doc:docs:old.md:_root", LINK_ONLY);
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", true, false).unwrap();
-        assert_eq!(counts.link_page_edges, 1, "wiki-link resolved to other.md");
-        assert_eq!(counts.link_placeholder_edges, 1, "dangling nope.md placeholdered");
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 2);
+        assert_eq!(counts.placeholders_retired, 0);
 
         let l = stack.get_layer("alice").unwrap();
-        assert!(references_to(l, guide, other));
-        assert!(references_to(l, guide, &reference_canonical_id("nope.md", "alice")));
+        assert!(live_placeholder_exists(l, LINK_ONLY));
+        assert!(live_reference_edge(l, "ingest:doc:docs:old.md:_root", LINK_ONLY));
+        assert!(!live_reference_edge(l, GUIDE, LINK_ONLY));
     }
 
     #[test]
-    fn link_seeding_is_idempotent() {
+    fn a_token_that_shares_a_dangling_links_placeholder_keeps_both() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
-
+        let shared = reference_canonical_id("FOO-1", "alice");
         {
             let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             let l = stack.get_layer("alice").unwrap();
-            insert_chunk(
-                l,
-                "ingest:doc:docs:guide.md:_root",
-                "[Other](other.md)",
-                "docs",
-                "guide.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-            insert_chunk(
-                l,
-                "ingest:doc:docs:other.md:_root",
-                "x",
-                "docs",
-                "other.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
+            // `[[FOO-1]]` minted this placeholder with an empty key. The body also holds the token.
+            insert_chunk(l, GUIDE, "See [[FOO-1]].", true);
+            insert_link_placeholder(l, &shared);
+            link(l, GUIDE, &shared);
         }
 
-        {
-            let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", true, false).unwrap();
-        }
-        let second = {
-            let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", true, false).unwrap()
-        };
-        assert_eq!(second.link_page_edges, 0, "no new page edge on re-run");
-        assert_eq!(second.edges_already_linked, 1);
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 0, "the edge is the token's too");
+        assert_eq!(counts.placeholders_retired, 0);
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(live_reference_edge(l, GUIDE, &shared));
+        assert!(live_placeholder_exists(l, &shared));
     }
 
     #[test]
-    fn dry_run_links_report_but_write_nothing() {
+    fn a_retired_copy_of_a_chunk_keeps_its_old_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
+        {
+            // A re-ingest retires the copy that holds the link edges and inserts a fresh one with none.
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            assert!(l.remove_node(GUIDE).unwrap());
+            insert_chunk(l, GUIDE, "Implements FOO-1; see [Other](other.md).", true);
+        }
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 0, "the live copy has no link edge");
+        assert_eq!(counts.placeholders_retired, 1, "only the retired copy pointed at it");
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(!live_placeholder_exists(l, LINK_ONLY));
+        let retired_edges = l
+            .execute_query(&format!(
+                "MATCH (a)-[r:{REFERENCES_EDGE_TYPE}]->(b) WHERE a.retired_at IS NOT NULL RETURN b.canonical_id"
+            ))
+            .unwrap();
+        assert_eq!(retired_edges.rows().len(), 2, "history stays on the retired copy");
+    }
+
+    #[test]
+    fn a_rerun_after_an_interrupted_run_retires_the_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
+        {
+            // The edges are gone and the placeholder was left live, as after a crash between the two steps.
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            l.remove_edge_from_live(GUIDE, OTHER, REFERENCES_EDGE_TYPE).unwrap();
+            l.remove_edge_from_live(GUIDE, LINK_ONLY, REFERENCES_EDGE_TYPE).unwrap();
+        }
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.link_edges_removed, 0);
+        assert_eq!(counts.placeholders_retired, 1);
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(!live_placeholder_exists(l, LINK_ONLY));
+    }
+
+    #[test]
+    fn a_layer_without_cites_leaves_its_placeholders_alone() {
         let dir = tempfile::tempdir().unwrap();
         init_db(dir.path(), "alice");
-
-        let guide = "ingest:doc:docs:guide.md:_root";
         {
             let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             let l = stack.get_layer("alice").unwrap();
-            insert_chunk(
-                l,
-                guide,
-                "[Other](other.md) and [gone](nope.md)",
-                "docs",
-                "guide.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-            insert_chunk(
-                l,
-                "ingest:doc:docs:other.md:_root",
-                "x",
-                "docs",
-                "other.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
+            insert_chunk(l, GUIDE, "See [gone](nope.md).", false);
+            insert_link_placeholder(l, LINK_ONLY);
         }
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(counts.placeholders_retired, 0);
+
+        let l = stack.get_layer("alice").unwrap();
+        assert!(live_placeholder_exists(l, LINK_ONLY));
+    }
+
+    #[test]
+    fn dry_run_reports_the_migration_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
 
         let counts = {
             let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", true, true).unwrap()
+            seed_layer(&stack, "alice", true).unwrap()
         };
-        assert_eq!(counts.link_page_edges, 1, "dry-run reports the would-be page edge");
-        assert_eq!(
-            counts.link_placeholder_edges, 1,
-            "dry-run reports the would-be placeholder edge"
-        );
+        assert_eq!(counts.link_edges_removed, 2);
+        assert_eq!(counts.placeholders_retired, 1);
+        assert_eq!(counts.edges_created, 1);
 
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
         let l = stack.get_layer("alice").unwrap();
-        assert!(
-            !references_to(l, guide, "ingest:doc:docs:other.md:_root"),
-            "dry-run wrote no edge"
-        );
-        assert!(
-            !reference_node_exists(l, &reference_canonical_id("nope.md", "alice")),
-            "dry-run minted no placeholder"
-        );
+        assert!(live_reference_edge(l, GUIDE, OTHER));
+        assert!(live_reference_edge(l, GUIDE, LINK_ONLY));
+        assert!(live_placeholder_exists(l, LINK_ONLY));
+        assert!(!reference_node_exists(l, &reference_canonical_id("FOO-1", "alice")));
+        assert_eq!(count_reference_edges(l, GUIDE), 2);
     }
 
     #[test]
-    fn token_and_link_edges_coexist_and_count_distinctly() {
+    fn the_migration_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
-        init_db(dir.path(), "alice");
-
-        let guide = "ingest:doc:docs:guide.md:_root";
-        {
-            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            let l = stack.get_layer("alice").unwrap();
-            insert_chunk(
-                l,
-                guide,
-                "Implements FOO-1; see [Other](other.md).",
-                "docs",
-                "guide.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-            insert_chunk(
-                l,
-                "ingest:doc:docs:other.md:_root",
-                "x",
-                "docs",
-                "other.md",
-                "_root",
-                0,
-                None,
-                None,
-            );
-        }
-
-        let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", true, false).unwrap();
-        assert_eq!(counts.references_found, 1, "FOO-1 token");
-        assert_eq!(counts.link_page_edges, 1, "other.md link");
-        assert_eq!(counts.edges_created, 2, "token edge + link edge");
-    }
-
-    #[test]
-    fn metadata_less_chunk_is_token_scanned_but_link_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        init_db(dir.path(), "alice");
+        old_link_graph(dir.path(), true);
 
         {
-            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let manager = transport::open_existing(dir.path()).unwrap();
             let stack = manager.build_layer_stack().unwrap();
-            let l = stack.get_layer("alice").unwrap();
-            // No source_directory/source_file: predates the metadata contract.
-            insert_doc_node(l, "ingest:doc:legacy", "Implements FOO-1; see [Other](other.md).");
+            seed_layer(&stack, "alice", false).unwrap();
         }
-
         let manager = transport::open_existing(dir.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", true, false).unwrap();
-        assert_eq!(counts.references_found, 1, "token still scanned");
-        assert_eq!(counts.link_page_edges, 0);
-        assert_eq!(counts.link_placeholder_edges, 0, "no link edges without coordinates");
+        let second = seed_layer(&stack, "alice", false).unwrap();
+        assert_eq!(second.link_edges_removed, 0);
+        assert_eq!(second.placeholders_retired, 0);
+        assert_eq!(second.edges_created, 0);
+        assert_eq!(second.edges_already_linked, 1, "the token edge stays put");
     }
 }

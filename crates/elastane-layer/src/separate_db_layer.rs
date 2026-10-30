@@ -653,6 +653,27 @@ impl Layer for SeparateDbLayer {
         Ok(count)
     }
 
+    fn remove_edge_from_live(
+        &self,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+    ) -> elastane_core::Result<u64> {
+        let mut params = HashMap::new();
+        params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
+        params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
+        let pattern = format!(
+            "MATCH (a {{canonical_id: $from_cid}})-[r:{edge_type}]->(b {{canonical_id: $to_cid}}) \
+             WHERE a.retired_at IS NULL"
+        );
+        let probe = self.execute_query_with_params(&format!("{pattern} RETURN type(r)"), params.clone())?;
+        let count = probe.rows().len() as u64;
+        if count > 0 {
+            self.execute_query_with_params(&format!("{pattern} DELETE r"), params)?;
+        }
+        Ok(count)
+    }
+
     fn remove_node_at(&self, canonical_id: &str, write_time: Option<i64>) -> elastane_core::Result<bool> {
         if self.node_by_canonical_id(canonical_id)?.is_none() {
             return Ok(false);

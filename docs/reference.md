@@ -659,10 +659,20 @@ hold no embedding. If there are none, delete the moved directory. Otherwise run
 ### elastane db crossref
 
 Seed deterministic cross-reference (`REFERENCES`) edges from ingested document
-chunks — to the proposals and decision records they cite (stable-reference
-tokens like `FOO-123`), and to the wiki pages they link (markdown
-`[text](other.md)` and `[[page]]` wiki-links). No LLM is involved, so the edges
-are reliable on day one.
+chunks to the proposals and decision records they cite (stable-reference
+tokens like `FOO-123`). No LLM is involved, so the edges are reliable on day
+one.
+
+Crossref no longer seeds edges for the wiki pages a document links. Ingest
+records those links on each section, and `elastane page backlinks TARGET` lists
+the pages that link to a page. The graph tools do not show page links.
+
+Each run first removes the page-link edges that older runs wrote. It acts only
+on live chunks that already carry `cites`, which a full re-ingest adds. Chunks
+without `cites` keep their link edges until then. It then seeds tokens. Last, it
+retires every link placeholder that no live node points at, including ones left
+by a re-ingest or an interrupted run. A layer with no `cites` chunk is left
+alone. Rerunning changes nothing more. `--dry-run` reports the counts and writes nothing.
 
 ```
 elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]
@@ -673,7 +683,7 @@ elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]
 | `NAME` | Database slug (default: `default`) |
 | `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
 | `--all-layers` | Process every registered layer in sequence |
-| `--no-links` | Seed only stable-reference tokens; skip inter-page link resolution |
+| `--no-links` | Deprecated. Accepted with a warning and ignored, since crossref seeds tokens only |
 | `--dry-run` | Preview what would change without writing nodes or edges |
 
 See [workflows/graph-queries.md](workflows/graph-queries.md) for querying the

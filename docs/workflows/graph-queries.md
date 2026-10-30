@@ -41,6 +41,11 @@ focus it with `--entity-type` and `--relation-type`. Full flags are in the
   elastane db crossref --all-layers --dry-run # preview without writing
   ```
 
+  Crossref no longer links a document to the pages it links. Ingest records
+  those links on each section instead. The graph tools do not show them. To see
+  which pages link to a page, run `elastane page backlinks TARGET`, or call the
+  `page_backlinks` tool. `--no-links` is accepted and ignored.
+
 ## Ownership
 
 Who owns what, and what has no owner. Assuming an `owns` relation from a team or
@@ -95,6 +100,10 @@ elastane graph aggregate REFERENCES --direction in
 `neighbors DEC-021` answers "what else discusses this decision?" — a join no
 keyword search reconstructs reliably, because the placeholder referent unifies
 every doc that mentions the token.
+
+These queries follow stable tokens only. A link from one page to another is not
+a `REFERENCES` edge. Use `elastane page backlinks TARGET` to ask what links to a
+page.
 
 ## JSON for CI
 
