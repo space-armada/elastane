@@ -103,14 +103,9 @@ pub(crate) enum PageWriteError {
         holders: Vec<String>,
     },
     /// A rename found the new slug already live in the layer it acts on.
-    Occupied {
-        page_key: String,
-        layer_id: String,
-    },
+    Occupied { page_key: String, layer_id: String },
     /// The page changed between the check of its text and the write. Nothing was written.
-    Changed {
-        page_key: String,
-    },
+    Changed { page_key: String },
     /// A live section has no `inserted_at` stamp, so the write cannot retire it as one version of the page. A server
     /// that predates the stamp wrote it. Nothing was written.
     Unstamped {
@@ -123,11 +118,15 @@ pub(crate) enum PageWriteError {
     DecreeBlocked(String),
     /// The embedding provider failed. Nothing was written.
     Embedding(String),
-    /// A layer could not be read or written.
+    /// A layer could not be read or written before the commit. Nothing was written.
     Storage(String),
+    /// The commit failed and was rolled back. Nothing was written.
     RolledBack(String),
+    /// The new version is written, but the commit or the log sync after it did not confirm durability.
     WrittenNotDurable(String),
+    /// The new version is written and durable. Its audit entries are still pending copy to the timeline.
     WrittenAuditPending(String),
+    /// The database is fenced after a failed log write or sync. Writes resume only after a server restart.
     Fenced(String),
 }
 
