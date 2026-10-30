@@ -1200,6 +1200,12 @@ pub struct CatchUpState {
     /// For each requested doc key, the content hash of every file whose chunks all landed, by relative path.
     #[serde(default)]
     pub doc_skip: BTreeMap<String, BTreeMap<String, String>>,
+    /// For each requested doc key, the alias form of the files that were chunked with a `path_alias`, by relative path.
+    ///
+    /// It is the first segment of the alias. A file with no entry here was chunked without one. A client that does not
+    /// read it ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub doc_skip_forms: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
@@ -1230,6 +1236,13 @@ pub struct RouteResolveResponse {
     /// writes no `cites` for the run.
     #[serde(default)]
     pub scans_cites: bool,
+    /// Whether the server runs the form-migration step in its widened shape.
+    ///
+    /// The widened shape retires the other pages that name a file, whatever the file's identity form was. A client sends
+    /// it, and sends the alias form with each skip entry, only when this is true. A response without the field reads as
+    /// `false`, so the client sends the narrower shape or none.
+    #[serde(default)]
+    pub retires_identity_forms: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1264,6 +1277,10 @@ pub struct DocFileDone {
     pub content_hash: String,
     pub first_item: usize,
     pub item_count: usize,
+    /// The first segment of the `path_alias` the file was chunked with. Set only for a page-ID file, and only against a
+    /// server that retires identity forms. The server records it beside the hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_form: Option<String>,
 }
 
 /// Why the write to the routed layer is allowed.
@@ -1302,28 +1319,42 @@ pub struct DocPageKey {
     pub name: String,
 }
 
-/// One file of a run's listing, with the page it writes and the page its legacy form would have used.
+/// One file of a run's listing, with the page it writes and the other forms the server may find for it.
 ///
-/// The client names both and the server computes what to retire. A later identity switch adds its own keys here.
+/// The client names the keys and the server computes what to retire. A file's own page is never retired.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MigratedFile {
     /// The page the file's own chunks are written under. It is never retired.
     pub own: DocPageKey,
-    /// The legacy-form page of the same file: this run's `--directory` basename and the path relative to it.
-    pub legacy: DocPageKey,
+    /// The legacy-form page of the same file: this run's `--directory` basename and the path relative to it. Set only
+    /// when the run mints a repo or corpus form, since only then is the legacy page another form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy: Option<DocPageKey>,
+    /// The path-form page this run mints for the file. A page-ID file's own page differs from it. A page-ID page whose
+    /// `path_alias` names this key is another form of the file too. Absent in the narrower shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<DocPageKey>,
 }
 
 /// The form-migration step of an ingest run.
 ///
-/// It rides on the run's last request, which carries no items. For each file the server retires the legacy page, but
-/// only when the file's own page has live chunks in the layer. It then links each new section to the legacy section
-/// with the same anchor. The request needs the batch's routing input. With `dry_run` on the batch, the server reports
-/// the targets and retires nothing.
+/// It rides on the run's last request, which carries no items. For each file the server retires the other live pages
+/// that name it, but only when the file's own page has live chunks in the layer. It then links each new section to the
+/// old section with the same anchor. The request needs the batch's routing input. With `dry_run` on the batch, the
+/// server reports the targets and retires nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormMigrationRequest {
     pub files: Vec<MigratedFile>,
+    /// Every page ID the whole run claims, not only the ones in `files`. A long listing goes in several requests, and
+    /// each carries the whole set, so a page that another request's file owns is never retired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed: Vec<DocPageKey>,
+    /// The run's corpus `source_system`. Only page-ID pages in it can match a legacy-form alias, since a basename
+    /// key is not unique across sources. A request with none matches no page-ID page by a legacy-form alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_system: Option<String>,
 }
 
 /// What a form-migration step found and did.
@@ -1332,13 +1363,14 @@ pub struct FormMigrationReport {
     /// The files in the request.
     #[serde(default)]
     pub files: usize,
-    /// The legacy pages that were live beside a live page of the file's own. On a dry run these are the targets.
+    /// The pages of another form that were live beside a live page of the file's own. On a dry run these are the
+    /// targets.
     #[serde(default)]
     pub targets: usize,
     /// Files whose own page has no live chunk in the layer, so nothing was retired for them.
     #[serde(default)]
     pub own_not_live: usize,
-    /// The legacy nodes retired. Zero on a dry run.
+    /// The nodes of other forms retired. Zero on a dry run.
     #[serde(default)]
     pub retired_nodes: usize,
     /// The `SUPERSEDES` edges written. Zero on a dry run.
@@ -3807,8 +3839,11 @@ mod tests {
             form_migration: Some(FormMigrationRequest {
                 files: vec![MigratedFile {
                     own: page("@repo/github.com/o/r", "docs/a.md"),
-                    legacy: page("docs", "a.md"),
+                    legacy: Some(page("docs", "a.md")),
+                    path: None,
                 }],
+                claimed: vec![],
+                source_system: None,
             }),
         };
         let json = serde_json::to_value(&request).unwrap();
@@ -3821,6 +3856,53 @@ mod tests {
     }
 
     #[test]
+    fn the_narrow_form_migration_shape_serializes_as_it_always_did() {
+        // A server without the widened shape refuses unknown fields, so the narrow shape must carry none of them.
+        let page = |namespace: &str, name: &str| DocPageKey {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        };
+        let request = FormMigrationRequest {
+            files: vec![MigratedFile {
+                own: page("@repo/r", "a.md"),
+                legacy: Some(page("docs", "a.md")),
+                path: None,
+            }],
+            claimed: vec![],
+            source_system: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "files": [{
+                    "own": { "namespace": "@repo/r", "name": "a.md" },
+                    "legacy": { "namespace": "docs", "name": "a.md" },
+                }],
+            })
+        );
+        let wide = FormMigrationRequest {
+            files: vec![MigratedFile {
+                own: page("wiki", "P-1"),
+                legacy: None,
+                path: Some(page("docs", "a.md")),
+            }],
+            claimed: vec![page("wiki", "P-1")],
+            source_system: Some("wiki".to_owned()),
+        };
+        let json = serde_json::to_value(&wide).unwrap();
+        assert!(json["files"][0].get("legacy").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<FormMigrationRequest>(json).unwrap(), wide);
+        // A narrow request from an older client reads with the new fields defaulted.
+        let old = serde_json::json!({
+            "files": [{
+                "own": { "namespace": "@repo/r", "name": "a.md" },
+                "legacy": { "namespace": "docs", "name": "a.md" },
+            }],
+        });
+        assert_eq!(serde_json::from_value::<FormMigrationRequest>(old).unwrap(), request);
+    }
+
+    #[test]
     fn the_resolve_response_reads_a_missing_capability_as_false() {
         let response = serde_json::json!({
             "layer_id": "alice",
@@ -3830,16 +3912,19 @@ mod tests {
         let parsed: RouteResolveResponse = serde_json::from_value(response).unwrap();
         assert!(!parsed.repo_scoped_doc_ids);
         assert!(!parsed.scans_cites);
+        assert!(!parsed.retires_identity_forms);
         let with: RouteResolveResponse = serde_json::from_value(serde_json::json!({
             "layer_id": "alice",
             "tier": "user",
             "authorization": { "basis": "own-layer" },
             "repo_scoped_doc_ids": true,
             "scans_cites": true,
+            "retires_identity_forms": true,
         }))
         .unwrap();
         assert!(with.repo_scoped_doc_ids);
         assert!(with.scans_cites);
+        assert!(with.retires_identity_forms);
     }
 
     #[test]
@@ -3917,6 +4002,13 @@ mod tests {
         .unwrap();
         assert!(state.tips[0].known_missing.is_empty());
         assert_eq!(state.doc_skip["docs"]["a.md"], "h");
+        assert!(state.doc_skip_forms.is_empty(), "an older server sends no forms");
+        let formed: CatchUpState = serde_json::from_value(serde_json::json!({
+            "doc_skip": { "wiki": { "a.md": "h" } },
+            "doc_skip_forms": { "wiki": { "a.md": "@repo/github.com/o/r" } },
+        }))
+        .unwrap();
+        assert_eq!(formed.doc_skip_forms["wiki"]["a.md"], "@repo/github.com/o/r");
         let tip = serde_json::to_value(&state.tips[0]).unwrap();
         assert!(tip.get("known_missing").is_none(), "{tip}");
     }

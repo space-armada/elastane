@@ -592,7 +592,17 @@ mod tests {
                 .add_ingest_tip(&id, "github.com/o/r", &"a".repeat(40), &[], &[])
                 .unwrap();
             registry
-                .store_doc_skip(&id, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+                .store_doc_skip(
+                    &id,
+                    &[elastane_core::DocSkipRecord {
+                        key: "docs".to_string(),
+                        relative_path: "a.md".to_string(),
+                        entry: elastane_core::DocSkipEntry {
+                            hash: "h".to_string(),
+                            form: None,
+                        },
+                    }],
+                )
                 .unwrap();
         }
 

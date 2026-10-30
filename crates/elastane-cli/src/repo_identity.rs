@@ -19,10 +19,10 @@ pub(crate) const REPO_NAME_BYTE_CAP: usize = 256;
 const NORMALIZED_ORIGIN_BYTE_CAP: usize = 512;
 
 /// The start of the first segment of a repo-scoped doc ID, such as `@repo/github.com/org/web`.
-pub(crate) const REPO_MARKER: &str = "@repo/";
+pub(crate) const REPO_MARKER: &str = elastane_core::DOC_REPO_MARKER;
 
 /// The start of the first segment of a corpus-scoped doc ID, such as `@corpus/wiki`.
-pub(crate) const CORPUS_MARKER: &str = "@corpus/";
+pub(crate) const CORPUS_MARKER: &str = elastane_core::DOC_CORPUS_MARKER;
 
 /// Refuses a value that starts with a doc-ID marker, naming the flag or field it came from.
 ///

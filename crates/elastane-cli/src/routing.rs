@@ -263,6 +263,8 @@ impl ResolvedRoute {
             repo_scoped_doc_ids: true,
             // Every server that resolves a route also scans the `cites` entries of a chunk's metadata.
             scans_cites: true,
+            // Every server that resolves a route also runs the widened form-migration step and records alias forms.
+            retires_identity_forms: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

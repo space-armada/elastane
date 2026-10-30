@@ -461,6 +461,10 @@ pub(crate) struct RemoteRoute {
     /// Whether the server secret-scans the `cites` entries in chunk metadata. A server that predates routing, and a
     /// response that does not say, read as `false`, so the run writes no `cites`.
     pub scans_cites: bool,
+    /// Whether the server runs the widened form-migration step and records the alias form of a skip entry. A server
+    /// that predates it, and a response that does not say, read as `false`. The run then sends the narrower request,
+    /// and sends no alias form.
+    pub retires_identity_forms: bool,
 }
 
 impl RemoteRoute {
@@ -473,6 +477,7 @@ impl RemoteRoute {
             identity_target: true,
             repo_scoped_doc_ids: false,
             scans_cites: false,
+            retires_identity_forms: false,
         }
     }
 
@@ -528,6 +533,7 @@ pub(crate) async fn resolve_remote(
                 identity_target: response.identity_target,
                 repo_scoped_doc_ids: response.repo_scoped_doc_ids,
                 scans_cites: response.scans_cites,
+                retires_identity_forms: response.retires_identity_forms,
             })
         }
         Err(failure) if failure.status == Some(404) => {
@@ -626,8 +632,14 @@ pub(crate) fn resolve_local(
     .map_err(|r| kind.error(format!("routing refused the run before any write: {}", r.message())))?;
 
     let catch_up = match (catch_up, manager.registry()) {
-        (Some(query), Some(registry)) => crate::ingest_state::load_catch_up(registry, &route.layer_id, query)
-            .map_err(|e| kind.error(format!("failed to read the catch-up state: {e}")))?,
+        (Some(query), Some(registry)) => crate::ingest_state::load_catch_up(registry, &route.layer_id, query, || {
+            let stack = manager.build_layer_stack()?;
+            Ok(elastane_engine::form_migration::live_doc_files(
+                &stack,
+                route.layer_id.as_str(),
+            )?)
+        })
+        .map_err(|e| kind.error(format!("failed to read the catch-up state: {e}")))?,
         _ => CatchUpState::default(),
     };
 
@@ -1092,6 +1104,35 @@ mod tests {
             .await
             .unwrap();
         assert!(route.scans_cites);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_say_it_retires_identity_forms_is_taken_not_to() {
+        let transport = |base: String| Transport::remote_static(base, None);
+        let base = canned_server("404 Not Found", "").await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(!route.retires_identity_forms);
+
+        const WITHOUT: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"repo_scoped_doc_ids":true}"#;
+        let base = canned_server("200 OK", WITHOUT).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(
+            !route.retires_identity_forms,
+            "an answer without the field gets the narrow request and no alias form"
+        );
+
+        const WITH: &str =
+            r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"retires_identity_forms":true}"#;
+        let base = canned_server("200 OK", WITH).await;
+        let route = resolve_remote(RunKind::Docs, &transport(base), Some("s"), &branch_setup(), None)
+            .await
+            .unwrap();
+        assert!(route.retires_identity_forms);
     }
 
     #[tokio::test]

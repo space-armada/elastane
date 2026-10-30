@@ -384,6 +384,23 @@ pub struct IngestTip {
     pub known_missing: Vec<String>,
 }
 
+/// A document file's skip entry: the content hash its chunks landed with, and the alias form they carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocSkipEntry {
+    pub hash: String,
+    /// The first segment of the `path_alias` the chunks were minted with. `None` for a path-form file, and for an
+    /// entry written before the form was recorded.
+    pub form: Option<String>,
+}
+
+/// A skip entry to write: the doc key and relative path it is filed under, and what it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocSkipRecord {
+    pub key: String,
+    pub relative_path: String,
+    pub entry: DocSkipEntry,
+}
+
 /// Manages the layer registry database (`_registry.db`).
 ///
 /// Stores tier hierarchy as `_TierEntry` nodes and layer metadata as
@@ -2125,15 +2142,15 @@ impl LayerRegistry {
         Ok(())
     }
 
-    /// Returns the doc skip entries of one key in a layer, as `relative path -> content hash`.
+    /// Returns the doc skip entries of one key in a layer, by relative path.
     ///
     /// The key is the first segment of a doc ID, marker included.
-    pub fn load_doc_skip(&self, layer_id: &LayerId, key: &str) -> Result<BTreeMap<String, String>> {
+    pub fn load_doc_skip(&self, layer_id: &LayerId, key: &str) -> Result<BTreeMap<String, DocSkipEntry>> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
         params.insert("p1".to_owned(), Value::String(key.into()));
         let result = self.db.session().execute_with_params(
-            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) RETURN n.relpath, n.hash",
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) RETURN n.relpath, n.hash, n.form",
             params,
         )?;
         Ok(result
@@ -2142,31 +2159,43 @@ impl LayerRegistry {
             .map(|row| {
                 (
                     value_as_str(&row[0]).unwrap_or_default().to_string(),
-                    value_as_str(&row[1]).unwrap_or_default().to_string(),
+                    DocSkipEntry {
+                        hash: value_as_str(&row[1]).unwrap_or_default().to_string(),
+                        form: value_as_str(&row[2]).map(str::to_string),
+                    },
                 )
             })
             .collect())
     }
 
-    /// Records the content hash of files whose chunks all landed, and returns how many entries it wrote.
+    /// Records the content hash and alias form of files whose chunks all landed, and returns how many entries it wrote.
     ///
-    /// Each entry is `(key, relative path, hash)`. An entry replaces the earlier one for the same key and path. The
-    /// layer must be registered. The caller has already authorized the write.
-    pub fn store_doc_skip(&self, layer_id: &LayerId, entries: &[(String, String, String)]) -> Result<usize> {
+    /// An entry replaces the earlier one for the same key and path. The layer must be registered. The caller has
+    /// already authorized the write.
+    pub fn store_doc_skip(&self, layer_id: &LayerId, records: &[DocSkipRecord]) -> Result<usize> {
         self.require_registered(layer_id)?;
-        for (key, relpath, hash) in entries {
-            if key.is_empty() || relpath.is_empty() || hash.is_empty() {
+        for record in records {
+            if record.key.is_empty()
+                || record.relative_path.is_empty()
+                || record.entry.hash.is_empty()
+                || record.entry.form.as_deref().is_some_and(str::is_empty)
+            {
                 return Err(Error::InvalidIngestState {
-                    reason: "a doc skip entry needs a key, a path, and a hash".to_string(),
+                    reason: "a doc skip entry needs a key, a path, and a hash, and no empty form".to_string(),
                 });
             }
         }
         // The registry has no property index, so every MATCH scans the label. Read each key's entries once, then
-        // delete only the rows whose hash changes. A first run over N files deletes nothing, and a repeat run deletes
-        // only the files that changed.
-        let mut held: HashMap<&str, BTreeMap<String, String>> = HashMap::new();
+        // delete only the rows that change. A first run over N files deletes nothing, and a repeat run deletes only
+        // the files that changed.
+        let mut held: HashMap<&str, BTreeMap<String, DocSkipEntry>> = HashMap::new();
         let session = self.db.session();
-        for (key, relpath, hash) in entries {
+        for DocSkipRecord {
+            key,
+            relative_path,
+            entry,
+        } in records
+        {
             if !held.contains_key(key.as_str()) {
                 held.insert(key.as_str(), self.load_doc_skip(layer_id, key)?);
             }
@@ -2174,9 +2203,9 @@ impl LayerRegistry {
             let mut params = HashMap::new();
             params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
             params.insert("p1".to_owned(), Value::String(key.as_str().into()));
-            params.insert("p2".to_owned(), Value::String(relpath.as_str().into()));
-            match existing.get(relpath) {
-                Some(stored) if stored == hash => continue,
+            params.insert("p2".to_owned(), Value::String(relative_path.as_str().into()));
+            match existing.get(relative_path) {
+                Some(stored) if stored == entry => continue,
                 Some(_) => {
                     session.execute_with_params(
                         "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
@@ -2185,14 +2214,46 @@ impl LayerRegistry {
                 }
                 None => {}
             }
-            existing.insert(relpath.clone(), hash.clone());
-            params.insert("p3".to_owned(), Value::String(hash.as_str().into()));
+            existing.insert(relative_path.clone(), entry.clone());
+            params.insert("p3".to_owned(), Value::String(entry.hash.as_str().into()));
+            // A missing form is a missing property, so a path-form row stays the shape it always had.
+            let insert = match &entry.form {
+                Some(form) => {
+                    params.insert("p4".to_owned(), Value::String(form.as_str().into()));
+                    "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3, form: $p4})"
+                }
+                None => "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3})",
+            };
+            session.execute_with_params(insert, params)?;
+        }
+        Ok(records.len())
+    }
+
+    /// Removes the skip entries of some files under one key, and returns how many were there.
+    ///
+    /// The key's entries are read once, so the cost is one scan of the label plus one delete for each entry found. Each
+    /// file is then read as changed by the next catch-up run. The caller has already authorized the write.
+    pub fn delete_doc_skips(&self, layer_id: &LayerId, key: &str, relative_paths: &[String]) -> Result<usize> {
+        self.require_registered(layer_id)?;
+        let held = self.load_doc_skip(layer_id, key)?;
+        let session = self.db.session();
+        let mut deleted = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        for relative_path in relative_paths {
+            if !held.contains_key(relative_path) || !seen.insert(relative_path) {
+                continue;
+            }
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            params.insert("p1".to_owned(), Value::String(key.into()));
+            params.insert("p2".to_owned(), Value::String(relative_path.as_str().into()));
             session.execute_with_params(
-                "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3})",
+                "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
                 params,
             )?;
+            deleted += 1;
         }
-        Ok(entries.len())
+        Ok(deleted)
     }
 
     /// Removes every tip and doc skip entry of a layer.
@@ -4537,7 +4598,7 @@ mod tests {
     #[test]
     fn doc_skip_entries_replace_by_key_and_path() {
         let (reg, layer) = registry_with_layer("alice");
-        let entry = |key: &str, path: &str, hash: &str| (key.to_string(), path.to_string(), hash.to_string());
+        let entry = |key: &str, path: &str, hash: &str| skip_record(key, path, hash, None);
         reg.store_doc_skip(
             &layer,
             &[
@@ -4550,20 +4611,85 @@ mod tests {
         reg.store_doc_skip(&layer, &[entry("docs", "a.md", "h3")]).unwrap();
 
         let docs = reg.load_doc_skip(&layer, "docs").unwrap();
-        assert_eq!(docs.get("a.md").map(String::as_str), Some("h3"));
-        assert_eq!(docs.get("b.md").map(String::as_str), Some("h2"));
+        assert_eq!(docs.get("a.md").map(|e| e.hash.as_str()), Some("h3"));
+        assert_eq!(docs.get("b.md").map(|e| e.hash.as_str()), Some("h2"));
         assert_eq!(reg.load_doc_skip(&layer, "other").unwrap().len(), 1);
         assert!(reg.load_doc_skip(&layer, "missing").unwrap().is_empty());
+    }
+
+    fn skip_record(key: &str, path: &str, hash: &str, form: Option<&str>) -> DocSkipRecord {
+        DocSkipRecord {
+            key: key.to_string(),
+            relative_path: path.to_string(),
+            entry: DocSkipEntry {
+                hash: hash.to_string(),
+                form: form.map(str::to_string),
+            },
+        }
+    }
+
+    #[test]
+    fn a_skip_entry_keeps_its_form_and_a_changed_form_replaces_it() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.store_doc_skip(&layer, &[skip_record("wiki", "a.md", "h1", Some("docs"))])
+            .unwrap();
+        reg.store_doc_skip(&layer, &[skip_record("wiki", "b.md", "h2", None)])
+            .unwrap();
+        let held = reg.load_doc_skip(&layer, "wiki").unwrap();
+        assert_eq!(held["a.md"].form.as_deref(), Some("docs"));
+        assert_eq!(held["b.md"].form, None, "a path-form row stores no form");
+
+        // The same hash under another form is a different entry, so a new `--repo-name` rewrites it.
+        reg.store_doc_skip(
+            &layer,
+            &[skip_record("wiki", "a.md", "h1", Some("@repo/github.com/o/r"))],
+        )
+        .unwrap();
+        let held = reg.load_doc_skip(&layer, "wiki").unwrap();
+        assert_eq!(held["a.md"].form.as_deref(), Some("@repo/github.com/o/r"));
+        assert_eq!(held.len(), 2);
+    }
+
+    #[test]
+    fn deleting_skip_entries_leaves_the_rest() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.store_doc_skip(
+            &layer,
+            &[
+                skip_record("docs", "a.md", "h1", None),
+                skip_record("docs", "b.md", "h2", None),
+                skip_record("docs", "c.md", "h4", None),
+                skip_record("other", "a.md", "h3", None),
+            ],
+        )
+        .unwrap();
+        let paths = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+
+        // A missing path and a repeated one are not counted.
+        assert_eq!(
+            reg.delete_doc_skips(&layer, "docs", &paths(&["a.md", "c.md", "a.md", "gone.md"]))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            reg.delete_doc_skips(&layer, "docs", &paths(&["a.md"])).unwrap(),
+            0,
+            "nothing left to delete"
+        );
+        let docs = reg.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(docs.keys().collect::<Vec<_>>(), ["b.md"]);
+        assert_eq!(reg.load_doc_skip(&layer, "other").unwrap().len(), 1);
+        assert!(
+            reg.delete_doc_skips(&layer_id("nobody"), "docs", &paths(&["a.md"]))
+                .is_err()
+        );
     }
 
     #[test]
     fn a_doc_skip_write_refuses_an_unregistered_layer() {
         let (reg, _) = registry_with_layer("alice");
         let err = reg
-            .store_doc_skip(
-                &layer_id("nobody"),
-                &[("docs".to_string(), "a.md".to_string(), "h".to_string())],
-            )
+            .store_doc_skip(&layer_id("nobody"), &[skip_record("docs", "a.md", "h", None)])
             .unwrap_err();
         assert!(matches!(err, Error::InvalidIngestState { .. }), "{err:?}");
     }
@@ -4576,7 +4702,7 @@ mod tests {
             .unwrap();
         for layer in [&alice, &bob] {
             reg.add_ingest_tip(layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
-            reg.store_doc_skip(layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+            reg.store_doc_skip(layer, &[skip_record("docs", "a.md", "h", None)])
                 .unwrap();
         }
 
@@ -4596,7 +4722,7 @@ mod tests {
     fn a_layer_created_again_under_the_same_id_inherits_nothing() {
         let (reg, layer) = registry_with_layer("alice");
         reg.add_ingest_tip(&layer, "r", &sha('a'), &[sha('1')], &[]).unwrap();
-        reg.store_doc_skip(&layer, &[("docs".to_string(), "a.md".to_string(), "h".to_string())])
+        reg.store_doc_skip(&layer, &[skip_record("docs", "a.md", "h", None)])
             .unwrap();
 
         reg.delete_layer_registration(&layer).unwrap();

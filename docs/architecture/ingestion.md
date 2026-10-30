@@ -110,13 +110,32 @@ ingest:doc:docs:guide.md:setup/configure-db
 
 A file with a page ID keeps the ID form in every case.
 
-#### Moving from the basename form
+#### Moving between forms
 
-The first run that mints a new-form ID for a file also retires that file's
-live basename-form copy in the same layer. The retire runs for every file of
-the run, including files whose content is unchanged. It runs after the run's
-content has landed, and only when the file's own new-form page is live in
-that layer.
+A file moves between forms when the run's path form changes, and when the file
+gains, loses or changes a frontmatter page ID. Each run retires the other live
+pages in the layer that name each file. The retire runs for every file of the
+run, including files whose content is unchanged. It runs after the run's
+content has landed, and only when the file's own page is live in that layer.
+
+The other pages of a file are:
+
+- Its basename-form page, whenever the run mints a repo or corpus form. It is
+  found from this run's `--directory`.
+- Its path-form page under the key this run mints, when the file now has a page
+  ID.
+- Every page-ID page whose `path_alias` equals the path-form key this run
+  mints. A page-ID chunk carries the path-form key of its file as that alias.
+
+The file's own page is never retired, and neither is a page ID that another
+file in the run claims. An alias matches only the key this run mints. A
+basename-form key is not unique across sources, so it matches only page-ID pages
+in the run's `source_system`. A repo or corpus key matches page-ID pages in any
+source system.
+
+A copy written from a different `--directory` is not found, and stays until a
+garbage-collection scan or manual cleanup retires it. So does a page-ID page
+written before the alias existed. A copy in another layer stays too.
 
 Each new section is linked to the retired section with a `SUPERSEDES` edge.
 An exact anchor match wins. Otherwise the anchors match without their
@@ -125,9 +144,16 @@ section with no match gets no edge. The retire stamps only the live copy.
 Both the retire and the edges are recorded under the actor
 `system:ingest:form-migration`.
 
-The basename form is found from this run's `--directory`. A copy written from
-a different `--directory` is not found, and stays until a garbage-collection
-scan or manual cleanup retires it.
+A retire also clears the retired page's catch-up entry, so a file that returns
+to its earlier form is written again and not skipped. The catch-up entry of a
+page-ID file records the form of its alias. A run whose path form differs, for
+example after a new `--repo-name`, writes the file again to carry the new alias.
+A catch-up run also reads a file as changed when its own page has no live
+section in the layer.
+
+With `--dry-run`, the run reports the pages it would retire and changes
+nothing. A server that predates this step gets only the basename-form request
+and records no alias form.
 
 The layered form exists because wiki pages move and get renamed. An external
 page ID (Confluence, Notion, MediaWiki) survives a move; a URL or a file path

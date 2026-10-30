@@ -18,6 +18,19 @@ use crate::page_slug::slug_segment;
 /// Static prefix shared by every ingested document canonical ID.
 pub const DOC_CANONICAL_ID_PREFIX: &str = "ingest:doc:";
 
+/// The start of the first segment of a repo-scoped doc ID, such as `@repo/github.com/org/web`.
+pub const DOC_REPO_MARKER: &str = "@repo/";
+
+/// The start of the first segment of a corpus-scoped doc ID, such as `@corpus/wiki`.
+pub const DOC_CORPUS_MARKER: &str = "@corpus/";
+
+/// Whether a doc ID's first segment names a repo or a corpus, and so is unique across source systems.
+///
+/// A legacy first segment is a directory basename, which two unrelated sources can share.
+pub fn is_scoped_first_segment(first_segment: &str) -> bool {
+    first_segment.starts_with(DOC_REPO_MARKER) || first_segment.starts_with(DOC_CORPUS_MARKER)
+}
+
 /// Static prefix shared by every agent-written page section ID.
 pub const WIKI_PAGE_ID_PREFIX: &str = "wiki:page:";
 

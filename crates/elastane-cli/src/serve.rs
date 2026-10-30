@@ -8411,8 +8411,14 @@ async fn route_resolve(
         // A registry failure here is internal. `map_core_error` can answer 404, which a client reads as a server that
         // predates routing.
         response.catch_up = Some(
-            crate::ingest_state::load_catch_up(registry, &route.layer_id, query)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            crate::ingest_state::load_catch_up(registry, &route.layer_id, query, || {
+                let stack = manager.build_layer_stack()?;
+                Ok(elastane_engine::form_migration::live_doc_files(
+                    &stack,
+                    route.layer_id.as_str(),
+                )?)
+            })
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
         );
     }
     Ok(Json(response))
@@ -8666,13 +8672,18 @@ async fn memory_add_batch(
         .map_err(map_ingest_error)?;
     }
 
-    // Retire each file's legacy page once the file's own page is live. The request is routed, so the layer is the
+    // Retire the pages of a file's other forms once the file's own page is live. The request is routed, so the layer is the
     // routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
     let form_migration = match (request.form_migration.as_ref(), routed.as_ref()) {
-        (Some(migration), Some(_)) => Some(
-            crate::ingest_state::migrate_forms(&stack, &default_layer_id, migration, dry_run)
-                .map_err(map_ingest_error)?,
-        ),
+        (Some(migration), Some(_)) => {
+            let registry = manager
+                .registry()
+                .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+            Some(
+                crate::ingest_state::migrate_forms(&stack, registry, &default_layer_id, migration, dry_run)
+                    .map_err(map_ingest_error)?,
+            )
+        }
         _ => None,
     };
 
@@ -24481,6 +24492,10 @@ mod tests {
             body["scans_cites"], true,
             "the answer says the server scans link entries: {body}"
         );
+        assert_eq!(
+            body["retires_identity_forms"], true,
+            "the answer says the server runs the widened migration: {body}"
+        );
     }
 
     /// A setup hook that stores the `main -> shared` rule and lets a session request any value of the `shared` selector.
@@ -25433,6 +25448,105 @@ mod tests {
         );
         // A key the run did not write is empty, and a key nobody asked for is absent.
         assert_eq!(held["doc_skip"]["other"], serde_json::json!({}));
+    }
+
+    #[test]
+    fn a_widened_form_migration_retires_the_path_page_and_clears_its_skip_entry() {
+        const REPO_KEY: &str = "@repo/github.com/o/r";
+        let (_dir, server, client, token, session_id) = granted_shared_server();
+        let call = |body: serde_json::Value| add_batch_call(&server, &client, &token, &session_id, body);
+        let held = |keys: &[&str]| {
+            let resp = resolve_route_call(
+                &server,
+                &client,
+                &token,
+                Some(&session_id),
+                serde_json::json!({
+                    "source": { "kind": "branch", "name": "main" },
+                    "catch_up": { "doc_keys": keys }
+                }),
+            );
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.json::<serde_json::Value>().unwrap()["catch_up"].clone()
+        };
+        let chunk = |id: &str, metadata: serde_json::Value| {
+            let mut metadata = metadata;
+            metadata["canonical_id"] = serde_json::json!(id);
+            metadata["source_file"] = serde_json::json!("docs/a.md");
+            serde_json::json!({ "content": format!("body of {id}"), "actor": "alice", "metadata": metadata })
+        };
+
+        // The file was written under its path-form page, and then under a page ID, which carries the path alias.
+        let alias = format!("ingest:doc:{REPO_KEY}:docs/a.md");
+        let resp = call(serde_json::json!({
+            "items": [chunk(&format!("{alias}:intro"), serde_json::json!({}))],
+            "ingestion_run": run_at(&sha('a')),
+            "routing": routed_to_shared(),
+            "doc_files": [{ "key": REPO_KEY, "relative_path": "docs/a.md", "content_hash": "h1",
+                            "first_item": 0, "item_count": 1 }]
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+        let resp = call(serde_json::json!({
+            "items": [chunk("ingest:doc:wiki:P-1:intro", serde_json::json!({ "path_alias": alias }))],
+            "ingestion_run": run_at(&sha('a')),
+            "routing": routed_to_shared(),
+            "doc_files": [{ "key": "wiki", "relative_path": "docs/a.md", "content_hash": "h2",
+                            "first_item": 0, "item_count": 1, "alias_form": REPO_KEY }]
+        }));
+        assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+
+        let before = held(&[REPO_KEY, "wiki"]);
+        assert_eq!(before["doc_skip"][REPO_KEY]["docs/a.md"], "h1");
+        assert_eq!(before["doc_skip"]["wiki"]["docs/a.md"], "h2");
+        assert_eq!(before["doc_skip_forms"]["wiki"]["docs/a.md"], REPO_KEY, "{before}");
+        assert!(before["doc_skip_forms"].get(REPO_KEY).is_none(), "{before}");
+
+        let migrate = |dry_run: bool| {
+            let resp = call(serde_json::json!({
+                "items": [],
+                "ingestion_run": run_at(&sha('a')),
+                "routing": routed_to_shared(),
+                "dry_run": dry_run,
+                "form_migration": {
+                    "files": [{
+                        "own": { "namespace": "wiki", "name": "P-1" },
+                        "path": { "namespace": REPO_KEY, "name": "docs/a.md" },
+                    }],
+                    "claimed": [{ "namespace": "wiki", "name": "P-1" }],
+                    "source_system": "wiki",
+                },
+            }));
+            assert_eq!(resp.status().as_u16(), 200, "{}", resp.text().unwrap());
+            resp.json::<serde_json::Value>().unwrap()["form_migration"].clone()
+        };
+        let dry = migrate(true);
+        assert_eq!(
+            (dry["targets"].as_u64(), dry["retired_nodes"].as_u64()),
+            (Some(1), Some(0)),
+            "{dry}"
+        );
+        assert_eq!(
+            held(&[REPO_KEY])["doc_skip"][REPO_KEY]["docs/a.md"],
+            "h1",
+            "a dry run clears nothing"
+        );
+
+        let real = migrate(false);
+        assert_eq!(
+            (real["retired_nodes"].as_u64(), real["edges"].as_u64()),
+            (Some(1), Some(1)),
+            "{real}"
+        );
+        let after = held(&[REPO_KEY, "wiki"]);
+        assert_eq!(
+            after["doc_skip"][REPO_KEY],
+            serde_json::json!({}),
+            "the retired page's entry is gone: {after}"
+        );
+        assert_eq!(
+            after["doc_skip"]["wiki"]["docs/a.md"], "h2",
+            "the live page keeps its entry"
+        );
     }
 
     #[test]

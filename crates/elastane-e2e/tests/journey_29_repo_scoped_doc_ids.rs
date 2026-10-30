@@ -8,7 +8,8 @@
 //!
 //! The journey covers two repos that hold the same doc path in one shared layer, the migration of a legacy node over a
 //! local database and a server, the liveness check, the repo-name and corpus-name requirements for shared tiers, the
-//! reserved markers, and a repo that requests several projects and names the one it writes.
+//! reserved markers, and a repo that requests several projects and names the one it writes. A file that gains or loses
+//! a frontmatter page ID has its other page retired the same way, locally and over a server.
 //!
 //! Scope guard: asserts on exit status, the run's JSON report, and the canonical IDs and `SUPERSEDES` edges in the
 //! database after the run. It does NOT inspect chunk text or embeddings.
@@ -161,8 +162,10 @@ fn a_legacy_node_is_retired_with_a_supersedes_edge_and_again_for_an_unchanged_fi
     let instance = local(&project);
 
     // With no origin and no `--repo-name`, a run into the principal's own layer keeps the legacy form.
+    // The step still runs for it, and finds no other page.
     let legacy = docs_json(&project, &repo, &instance, &["--bulk"]);
-    assert!(legacy.get("form_migration").is_none(), "{legacy}");
+    assert_eq!(count(&legacy, "/form_migration/files"), 1, "{legacy}");
+    assert_eq!(count(&legacy, "/form_migration/targets"), 0, "{legacy}");
     assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![LEGACY_GUIDE.to_owned()]);
 
     // The repo gains an origin. The file is unchanged, but its key changed, so it is written under its new ID and
@@ -273,6 +276,78 @@ fn a_file_whose_own_page_is_not_live_keeps_its_legacy_page() {
         vec![LEGACY_GUIDE.to_owned()],
         "one form always survives"
     );
+}
+
+/// `docs/guide.md` with a frontmatter page ID, and the ID-form ID of its section.
+const GUIDE_WITH_ID: &str = "---\npage_id: P-1\n---\n# Guide\n\nHow the web app works.\n";
+const ID_GUIDE: &str = "ingest:doc:wiki:P-1:guide";
+
+#[test]
+fn a_file_that_gains_and_then_loses_an_id_keeps_one_live_page() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let instance = local(&project);
+    let flags = ["--catch-up", "--source-system", "wiki"];
+
+    docs_json(&project, &repo, &instance, &flags);
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+
+    // The file gains an ID. Its path-form page is retired and linked to the page-ID page.
+    commit_file(&repo, "docs/guide.md", GUIDE_WITH_ID, "docs: add an id");
+    let gained = docs_json(&project, &repo, &instance, &flags);
+    assert_eq!(count(&gained, "/form_migration/targets"), 1, "{gained}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![ID_GUIDE.to_owned()]);
+    assert_eq!(
+        supersedes_edges(project.db_dir(), "e2e"),
+        vec![(ID_GUIDE.to_owned(), REPO_GUIDE.to_owned())]
+    );
+    assert_eq!(
+        live_property(project.db_dir(), "e2e", ID_GUIDE, "path_alias"),
+        Some(serde_json::json!("ingest:doc:@repo/github.com/acme/web:docs/guide.md"))
+    );
+
+    // The next run finds nothing to do, and skips the file.
+    let again = docs_json(&project, &repo, &instance, &flags);
+    assert_eq!(count(&again, "/processed"), 0, "{again}");
+    assert_eq!(count(&again, "/form_migration/targets"), 0, "{again}");
+
+    // The file loses the ID again, byte for byte as it was. Its old skip entry was cleared, so it is written again,
+    // and the page-ID page that carries its alias is retired.
+    commit_file(&repo, "docs/guide.md", GUIDE, "docs: drop the id");
+    let lost = docs_json(&project, &repo, &instance, &flags);
+    assert_eq!(count(&lost, "/processed"), 1, "the revert is not skipped: {lost}");
+    assert_eq!(count(&lost, "/form_migration/targets"), 1, "{lost}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+}
+
+#[test]
+fn a_server_run_retires_the_path_page_of_a_file_that_gained_an_id() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+    let flags = ["--catch-up", "--source-system", "wiki"];
+
+    docs_json(&project, &repo, &url, &flags);
+    commit_file(&repo, "docs/guide.md", GUIDE_WITH_ID, "docs: add an id");
+    let gained = docs_json(&project, &repo, &url, &flags);
+    assert_eq!(count(&gained, "/form_migration/targets"), 1, "{gained}");
+    assert_eq!(count(&gained, "/form_migration/edges"), 1, "{gained}");
+
+    // The server holds the form with the entry, so the unchanged page-ID file is skipped.
+    let again = docs_json(&project, &repo, &url, &flags);
+    assert_eq!(count(&again, "/processed"), 0, "{again}");
+    assert_eq!(count(&again, "/skipped"), 1, "{again}");
+
+    drop(serve);
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![ID_GUIDE.to_owned()]);
 }
 
 #[test]

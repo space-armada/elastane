@@ -7,11 +7,13 @@
 //! Writing a record is a write to the layer, so the caller authorizes it first. The add-batch handler has already done
 //! so for the batch the record rides on.
 
-use elastane_core::{LayerId, LayerRegistry};
+use std::collections::HashSet;
+
+use elastane_core::{DocSkipEntry, DocSkipRecord, LayerId, LayerRegistry};
 use elastane_engine::LayerStack;
 use elastane_protocol::{
-    CatchUpQuery, CatchUpState, DocFileDone, FormMigrationReport, FormMigrationRequest, IngestTipDto, IngestionRunMeta,
-    MemoryAddRequest, MemoryAddResponse, TipAdd,
+    CatchUpQuery, CatchUpState, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestTipDto,
+    IngestionRunMeta, MemoryAddRequest, MemoryAddResponse, TipAdd,
 };
 
 use crate::memory_ingest::IngestError;
@@ -27,6 +29,22 @@ const MAX_FIELD_BYTES: usize = 1024;
 const MAX_PATH_BYTES: usize = 2048;
 /// Longest content hash, in bytes.
 const MAX_HASH_BYTES: usize = 128;
+/// Most page IDs one form-migration request may claim. A run's whole set rides on every request of the run.
+pub(crate) const MAX_CLAIMED_PAGES: usize = 25_000;
+/// Most bytes the claimed page IDs of one form-migration request may take once serialized as JSON.
+const MAX_CLAIMED_BYTES: usize = 1024 * 1024;
+/// Most bytes the files of one form-migration request may take once serialized as JSON. A client splits a long listing
+/// by this as well as by count.
+pub(crate) const MAX_MIGRATION_FILE_BYTES: usize = 512 * 1024;
+/// The body limit the server's JSON extractor applies to a route that sets none, such as `/memory/add-batch`.
+const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
+// A request at both caps must fit the body limit, with room for the batch's other fields.
+const _: () = assert!(MAX_CLAIMED_BYTES + MAX_MIGRATION_FILE_BYTES + 256 * 1024 <= JSON_BODY_LIMIT);
+
+/// The size of a value once serialized as JSON, in bytes.
+pub(crate) fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
 
 /// Most doc keys one catch-up query may name.
 const MAX_CATCH_UP_KEYS: usize = 64;
@@ -52,11 +70,16 @@ pub(crate) fn check_catch_up_query(query: &CatchUpQuery) -> Result<(), IngestErr
 /// Reads the records a run asked for from the target layer's registration.
 ///
 /// A layer that is not registered yet, such as a principal's own layer before its first write, has none.
+///
+/// A skip entry is served only when its file still has a live section in the layer. A chunk that was retired since,
+/// by another form's migration or by an operator, makes its file changed. `live_files` reads the layer's live document
+/// files. It runs once, and only when some entry was found.
 pub(crate) fn load_catch_up(
     registry: &LayerRegistry,
     layer_id: &LayerId,
     query: &CatchUpQuery,
-) -> elastane_core::Result<CatchUpState> {
+    live_files: impl FnOnce() -> Result<HashSet<(String, String)>, IngestError>,
+) -> Result<CatchUpState, IngestError> {
     let tips = match query.repo.as_deref() {
         Some(repo) => registry
             .list_ingest_tips(layer_id, repo)?
@@ -68,11 +91,39 @@ pub(crate) fn load_catch_up(
             .collect(),
         None => Vec::new(),
     };
-    let mut doc_skip = std::collections::BTreeMap::new();
+    let mut held = Vec::with_capacity(query.doc_keys.len());
     for key in &query.doc_keys {
-        doc_skip.insert(key.clone(), registry.load_doc_skip(layer_id, key)?);
+        held.push((key, registry.load_doc_skip(layer_id, key)?));
     }
-    Ok(CatchUpState { tips, doc_skip })
+    let live = if held.iter().any(|(_, entries)| !entries.is_empty()) {
+        live_files()?
+    } else {
+        HashSet::new()
+    };
+    let mut doc_skip = std::collections::BTreeMap::new();
+    let mut doc_skip_forms = std::collections::BTreeMap::new();
+    for (key, entries) in held {
+        let mut hashes = std::collections::BTreeMap::new();
+        let mut forms = std::collections::BTreeMap::new();
+        for (relative_path, entry) in entries {
+            if !live.contains(&(key.clone(), relative_path.clone())) {
+                continue;
+            }
+            if let Some(form) = entry.form {
+                forms.insert(relative_path.clone(), form);
+            }
+            hashes.insert(relative_path, entry.hash);
+        }
+        if !forms.is_empty() {
+            doc_skip_forms.insert(key.clone(), forms);
+        }
+        doc_skip.insert(key.clone(), hashes);
+    }
+    Ok(CatchUpState {
+        tips,
+        doc_skip,
+        doc_skip_forms,
+    })
 }
 
 /// What a batch asks the server to record, checked against the batch before any item is written.
@@ -137,6 +188,16 @@ pub(crate) fn check_request(
                 file.relative_path.chars().take(64).collect::<String>()
             )));
         }
+        if file
+            .alias_form
+            .as_ref()
+            .is_some_and(|form| form.is_empty() || form.len() > MAX_FIELD_BYTES)
+        {
+            return Err(IngestError::Invalid(format!(
+                "doc file `{}` has an empty alias form or one over {MAX_FIELD_BYTES} bytes",
+                file.relative_path.chars().take(64).collect::<String>()
+            )));
+        }
         // A file with no chunks gets no entry. Sending it again costs nothing.
         if file.item_count == 0 {
             return Err(IngestError::Invalid(format!(
@@ -162,9 +223,32 @@ pub(crate) fn check_request(
     Ok(())
 }
 
-/// Refuses a form-migration step over the limits, before any page is read.
+/// Refuses a form-migration page that is empty, over the caps, or not colon-free.
 ///
 /// A page key becomes a prefix of doc IDs, which are split on `:`. A key that holds one could name another page.
+fn check_migration_page(key: &DocPageKey) -> Result<(), IngestError> {
+    if key.namespace.is_empty() || key.name.is_empty() {
+        return Err(IngestError::Invalid(
+            "a form-migration page needs a namespace and a name".to_string(),
+        ));
+    }
+    if key.namespace.len() > MAX_FIELD_BYTES || key.name.len() > MAX_PATH_BYTES {
+        return Err(IngestError::Invalid(format!(
+            "a form-migration page is over the limits ({MAX_FIELD_BYTES} bytes for a namespace, \
+             {MAX_PATH_BYTES} for a name): `{}`",
+            key.name.chars().take(64).collect::<String>()
+        )));
+    }
+    if key.namespace.contains(':') || key.name.contains(':') {
+        return Err(IngestError::Invalid(format!(
+            "a form-migration page must be colon-free, since `:` separates doc ID segments: `{}`",
+            key.name.chars().take(64).collect::<String>()
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a form-migration step over the limits, before any page is read.
 fn check_form_migration(migration: &FormMigrationRequest) -> Result<(), IngestError> {
     if migration.files.len() > MAX_MIGRATION_FILES {
         return Err(IngestError::Invalid(format!(
@@ -173,26 +257,34 @@ fn check_form_migration(migration: &FormMigrationRequest) -> Result<(), IngestEr
         )));
     }
     for file in &migration.files {
-        for key in [&file.own, &file.legacy] {
-            if key.namespace.is_empty() || key.name.is_empty() {
-                return Err(IngestError::Invalid(
-                    "a form-migration page needs a namespace and a name".to_string(),
-                ));
-            }
-            if key.namespace.len() > MAX_FIELD_BYTES || key.name.len() > MAX_PATH_BYTES {
-                return Err(IngestError::Invalid(format!(
-                    "a form-migration page is over the limits ({MAX_FIELD_BYTES} bytes for a namespace, \
-                     {MAX_PATH_BYTES} for a name): `{}`",
-                    key.name.chars().take(64).collect::<String>()
-                )));
-            }
-            if key.namespace.contains(':') || key.name.contains(':') {
-                return Err(IngestError::Invalid(format!(
-                    "a form-migration page must be colon-free, since `:` separates doc ID segments: `{}`",
-                    key.name.chars().take(64).collect::<String>()
-                )));
-            }
+        check_migration_page(&file.own)?;
+        for key in file.legacy.iter().chain(&file.path) {
+            check_migration_page(key)?;
         }
+    }
+    if migration.claimed.len() > MAX_CLAIMED_PAGES {
+        return Err(IngestError::Invalid(format!(
+            "{} claimed page IDs exceed the form-migration limit of {MAX_CLAIMED_PAGES} per request",
+            migration.claimed.len()
+        )));
+    }
+    for key in &migration.claimed {
+        check_migration_page(key)?;
+    }
+    let claimed_bytes = json_len(&migration.claimed);
+    if claimed_bytes > MAX_CLAIMED_BYTES {
+        return Err(IngestError::Invalid(format!(
+            "the claimed page IDs take {claimed_bytes} bytes, over the form-migration limit of {MAX_CLAIMED_BYTES}"
+        )));
+    }
+    if migration
+        .source_system
+        .as_ref()
+        .is_some_and(|system| system.is_empty() || system.len() > MAX_FIELD_BYTES)
+    {
+        return Err(IngestError::Invalid(format!(
+            "a form-migration source system is empty or over the limit of {MAX_FIELD_BYTES} bytes"
+        )));
     }
     Ok(())
 }
@@ -287,8 +379,12 @@ pub(crate) fn check_run_revision(
 ///
 /// The server's add-batch handler and a local run both call it, so neither disagrees about what is retired. The caller
 /// has authorized the write to `layer_id`. With `dry_run` it reports the targets and writes nothing.
+///
+/// A page the step retires loses its skip entry, so the file is read as changed if its old content comes back. So does
+/// a file whose own page is not live.
 pub(crate) fn migrate_forms(
     stack: &LayerStack,
+    registry: &LayerRegistry,
     layer_id: &LayerId,
     migration: &FormMigrationRequest,
     dry_run: bool,
@@ -297,13 +393,16 @@ pub(crate) fn migrate_forms(
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
         .as_millis() as i64;
-    Ok(elastane_engine::form_migration::migrate_forms(
-        stack,
-        layer_id.as_str(),
-        &migration.files,
-        dry_run,
-        now_ms,
-    )?)
+    let outcome = elastane_engine::form_migration::migrate_forms(stack, layer_id.as_str(), migration, dry_run, now_ms)?;
+    // The retire is done. One call per key clears its entries, since each call scans the key's rows.
+    let mut by_key: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
+    for clear in &outcome.clear_skip {
+        by_key.entry(&clear.key).or_default().push(clear.relative_path.clone());
+    }
+    for (key, relative_paths) in by_key {
+        registry.delete_doc_skips(layer_id, key, &relative_paths)?;
+    }
+    Ok(outcome.report)
 }
 
 /// What a batch recorded.
@@ -328,7 +427,7 @@ pub(crate) fn record(
 ) -> Result<Recorded, IngestError> {
     let mut recorded = Recorded::default();
 
-    let landed: Vec<(String, String, String)> = doc_files
+    let landed: Vec<DocSkipRecord> = doc_files
         .iter()
         .filter(|file| {
             let prefix = doc_id_prefix(&file.key);
@@ -341,7 +440,14 @@ pub(crate) fn record(
                             .all(|result| result.rejection.is_none() && result.canonical_id.starts_with(&prefix))
                 })
         })
-        .map(|file| (file.key.clone(), file.relative_path.clone(), file.content_hash.clone()))
+        .map(|file| DocSkipRecord {
+            key: file.key.clone(),
+            relative_path: file.relative_path.clone(),
+            entry: DocSkipEntry {
+                hash: file.content_hash.clone(),
+                form: file.alias_form.clone(),
+            },
+        })
         .collect();
     if !landed.is_empty() {
         recorded.doc_files = registry.store_doc_skip(layer_id, &landed)?;
@@ -387,6 +493,7 @@ mod tests {
             content_hash: format!("hash-of-{path}"),
             first_item: first,
             item_count: count,
+            alias_form: None,
         }
     }
 
@@ -444,6 +551,20 @@ mod tests {
         let skip = registry.load_doc_skip(&layer, "docs").unwrap();
         assert!(skip.contains_key("clean.md"));
         assert!(!skip.contains_key("leaky.md"), "a rejected chunk blocks the skip entry");
+    }
+
+    #[test]
+    fn a_skip_entry_records_the_alias_form_the_file_was_chunked_with() {
+        let (registry, layer) = registry_with_layer();
+        let file = DocFileDone {
+            alias_form: Some("@repo/github.com/o/r".to_string()),
+            ..done("docs", "a.md", 0, 1)
+        };
+
+        record(&registry, &layer, None, &[file], &[landed()]).unwrap();
+
+        let held = registry.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(held["a.md"].form.as_deref(), Some("@repo/github.com/o/r"));
     }
 
     #[test]
@@ -576,11 +697,85 @@ mod tests {
                 repo: Some("github.com/o/r".to_string()),
                 doc_keys: vec!["docs".to_string()],
             },
+            || panic!("no entry was found, so no liveness is read"),
         )
         .unwrap();
         assert_eq!(state.tips.len(), 1);
         assert_eq!(state.tips[0].known_missing, vec![sha('1')]);
         assert!(state.doc_skip["docs"].is_empty());
+    }
+
+    fn query(keys: &[&str]) -> CatchUpQuery {
+        CatchUpQuery {
+            repo: None,
+            doc_keys: keys.iter().map(|key| key.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_catch_up_serves_only_the_entries_whose_file_is_live() {
+        let (registry, layer) = registry_with_layer();
+        let formed = DocFileDone {
+            alias_form: Some("@repo/r".to_string()),
+            ..done("wiki", "gone.md", 1, 1)
+        };
+        let files = [done("docs", "live.md", 0, 1), formed, done("docs", "retired.md", 2, 1)];
+        let wiki_chunk = MemoryAddResponse {
+            canonical_id: "ingest:doc:wiki:P-1:intro".to_string(),
+            ..landed()
+        };
+        record(&registry, &layer, None, &files, &[landed(), wiki_chunk, landed()]).unwrap();
+        let live = HashSet::from([("docs".to_string(), "live.md".to_string())]);
+
+        let state = load_catch_up(&registry, &layer, &query(&["docs", "wiki"]), || Ok(live)).unwrap();
+
+        assert_eq!(state.doc_skip["docs"].keys().collect::<Vec<_>>(), ["live.md"]);
+        assert!(state.doc_skip["wiki"].is_empty(), "a file with no live page is changed");
+        assert!(state.doc_skip_forms.is_empty(), "a dropped entry leaves no form");
+
+        let live = HashSet::from([("wiki".to_string(), "gone.md".to_string())]);
+        let state = load_catch_up(&registry, &layer, &query(&["wiki"]), || Ok(live)).unwrap();
+        assert_eq!(state.doc_skip_forms["wiki"]["gone.md"], "@repo/r");
+    }
+
+    #[test]
+    fn a_form_migration_clears_the_skip_entry_of_each_page_it_retires() {
+        use elastane_core::{Layer, LayerId as Id, Priority};
+        use elastane_layer::SeparateDbLayer;
+
+        let (registry, layer) = registry_with_layer();
+        let files = [done("docs", "a.md", 0, 1), done("@repo/r", "docs/a.md", 1, 1)];
+        let repo_chunk = MemoryAddResponse {
+            canonical_id: "ingest:doc:@repo/r:docs/a.md:intro".to_string(),
+            ..landed()
+        };
+        record(&registry, &layer, None, &files, &[landed(), repo_chunk]).unwrap();
+        let grafeo_layer = SeparateDbLayer::new_in_memory(Id::new("alice").unwrap(), Priority::new(0));
+        for id in ["ingest:doc:docs:a.md:intro", "ingest:doc:@repo/r:docs/a.md:intro"] {
+            let props =
+                std::collections::HashMap::from([("canonical_id".to_owned(), grafeo::Value::String(id.into()))]);
+            grafeo_layer.insert_node("Memory", props).unwrap();
+        }
+        let mut stack = LayerStack::new();
+        stack.add_layer(Box::new(grafeo_layer));
+        let request = migration(vec![(page("@repo/r", "docs/a.md"), page("docs", "a.md"))]);
+
+        let dry = migrate_forms(&stack, &registry, &layer, &request, true).unwrap();
+        assert_eq!(dry.targets, 1);
+        assert_eq!(
+            registry.load_doc_skip(&layer, "docs").unwrap().len(),
+            1,
+            "a dry run clears nothing"
+        );
+
+        let report = migrate_forms(&stack, &registry, &layer, &request, false).unwrap();
+        assert_eq!(report.retired_nodes, 1);
+        assert!(registry.load_doc_skip(&layer, "docs").unwrap().is_empty());
+        assert_eq!(
+            registry.load_doc_skip(&layer, "@repo/r").unwrap().len(),
+            1,
+            "the live page keeps its entry"
+        );
     }
 
     #[test]
@@ -630,8 +825,83 @@ mod tests {
         FormMigrationRequest {
             files: files
                 .into_iter()
-                .map(|(own, legacy)| MigratedFile { own, legacy })
+                .map(|(own, legacy)| MigratedFile {
+                    own,
+                    legacy: Some(legacy),
+                    path: None,
+                })
                 .collect(),
+            claimed: Vec::new(),
+            source_system: None,
+        }
+    }
+
+    #[test]
+    fn the_widened_fields_stay_within_the_limits() {
+        let wide = |path: DocPageKey, claimed: Vec<DocPageKey>, source_system: Option<String>| FormMigrationRequest {
+            files: vec![MigratedFile {
+                own: page("wiki", "P-1"),
+                legacy: None,
+                path: Some(path),
+            }],
+            claimed,
+            source_system,
+        };
+        let ok = wide(
+            page("@repo/r", "a.md"),
+            vec![page("wiki", "P-1")],
+            Some("wiki".to_string()),
+        );
+        assert!(check_request(None, &[], Some(&ok), 0, true, None).is_ok());
+
+        let at_cap: Vec<DocPageKey> = (0..MAX_CLAIMED_PAGES)
+            .map(|n| page("wiki", &format!("P-{n}")))
+            .collect();
+        let at_cap = wide(page("@repo/r", "a.md"), at_cap, None);
+        assert!(check_request(None, &[], Some(&at_cap), 0, true, None).is_ok());
+
+        let over_count: Vec<DocPageKey> = (0..=MAX_CLAIMED_PAGES)
+            .map(|n| page("wiki", &format!("P-{n}")))
+            .collect();
+        let over_bytes: Vec<DocPageKey> = (0..MAX_CLAIMED_BYTES / MAX_PATH_BYTES + 1)
+            .map(|n| page("wiki", &format!("{n:0>w$}", w = MAX_PATH_BYTES)))
+            .collect();
+        // The cap is on the serialized size, so a set that fits by count can still be over.
+        let at_byte_cap = |extra: usize| {
+            let mut keys: Vec<DocPageKey> = Vec::new();
+            while json_len(&keys) + 1024 < MAX_CLAIMED_BYTES {
+                keys.push(page("wiki", &format!("{:0>w$}", keys.len(), w = 900)));
+            }
+            // Grow the last name until the serialized set sits exactly `extra` bytes past the cap.
+            let slack = (MAX_CLAIMED_BYTES + extra) - json_len(&keys);
+            let last = keys.last_mut().unwrap();
+            last.name.push_str(&"x".repeat(slack));
+            keys
+        };
+        let exactly_at = wide(page("@repo/r", "a.md"), at_byte_cap(0), None);
+        assert_eq!(json_len(&exactly_at.claimed), MAX_CLAIMED_BYTES);
+        assert!(check_request(None, &[], Some(&exactly_at), 0, true, None).is_ok());
+        let one_past = wide(page("@repo/r", "a.md"), at_byte_cap(1), None);
+        assert!(matches!(
+            check_request(None, &[], Some(&one_past), 0, true, None),
+            Err(IngestError::Invalid(_))
+        ));
+        for bad in [
+            wide(page("@repo/r", "a:b.md"), vec![], None),
+            wide(page("", "a.md"), vec![], None),
+            wide(page("@repo/r", "a.md"), vec![page("wiki", "P:1")], None),
+            wide(page("@repo/r", "a.md"), over_count, None),
+            wide(page("@repo/r", "a.md"), over_bytes, None),
+            wide(page("@repo/r", "a.md"), vec![], Some(String::new())),
+        ] {
+            assert!(
+                matches!(
+                    check_request(None, &[], Some(&bad), 0, true, None),
+                    Err(IngestError::Invalid(_))
+                ),
+                "{:?}",
+                bad.source_system
+            );
         }
     }
 
