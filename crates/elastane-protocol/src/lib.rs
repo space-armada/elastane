@@ -666,8 +666,9 @@ pub struct PageBacklinksResponse {
     /// Pass as `after` for the next page. Absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_after: Option<String>,
-    /// Live sections of the scanned citing versions that carry no `cites` list, so their links are unknown. A full
-    /// re-ingest adds it.
+    /// Live sections with no `cites` list in the chosen version of every decidable page the scan holds, so their links
+    /// are unknown. The target's page and the pages before the cursor count, so it is the same on every cursor page. A
+    /// full re-ingest adds it.
     #[serde(default)]
     pub sections_without_cites: usize,
     /// Pages the call passed over because their version cannot be decided. `page_get` fails for each.

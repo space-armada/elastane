@@ -17,7 +17,7 @@ use elastane_core::{PageNamespace, parse_section_id, slug_segment};
 use elastane_engine::lineage::find_page_predecessors;
 use tracing::debug;
 
-use super::links::{Citation, CitationStatus, LinkRef, LinkResolver, MatchKind, Origin};
+use super::links::{Citation, CitationStatus, LinkRef, LinkResolver, MatchKind, Origin, file_names_of};
 use super::{
     Holder, PAGE_LIST_DEFAULT_LIMIT, PAGE_LIST_MAX_LIMIT, PageContext, PageError, PageScan, ScanDepth, SectionPlan,
     UndecidablePage, Version, choose, load_scan_at, page_title_and_url, plan_sections, resolve_target, supplying_chunk,
@@ -83,7 +83,8 @@ pub(crate) struct Backlinks {
     pub rows: Vec<BacklinkRow>,
     /// Pass this as `after` for the next page. `None` on the last page.
     pub next_after: Option<String>,
-    /// Live sections of the scanned citing versions that carry no `cites` list. Their links are unknown.
+    /// Live sections without a `cites` list in the chosen version of every decidable page the scan holds. That includes
+    /// the target's page and the pages before the cursor, so it is the same on every cursor page. Their links are unknown.
     pub sections_without_cites: usize,
     /// Pages the call passed over because their version cannot be decided.
     pub undecidable: Vec<UndecidablePage>,
@@ -257,26 +258,9 @@ fn add_key_names(page_key: &str, names: &mut BTreeSet<String>) {
         (PageNamespace::WikiPage, _) => {
             names.insert(parsed.first_segment.to_lowercase());
         }
-        (PageNamespace::IngestDoc, Some(path)) => add_path_names(&path.to_lowercase(), names),
+        (PageNamespace::IngestDoc, Some(path)) => names.extend(file_names_of(&path.to_lowercase())),
         (PageNamespace::IngestDoc, None) => {}
     }
-}
-
-/// Adds a lowercase path, each tail of it that starts after a `/`, and each of those without `.md`, and the file stem.
-fn add_path_names(path: &str, names: &mut BTreeSet<String>) {
-    let mut rest = path;
-    loop {
-        names.insert(rest.to_owned());
-        if let Some(bare) = rest.strip_suffix(".md") {
-            names.insert(bare.to_owned());
-        }
-        match rest.split_once('/') {
-            Some((_, tail)) => rest = tail,
-            None => break,
-        }
-    }
-    let base = path.rsplit('/').next().unwrap_or(path);
-    names.insert(base.rsplit_once('.').map_or(base, |(stem, _)| stem).to_owned());
 }
 
 /// The entries of a section's chunks, in chunk order, with exact repeats dropped.
@@ -303,7 +287,9 @@ fn section_origin(plan: &SectionPlan<'_>) -> Origin {
     )
 }
 
-/// Live sections without a `cites` list, over the citing versions a call reads.
+/// Live sections without a `cites` list, over the chosen version of every decidable page in the scan.
+///
+/// The target's page and the pages before the cursor are counted. The count does not depend on `after` or the limit.
 fn sections_without_cites(scan: &PageScan, layer: Option<&str>) -> usize {
     scan.page_keys()
         .into_iter()
@@ -483,6 +469,7 @@ mod tests {
     use elastane_layer::SeparateDbLayer;
     use grafeo::Value;
 
+    use super::super::links::link_refs;
     use super::*;
 
     const GUIDE: &str = "ingest:doc:docs:guide.md";
@@ -664,6 +651,93 @@ mod tests {
         assert_eq!(keys(&found), vec!["ingest:doc:docs:a.md", "ingest:doc:docs:b.md"]);
         assert_eq!(found.rows[0].entries[0].match_kind, Some(MatchKind::Filename));
         assert_eq!(found.rows[1].entries[0].match_kind, Some(MatchKind::Alias));
+    }
+
+    /// The prefilter may say yes to an entry that resolves elsewhere. It may never say no to one that resolves here.
+    #[test]
+    fn every_name_the_resolver_accepts_passes_the_prefilter() {
+        let stack = stack();
+        let doc = "ingest:doc:docs:Notes/Deep/Intro Guide.md";
+        let wiki = "wiki:page:my-page";
+        let aliases = elastane_core::json_to_grafeo(serde_json::json!(["Start Here"]));
+        put(
+            &stack,
+            "shared",
+            &format!("{doc}:intro"),
+            Some(vec![]),
+            &[("frontmatter.aliases", aliases)],
+        );
+        put(&stack, "shared", &format!("{wiki}:intro"), Some(vec![]), &[]);
+        put(&stack, "shared", "ingest:doc:docs:citer.md:one", Some(vec![]), &[]);
+
+        let visible: Vec<String> = vec!["alice".into(), "shared".into(), "team".into()];
+        let ctx = PageContext {
+            actor: "tester",
+            stack: &stack,
+            visible: &visible,
+            writable_layer: None,
+        };
+        let scan = load_scan_at(&ctx, ScanDepth::Links).unwrap();
+        let mut resolver = LinkResolver::unbounded(&ctx, &scan);
+        let doc_origin = Origin::of("ingest:doc:docs:citer.md:one", None, false);
+        let cases = [
+            (
+                doc,
+                doc_origin,
+                vec![
+                    "Intro Guide",
+                    "intro guide",
+                    "INTRO GUIDE.MD",
+                    "Deep/Intro Guide",
+                    "deep/intro guide.md",
+                    "Notes/Deep/Intro Guide.md",
+                    "notes/deep/intro guide",
+                    " Intro Guide ",
+                    "Start Here",
+                    "start here",
+                    "Intro",
+                ],
+            ),
+            (
+                wiki,
+                Origin::Wiki,
+                vec!["My Page", "my-page", "MY-PAGE", "my  page", "My_Page", "unrelated"],
+            ),
+        ];
+
+        let mut accepted = 0;
+        for (key, origin, names) in cases {
+            let target = Target::read(&ctx, &scan, key, None).unwrap();
+            for name in names {
+                let value = elastane_core::json_to_grafeo(serde_json::json!([wiki_link(name)]));
+                let links = link_refs(Some(&value));
+                let found = resolver.resolve(&links[0], &origin).unwrap();
+                if found.page.as_deref() == Some(key) {
+                    accepted += 1;
+                    assert!(target.could_name(&links[0]), "the resolver takes `{name}` for {key}");
+                }
+            }
+        }
+        assert!(
+            accepted >= 10,
+            "only {accepted} names resolved, so the test proves little"
+        );
+    }
+
+    #[test]
+    fn the_prefilter_and_the_resolver_read_one_set_of_file_names() {
+        let names = file_names_of("notes/deep/guide.v2.md");
+        for expected in [
+            "notes/deep/guide.v2.md",
+            "notes/deep/guide.v2",
+            "deep/guide.v2.md",
+            "deep/guide.v2",
+            "guide.v2.md",
+            "guide.v2",
+        ] {
+            assert!(names.contains(expected), "{expected} is missing from {names:?}");
+        }
+        assert!(!names.contains("notes/deep"), "a directory is not a file name");
     }
 
     #[test]

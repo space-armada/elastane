@@ -294,10 +294,33 @@ struct IndexedPage {
     key: String,
     /// The first keying segment of the path keys it answers in, or [`WIKI_PAGE_ID_PREFIX`] for a wiki page.
     namespace: String,
-    /// The lowercased path of a document page. A wiki page has none.
-    path: Option<String>,
+    /// The names a file-name link can use for a document page, from [`file_names_of`]. A wiki page has none.
+    file_names: BTreeSet<String>,
     /// The lowercased, trimmed names its frontmatter declares.
     aliases: Vec<String>,
+}
+
+/// The names a file-name link can use for a document path.
+///
+/// `path` is lowercase. A name matches when the path equals it or ends in `/` and it, with or without the `.md` the path
+/// ends in, or when it is the file stem. This one function is the whole rule. The backlinks prefilter reads the same
+/// set, so it can never reject a name that the resolver would accept.
+pub(super) fn file_names_of(path: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut rest = path;
+    loop {
+        names.insert(rest.to_owned());
+        if let Some(bare) = rest.strip_suffix(".md") {
+            names.insert(bare.to_owned());
+        }
+        match rest.split_once('/') {
+            Some((_, tail)) => rest = tail,
+            None => break,
+        }
+    }
+    let base = path.rsplit('/').next().unwrap_or(path);
+    names.insert(base.rsplit_once('.').map_or(base, |(stem, _)| stem).to_owned());
+    names
 }
 
 /// The pages of a scan, indexed by what link steps look up. It is built from each page's chosen version, once.
@@ -357,7 +380,7 @@ impl LinkIndex {
             index.pages.push(IndexedPage {
                 key: key.to_owned(),
                 namespace,
-                path,
+                file_names: path.as_deref().map(file_names_of).unwrap_or_default(),
                 aliases,
             });
         }
@@ -367,19 +390,9 @@ impl LinkIndex {
     /// The pages of `namespace` whose path ends in the name, or whose file stem is the name.
     fn filename_matches(&self, namespace: &str, name: &str) -> Vec<String> {
         let name = name.to_lowercase();
-        let with_ext = format!("{name}.md");
         self.pages
             .iter()
-            .filter(|page| page.namespace == namespace)
-            .filter(|page| {
-                let Some(path) = page.path.as_deref() else {
-                    return false;
-                };
-                let ends_in = |tail: &str| path == tail || path.ends_with(&format!("/{tail}"));
-                let base = path.rsplit('/').next().unwrap_or(path);
-                let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
-                ends_in(&name) || ends_in(&with_ext) || stem == name
-            })
+            .filter(|page| page.namespace == namespace && page.file_names.contains(&name))
             .map(|page| page.key.clone())
             .collect()
     }

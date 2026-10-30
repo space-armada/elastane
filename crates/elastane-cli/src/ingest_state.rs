@@ -7,10 +7,9 @@
 //! Writing a record is a write to the layer, so the caller authorizes it first. The add-batch handler has already done
 //! so for the batch the record rides on.
 
-use std::collections::HashSet;
-
 use elastane_core::{DocSkipEntry, DocSkipRecord, LayerId, LayerRegistry};
 use elastane_engine::LayerStack;
+use elastane_engine::form_migration::LiveDocFiles;
 use elastane_protocol::{
     CatchUpQuery, CatchUpState, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestTipDto,
     IngestionRunMeta, MemoryAddRequest, MemoryAddResponse, TipAdd,
@@ -78,7 +77,7 @@ pub(crate) fn load_catch_up(
     registry: &LayerRegistry,
     layer_id: &LayerId,
     query: &CatchUpQuery,
-    live_files: impl FnOnce() -> Result<HashSet<(String, String)>, IngestError>,
+    live_files: impl FnOnce() -> Result<LiveDocFiles, IngestError>,
 ) -> Result<CatchUpState, IngestError> {
     let tips = match query.repo.as_deref() {
         Some(repo) => registry
@@ -98,7 +97,7 @@ pub(crate) fn load_catch_up(
     let live = if held.iter().any(|(_, entries)| !entries.is_empty()) {
         live_files()?
     } else {
-        HashSet::new()
+        LiveDocFiles::default()
     };
     let mut doc_skip = std::collections::BTreeMap::new();
     let mut doc_skip_forms = std::collections::BTreeMap::new();
@@ -106,7 +105,7 @@ pub(crate) fn load_catch_up(
         let mut hashes = std::collections::BTreeMap::new();
         let mut forms = std::collections::BTreeMap::new();
         for (relative_path, entry) in entries {
-            if !live.contains(&(key.clone(), relative_path.clone())) {
+            if !live.serves(key, &relative_path, entry.form.is_some()) {
                 continue;
             }
             if let Some(form) = entry.form {
@@ -462,7 +461,7 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashSet};
 
     use elastane_core::{TierConfigMap, TierHierarchy, TierName};
     use elastane_protocol::{DocPageKey, MemoryAddRejection, MigratedFile};
@@ -725,7 +724,10 @@ mod tests {
             ..landed()
         };
         record(&registry, &layer, None, &files, &[landed(), wiki_chunk, landed()]).unwrap();
-        let live = HashSet::from([("docs".to_string(), "live.md".to_string())]);
+        let live = LiveDocFiles::new(
+            HashSet::from([("docs".to_string(), "live.md".to_string())]),
+            HashSet::new(),
+        );
 
         let state = load_catch_up(&registry, &layer, &query(&["docs", "wiki"]), || Ok(live)).unwrap();
 
@@ -733,7 +735,10 @@ mod tests {
         assert!(state.doc_skip["wiki"].is_empty(), "a file with no live page is changed");
         assert!(state.doc_skip_forms.is_empty(), "a dropped entry leaves no form");
 
-        let live = HashSet::from([("wiki".to_string(), "gone.md".to_string())]);
+        let live = LiveDocFiles::new(
+            HashSet::new(),
+            HashSet::from([("wiki".to_string(), "gone.md".to_string())]),
+        );
         let state = load_catch_up(&registry, &layer, &query(&["wiki"]), || Ok(live)).unwrap();
         assert_eq!(state.doc_skip_forms["wiki"]["gone.md"], "@repo/r");
     }

@@ -23,6 +23,7 @@ use grafeo::Value;
 use regex::Regex;
 use tracing::warn;
 
+use crate::page_links::carries_cites;
 use crate::slug::slug_heading;
 use crate::{CliError, CliResult, instance, transport};
 
@@ -215,7 +216,7 @@ fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool
             chunks.push(DocChunk {
                 canonical_id: cid,
                 body: string_col(row.get(1)).unwrap_or_default(),
-                has_cites: matches!(row.get(2), Some(Value::List(_))),
+                has_cites: carries_cites(row.get(2)),
             });
         }
         chunks

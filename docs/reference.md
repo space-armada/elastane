@@ -672,7 +672,8 @@ on live chunks that already carry `cites`, which a full re-ingest adds. Chunks
 without `cites` keep their link edges until then. It then seeds tokens. Last, it
 retires every link placeholder that no live node points at, including ones left
 by a re-ingest or an interrupted run. A layer with no `cites` chunk is left
-alone. Rerunning changes nothing more. `--dry-run` reports the counts and writes nothing.
+alone. Rerunning changes nothing more. `--dry-run` reports the counts and writes
+nothing.
 
 ```
 elastane db crossref [NAME] (--layer ID | --all-layers) [--no-links] [--dry-run]

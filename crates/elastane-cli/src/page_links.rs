@@ -29,6 +29,14 @@ use serde_json::{Value, json};
 /// The chunk metadata key holding a section's link entries, as a list of maps.
 pub(crate) const CITES_KEY: &str = "cites";
 
+/// Whether a stored `cites` value is a list, even an empty one.
+///
+/// A chunk with a list was extracted, and one without was written before links were or by a client that does not write
+/// them.
+pub(crate) fn carries_cites(value: Option<&grafeo::Value>) -> bool {
+    matches!(value, Some(grafeo::Value::List(_)))
+}
+
 /// The scheme of a citation link.
 const CITE_SCHEME: &str = "elastane:";
 

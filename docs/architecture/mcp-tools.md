@@ -356,9 +356,12 @@ it. `target_live` is false in that reply.
 A section ID returns the entries whose fragment or `elastane:` address resolves
 to that section. A page key returns both kinds.
 
-The reply counts the live sections that carry no `cites` list, over every page
-it read. Their links are unknown, so they cannot be returned. A full re-ingest
-adds the list.
+The reply counts the live sections that carry no `cites` list. It counts the
+version that a read of each page picks, or that `layer` names, for every page the
+scan holds. That includes the target's own page, pages that link to nothing, and
+pages before the cursor, so the count is the same on every cursor page. A page
+whose version cannot be decided is left out. Their links are unknown, so they
+cannot be returned. A full re-ingest adds the list.
 
 Pass `next_after` back as `after` for the next page. The scan covers every
 layer on every call, and the cursor and limit bound only the resolving. A call
@@ -773,7 +776,7 @@ same authorization as [`page_publish`](#page_publish).
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `slug` | yes | The page's name |
-| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get`, `page_list` or an earlier write reply for the copy in the layer you act on |
+| `to_version` | yes | The version token of the version to bring back. Take it from a `page_get` or an earlier write reply for the copy in the layer you act on |
 | `expected_version` | yes | The version token of the copy in the layer you act on now, or `absent` after a `page_delete` |
 | `layer` | no | The layer to restore the page in. Omit it for your own writable layer |
 

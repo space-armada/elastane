@@ -22,7 +22,7 @@ use grafeo::Value;
 use tracing::{debug, warn};
 
 use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
-use crate::page_links::CITES_KEY;
+use crate::page_links::{CITES_KEY, carries_cites};
 use crate::page_write_service::{LayerPageTokens, PAGE_FRONTMATTER_KEY, layer_page_token};
 
 mod backlinks;
@@ -362,7 +362,7 @@ fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> 
             path_alias: text_of(row.get(7)),
             page_id_form: text_of(row.get(8)).is_some(),
             aliases: aliases_of(row.get(9)),
-            has_cites: matches!(row.get(10), Some(Value::List(_))),
+            has_cites: carries_cites(row.get(10)),
             links: if depth == ScanDepth::Links {
                 links::link_refs(row.get(10))
             } else {
@@ -1457,7 +1457,7 @@ fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a
         heading_path_list,
         heading_path: text_of(properties.get("heading_path")),
         links: links::link_refs(properties.get(CITES_KEY)),
-        has_cites: matches!(properties.get(CITES_KEY), Some(Value::List(_))),
+        has_cites: carries_cites(properties.get(CITES_KEY)),
         path_alias: text_of(properties.get("path_alias")),
         page_id_form: text_of(properties.get("source_page_id")).is_some(),
     })

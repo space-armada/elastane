@@ -354,25 +354,64 @@ fn skip_entry_of(file: &MigratedFile, target: &DocPageKey, kind: TargetKind) -> 
     }
 }
 
-/// The document files with a live section in the layer, as `(doc key, relative path)`.
+/// The document files with a live section in a layer, in the two ways a skip entry can name one.
 ///
-/// The doc key is the first segment of the section IDs and the path is the section's `source_file`. A skip entry names
-/// a file the same way, so an entry whose file is not in this set stands for chunks that are no longer live. A layer
-/// that is not in the stack holds none.
-pub fn live_doc_files(stack: &LayerStack, layer_id: &str) -> Result<HashSet<(String, String)>> {
+/// A skip entry is filed under a doc key, which is the first segment of the section IDs, and a relative path. An entry
+/// whose file is not live stands for chunks that are no longer live.
+///
+/// A path-form page is keyed by its path, so its liveness is read from the section ID alone. A caller cannot set it on
+/// another file's behalf. A page-ID page carries no path in its ID, so its file is read from the stored `source_file`.
+/// A caller can set that on any note, which can keep a stale page-ID entry served.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LiveDocFiles {
+    /// `(first segment, second segment)` of every live document section.
+    by_page: HashSet<(String, String)>,
+    /// `(first segment, source_file)` of every live document section that stores a file.
+    by_source_file: HashSet<(String, String)>,
+}
+
+impl LiveDocFiles {
+    /// Builds the set from its two parts.
+    pub fn new(by_page: HashSet<(String, String)>, by_source_file: HashSet<(String, String)>) -> Self {
+        Self {
+            by_page,
+            by_source_file,
+        }
+    }
+
+    /// Whether the file a skip entry names still has a live page.
+    ///
+    /// An entry that records an alias form belongs to a page-ID file, so only the stored `source_file` can place it. An
+    /// entry with no form is a path-form file's, and the section IDs place it. An older client also writes a page-ID
+    /// file's entry with no form. That entry reads as not live and its file as changed, which costs a re-chunk and
+    /// loses nothing.
+    pub fn serves(&self, key: &str, relative_path: &str, has_form: bool) -> bool {
+        let set = if has_form { &self.by_source_file } else { &self.by_page };
+        set.contains(&(key.to_owned(), relative_path.to_owned()))
+    }
+}
+
+/// The document files with a live section in the layer. A layer that is not in the stack holds none.
+pub fn live_doc_files(stack: &LayerStack, layer_id: &str) -> Result<LiveDocFiles> {
     let Some(layer) = stack.get_layer(layer_id) else {
-        return Ok(HashSet::new());
+        return Ok(LiveDocFiles::default());
     };
     let result =
         layer.execute_query("MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.source_file")?;
-    let mut files = HashSet::new();
+    let mut files = LiveDocFiles::default();
     for row in result.rows() {
-        let (Some(Value::String(canonical_id)), Some(Value::String(source_file))) = (row.first(), row.get(1)) else {
+        let Some(Value::String(canonical_id)) = row.first() else {
             continue;
         };
-        if let Some((page, _)) = doc_page_of(canonical_id) {
-            files.insert((page.namespace, source_file.to_string()));
+        let Some((page, _)) = doc_page_of(canonical_id) else {
+            continue;
+        };
+        if let Some(Value::String(source_file)) = row.get(1) {
+            files
+                .by_source_file
+                .insert((page.namespace.clone(), source_file.to_string()));
         }
+        files.by_page.insert((page.namespace, page.name));
     }
     Ok(files)
 }
@@ -799,13 +838,39 @@ mod tests {
 
         let files = live_doc_files(&stack, LAYER).unwrap();
 
-        assert_eq!(
-            files,
-            HashSet::from([
-                (REPO.to_owned(), "docs/a.md".to_owned()),
-                ("wiki".to_owned(), "docs/a.md".to_owned()),
-            ])
+        assert!(
+            files.serves(REPO, "docs/a.md", false),
+            "a path-form page is placed by its ID"
         );
-        assert!(live_doc_files(&stack, "nowhere").unwrap().is_empty());
+        assert!(files.serves("docs", "b.md", false), "no stored file is needed for it");
+        assert!(
+            files.serves("wiki", "docs/a.md", true),
+            "a page-ID page is placed by its stored file"
+        );
+        assert!(!files.serves("wiki", "x.md", true));
+        assert!(
+            !files.serves("docs", "b.md", true),
+            "an entry with a form is not placed by an ID"
+        );
+        assert!(
+            !live_doc_files(&stack, "nowhere")
+                .unwrap()
+                .serves(REPO, "docs/a.md", false)
+        );
+    }
+
+    #[test]
+    fn a_forged_source_file_does_not_keep_a_path_form_entry_served() {
+        // A note under the doc key names a file that has no page of its own.
+        let stack = stack_with_props(&[(NEW_INTRO, None, Some("docs/gone.md"))]);
+
+        let files = live_doc_files(&stack, LAYER).unwrap();
+
+        assert!(!files.serves(REPO, "gone.md", false));
+        assert!(!files.serves(REPO, "docs/gone.md", false));
+        assert!(
+            files.serves(REPO, "docs/gone.md", true),
+            "a page-ID entry still trusts the stored file"
+        );
     }
 }
