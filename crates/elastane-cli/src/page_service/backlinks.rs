@@ -1,9 +1,9 @@
 //! Backlinks: the pages that link to a page or a section.
 //!
-//! A link lives on its citing section as a `cites` entry, so nothing stores the reverse direction. A backlinks call reads
-//! the entries of every live section in every visible layer, keeps the ones that could name the target, and resolves
-//! those through the same resolver that `page_get` uses. An entry counts when it resolves to the target, or when it is
-//! ambiguous among pages that include it, or when it is retired and the target supersedes what it named.
+//! A link lives on its citing section as a `cites` entry, so nothing stores the reverse direction. A backlinks call
+//! reads the entries of every live section in every visible layer, keeps the ones that could name the target, and
+//! resolves those through the same resolver that `page_get` uses. An entry counts when it resolves to the target, or
+//! when it is ambiguous among pages that include it, or when it is retired and the target supersedes what it named.
 //!
 //! Only the version of a citing page that a page read would pick is read, or the named layer's version. A shadowed
 //! draft is therefore invisible to a default call, as it is to a search.
@@ -84,7 +84,8 @@ pub(crate) struct Backlinks {
     /// Pass this as `after` for the next page. `None` on the last page.
     pub next_after: Option<String>,
     /// Live sections without a `cites` list in the chosen version of every decidable page the scan holds. That includes
-    /// the target's page and the pages before the cursor, so it is the same on every cursor page. Their links are unknown.
+    /// the target's page and the pages before the cursor, so it is the same on every cursor page. Those sections'
+    /// links are unknown.
     pub sections_without_cites: usize,
     /// Pages the call passed over because their version cannot be decided.
     pub undecidable: Vec<UndecidablePage>,

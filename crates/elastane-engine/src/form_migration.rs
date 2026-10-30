@@ -13,10 +13,10 @@
 //! - every page-ID page whose `path_alias` equals the key the run mints.
 //!
 //! A target is retired only when the file's own page has live chunks in the layer, checked in the same pass that
-//! retires. That keeps one form alive whatever order checkouts on different commits run in. The file's own page is never
-//! a target, and neither is a page another file in the run owns or a page ID the run claims. An alias matches only the
-//! key the run mints. A legacy-form key is a directory basename that unrelated sources can share, so it matches only in
-//! the run's `source_system`.
+//! retires. That keeps one form alive whatever order checkouts on different commits run in. The file's own page is
+//! never a target, and neither is a page another file in the run owns or a page ID the run claims. An alias matches
+//! only the key the run mints. A legacy-form key is a directory basename that unrelated sources can share, so it
+//! matches only in the run's `source_system`.
 //!
 //! Each new section is linked to the old section with the same anchor by a `SUPERSEDES` edge, in the direction the
 //! lineage edge convention sets. The edge is written before the retire. Both ends are pinned to the live copy, and the
@@ -189,7 +189,8 @@ fn targets_of(
     let Some(path) = &file.path else {
         return targets;
     };
-    // A page-ID file's own page differs from the path page. A path-form file's is the path page, which `protected` holds.
+    // A page-ID file's own page differs from the path page. A path-form file's is the path page, which `protected`
+    // holds.
     add(path, TargetKind::Path);
     if let Some(holders) = by_alias.get(&alias_of(path)) {
         let anywhere = is_scoped_first_segment(&path.namespace);

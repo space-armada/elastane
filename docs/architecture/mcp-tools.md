@@ -121,8 +121,8 @@ as `frontmatter.summary`, `frontmatter.description`, `first_paragraph` or `none`
 A page whose text cannot be read has no summary and the source `unreadable`, and
 the listing still succeeds.
 A frontmatter value that is not a string counts as absent. The paragraph is the
-first blank-line-delimited block that is not a list, fence, table, HTML block,
-heading, or image or badge line. The search reads at most 8 sections, and skips a
+first blank-line-delimited block that is not a list, fence, indented code, table,
+HTML block, heading, image or badge line, link definition or thematic break. The search reads at most 8 sections, and skips a
 section whose text came back unstripped. A line is cut to 200 characters, at the
 last word boundary. Nothing is stored. Each call reads the summary again from the
 chosen version, and a page set from frontmatter has no paragraph read.

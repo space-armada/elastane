@@ -8803,8 +8803,8 @@ async fn memory_add_batch(
         .map_err(map_ingest_error)?;
     }
 
-    // Retire the pages of a file's other forms once the file's own page is live. The request is routed, so the layer is the
-    // routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
+    // Retire the pages of a file's other forms once the file's own page is live. The request is routed, so the layer is
+    // the routed one, and the batch was authorized above. A dry run reports the targets and retires nothing.
     let form_migration = match (request.form_migration.as_ref(), routed.as_ref()) {
         (Some(migration), Some(_)) => {
             let registry = manager
