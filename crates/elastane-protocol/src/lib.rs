@@ -1452,6 +1452,9 @@ pub struct MemoryStatsRequest {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryStatsResponse {
+    /// Layers refusing writes until the server restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fenced_layers: Vec<String>,
     pub total_memories: u64,
     pub per_layer: Vec<LayerStatsDto>,
     /// The bytes the timeline database holds on disk. Absent when the server has none yet.
@@ -1461,6 +1464,9 @@ pub struct MemoryStatsResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerStatsDto {
+    /// Durable page audit entries still waiting for the timeline copier.
+    #[serde(default)]
+    pub pending_page_audit: u64,
     pub layer_id: LayerId,
     /// Live nodes.
     pub count: u64,

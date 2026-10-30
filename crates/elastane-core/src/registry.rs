@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::Database as GrafeoDB;
 use elastane_secret_scanner::{
     Allowlist, AllowlistPatternKind, CompiledAllowlistEntry, DEFAULT_CONTEXT_CHARS, SecretScanPolicy,
 };
-use grafeo::{Config, GrafeoDB, Value};
+use grafeo::{Config, Value};
 
 use crate::routing::{
     SHARED_LAYER_ID_PREFIX, first_rule_targeting_missing_tier, is_shared_layer_id, rule_set_warnings, selectors_overlap,

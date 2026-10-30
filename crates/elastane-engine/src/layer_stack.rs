@@ -123,9 +123,10 @@ fn fetch_through_page_filter<T>(
 /// lookup. Priority ordering is not maintained here; it is only checked when
 /// validating the direction of a transfer.
 pub struct LayerStack {
-    layers: HashMap<String, Box<dyn Layer>>,
+    layers: HashMap<String, Arc<dyn Layer>>,
     conflict_policy: ConflictPolicy,
     timeline: Option<Arc<Timeline>>,
+    pub(crate) outbox: Option<crate::write_transaction::OutboxSink>,
     /// Grant provenance to stamp on the changelog entries of the next mutation,
     /// set by the caller when an explicit write grant authorized the write.
     /// Request-scoped: the stack is rebuilt per request, so this never leaks
@@ -177,11 +178,66 @@ impl LayerStack {
             layers: HashMap::new(),
             conflict_policy: ConflictPolicy::default(),
             timeline: None,
+            outbox: None,
             write_provenance: None,
             tier_configs: TierConfigMap::new(),
             layer_tier_map: HashMap::new(),
             context_tree: None,
             materialization_guards: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Borrows the complete stack exclusively while the target layer owns a write transaction.
+    ///
+    /// ```compile_fail
+    /// let mut stack = elastane_engine::LayerStack::new();
+    /// let write = stack.begin_write("layer", 1).unwrap();
+    /// stack.get_layer("layer");
+    /// write.commit().unwrap();
+    /// ```
+    pub fn begin_write(&mut self, layer_id: &str, write_time: i64) -> Result<crate::LayerStackWrite<'_>> {
+        let target = self
+            .get_layer(layer_id)
+            .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?
+            .begin_write()?;
+        let mut layers = self.layers.clone();
+        layers.insert(layer_id.into(), Arc::from(target));
+        let stack = Self {
+            layers,
+            conflict_policy: self.conflict_policy.clone(),
+            timeline: self.timeline.clone(),
+            outbox: self
+                .timeline
+                .as_ref()
+                .map(|_| crate::write_transaction::OutboxSink::new(layer_id, write_time)),
+            write_provenance: self.write_provenance.clone(),
+            tier_configs: self.tier_configs.clone(),
+            layer_tier_map: self.layer_tier_map.clone(),
+            context_tree: self.context_tree.clone(),
+            materialization_guards: Mutex::new(HashSet::new()),
+        };
+        Ok(crate::LayerStackWrite {
+            stack,
+            _owner: self,
+            layer_id: layer_id.into(),
+        })
+    }
+
+    pub fn sync_layer(&self, layer_id: &str) -> Result<()> {
+        self.get_layer(layer_id)
+            .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?
+            .sync_log()?;
+        Ok(())
+    }
+
+    pub fn drain_page_outbox(&self, layer_id: &str) -> Result<u64> {
+        match &self.timeline {
+            Some(timeline) => crate::drain_outbox(
+                self.get_layer(layer_id)
+                    .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?,
+                timeline,
+            ),
+            None => Ok(0),
         }
     }
 
@@ -227,7 +283,7 @@ impl LayerStack {
     /// If a layer with the same ID already exists, it is replaced.
     pub fn add_layer(&mut self, layer: Box<dyn Layer>) {
         let key = layer.id().as_str().to_owned();
-        self.layers.insert(key, layer);
+        self.layers.insert(key, Arc::from(layer));
     }
 
     /// Adds a layer to the stack with its associated tier name.
@@ -237,7 +293,7 @@ impl LayerStack {
     pub fn add_layer_with_tier(&mut self, layer: Box<dyn Layer>, tier: TierName) {
         let key = layer.id().as_str().to_owned();
         self.layer_tier_map.insert(key.clone(), tier);
-        self.layers.insert(key, layer);
+        self.layers.insert(key, Arc::from(layer));
     }
 
     /// Returns a reference to the layer with the given ID, if present.
@@ -822,6 +878,19 @@ impl LayerStack {
     ) where
         F: FnOnce() -> Option<serde_json::Value>,
     {
+        if let Some(sink) = &self.outbox {
+            let layer = self.get_layer(&sink.layer_id).expect("outbox target exists");
+            sink.record(
+                layer,
+                actor,
+                action,
+                entity_id,
+                before,
+                after(),
+                self.write_provenance.clone(),
+            );
+            return;
+        }
         if let Some(ref timeline) = self.timeline
             && let Err(e) = timeline.record(
                 actor,

@@ -41,7 +41,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use grafeo::GrafeoDB;
+use elastane_core::Database as GrafeoDB;
 use grafeo_common::types::EpochId;
 use serde::{Deserialize, Serialize};
 
@@ -260,9 +260,13 @@ pub(crate) fn run_round(
 }
 
 fn full_one(name: &str, db: &GrafeoDB, dir: &Path) -> Result<DbBackupOutcome> {
-    let seg = db.backup_full(dir).map_err(|e| Error::BackupFailed {
-        db: name.to_owned(),
-        reason: e.to_string(),
+    db.ensure_writable().map_err(elastane_core::Error::from)?;
+    let seg = db.backup_full(dir).map_err(|e| {
+        db.observe_error(&e);
+        Error::BackupFailed {
+            db: name.to_owned(),
+            reason: e.to_string(),
+        }
     })?;
     Ok(DbBackupOutcome {
         db_name: name.to_owned(),
@@ -275,7 +279,12 @@ fn full_one(name: &str, db: &GrafeoDB, dir: &Path) -> Result<DbBackupOutcome> {
 }
 
 fn incremental_one(name: &str, db: &GrafeoDB, dir: &Path, previous: Option<&ChainRound>) -> Result<DbBackupOutcome> {
-    match db.backup_incremental(dir) {
+    db.ensure_writable().map_err(elastane_core::Error::from)?;
+    let result = db.backup_incremental(dir);
+    if let Err(error) = &result {
+        db.observe_error(error);
+    }
+    match result {
         Ok(seg) => Ok(DbBackupOutcome {
             db_name: name.to_owned(),
             kind: RoundKind::Incremental,
@@ -357,7 +366,7 @@ pub fn restore_chain_to_round(
     for (db_name, epoch) in &target.epochs {
         let chain_dir = backup_root.join(db_name);
         let out = staging.join(format!("{db_name}.grafeo"));
-        GrafeoDB::restore_to_epoch(&chain_dir, EpochId(*epoch), &out).map_err(|e| Error::RestoreFailed {
+        grafeo::GrafeoDB::restore_to_epoch(&chain_dir, EpochId(*epoch), &out).map_err(|e| Error::RestoreFailed {
             db: db_name.clone(),
             reason: e.to_string(),
         })?;

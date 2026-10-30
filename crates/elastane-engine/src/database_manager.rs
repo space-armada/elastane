@@ -4,8 +4,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use elastane_core::Database as GrafeoDB;
 use fs2::FileExt;
-use grafeo::{GrafeoDB, Value};
+use grafeo::Value;
 
 use elastane_core::{
     ActivationContext, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, LayerRegistration, LayerRegistry,
@@ -56,6 +57,7 @@ pub(crate) const SENTINEL_LABEL: &str = "_ElastaneMeta";
 /// [`open`](Self::open) constructor uses the `{layer_id}.grafeo` naming.
 pub struct DatabaseManager {
     base_dir: PathBuf,
+    fence_group: Arc<elastane_core::FenceGroup>,
     _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
     timeline_db: Option<Arc<GrafeoDB>>,
@@ -147,6 +149,7 @@ impl DatabaseManager {
         Ok(Self {
             base_dir,
             _lock_file: lock_file,
+            fence_group: Arc::new(elastane_core::FenceGroup::default()),
             databases: HashMap::new(),
             timeline_db: None,
             registry: None,
@@ -186,6 +189,7 @@ impl DatabaseManager {
         let mut manager = Self {
             base_dir,
             _lock_file: lock_file,
+            fence_group: Arc::new(elastane_core::FenceGroup::default()),
             databases,
             timeline_db: None,
             registry: Some(registry),
@@ -238,6 +242,7 @@ impl DatabaseManager {
         Ok(Self {
             base_dir,
             _lock_file: lock_file,
+            fence_group: Arc::new(elastane_core::FenceGroup::default()),
             databases,
             timeline_db: None,
             registry: Some(registry),
@@ -253,12 +258,16 @@ impl DatabaseManager {
     /// costs a repeat. The timeline is opened only for a layer that holds a
     /// certification that conversion cannot fix, and only when one exists.
     fn bring_layers_to_current_fingerprint_rule(&mut self) -> Result<()> {
+        self.connect_fences();
         let mut layer_ids: Vec<String> = self.databases.keys().cloned().collect();
         layer_ids.sort();
         for id in layer_ids {
             let layer_id = LayerId::new(&id)?;
             let db = Arc::clone(&self.databases[&id]);
-            let report = crate::certification_rule::bring_layer_current(&db, &layer_id, || {
+            if db.fence_cause().is_some() {
+                continue;
+            }
+            let report = match crate::certification_rule::bring_layer_current(&db, &layer_id, || {
                 let exists = self.timeline_db.is_some()
                     || self.base_dir.join(TIMELINE_FILENAME).exists()
                     || self.base_dir.join(LEGACY_TIMELINE_FILENAME).exists();
@@ -267,7 +276,13 @@ impl DatabaseManager {
                 }
                 let timeline_db = self.open_timeline()?;
                 Ok(Some(elastane_timeline::Timeline::from_db(timeline_db)?))
-            })?;
+            }) {
+                Ok(report) => report,
+                Err(error) => {
+                    db.fence(format!("startup write failed: {error}"));
+                    continue;
+                }
+            };
             if report.left_stale > 0 || report.recovery_failed {
                 tracing::warn!(
                     layer = %layer_id,
@@ -304,6 +319,7 @@ impl DatabaseManager {
         Ok(Self {
             base_dir,
             _lock_file: lock_file,
+            fence_group: Arc::new(elastane_core::FenceGroup::default()),
             databases: HashMap::new(),
             timeline_db: None,
             registry: Some(registry),
@@ -338,12 +354,13 @@ impl DatabaseManager {
         for reg in registry.list_layers()? {
             let db_path = base_dir.join(&reg.filename);
             Self::validate_path_containment(base_dir, &db_path)?;
-            let db = Arc::new(
-                elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
-                    path: db_path.display().to_string(),
-                    reason: e.to_string(),
-                })?,
-            );
+            let db =
+                Arc::new(
+                    elastane_core::open_database_or_fenced(&db_path).map_err(|e| Error::DatabaseOpenFailed {
+                        path: db_path.display().to_string(),
+                        reason: e.to_string(),
+                    })?,
+                );
             databases.insert(reg.layer_id.as_str().to_owned(), db);
         }
         Ok(databases)
@@ -365,7 +382,9 @@ impl DatabaseManager {
         parent_layer_id: Option<&LayerId>,
         selectors: &BTreeMap<String, String>,
     ) -> Result<Arc<GrafeoDB>> {
+        self.connect_fences();
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        registry.db().ensure_writable().map_err(elastane_core::Error::from)?;
 
         // Lock-on-first-use: persist hierarchy if not yet stored.
         if let Some(ref hierarchy) = self.hierarchy
@@ -381,6 +400,11 @@ impl DatabaseManager {
         let db_path = self.base_dir.join(&registration.filename);
         Self::validate_path_containment(&self.base_dir, &db_path)?;
 
+        // Publish the registration durably before attempting the layer's first
+        // write. A cut-back sentinel failure must not leave an acknowledged
+        // retry pointing at a registration that can disappear on restart.
+        registry.db().sync_log().map_err(elastane_core::Error::from)?;
+
         // Open database.
         let db = Arc::new(
             elastane_core::open_database(&db_path).map_err(|e| Error::DatabaseOpenFailed {
@@ -389,10 +413,15 @@ impl DatabaseManager {
             })?,
         );
 
-        // Sentinel node.
-        Self::create_sentinel_node(&db, layer_id, name, registration.created_at)?;
-
-        self.databases.insert(layer_id.as_str().to_owned(), Arc::clone(&db));
+        db.attach_fence_group(Arc::clone(&self.fence_group), false);
+        Self::initialize_layer(
+            &mut self.databases,
+            Arc::clone(&db),
+            layer_id,
+            name,
+            registration.created_at,
+        )?;
+        db.sync_log().map_err(elastane_core::Error::from)?;
         Ok(db)
     }
 
@@ -445,9 +474,13 @@ impl DatabaseManager {
                     expected_selectors: selectors_text(selectors),
                 });
             }
-            let db = self.get_layer(layer_id).ok_or_else(|| Error::LayerNotRegistered {
-                id: layer_id.as_str().to_owned(),
-            })?;
+            let db = if create_if_missing {
+                self.complete_layer_initialization(layer_id)?
+            } else {
+                self.get_layer(layer_id).ok_or_else(|| Error::LayerNotRegistered {
+                    id: layer_id.to_string(),
+                })?
+            };
             return Ok(EnsuredLayer::Existing {
                 layer_id: layer_id.clone(),
                 db,
@@ -468,6 +501,37 @@ impl DatabaseManager {
             tier: tier.clone(),
             db,
         })
+    }
+
+    /// Finishes provisioning before an actual write to a registered layer.
+    /// A prior refusal can leave a registration without an opened database or
+    /// sentinel. Retrying is safe and does not create another registration.
+    pub fn complete_layer_initialization(&mut self, layer_id: &LayerId) -> Result<Arc<GrafeoDB>> {
+        self.connect_fences();
+        let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let found = registry.get_layer(layer_id)?.ok_or_else(|| Error::LayerNotRegistered {
+            id: layer_id.to_string(),
+        })?;
+        registry.db().ensure_writable().map_err(elastane_core::Error::from)?;
+        registry.db().sync_log().map_err(elastane_core::Error::from)?;
+        let db = match self.get_layer(layer_id) {
+            Some(db) => db,
+            None => {
+                let db = self.open_db(&found.filename)?;
+                self.databases.insert(layer_id.to_string(), Arc::clone(&db));
+                db
+            }
+        };
+        db.ensure_writable().map_err(elastane_core::Error::from)?;
+        if db
+            .execute("MATCH (n:_ElastaneMeta) RETURN n LIMIT 1")
+            .map_err(elastane_core::Error::from)?
+            .is_empty()
+        {
+            Self::create_sentinel_node(&db, layer_id, &found.name, found.created_at)?;
+            db.sync_log().map_err(elastane_core::Error::from)?;
+        }
+        Ok(db)
     }
 
     /// Validates a shared-tier layer creation without applying it.
@@ -636,10 +700,17 @@ impl DatabaseManager {
             .map_err(|e| Error::Core(e.into()))?
             .rows()
             .len();
+        let outbox = db
+            .session()
+            .execute("MATCH (n:_ElastaneOutbox) RETURN n")
+            .map_err(elastane_core::Error::from)?
+            .rows()
+            .len();
         let held = db
             .node_count()
             .map_err(|e| Error::Core(e.into()))?
-            .saturating_sub(sentinels);
+            .saturating_sub(sentinels)
+            .saturating_sub(outbox);
         if held > 0 {
             return Err(Error::SharedLayerConflict {
                 reason: format!("layer `{layer_id}` holds {held} node(s). Only a layer with no data can be removed"),
@@ -667,6 +738,7 @@ impl DatabaseManager {
     /// open handle, and its file.
     pub fn remove_shared_layer(&mut self, layer_id: &LayerId) -> Result<SharedLayerRemoval> {
         let removal = self.plan_shared_layer_removal(layer_id)?;
+        self.drain_layer_outbox(layer_id)?;
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
         registry.delete_layer_grants(layer_id)?;
         registry.delete_layer_registration(layer_id)?;
@@ -693,6 +765,7 @@ impl DatabaseManager {
     /// Each layer's priority is derived from its tier position in the
     /// hierarchy. Requires a registry and hierarchy.
     pub fn build_layer_stack(&self) -> Result<LayerStack> {
+        self.connect_fences();
         let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
 
@@ -784,6 +857,7 @@ impl DatabaseManager {
 
     /// Returns the database for a managed layer, or `None` if not yet opened.
     pub fn get_layer(&self, id: &LayerId) -> Option<Arc<GrafeoDB>> {
+        self.connect_fences();
         self.databases.get(id.as_str()).cloned()
     }
 
@@ -802,12 +876,14 @@ impl DatabaseManager {
     /// error if the database cannot be opened. If the timeline database is
     /// already open, returns the existing instance.
     pub fn open_timeline(&mut self) -> Result<Arc<GrafeoDB>> {
+        self.connect_fences();
         if let Some(ref db) = self.timeline_db {
             return Ok(Arc::clone(db));
         }
 
         let filename = resolve_db_path(&self.base_dir, TIMELINE_FILENAME, LEGACY_TIMELINE_FILENAME);
         let db = self.open_db_at(&filename)?;
+        db.attach_fence_group(Arc::clone(&self.fence_group), true);
         self.timeline_db = Some(Arc::clone(&db));
         Ok(db)
     }
@@ -840,6 +916,7 @@ impl DatabaseManager {
 
     /// Returns the layer registry, or `None` if opened without one.
     pub fn registry(&self) -> Option<&LayerRegistry> {
+        self.connect_fences();
         self.registry.as_ref()
     }
 
@@ -1032,7 +1109,15 @@ impl DatabaseManager {
         backup_root: &Path,
         kind: crate::backup::RoundKind,
     ) -> Result<crate::backup::BackupRoundReport> {
+        self.connect_fences();
+        for db in self.databases.values() {
+            db.ensure_writable().map_err(elastane_core::Error::from)?;
+        }
+        if let Some(db) = &self.timeline_db {
+            db.ensure_writable().map_err(elastane_core::Error::from)?;
+        }
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        registry.db().ensure_writable().map_err(elastane_core::Error::from)?;
 
         let mut dbs: Vec<(String, &GrafeoDB)> = Vec::new();
         dbs.push((crate::backup::db_name_from_filename(REGISTRY_FILENAME), registry.db()));
@@ -1059,6 +1144,71 @@ impl DatabaseManager {
             .unwrap_or_default();
 
         crate::backup::run_round(backup_root, &source_slug, kind, &dbs)
+    }
+
+    fn connect_fences(&self) {
+        if let Some(registry) = &self.registry {
+            registry.db().attach_fence_group(Arc::clone(&self.fence_group), true);
+        }
+        for db in self.databases.values() {
+            db.attach_fence_group(Arc::clone(&self.fence_group), false);
+        }
+        if let Some(db) = &self.timeline_db {
+            db.attach_fence_group(Arc::clone(&self.fence_group), true);
+        }
+    }
+
+    pub fn fenced_layers(&self) -> Vec<String> {
+        self.connect_fences();
+        let mut ids: Vec<_> = self
+            .databases
+            .iter()
+            .filter(|(_, db)| db.fence_cause().is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn drain_layer_outbox(&mut self, id: &LayerId) -> Result<u64> {
+        let db = self
+            .get_layer(id)
+            .ok_or_else(|| Error::LayerNotFound { id: id.to_string() })?;
+        db.ensure_writable().map_err(elastane_core::Error::from)?;
+        let layer = SeparateDbLayer::from_db(db, id.clone(), elastane_core::Priority::new(0));
+        if crate::pending_outbox_count(&layer)? == 0 {
+            return Ok(0);
+        }
+        let timeline = elastane_timeline::Timeline::from_db(self.open_timeline()?)?;
+        crate::drain_outbox(&layer, &timeline)
+    }
+
+    /// Server startup alone drains outboxes; backup and other offline opens never do.
+    pub fn drain_page_outboxes(&mut self) -> Result<()> {
+        if let Some(timeline) = self.existing_timeline()? {
+            timeline.ensure_writable().map_err(elastane_core::Error::from)?;
+        }
+        let mut ids: Vec<_> = self.databases.keys().cloned().collect();
+        ids.sort();
+        for id in &ids {
+            let db = Arc::clone(&self.databases[id]);
+            if db.fence_cause().is_some() {
+                continue;
+            }
+            let layer = SeparateDbLayer::from_db(db, LayerId::new(id)?, elastane_core::Priority::new(0));
+            if crate::pending_outbox_count(&layer)? > 0 {
+                self.open_timeline()?
+                    .ensure_writable()
+                    .map_err(elastane_core::Error::from)?;
+                break;
+            }
+        }
+        for id in ids {
+            if let Err(error) = self.drain_layer_outbox(&LayerId::new(&id).expect("registered layer ID")) {
+                tracing::error!(layer = %id, error = %error, "page audit outbox remains pending");
+            }
+        }
+        Ok(())
     }
 
     // ── Private helpers ───────────────────────────────────────────────
@@ -1120,6 +1270,7 @@ impl DatabaseManager {
             path: db_path.display().to_string(),
             reason: e.to_string(),
         })?;
+        db.attach_fence_group(Arc::clone(&self.fence_group), false);
         Ok(Arc::new(db))
     }
 
@@ -1149,6 +1300,17 @@ impl DatabaseManager {
         }
 
         Ok(())
+    }
+
+    fn initialize_layer(
+        databases: &mut HashMap<String, Arc<GrafeoDB>>,
+        db: Arc<GrafeoDB>,
+        layer_id: &LayerId,
+        name: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        databases.insert(layer_id.as_str().to_owned(), Arc::clone(&db));
+        Self::create_sentinel_node(&db, layer_id, name, created_at)
     }
 
     /// Inserts a sentinel `_ElastaneMeta` node into a layer database.
@@ -1347,5 +1509,113 @@ mod tests {
         fs::write(&lock_path, b"").unwrap();
 
         assert_eq!(read_lock_holder(&lock_path), None);
+    }
+
+    #[test]
+    fn an_existing_layer_retry_finishes_its_sentinel_initialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let tier = TierName::new("user").unwrap();
+        let mut manager =
+            DatabaseManager::open_with_registry(directory.path(), TierHierarchy::new(vec![tier.clone()]).unwrap())
+                .unwrap();
+        let id = LayerId::new("alice").unwrap();
+        let selectors = BTreeMap::from([("user".into(), "alice".into())]);
+        let registration = manager
+            .registry()
+            .unwrap()
+            .register_layer(&id, "alice", &tier, None, &selectors)
+            .unwrap();
+        let db = Arc::new(elastane_core::open_database(&directory.path().join(registration.filename)).unwrap());
+        let mut interruption = db.session();
+        interruption.begin_transaction().unwrap();
+        assert!(
+            DatabaseManager::initialize_layer(
+                &mut manager.databases,
+                Arc::clone(&db),
+                &id,
+                "alice",
+                registration.created_at
+            )
+            .is_err()
+        );
+        interruption.rollback().unwrap();
+        manager
+            .ensure_writable_layer(&id, "alice", &tier, None, &selectors, true)
+            .unwrap();
+        assert_eq!(db.execute("MATCH (n:_ElastaneMeta) RETURN n").unwrap().rows().len(), 1);
+        manager
+            .ensure_writable_layer(&id, "alice", &tier, None, &selectors, true)
+            .unwrap();
+        assert_eq!(db.execute("MATCH (n:_ElastaneMeta) RETURN n").unwrap().rows().len(), 1);
+        manager.registry().unwrap().db().fence("registry durability failed");
+        assert!(
+            manager
+                .ensure_writable_layer(&id, "alice", &tier, None, &selectors, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_post_open_timeline_query_failure_keeps_startup_reads_and_pending_audit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open(directory.path()).unwrap();
+        let id = LayerId::new("pages").unwrap();
+        let db = Arc::new(GrafeoDB::new_in_memory());
+        manager.databases.insert(id.to_string(), Arc::clone(&db));
+        let mut stack = crate::LayerStack::new();
+        stack.add_layer(Box::new(SeparateDbLayer::from_db(
+            Arc::clone(&db),
+            id.clone(),
+            elastane_core::Priority::new(0),
+        )));
+        let timeline = manager.open_timeline().unwrap();
+        stack.set_timeline(Arc::new(
+            elastane_timeline::Timeline::from_db(Arc::clone(&timeline)).unwrap(),
+        ));
+        let write = stack.begin_write("pages", 100).unwrap();
+        write
+            .insert_node_at(
+                "pages",
+                "Memory",
+                HashMap::from([
+                    ("canonical_id".into(), Value::String("section".into())),
+                    ("body".into(), Value::String("readable".into())),
+                ]),
+                "actor",
+                Some(100),
+            )
+            .unwrap();
+        write.commit().unwrap();
+        timeline
+            .execute("INSERT (:ChangelogEntry {entry_id: 1, entity_id: 'section', layer: 'pages', action: 'invalid'})")
+            .unwrap();
+        assert!(manager.drain_page_outboxes().is_ok());
+        let layer = stack.get_layer("pages").unwrap();
+        assert_eq!(crate::pending_outbox_count(layer).unwrap(), 1);
+        assert!(layer.node_by_canonical_id("section").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_failed_shared_timeline_open_stops_startup_outbox_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join(TIMELINE_FILENAME), b"invalid database image").unwrap();
+        let mut manager = DatabaseManager::open(directory.path()).unwrap();
+        assert!(manager.drain_page_outboxes().is_err());
+    }
+
+    #[test]
+    fn a_failed_initial_layer_write_keeps_the_fenced_handle() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open(directory.path()).unwrap();
+        let id = LayerId::new("failed").unwrap();
+        let db = Arc::new(GrafeoDB::new_in_memory());
+        db.fence("database parent directory sync failed");
+        assert!(DatabaseManager::initialize_layer(&mut manager.databases, db, &id, "failed", 1).is_err());
+        let retained = manager
+            .get_layer(&id)
+            .expect("a failed initial write must retain its handle");
+        assert!(retained.fence_cause().unwrap().contains("parent directory"));
+        assert!(retained.execute("MATCH (n) RETURN n").unwrap().is_empty());
+        assert!(retained.execute("INSERT (:Memory {canonical_id: 'refused'})").is_err());
     }
 }

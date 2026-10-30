@@ -12,7 +12,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use grafeo::{GrafeoDB, Value};
+use elastane_core::Database as GrafeoDB;
+use grafeo::Value;
 
 const ROLE_VAR: &str = "ELASTANE_OPEN_CRASH_ROLE";
 const DIR_VAR: &str = "ELASTANE_OPEN_CRASH_DIR";

@@ -111,6 +111,9 @@ pub struct WriteProvenance {
 /// layer it affected, what kind of action it was, and before/after snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangelogEntry {
+    /// Stable key of a transactional outbox entry; absent on older and ordinary events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_key: Option<String>,
     /// Monotonically increasing sequence number.
     pub id: u64,
     /// Wall-clock time when the entry was recorded.
@@ -195,6 +198,7 @@ mod tests {
     #[test]
     fn changelog_entry_fields() {
         let entry = ChangelogEntry {
+            outbox_key: None,
             id: 1,
             timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             actor: "alice".to_string(),

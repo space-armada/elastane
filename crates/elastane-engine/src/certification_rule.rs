@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 
-use grafeo::{GrafeoDB, Value};
+use elastane_core::Database as GrafeoDB;
+use grafeo::Value;
 use tracing::warn;
 
 use elastane_core::{

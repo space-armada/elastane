@@ -7,7 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use grafeo::{Config, GrafeoDB};
+use crate::Database as GrafeoDB;
+use grafeo::Config;
 use grafeo_common::storage::{SectionType, TierOverride};
 
 use crate::{Error, Result};
@@ -36,12 +37,32 @@ pub fn spill_dir_for(db_path: &Path) -> PathBuf {
 ///
 /// This does not cover an unclean exit while the returned handle is open.
 pub fn open_database(db_path: &Path) -> Result<GrafeoDB> {
-    open_with(db_path, Config::persistent(db_path))
+    let created = !db_path.exists();
+    let db = open_with(db_path, Config::persistent(db_path))?;
+    if created
+        && let Err(error) = std::fs::File::open(db_path.parent().unwrap_or_else(|| Path::new(".")))
+            .and_then(|directory| directory.sync_all())
+    {
+        db.fence(format!("database parent directory sync failed: {error}"));
+    }
+    Ok(db)
 }
 
 /// Opens a persistent database read-only with the vector store pinned to RAM.
 pub fn open_database_read_only(db_path: &Path) -> Result<GrafeoDB> {
     open_with(db_path, Config::read_only(db_path))
+}
+
+/// Serves a failed layer open read-only without losing acknowledged log contents.
+pub fn open_database_or_fenced(db_path: &Path) -> Result<GrafeoDB> {
+    match open_database(db_path) {
+        Ok(db) => Ok(db),
+        Err(error) => {
+            let db = open_database_read_only(db_path)?;
+            db.fence(format!("read-write open failed: {error}"));
+            Ok(db)
+        }
+    }
 }
 
 fn open_with(db_path: &Path, config: Config) -> Result<GrafeoDB> {
@@ -91,8 +112,11 @@ mod tests {
         assert!(db.buffer_manager().is_force_ram("section:VectorStore"));
 
         let embedding = vec![0.1_f32, 0.2, 0.3];
-        db.create_node_with_props(&["Memory"], [("embedding", grafeo::Value::from(embedding.as_slice()))])
-            .unwrap();
+        db.execute_with_params(
+            "INSERT (:Memory {embedding: $embedding})",
+            std::collections::HashMap::from([("embedding".into(), grafeo::Value::from(embedding.as_slice()))]),
+        )
+        .unwrap();
         drop(db);
 
         let spill = spill_dir_for(&path);

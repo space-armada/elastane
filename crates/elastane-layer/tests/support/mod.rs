@@ -481,21 +481,20 @@ impl<'a> Stmts<'a> {
 
 /// Everything a reader can tell apart about the page, ids and ordering aside.
 pub fn digest(db: &GrafeoDB) -> Vec<String> {
+    digest_with(|query| db.session().execute(query).expect("read page digest"))
+}
+
+pub fn digest_with(query: impl Fn(&str) -> grafeo::QueryResult) -> Vec<String> {
     let mut lines = Vec::new();
-    let nodes = db
-        .session()
-        .execute("MATCH (n:Memory) RETURN n.canonical_id, n.body, n.inserted_at, n.retired_at, n.last_ingested_at")
-        .expect("read the nodes");
+    let nodes =
+        query("MATCH (n:Memory) RETURN n.canonical_id, n.body, n.inserted_at, n.retired_at, n.last_ingested_at");
     for row in nodes.rows() {
         lines.push(format!("node {row:?}"));
     }
-    let edges = db
-        .session()
-        .execute(
-            "MATCH (a)-[r:SUPERSEDES]->(b) \
+    let edges = query(
+        "MATCH (a)-[r:SUPERSEDES]->(b) \
              RETURN a.canonical_id, a.inserted_at, b.canonical_id, b.inserted_at",
-        )
-        .expect("read the edges");
+    );
     for row in edges.rows() {
         lines.push(format!("edge {row:?}"));
     }

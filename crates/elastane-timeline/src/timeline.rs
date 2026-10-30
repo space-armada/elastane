@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use grafeo::{Config, GrafeoDB, Value};
+use elastane_core::Database as GrafeoDB;
+use grafeo::{Config, Value};
 
 use elastane_core::LayerId;
 
@@ -79,6 +80,18 @@ impl Timeline {
         &self.db
     }
 
+    pub fn sync_log(&self) -> Result<()> {
+        Ok(self.db.sync_log()?)
+    }
+
+    pub fn contains_outbox_key(&self, key: &str) -> Result<bool> {
+        let rows = self.db.session().execute_with_params(
+            "MATCH (n:ChangelogEntry {outbox_key: $key}) RETURN n.entry_id LIMIT 1",
+            HashMap::from([("key".into(), Value::String(key.into()))]),
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Returns a reference to the epoch-to-timestamp map.
     pub fn epoch_map(&self) -> &Mutex<EpochTimestampMap> {
         &self.epoch_map
@@ -100,8 +113,36 @@ impl Timeline {
         after: Option<serde_json::Value>,
         provenance: Option<WriteProvenance>,
     ) -> Result<ChangelogEntry> {
+        self.record_at(
+            actor,
+            layer,
+            action,
+            entity_kind,
+            entity_id,
+            before,
+            after,
+            provenance,
+            SystemTime::now(),
+            None,
+        )
+    }
+
+    /// Copies a committed event without changing its timestamp or stable deduplication key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_at(
+        &self,
+        actor: &str,
+        layer: &LayerId,
+        action: ChangeAction,
+        entity_kind: EntityKind,
+        entity_id: &str,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+        provenance: Option<WriteProvenance>,
+        timestamp: SystemTime,
+        outbox_key: Option<String>,
+    ) -> Result<ChangelogEntry> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let timestamp = SystemTime::now();
         let timestamp_ms = timestamp
             .duration_since(UNIX_EPOCH)
             .expect("system clock before Unix epoch")
@@ -256,6 +297,15 @@ impl Timeline {
             );
         }
 
+        if let Some(key) = &outbox_key {
+            add_param(
+                &mut prop_parts,
+                &mut params,
+                &mut param_idx,
+                "outbox_key",
+                Value::String(key.clone().into()),
+            );
+        }
         let props_str = prop_parts.join(", ");
         let query = format!("INSERT (:ChangelogEntry {{{props_str}}})");
 
@@ -269,6 +319,7 @@ impl Timeline {
         }
 
         Ok(ChangelogEntry {
+            outbox_key,
             id,
             timestamp,
             actor: actor.to_string(),
@@ -407,7 +458,7 @@ impl Timeline {
 /// Columns returned by all query methods, in fixed order.
 const RETURN_COLUMNS: &str = "n.entry_id, n.timestamp_ms, n.actor, n.layer, n.action, \
                               n.entity_kind, n.entity_id, n.before_json, n.after_json, \
-                              n.action_from_layer, n.action_to_layer, n.provenance_json";
+                              n.action_from_layer, n.action_to_layer, n.provenance_json, n.outbox_key";
 
 /// Converts a `SystemTime` to milliseconds since the Unix epoch.
 fn timestamp_to_ms(t: SystemTime) -> i64 {
@@ -497,7 +548,7 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 /// Number of columns [`RETURN_COLUMNS`] projects. [`entry_from_row`] reads the
 /// row by fixed position, so it verifies this width before indexing.
-const EXPECTED_COLUMN_COUNT: usize = 12;
+const EXPECTED_COLUMN_COUNT: usize = 13;
 
 /// Reconstructs a `ChangelogEntry` from a query result row.
 ///
@@ -551,6 +602,7 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
     let entity_kind: EntityKind = entity_kind_str.parse()?;
 
     Ok(ChangelogEntry {
+        outbox_key: value_as_str(&row[12]).map(str::to_owned),
         id,
         timestamp,
         actor,

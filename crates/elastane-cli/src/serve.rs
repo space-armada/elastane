@@ -89,11 +89,11 @@ use crate::page_service::{
     PageVersionFilter, PageView, whole_page_refusal,
 };
 use crate::page_write_service::{
-    DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageRenameOutcome, PageWriteError, PageWriteTarget,
-    PreparedSection, PublishRequest, PublishSource, PutStatus, RenameStatus, ScanSettings,
-    check_publish_into_absent_layer, check_put_into_absent_layer, commit_page_delete, commit_page_publish,
-    commit_page_put, commit_page_rename, commit_page_restore, plan_page_publish, plan_page_rename, plan_page_restore,
-    prepare_page_put, rescan_moved_sections,
+    DeleteStatus, PageDeleteOutcome, PagePutInput, PagePutOutcome, PageRenameOutcome, PageWriteCommitTarget,
+    PageWriteError, PageWriteTarget, PreparedSection, PublishRequest, PublishSource, PutStatus, RenameStatus,
+    ScanSettings, check_publish_into_absent_layer, check_put_into_absent_layer, commit_page_delete,
+    commit_page_publish, commit_page_put, commit_page_rename, commit_page_restore, plan_page_publish, plan_page_rename,
+    plan_page_restore, prepare_page_put, rescan_moved_sections,
 };
 use crate::routing::{
     RegistryPolicy, RouteFacts, RouteRefusal, RouteSource, WriteError, WriteScopeDecision, check_declared_target,
@@ -1025,7 +1025,10 @@ pub(crate) async fn router(
     bearer_header: Option<String>,
 ) -> Result<(Router, Arc<Mutex<DatabaseManager>>), String> {
     let backup_root = backup_dir.unwrap_or_else(|| default_backup_root(&db_dir));
-    let manager = open_manager(&db_dir)?;
+    let mut manager = open_manager(&db_dir)?;
+    manager
+        .drain_page_outboxes()
+        .map_err(|error| format!("recover page audit outboxes: {error}"))?;
 
     // A recorded local artifact digest must verify before serving. Unlike the
     // provider-build failures below, this is a hard startup failure: serving
@@ -4454,14 +4457,17 @@ fn ensure_request_writable_layer(
         )
         .map_err(map_error)?;
 
-    if let EnsuredLayer::Created { layer_id, tier, db } = &ensured {
-        // Startup `ensure_indexes` only declares the `Memory` text and vector
-        // indexes on layers that exist when the server boots. A layer created
-        // lazily on first write arrives after that pass, so its indexes must be
-        // declared here — otherwise nodes are persisted but never enter the
-        // search index and the write is silently unsearchable.
-        ensure_created_layer_indexes(db, layer_id, embedding_dims)?;
-
+    // Initialization can be interrupted after registration. A real retry must
+    // finish index declarations even when the manager now resolves Existing.
+    if create_if_missing {
+        match &ensured {
+            EnsuredLayer::Existing { layer_id, db } | EnsuredLayer::Created { layer_id, db, .. } => {
+                ensure_created_layer_indexes(db, layer_id, embedding_dims)?;
+            }
+            EnsuredLayer::WouldCreate { .. } => {}
+        }
+    }
+    if let EnsuredLayer::Created { layer_id, tier, .. } = &ensured {
         tracing::info!(
             layer_id = layer_id.as_str(),
             tier = tier.as_str(),
@@ -4472,20 +4478,30 @@ fn ensure_request_writable_layer(
     Ok(ensured)
 }
 
-/// Declares the `Memory` text and embedding indexes on a freshly created layer,
-/// mirroring startup [`ensure_indexes`] for the lazy create-on-first-write path.
+/// Completes missing `Memory` text and embedding indexes after provisioning,
+/// including a retry whose registration survived an interrupted first write.
 fn ensure_created_layer_indexes(
-    db: &grafeo::GrafeoDB,
+    db: &elastane_core::Database,
     layer_id: &LayerId,
     embedding_dims: Option<usize>,
 ) -> HandlerResult<()> {
-    db.create_text_index("Memory", "body").map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("text index on `{}`: {e}", layer_id.as_str()),
-        )
-    })?;
-    if let Some(dims) = embedding_dims {
+    if !db
+        .has_text_index("Memory", "body")
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    {
+        db.create_text_index("Memory", "body").map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("text index on `{}`: {e}", layer_id.as_str()),
+            )
+        })?;
+    }
+    if let Some(dims) = embedding_dims
+        && db
+            .vector_index("Memory", "embedding")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .is_none()
+    {
         db.create_vector_index("Memory", "embedding", Some(dims), Some("cosine"), None, None, None)
             .map_err(|e| {
                 (
@@ -7337,7 +7353,12 @@ fn map_page_write_error(error: PageWriteError) -> (StatusCode, String) {
         | PageWriteError::Unstamped { .. }
         | PageWriteError::DecreeBlocked(_) => StatusCode::CONFLICT,
         PageWriteError::NotHeld { .. } => StatusCode::NOT_FOUND,
-        PageWriteError::Embedding(_) | PageWriteError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PageWriteError::Fenced(_) => StatusCode::SERVICE_UNAVAILABLE,
+        PageWriteError::Embedding(_)
+        | PageWriteError::Storage(_)
+        | PageWriteError::RolledBack(_)
+        | PageWriteError::WrittenNotDurable(_)
+        | PageWriteError::WrittenAuditPending(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, error.message())
 }
@@ -7445,8 +7466,43 @@ fn provision_own_layer(
     auth: Option<&AuthenticatedUser>,
 ) -> HandlerResult<()> {
     let embedding_dims = state.embedding_provider.as_ref().map(|p| p.dimensions());
-    ensure_request_writable_layer(manager, auth, true, embedding_dims)?;
+    ensure_request_writable_layer(manager, auth, true, embedding_dims).map_err(|(status, message)| {
+        (
+            status,
+            format!("No page was written. Retry with the same token once writes resume: {message}"),
+        )
+    })?;
     Ok(())
+}
+
+/// A retained registration can bypass lazy provisioning on retry. Complete
+/// its durable metadata and indexes at every actual page commit adapter.
+fn complete_page_layer_initialization(
+    state: &AppState,
+    manager: &mut DatabaseManager,
+    layer_id: &LayerId,
+) -> HandlerResult<()> {
+    let registered = manager
+        .registry()
+        .ok_or_else(|| map_error(elastane_engine::Error::RegistryNotLoaded))?
+        .get_layer(layer_id)
+        .map_err(map_core_error)?
+        .is_some();
+    if !registered {
+        return Ok(());
+    }
+    let result = manager
+        .complete_layer_initialization(layer_id)
+        .map_err(map_error)
+        .and_then(|db| {
+            ensure_created_layer_indexes(&db, layer_id, state.embedding_provider.as_ref().map(|p| p.dimensions()))
+        });
+    result.map_err(|(status, message)| {
+        (
+            status,
+            format!("No page was written. Retry with the same token once writes resume: {message}"),
+        )
+    })
 }
 
 /// Writes a whole page into the caller's own writable layer. A thin adapter over the page write service.
@@ -7506,6 +7562,7 @@ async fn page_put(
         .map_err(map_page_write_error)?;
         provision_own_layer(&state, &mut manager, auth)?;
     }
+    complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7513,8 +7570,8 @@ async fn page_put(
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_put(
-        &PageWriteTarget {
-            stack: &stack,
+        &mut PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: layer_id.as_str(),
             actor: &actor,
         },
@@ -7574,6 +7631,7 @@ async fn page_delete(
     let write_provenance = check_page_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
     let actor = resolve_operator_identity(auth).identity;
 
+    complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7584,8 +7642,8 @@ async fn page_delete(
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_delete(
-        &PageWriteTarget {
-            stack: &stack,
+        &mut PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: layer_id.as_str(),
             actor: &actor,
         },
@@ -7729,6 +7787,7 @@ async fn page_rename(
     let mut manager = lock_manager(&state)?;
     let actor = resolve_operator_identity(auth).identity;
 
+    complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7736,8 +7795,8 @@ async fn page_rename(
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_rename(
-        &PageWriteTarget {
-            stack: &stack,
+        &mut PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: layer_id.as_str(),
             actor: &actor,
         },
@@ -7794,6 +7853,7 @@ async fn page_restore(
     let mut manager = lock_manager(&state)?;
     let actor = resolve_operator_identity(auth).identity;
 
+    complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7801,8 +7861,8 @@ async fn page_restore(
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_restore(
-        &PageWriteTarget {
-            stack: &stack,
+        &mut PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: layer_id.as_str(),
             actor: &actor,
         },
@@ -7961,6 +8021,7 @@ async fn page_publish(
         provision_own_layer(&state, &mut manager, auth)?;
     }
 
+    complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
     let timeline_db = manager.open_timeline().map_err(map_error)?;
     let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7968,8 +8029,8 @@ async fn page_publish(
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_publish(
-        &PageWriteTarget {
-            stack: &stack,
+        &mut PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: layer_id.as_str(),
             actor: &actor,
         },
@@ -8725,6 +8786,7 @@ async fn memory_stats(
         // Retired copies are never purged, so their count per namespace is what shows a rewrite-heavy layer growing.
         let by_namespace = elastane_engine::namespace_stats::layer_namespace_stats(layer).map_err(map_error)?;
         per_layer.push(LayerStatsDto {
+            pending_page_audit: elastane_engine::pending_outbox_count(layer).map_err(map_error)?,
             layer_id: lid,
             count,
             retired: by_namespace.retired,
@@ -8741,6 +8803,11 @@ async fn memory_stats(
     }
 
     Ok(Json(MemoryStatsResponse {
+        fenced_layers: manager
+            .fenced_layers()
+            .into_iter()
+            .filter(|id| layer_ids.contains(id))
+            .collect(),
         total_memories,
         per_layer,
         timeline_bytes: manager.timeline_size_bytes(),
@@ -9371,6 +9438,11 @@ fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
 }
 
 pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
+    if matches!(&error, elastane_engine::Error::Core(elastane_core::Error::Grafeo(error))
+        if error.error_code() == grafeo_common::utils::error::ErrorCode::LogUnavailable)
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string());
+    }
     let status = match &error {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
@@ -9426,7 +9498,8 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::thread;
 
-    use grafeo::{GrafeoDB, Value};
+    use elastane_core::Database as GrafeoDB;
+    use grafeo::Value;
     use tokio::sync::oneshot;
 
     use elastane_core::{Layer, LayerId, TierHierarchy, TierName};
@@ -20223,6 +20296,67 @@ mod tests {
     fn registered_layer_count(dir: &Path) -> usize {
         let manager = DatabaseManager::open_existing(dir).unwrap();
         manager.registry().unwrap().list_layers().unwrap().len()
+    }
+
+    #[test]
+    fn an_existing_writable_layer_retry_finishes_search_index_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir.path(), four_tier_hierarchy()).unwrap();
+        let (id, tier, identity) = request_writable_layer_target(&manager, None).unwrap();
+        let selectors = BTreeMap::from([(tier.as_str().to_string(), identity.clone())]);
+        let db = manager.create_layer(&id, &identity, &tier, None, &selectors).unwrap();
+        assert!(!db.has_text_index("Memory", "body").unwrap());
+        ensure_request_writable_layer(&mut manager, None, true, Some(3)).unwrap();
+        assert!(db.has_text_index("Memory", "body").unwrap());
+        assert!(db.vector_index("Memory", "embedding").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn page_put_retry_completes_a_registered_layers_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir.path(), four_tier_hierarchy()).unwrap();
+        let (id, tier, identity) = request_writable_layer_target(&manager, None).unwrap();
+        let selectors = BTreeMap::from([(tier.as_str().to_string(), identity.clone())]);
+        let db = manager.create_layer(&id, &identity, &tier, None, &selectors).unwrap();
+        db.execute("MATCH (n:_ElastaneMeta) DELETE n").unwrap();
+        let state = AppState {
+            manager: Arc::new(Mutex::new(manager)),
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            embedding_provider: None,
+            extraction_provider: Arc::new(RwLock::new(None)),
+            auth_required: Arc::new(AtomicBool::new(false)),
+            has_active_tokens: Arc::new(AtomicBool::new(false)),
+            insecure: true,
+            embedding_config_id: None,
+            secret_scan_policy: SecretScanPolicy::default(),
+            secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
+            sync_scan_enabled: false,
+            graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
+            backup_root: dir.path().join("_test_backups"),
+            oidc: None,
+            bearer_header: None,
+            #[cfg(feature = "ui")]
+            ui_sessions: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "ui")]
+            oidc_pending: Arc::new(RwLock::new(HashMap::new())),
+            #[cfg(feature = "ui")]
+            authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
+        };
+        let request: PagePutRequest = serde_json::from_value(serde_json::json!({
+            "slug": "notes", "markdown": "# Notes\n\nsearchable retry text", "expected_version": "absent"
+        }))
+        .unwrap();
+        let _ = page_put(State(state), HeaderMap::new(), None, Json(request))
+            .await
+            .unwrap();
+        assert!(db.has_text_index("Memory", "body").unwrap());
+        assert_eq!(db.execute("MATCH (n:_ElastaneMeta) RETURN n").unwrap().rows().len(), 1);
+        assert!(
+            !db.text_candidates("Memory", "body", "searchable")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

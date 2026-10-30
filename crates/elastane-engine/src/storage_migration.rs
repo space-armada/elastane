@@ -30,11 +30,10 @@
 //! idempotent — both-present finishes the cleanup; a stale staged temp is
 //! discarded and re-staged.
 
+use elastane_core::Database as GrafeoDB;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-use grafeo::GrafeoDB;
 
 use elastane_core::LayerRegistry;
 

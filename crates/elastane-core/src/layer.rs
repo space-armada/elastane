@@ -45,6 +45,35 @@ pub fn now_epoch_millis() -> i64 {
 /// property set). Use [`Self::execute_query`] to access retired nodes
 /// directly.
 pub trait Layer: Send + Sync {
+    /// Opens a caller-owned transaction. Every primitive on the returned layer shares its session.
+    fn begin_write(&self) -> Result<Box<dyn Layer>> {
+        Err(crate::Error::InvalidCanonicalId(
+            "layer does not support write transactions".into(),
+        ))
+    }
+
+    /// Commits the transaction opened by `begin_write`.
+    fn commit_write(&self) -> Result<()> {
+        Err(crate::Error::InvalidCanonicalId(
+            "layer has no write transaction".into(),
+        ))
+    }
+
+    /// Syncs acknowledged writes to persistent storage.
+    fn sync_log(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a transaction owns this database, including one reached through another layer handle.
+    fn has_write_transaction(&self) -> bool {
+        false
+    }
+
+    /// Why writes are refused until restart, when fenced.
+    fn fence_cause(&self) -> Option<String> {
+        None
+    }
+
     /// Returns the unique identifier for this layer.
     fn id(&self) -> &LayerId;
 

@@ -102,7 +102,7 @@ fn one_transaction_carries_every_read_and_write_of_a_page_write() {
 
     let layer = layer_with_first_version(&SPEC);
     write_through_the_layer(&layer, &SPEC);
-    let layer_digest = digest(layer.db());
+    let layer_digest = support::digest_with(|query| layer.db().execute(query).unwrap());
 
     let db = GrafeoDB::new_in_memory();
     Stmts::auto_commit(&db).seed(&SPEC).unwrap();
@@ -483,17 +483,31 @@ fn a_write_write_conflict_fails_at_the_statement() {
 
 const EMBEDDING_DIMS: usize = 3;
 
-fn insert_indexed(session: &grafeo::Session, name: &str, body: &str, vector: [f32; EMBEDDING_DIMS]) {
-    session
-        .execute_with_params(
-            "INSERT (:Memory {canonical_id: $cid, body: $body, embedding: $v})",
-            HashMap::from([
-                ("cid".to_owned(), s(name)),
-                ("body".to_owned(), s(body)),
-                ("v".to_owned(), Value::Vector(vector.to_vec().into())),
-            ]),
-        )
-        .unwrap();
+trait IndexedSession {
+    fn indexed_execute(&self, gql: &str, params: HashMap<String, Value>);
+}
+
+impl IndexedSession for grafeo::Session {
+    fn indexed_execute(&self, gql: &str, params: HashMap<String, Value>) {
+        self.execute_with_params(gql, params).unwrap();
+    }
+}
+
+impl IndexedSession for elastane_core::DatabaseSession {
+    fn indexed_execute(&self, gql: &str, params: HashMap<String, Value>) {
+        self.execute_with_params(gql, params).unwrap();
+    }
+}
+
+fn insert_indexed(session: &impl IndexedSession, name: &str, body: &str, vector: [f32; EMBEDDING_DIMS]) {
+    session.indexed_execute(
+        "INSERT (:Memory {canonical_id: $cid, body: $body, embedding: $v})",
+        HashMap::from([
+            ("cid".to_owned(), s(name)),
+            ("body".to_owned(), s(body)),
+            ("v".to_owned(), Value::Vector(vector.to_vec().into())),
+        ]),
+    );
 }
 
 fn text_hits(db: &GrafeoDB, query: &str) -> usize {
@@ -580,7 +594,7 @@ fn a_rollback_leaves_the_vector_index_in_step_with_the_graph() {
             "a rolled-back GQL insert left a vector index entry ({after_kept} before, {after_rollback} after)"
         );
 
-        let layer = SeparateDbLayer::from_db(Arc::new(db), LayerId::new("spike").unwrap(), Priority::new(0));
+        let layer = SeparateDbLayer::from_db(Arc::new(db.into()), LayerId::new("spike").unwrap(), Priority::new(0));
         let hits = layer
             .vector_search("Memory", "embedding", &[0.0, 1.0, 0.0], 5, None, None)
             .unwrap();
@@ -622,8 +636,16 @@ fn search_skips_a_retired_node_whose_index_entries_remain() {
     db.session()
         .execute("MATCH (n {canonical_id: 'old'}) SET n.retired_at = 5")
         .unwrap();
-    assert_eq!(text_hits(db, "old"), 1, "the retire does not touch the text index");
-    assert_eq!(vector_entries(db), 2, "the retire does not touch the vector index");
+    assert_eq!(
+        db.text_candidates("Memory", "body", "old").unwrap().unwrap().len(),
+        1,
+        "the retire does not touch the text index"
+    );
+    assert_eq!(
+        db.vector_index("Memory", "embedding").unwrap().unwrap().len(),
+        2,
+        "the retire does not touch the vector index"
+    );
 
     let text = layer.text_search("Memory", "body", "alpha", 5).unwrap();
     let vector = layer

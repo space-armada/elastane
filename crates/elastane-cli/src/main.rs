@@ -5358,8 +5358,8 @@ mod tests {
     use std::sync::Arc;
 
     use clap::Parser;
+    use elastane_core::Database as GrafeoDB;
     use elastane_core::LayerRegistry;
-    use grafeo::GrafeoDB;
 
     fn hierarchy(names: &[&str]) -> TierHierarchy {
         TierHierarchy::new(names.iter().map(|name| TierName::new(*name).unwrap()).collect()).unwrap()

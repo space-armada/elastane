@@ -103,9 +103,14 @@ pub(crate) enum PageWriteError {
         holders: Vec<String>,
     },
     /// A rename found the new slug already live in the layer it acts on.
-    Occupied { page_key: String, layer_id: String },
+    Occupied {
+        page_key: String,
+        layer_id: String,
+    },
     /// The page changed between the check of its text and the write. Nothing was written.
-    Changed { page_key: String },
+    Changed {
+        page_key: String,
+    },
     /// A live section has no `inserted_at` stamp, so the write cannot retire it as one version of the page. A server
     /// that predates the stamp wrote it. Nothing was written.
     Unstamped {
@@ -120,6 +125,10 @@ pub(crate) enum PageWriteError {
     Embedding(String),
     /// A layer could not be read or written.
     Storage(String),
+    RolledBack(String),
+    WrittenNotDurable(String),
+    WrittenAuditPending(String),
+    Fenced(String),
 }
 
 impl PageWriteError {
@@ -129,7 +138,11 @@ impl PageWriteError {
             | Self::TooLarge(message)
             | Self::DecreeBlocked(message)
             | Self::Embedding(message)
-            | Self::Storage(message) => message.clone(),
+            | Self::RolledBack(message)
+            | Self::WrittenNotDurable(message)
+            | Self::WrittenAuditPending(message)
+            | Self::Fenced(message) => message.clone(),
+            Self::Storage(message) => format!("nothing was written. Retry with the same token: {message}"),
             Self::VersionMismatch {
                 page_key,
                 layer_id,
@@ -1104,6 +1117,65 @@ pub(crate) struct PageWriteTarget<'a> {
     pub actor: &'a str,
 }
 
+/// The exclusive stack borrow required by a page commit.
+pub(crate) struct PageWriteCommitTarget<'a> {
+    pub stack: &'a mut LayerStack,
+    pub layer_id: &'a str,
+    pub actor: &'a str,
+}
+
+impl PageWriteCommitTarget<'_> {
+    fn view(&self) -> PageWriteTarget<'_> {
+        PageWriteTarget {
+            stack: self.stack,
+            layer_id: self.layer_id,
+            actor: self.actor,
+        }
+    }
+}
+
+fn check_fence(target: &PageWriteTarget<'_>) -> Result<(), PageWriteError> {
+    if let Some(cause) = target.stack.get_layer(target.layer_id).and_then(Layer::fence_cause) {
+        tracing::error!(layer = target.layer_id, cause = %cause, "refused page write to fenced database");
+        return Err(PageWriteError::Fenced(format!(
+            "database is fenced: {cause}. Stop the server and start it again to resume writes"
+        )));
+    }
+    Ok(())
+}
+
+fn finish_page_write(
+    stack: &LayerStack,
+    layer_id: &str,
+    version: &str,
+    result: elastane_engine::Result<()>,
+) -> Result<(), PageWriteError> {
+    if let Err(error) = result {
+        if matches!(&error, elastane_engine::Error::Core(elastane_core::Error::Grafeo(error))
+            if error.error_code() == grafeo_common::utils::error::ErrorCode::CommitOutcomeUnknown)
+        {
+            return Err(PageWriteError::WrittenNotDurable(format!(
+                "page version `{version}` is not visible yet. It becomes live at the next server start unless power loss dropped it. Retry with the same token once writes resume: {error}"
+            )));
+        }
+        return Err(PageWriteError::RolledBack(format!(
+            "nothing was written. Retry with the same token: {error}"
+        )));
+    }
+    if let Err(error) = stack.sync_layer(layer_id) {
+        return Err(PageWriteError::WrittenNotDurable(format!(
+            "page version `{version}` is live now but may not survive power loss. Retry with the same token once writes resume: {error}"
+        )));
+    }
+    if let Err(error) = stack.drain_page_outbox(layer_id) {
+        tracing::error!(layer = layer_id, error = %error, "page write is durable; audit outbox remains pending");
+        return Err(PageWriteError::WrittenAuditPending(format!(
+            "page version `{version}` was written and is durable, but its audit entries remain pending: {error}"
+        )));
+    }
+    Ok(())
+}
+
 /// What a commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PutStatus {
@@ -1155,14 +1227,17 @@ pub(crate) struct PagePutOutcome {
 /// One write time stamps every insert and retire of the call. It is the later of the clock and one past the layer's
 /// latest page stamp, so write times are strictly increasing per layer.
 pub(crate) fn commit_page_put(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     expected_version: &str,
     page: &PreparedPage,
 ) -> Result<PagePutOutcome, PageWriteError> {
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     check_expected_version("writing", &page.page_key, expected_version, true)?;
     let layer = target_layer(target)?;
     let before = load_page_copies(layer, &page.page_key)?;
-    commit_prepared_page(target, expected_version, page, before)
+    commit_prepared_page(write_target, expected_version, page, before)
 }
 
 /// The refusals of [`commit_page_put`] for a layer that does not exist yet. The caller holds the write lock and has
@@ -1250,7 +1325,7 @@ fn check_expected_version(
     Ok(())
 }
 
-fn target_layer<'a>(target: &PageWriteTarget<'a>) -> Result<&'a dyn Layer, PageWriteError> {
+fn target_layer<'a>(target: &'a PageWriteTarget<'_>) -> Result<&'a dyn Layer, PageWriteError> {
     target
         .stack
         .get_layer(target.layer_id)
@@ -1262,12 +1337,14 @@ fn target_layer<'a>(target: &PageWriteTarget<'a>) -> Result<&'a dyn Layer, PageW
 /// A restore builds its page from those same copies, so the version it picks and the version it compares against come
 /// from one read.
 fn commit_prepared_page(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     expected_version: &str,
     page: &PreparedPage,
     before: PageCopies,
 ) -> Result<PagePutOutcome, PageWriteError> {
-    let layer = target_layer(target)?;
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     let current = before.current_token();
 
     let outcome_base = |status: PutStatus, version: String| PagePutOutcome {
@@ -1287,6 +1364,7 @@ fn commit_prepared_page(
     if expected_version != current {
         let versions = page_versions(&before.copies);
         if page.token == current && previous_token(&versions) == expected_version {
+            finish_page_write(write_target.stack, write_target.layer_id, &current, Ok(()))?;
             return Ok(outcome_base(PutStatus::AlreadyApplied, current));
         }
         return Err(PageWriteError::VersionMismatch {
@@ -1329,6 +1407,15 @@ fn commit_prepared_page(
     let non_diffable = non_diffable_keys();
 
     let mut outcome = outcome_base(PutStatus::Unchanged, current);
+    let layer_id = write_target.layer_id;
+    let actor = write_target.actor;
+    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let target = &PageWriteTarget {
+        stack: &transaction,
+        layer_id,
+        actor,
+    };
+    let layer = target_layer(target)?;
     for section in &page.sections {
         let (id, upserted) = upsert_section(target, layer, section, write_time, now_ms, &non_diffable)?;
         match upserted {
@@ -1444,6 +1531,9 @@ fn commit_prepared_page(
         }
     }
     outcome.version = after.current_token();
+    let version = outcome.version.clone();
+    let result = transaction.commit();
+    finish_page_write(write_target.stack, layer_id, &version, result)?;
     Ok(outcome)
 }
 
@@ -1573,11 +1663,15 @@ pub(crate) struct PageDeleteOutcome {
 /// A delete never falls back to another holder. A layer with no live section is refused, naming the visible holders,
 /// unless the retry rule holds.
 pub(crate) fn commit_page_delete(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     visible: &[String],
     slug: &str,
     expected_version: &str,
 ) -> Result<PageDeleteOutcome, PageWriteError> {
+    let target_layer_id = write_target.layer_id;
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
     check_expected_version("deleting", &page_key, expected_version, false)?;
     let before = match target.stack.get_layer(target.layer_id) {
@@ -1591,7 +1685,7 @@ pub(crate) fn commit_page_delete(
 
     let outcome = |status: DeleteStatus, write_time: Option<i64>, retired: Vec<String>| PageDeleteOutcome {
         page_key: page_key.clone(),
-        layer_id: target.layer_id.to_owned(),
+        layer_id: target_layer_id.to_owned(),
         version: ABSENT_VERSION.to_owned(),
         status,
         write_time,
@@ -1603,6 +1697,7 @@ pub(crate) fn commit_page_delete(
         let versions = page_versions(&before.copies);
         let deleted_before = !before.copies.is_empty() && previous_token(&versions) == expected_version;
         if deleted_before && other_holders.is_empty() {
+            finish_page_write(write_target.stack, write_target.layer_id, ABSENT_VERSION, Ok(()))?;
             return Ok(outcome(DeleteStatus::AlreadyApplied, None, Vec::new()));
         }
         return Err(PageWriteError::NotHeld {
@@ -1626,6 +1721,14 @@ pub(crate) fn commit_page_delete(
 
     let write_time = before.next_write_time();
     let mut retired = Vec::with_capacity(live.len());
+    let layer_id = write_target.layer_id;
+    let actor = write_target.actor;
+    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let target = &PageWriteTarget {
+        stack: &transaction,
+        layer_id,
+        actor,
+    };
     for copy in &live {
         let removed = target
             .stack
@@ -1639,7 +1742,10 @@ pub(crate) fn commit_page_delete(
         }
         retired.push(copy.canonical_id.clone());
     }
-    Ok(outcome(DeleteStatus::Deleted, Some(write_time), retired))
+    let result = outcome(DeleteStatus::Deleted, Some(write_time), retired);
+    let committed = transaction.commit();
+    finish_page_write(write_target.stack, layer_id, ABSENT_VERSION, committed)?;
+    Ok(result)
 }
 
 /// The visible layers other than the target that hold a live section of the page.
@@ -1786,12 +1892,15 @@ pub(crate) fn plan_page_restore(
 /// was made is refused. `expected_version` follows the same rule as a put. After a delete the layer's token is
 /// [`ABSENT_VERSION`], which a restore accepts.
 pub(crate) fn commit_page_restore(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     slug: &str,
     to_version: &str,
     expected_version: &str,
     scanned: &[PreparedSection],
 ) -> Result<PagePutOutcome, PageWriteError> {
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     let page_key = mint_wiki_page_key(slug).map_err(|e| invalid(e.reason()))?;
     check_expected_version("restoring", &page_key, expected_version, true)?;
     let mut plan = restore_plan(target, slug, to_version)?;
@@ -1803,7 +1912,7 @@ pub(crate) fn commit_page_restore(
         sections: plan.sections,
         token: plan.token,
     };
-    commit_prepared_page(target, expected_version, &page, plan.before)
+    commit_prepared_page(write_target, expected_version, &page, plan.before)
 }
 
 /// Rescans the sections a rename or a restore writes again, under the policy in force now.
@@ -1999,13 +2108,16 @@ pub(crate) struct PublishRequest<'a> {
 /// A retry after a lost reply is already applied when the target holds exactly what this publish writes, its previous
 /// version had `expected_version` as its token, and the source still has `expected_source_version`.
 pub(crate) fn commit_page_publish(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     request: &PublishRequest<'_>,
     scanned: &[PreparedSection],
 ) -> Result<PagePutOutcome, PageWriteError> {
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     let page = prepare_publish(target, request, scanned)?;
     let before = load_page_copies(target_layer(target)?, &page.page_key)?;
-    commit_prepared_page(target, request.expected_version, &page, before)
+    commit_prepared_page(write_target, request.expected_version, &page, before)
 }
 
 /// The refusals of [`commit_page_publish`] for a target layer that does not exist yet. The caller holds the write lock
@@ -2159,13 +2271,16 @@ pub(crate) fn plan_page_rename(
 /// would have produced, the old slug's previous version had `expected_version` as its token, and no other visible layer
 /// holds the old slug. Otherwise it is refused, and nothing is written.
 pub(crate) fn commit_page_rename(
-    target: &PageWriteTarget<'_>,
+    write_target: &mut PageWriteCommitTarget<'_>,
     visible: &[String],
     old_slug: &str,
     new_slug: &str,
     expected_version: &str,
     scanned: &[PreparedSection],
 ) -> Result<PageRenameOutcome, PageWriteError> {
+    let view = write_target.view();
+    check_fence(&view)?;
+    let target = &view;
     let old_key = mint_wiki_page_key(old_slug).map_err(|e| invalid(e.reason()))?;
     let new_key = mint_wiki_page_key(new_slug).map_err(|e| invalid(e.reason()))?;
     if old_key == new_key {
@@ -2190,6 +2305,7 @@ pub(crate) fn commit_page_rename(
         if holders.is_empty()
             && let Some(applied) = applied_rename(layer, target, &names, &old, &new, expected_version)?
         {
+            finish_page_write(write_target.stack, write_target.layer_id, &applied.version, Ok(()))?;
             return Ok(applied);
         }
         return Err(PageWriteError::NotHeld {
@@ -2236,6 +2352,15 @@ pub(crate) fn commit_page_rename(
     let write_time = old.next_write_time();
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
+    let layer_id = write_target.layer_id;
+    let actor = write_target.actor;
+    let transaction = write_target.stack.begin_write(layer_id, write_time).map_err(storage)?;
+    let target = &PageWriteTarget {
+        stack: &transaction,
+        layer_id,
+        actor,
+    };
+    let layer = target_layer(target)?;
 
     for section in &sections {
         let (id, upserted) = upsert_section(target, layer, section, write_time, now_ms, &non_diffable)?;
@@ -2283,7 +2408,7 @@ pub(crate) fn commit_page_rename(
         }
     }
 
-    Ok(PageRenameOutcome {
+    let outcome = PageRenameOutcome {
         old_page_key: old_key,
         page_key: new_key,
         layer_id: target.layer_id.to_owned(),
@@ -2296,7 +2421,10 @@ pub(crate) fn commit_page_rename(
             .zip(&sections)
             .map(|(copy, section)| (copy.canonical_id.clone(), section.canonical_id.clone()))
             .collect(),
-    })
+    };
+    let committed = transaction.commit();
+    finish_page_write(write_target.stack, layer_id, &outcome.version, committed)?;
+    Ok(outcome)
 }
 
 /// The two slugs of a rename and their page keys.
@@ -2501,6 +2629,22 @@ mod tests {
         }
     }
 
+    fn commit_target(stack: &mut LayerStack) -> PageWriteCommitTarget<'_> {
+        PageWriteCommitTarget {
+            stack,
+            layer_id: LAYER,
+            actor: "tester",
+        }
+    }
+
+    fn shared_commit_target(stack: &mut LayerStack) -> PageWriteCommitTarget<'_> {
+        PageWriteCommitTarget {
+            stack,
+            layer_id: "shared",
+            actor: PUBLISHER,
+        }
+    }
+
     #[derive(Clone, Default)]
     struct TestEmbedder {
         kinds: Arc<Mutex<Vec<EmbedKind>>>,
@@ -2556,13 +2700,13 @@ mod tests {
 
     /// Prepares and commits a page, returning the commit result.
     async fn put(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         markdown: &str,
         expected: &str,
     ) -> Result<PagePutOutcome, PageWriteError> {
         let page = prepare(slug, markdown).await?;
-        commit_page_put(&target(stack), expected, &page)
+        commit_page_put(&mut commit_target(stack), expected, &page)
     }
 
     fn token_of_page(stack: &LayerStack, slug: &str) -> String {
@@ -2657,8 +2801,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_slug_in_any_script_makes_a_page() {
-        let stack = stack();
-        let outcome = put(&stack, "日本語-ガイド", "# 概要\n\n本文です。\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let outcome = put(&mut stack, "日本語-ガイド", "# 概要\n\n本文です。\n", ABSENT_VERSION)
             .await
             .unwrap();
         assert_eq!(outcome.page_key, "wiki:page:日本語-ガイド");
@@ -2731,25 +2875,30 @@ mod tests {
 
     #[tokio::test]
     async fn the_same_heading_under_two_parents_makes_two_anchors() {
-        let stack = stack();
+        let mut stack = stack();
         let markdown = "# A\n\n### Notes\n\nOne.\n\n# B\n\n### Notes\n\nTwo.\n";
-        put(&stack, "p", markdown, ABSENT_VERSION).await.unwrap();
+        put(&mut stack, "p", markdown, ABSENT_VERSION).await.unwrap();
         assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:a/notes", "wiki:page:p:b/notes"]);
     }
 
     #[tokio::test]
     async fn headings_in_any_script_make_anchors() {
-        let stack = stack();
-        put(&stack, "p", "# Привет Мир\n\n## Ελληνικά\n\nText.\n", ABSENT_VERSION)
-            .await
-            .unwrap();
+        let mut stack = stack();
+        put(
+            &mut stack,
+            "p",
+            "# Привет Мир\n\n## Ελληνικά\n\nText.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
         assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:привет-мир/ελληνικά"]);
     }
 
     #[tokio::test]
     async fn text_before_the_first_heading_takes_the_root_anchor() {
-        let stack = stack();
-        put(&stack, "p", "Preamble.\n\n# Guide\n\nBody.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        put(&mut stack, "p", "Preamble.\n\n# Guide\n\nBody.\n", ABSENT_VERSION)
             .await
             .unwrap();
         assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:_root", "wiki:page:p:guide"]);
@@ -2759,8 +2908,8 @@ mod tests {
 
     #[tokio::test]
     async fn sections_carry_the_agent_wiki_coordinates_and_no_document_prefix() {
-        let stack = stack();
-        put(&stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        put(&mut stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
         let id = "wiki:page:guide:guide/setup";
         let props = node_properties(&stack, id);
         assert_eq!(text_prop(&stack, id, "source_system"), "agent-wiki");
@@ -2834,8 +2983,8 @@ mod tests {
             assert!(parsed.sub_chunk_hash.is_some());
         }
         // The page writes, and reads back as three live sections.
-        let stack = stack();
-        commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let mut stack = stack();
+        commit_page_put(&mut commit_target(&mut stack), ABSENT_VERSION, &page).unwrap();
         assert_eq!(live_ids(&stack, "p").len(), 3);
     }
 
@@ -2857,10 +3006,10 @@ mod tests {
 
     #[tokio::test]
     async fn frontmatter_is_stored_verbatim_and_typed_with_nothing_consumed() {
-        let stack = stack();
+        let mut stack = stack();
         let block = "id: 12345\npage_id: 12345\npage-id: 12345\nurl: https://example.test/x\nstatus: draft\ncreated: 2026-10-01\ndate: 2026-10-02\nTags: [a, b]\nversion: 1.10\ntitle: Real Title";
         let markdown = format!("---\n{block}\n---\n\n# Heading\n\nBody text.\n");
-        let outcome = put(&stack, "p", &markdown, ABSENT_VERSION).await.unwrap();
+        let outcome = put(&mut stack, "p", &markdown, ABSENT_VERSION).await.unwrap();
         assert_eq!(outcome.version, prepare("p", &markdown).await.unwrap().token);
         let id = "wiki:page:p:heading";
         let props = node_properties(&stack, id);
@@ -2890,7 +3039,7 @@ mod tests {
         assert!(!props.contains_key("source_url"));
         // The raw block is on every chunk.
         let other = "---\ntitle: T\n---\n\n# A\n\nOne.\n\n# B\n\nTwo.\n";
-        put(&stack, "q", other, ABSENT_VERSION).await.unwrap();
+        put(&mut stack, "q", other, ABSENT_VERSION).await.unwrap();
         for id in live_ids(&stack, "q") {
             assert_eq!(text_prop(&stack, &id, PAGE_FRONTMATTER_KEY), "title: T");
         }
@@ -3075,10 +3224,10 @@ mod tests {
 
     #[tokio::test]
     async fn cites_are_stored_on_every_chunk_empty_when_there_are_none() {
-        let stack = stack();
+        let mut stack = stack();
         let markdown = "# Notes\n\nSee [the setup](elastane:ingest:doc:docs:guide.md:setup/db) and [other](b.md#x).\n\n\
                         ## Plain\n\nNo links here.\n";
-        let outcome = put(&stack, "p", markdown, ABSENT_VERSION).await.unwrap();
+        let outcome = put(&mut stack, "p", markdown, ABSENT_VERSION).await.unwrap();
         // Maps with null entries round-trip, so the stored token is the prepared one.
         assert_eq!(outcome.version, prepare("p", markdown).await.unwrap().token);
         let cites = |id: &str| match node_properties(&stack, id).get("cites") {
@@ -3168,8 +3317,8 @@ mod tests {
         assert_eq!(*embedder.calls.lock().unwrap(), 1);
         assert!(page.sections.iter().all(|s| s.embedding.is_some()));
 
-        let stack = stack();
-        commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let mut stack = stack();
+        commit_page_put(&mut commit_target(&mut stack), ABSENT_VERSION, &page).unwrap();
         let props = node_properties(&stack, "wiki:page:p:guide");
         assert!(matches!(props.get("embedding"), Some(Value::Vector(_))));
         assert_eq!(props.get("embedding_config_id"), Some(&Value::Int64(7)));
@@ -3197,8 +3346,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_put_creates_every_section_and_returns_the_token() {
-        let stack = stack();
-        let outcome = put(&stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let outcome = put(&mut stack, "guide", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(outcome.status, PutStatus::Written);
         assert_eq!(outcome.layer_id, LAYER);
         assert_eq!(outcome.page_key, "wiki:page:guide");
@@ -3220,12 +3369,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_put_names_the_version_it_expects() {
-        let stack = stack();
-        let empty = expect_invalid(put(&stack, "p", SIMPLE, "").await.unwrap_err());
+        let mut stack = stack();
+        let empty = expect_invalid(put(&mut stack, "p", SIMPLE, "").await.unwrap_err());
         assert!(empty.contains("expected_version"), "{empty}");
 
         // A first put that expects some other version, as if the page existed, is refused.
-        match put(&stack, "p", SIMPLE, "v1:abc").await.unwrap_err() {
+        match put(&mut stack, "p", SIMPLE, "v1:abc").await.unwrap_err() {
             PageWriteError::VersionMismatch {
                 page_key,
                 expected,
@@ -3241,8 +3390,10 @@ mod tests {
         assert!(live_ids(&stack, "p").is_empty());
 
         // A put that expects the page to be absent, when it exists, is refused naming the current token.
-        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let err = put(&stack, "p", "# New\n\nOther.\n", ABSENT_VERSION).await.unwrap_err();
+        let first = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let err = put(&mut stack, "p", "# New\n\nOther.\n", ABSENT_VERSION)
+            .await
+            .unwrap_err();
         match &err {
             PageWriteError::VersionMismatch { current, .. } => assert_eq!(current, &first.version),
             other => panic!("{other:?}"),
@@ -3258,12 +3409,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_put_that_changes_nothing_keeps_the_token_and_writes_no_copy() {
-        let stack = stack();
-        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let first = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let copies_before = copies_of(&stack, "p").copies.len();
         let stamp_before = text_stamp(&stack, "wiki:page:p:guide/setup");
 
-        let second = put(&stack, "p", SIMPLE, &first.version).await.unwrap();
+        let second = put(&mut stack, "p", SIMPLE, &first.version).await.unwrap();
         assert_eq!(second.status, PutStatus::Unchanged);
         assert_eq!(second.version, first.version);
         assert_eq!(second.write_time, None);
@@ -3284,8 +3435,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unchanged_put_touches_last_ingested_at_without_moving_the_token() {
-        let stack = stack();
-        let first = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let first = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         // Age the stamp, then put the same text again.
         stack
             .get_layer(LAYER)
@@ -3293,29 +3444,29 @@ mod tests {
             .execute_query("MATCH (n:Memory) SET n.last_ingested_at = 1")
             .unwrap();
         assert_eq!(token_of_page(&stack, "p"), first.version);
-        let again = put(&stack, "p", SIMPLE, &first.version).await.unwrap();
+        let again = put(&mut stack, "p", SIMPLE, &first.version).await.unwrap();
         assert_eq!(again.version, first.version);
         assert!(text_stamp(&stack, "wiki:page:p:guide/setup") > 1);
     }
 
     #[tokio::test]
     async fn the_token_moves_with_a_body_a_caller_key_and_a_retire_only_change() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
 
         // A body change moves it.
         let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
-        let v2 = put(&stack, "p", &edited, &v1).await.unwrap().version;
+        let v2 = put(&mut stack, "p", &edited, &v1).await.unwrap().version;
         assert_ne!(v2, v1);
 
         // A caller key change moves it: the title key.
         let titled = format!("---\ntitle: New Title\n---\n\n{edited}");
-        let v3 = put(&stack, "p", &titled, &v2).await.unwrap().version;
+        let v3 = put(&mut stack, "p", &titled, &v2).await.unwrap().version;
         assert_ne!(v3, v2);
 
         // A change that only retires a section moves it.
         let shrunk = "---\ntitle: New Title\n---\n\n# Guide\n\nIntro text.\n";
-        let outcome = put(&stack, "p", shrunk, &v3).await.unwrap();
+        let outcome = put(&mut stack, "p", shrunk, &v3).await.unwrap();
         assert_eq!(outcome.status, PutStatus::Written);
         assert_eq!(outcome.retired, ["wiki:page:p:guide/setup"]);
         assert!(outcome.created.is_empty() && outcome.updated.is_empty());
@@ -3325,12 +3476,12 @@ mod tests {
 
     #[tokio::test]
     async fn the_token_does_not_depend_on_the_embedding() {
-        let stack = stack();
+        let mut stack = stack();
         let embedder = TestEmbedder::default();
         let page = prepare_with("p", SIMPLE, SecretScanPolicy::Reject, Some(&embedder))
             .await
             .unwrap();
-        let outcome = commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let outcome = commit_page_put(&mut commit_target(&mut stack), ABSENT_VERSION, &page).unwrap();
         // The same text, written with no provider, has the same token.
         let bare = prepare("p", SIMPLE).await.unwrap();
         assert_eq!(bare.token, outcome.version);
@@ -3343,15 +3494,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_known_page_has_a_pinned_token_by_either_read() {
-        let stack = stack();
-        let written = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+        let mut stack = stack();
+        let written = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap().version;
         assert_eq!(written, SIMPLE_TOKEN);
         assert_eq!(token_of_page(&stack, "p"), SIMPLE_TOKEN);
 
         // Another page and a retired copy sit in the same layer. The batch read gives each page its own token.
-        let other = put(&stack, "q", SIMPLE, ABSENT_VERSION).await.unwrap().version;
+        let other = put(&mut stack, "q", SIMPLE, ABSENT_VERSION).await.unwrap().version;
         let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
-        let moved = put(&stack, "p", &edited, SIMPLE_TOKEN).await.unwrap().version;
+        let moved = put(&mut stack, "p", &edited, SIMPLE_TOKEN).await.unwrap().version;
         let tokens = LayerPageTokens::scan(stack.get_layer(LAYER).unwrap()).unwrap();
         assert_eq!(tokens.token("wiki:page:p"), moved);
         assert_eq!(tokens.token("wiki:page:p"), token_of_page(&stack, "p"));
@@ -3362,19 +3513,24 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_sections_are_retired_in_the_same_call_old_sub_chunks_included() {
-        let stack = stack();
+        let mut stack = stack();
         let paragraph = words("word");
         let big = format!("# Big\n\n{paragraph}\n\n{paragraph}\n");
-        let v1 = put(&stack, "p", &format!("{big}\n# Small\n\nKeep.\n"), ABSENT_VERSION)
+        let v1 = put(&mut stack, "p", &format!("{big}\n# Small\n\nKeep.\n"), ABSENT_VERSION)
             .await
             .unwrap();
         let before = live_ids(&stack, "p");
         assert_eq!(before.len(), 3);
 
         // The big section shrinks to one paragraph, so its two `#hash` chunks are replaced by one plain section.
-        let outcome = put(&stack, "p", "# Big\n\nNow short.\n\n# Small\n\nKeep.\n", &v1.version)
-            .await
-            .unwrap();
+        let outcome = put(
+            &mut stack,
+            "p",
+            "# Big\n\nNow short.\n\n# Small\n\nKeep.\n",
+            &v1.version,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.retired.len(), 2, "{:?}", outcome.retired);
         assert!(outcome.retired.iter().all(|id| id.contains("big#")));
         assert_eq!(outcome.created, ["wiki:page:p:big"]);
@@ -3387,11 +3543,11 @@ mod tests {
 
     #[tokio::test]
     async fn one_write_time_stamps_every_insert_and_retire_of_a_call() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
             .await
             .unwrap();
-        let outcome = put(&stack, "p", "# A\n\nOne, edited.\n\n# C\n\nThree.\n", &v1.version)
+        let outcome = put(&mut stack, "p", "# A\n\nOne, edited.\n\n# C\n\nThree.\n", &v1.version)
             .await
             .unwrap();
         let time = outcome.write_time.unwrap();
@@ -3435,11 +3591,11 @@ mod tests {
 
     #[tokio::test]
     async fn write_times_strictly_increase_per_layer() {
-        let stack = stack();
+        let mut stack = stack();
         let mut version = ABSENT_VERSION.to_owned();
         let mut last = 0;
         for n in 0..6 {
-            let outcome = put(&stack, "p", &format!("# A\n\nEdit {n}.\n"), &version)
+            let outcome = put(&mut stack, "p", &format!("# A\n\nEdit {n}.\n"), &version)
                 .await
                 .unwrap();
             let time = outcome.write_time.unwrap();
@@ -3448,13 +3604,15 @@ mod tests {
             version = outcome.version;
         }
         // Another page in the same layer continues the sequence.
-        let other = put(&stack, "q", "# A\n\nOther page.\n", ABSENT_VERSION).await.unwrap();
+        let other = put(&mut stack, "q", "# A\n\nOther page.\n", ABSENT_VERSION)
+            .await
+            .unwrap();
         assert!(other.write_time.unwrap() > last);
     }
 
     #[tokio::test]
     async fn a_layer_stamped_by_a_faster_clock_still_gets_a_later_write_time() {
-        let stack = stack();
+        let mut stack = stack();
         let future = now_epoch_millis() + 3_600_000;
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String("wiki:page:other:a".into()));
@@ -3464,7 +3622,7 @@ mod tests {
             .unwrap()
             .insert_node_at("Memory", props, Some(future))
             .unwrap();
-        let outcome = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let outcome = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(outcome.write_time, Some(future + 1));
     }
 
@@ -3472,9 +3630,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_renamed_heading_is_linked_from_the_section_the_call_created() {
-        let stack = stack();
+        let mut stack = stack();
         let v1 = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe old second section.\n",
             ABSENT_VERSION,
@@ -3482,7 +3640,7 @@ mod tests {
         .await
         .unwrap();
         let outcome = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
             &v1.version,
@@ -3509,9 +3667,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_dropped_section_is_not_superseded_by_an_unchanged_sibling() {
-        let stack = stack();
+        let mut stack = stack();
         let v1 = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe dropped section.\n",
             ABSENT_VERSION,
@@ -3519,7 +3677,7 @@ mod tests {
         .await
         .unwrap();
         // `intro/a` is live before the call and unchanged. It must not supersede the dropped `intro/b`.
-        let outcome = put(&stack, "p", "# Intro\n\n## A\n\nKept section.\n", &v1.version)
+        let outcome = put(&mut stack, "p", "# Intro\n\n## A\n\nKept section.\n", &v1.version)
             .await
             .unwrap();
         assert_eq!(outcome.retired, ["wiki:page:p:intro/b"]);
@@ -3530,9 +3688,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_sibling_is_not_a_successor_either() {
-        let stack = stack();
+        let mut stack = stack();
         let v1 = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe dropped section.\n",
             ABSENT_VERSION,
@@ -3540,9 +3698,14 @@ mod tests {
         .await
         .unwrap();
         // `intro/a` changes in the same call. It was live before, so it is no successor.
-        let outcome = put(&stack, "p", "# Intro\n\n## A\n\nKept section, reworded.\n", &v1.version)
-            .await
-            .unwrap();
+        let outcome = put(
+            &mut stack,
+            "p",
+            "# Intro\n\n## A\n\nKept section, reworded.\n",
+            &v1.version,
+        )
+        .await
+        .unwrap();
         assert_eq!(outcome.updated, ["wiki:page:p:intro/a"]);
         assert_eq!(outcome.retired, ["wiki:page:p:intro/b"]);
         assert!(outcome.superseded.is_empty());
@@ -3551,9 +3714,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_edge_targets_the_node_the_call_retired_and_no_older_copy() {
-        let stack = stack();
+        let mut stack = stack();
         let mut version = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept.\n\n## B\n\nFirst text of b.\n",
             ABSENT_VERSION,
@@ -3564,7 +3727,7 @@ mod tests {
         // Edit B twice, so it has two retired copies and a live third.
         for text in ["Second text of b.", "Third text of b."] {
             version = put(
-                &stack,
+                &mut stack,
                 "p",
                 &format!("# Intro\n\n## A\n\nKept.\n\n## B\n\n{text}\n"),
                 &version,
@@ -3574,7 +3737,7 @@ mod tests {
             .version;
         }
         let drop_time = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept.\n\n## C\n\nThird text of c.\n",
             &version,
@@ -3601,12 +3764,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_re_put_anchor_is_a_fresh_live_node_and_not_a_revived_one() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
             .await
             .unwrap();
-        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
-        let v3 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo again.\n", &v2.version)
+        let v2 = put(&mut stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v3 = put(&mut stack, "p", "# A\n\nOne.\n\n# B\n\nTwo again.\n", &v2.version)
             .await
             .unwrap();
         assert_eq!(v3.created, ["wiki:page:p:b"]);
@@ -3624,15 +3787,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_of_a_landed_put_is_reported_as_applied_and_writes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let edited = SIMPLE.replace("Setup text.", "Setup text, edited.");
-        let landed = put(&stack, "p", &edited, &v1.version).await.unwrap();
+        let landed = put(&mut stack, "p", &edited, &v1.version).await.unwrap();
         assert_eq!(landed.status, PutStatus::Written);
         let copies_before = copies_of(&stack, "p").copies.len();
 
         // The response was lost. The agent sends the same request again with the token it still holds.
-        let retry = put(&stack, "p", &edited, &v1.version).await.unwrap();
+        let retry = put(&mut stack, "p", &edited, &v1.version).await.unwrap();
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, landed.version);
         assert_eq!(retry.write_time, None);
@@ -3642,20 +3805,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_of_a_first_put_is_reported_as_applied() {
-        let stack = stack();
-        let landed = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let retry = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let landed = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let retry = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, landed.version);
     }
 
     #[tokio::test]
     async fn a_stale_token_with_different_text_is_a_conflict_not_a_retry() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let theirs = put(&stack, "p", "# Guide\n\nTheir text.\n", &v1.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let theirs = put(&mut stack, "p", "# Guide\n\nTheir text.\n", &v1.version)
+            .await
+            .unwrap();
         // Our edit was made on v1 and differs from what landed.
-        let err = put(&stack, "p", "# Guide\n\nOur text.\n", &v1.version)
+        let err = put(&mut stack, "p", "# Guide\n\nOur text.\n", &v1.version)
             .await
             .unwrap_err();
         match err {
@@ -3670,15 +3835,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_older_than_the_previous_version_is_a_conflict_even_for_the_current_text() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
-        let v3 = put(&stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
+        let v3 = put(&mut stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
         // The text of v3 sent again with v1's token: the version before v3 was v2, not v1.
-        let err = put(&stack, "p", "# G\n\nThree.\n", &v1.version).await.unwrap_err();
+        let err = put(&mut stack, "p", "# G\n\nThree.\n", &v1.version).await.unwrap_err();
         assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
         // With v2's token it is a retry.
-        let retry = put(&stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
+        let retry = put(&mut stack, "p", "# G\n\nThree.\n", &v2.version).await.unwrap();
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, v3.version);
     }
@@ -3689,28 +3854,32 @@ mod tests {
         vec!["shared".to_owned(), LAYER.to_owned()]
     }
 
-    fn delete(stack: &LayerStack, slug: &str, expected: &str) -> Result<PageDeleteOutcome, PageWriteError> {
-        commit_page_delete(&target(stack), &visible(), slug, expected)
+    fn delete(stack: &mut LayerStack, slug: &str, expected: &str) -> Result<PageDeleteOutcome, PageWriteError> {
+        commit_page_delete(&mut commit_target(stack), &visible(), slug, expected)
     }
 
     /// Writes `markdown` as `slug` into the shared layer, which outranks the writer's.
-    async fn put_shared(stack: &LayerStack, slug: &str, markdown: &str) -> PagePutOutcome {
+    async fn put_shared(stack: &mut LayerStack, slug: &str, markdown: &str) -> PagePutOutcome {
         let page = prepare(slug, markdown).await.unwrap();
-        let shared = PageWriteTarget {
-            stack,
-            layer_id: "shared",
-            actor: "curator",
-        };
-        commit_page_put(&shared, ABSENT_VERSION, &page).unwrap()
+        commit_page_put(
+            &mut PageWriteCommitTarget {
+                stack,
+                layer_id: "shared",
+                actor: "curator",
+            },
+            ABSENT_VERSION,
+            &page,
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn a_delete_retires_every_live_section_at_one_write_time() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(live_ids(&stack, "p").len(), 2);
 
-        let outcome = delete(&stack, "p", &v1.version).unwrap();
+        let outcome = delete(&mut stack, "p", &v1.version).unwrap();
 
         assert_eq!(outcome.status, DeleteStatus::Deleted);
         assert_eq!(outcome.version, ABSENT_VERSION);
@@ -3733,11 +3902,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_delete_with_a_stale_token_is_a_conflict_that_names_the_current_one() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# Guide\n\nOther text.\n", &v1.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# Guide\n\nOther text.\n", &v1.version)
+            .await
+            .unwrap();
 
-        let err = delete(&stack, "p", &v1.version).unwrap_err();
+        let err = delete(&mut stack, "p", &v1.version).unwrap_err();
 
         match err {
             PageWriteError::VersionMismatch { current, expected, .. } => {
@@ -3751,12 +3922,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_of_a_landed_delete_is_reported_as_applied_and_changes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        delete(&stack, "p", &v1.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&mut stack, "p", &v1.version).unwrap();
         let copies_before = copies_of(&stack, "p").copies.len();
 
-        let retry = delete(&stack, "p", &v1.version).unwrap();
+        let retry = delete(&mut stack, "p", &v1.version).unwrap();
 
         assert_eq!(retry.status, DeleteStatus::AlreadyApplied);
         assert_eq!(retry.version, ABSENT_VERSION);
@@ -3767,9 +3938,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_delete_of_an_empty_layer_is_refused_unless_it_had_landed() {
-        let stack = stack();
+        let mut stack = stack();
         // A page that never existed in the layer, and that no visible layer holds.
-        let err = delete(&stack, "p", ABSENT_VERSION).unwrap_err();
+        let err = delete(&mut stack, "p", ABSENT_VERSION).unwrap_err();
         match &err {
             PageWriteError::NotHeld { holders, .. } => assert!(holders.is_empty()),
             other => panic!("{other:?}"),
@@ -3777,22 +3948,22 @@ mod tests {
         assert!(err.message().contains("check the slug"), "{}", err.message());
 
         // A token that is not the one before the delete is not a retry.
-        let v1 = put(&stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
-        delete(&stack, "p", &v2.version).unwrap();
-        let err = delete(&stack, "p", &v1.version).unwrap_err();
+        let v1 = put(&mut stack, "p", "# G\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# G\n\nTwo.\n", &v1.version).await.unwrap();
+        delete(&mut stack, "p", &v2.version).unwrap();
+        let err = delete(&mut stack, "p", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
-        let err = delete(&stack, "p", ABSENT_VERSION).unwrap_err();
+        let err = delete(&mut stack, "p", ABSENT_VERSION).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_delete_never_reaches_a_copy_in_another_layer() {
-        let stack = stack();
-        let shared = put_shared(&stack, "p", SIMPLE).await;
+        let mut stack = stack();
+        let shared = put_shared(&mut stack, "p", SIMPLE).await;
 
         // The writer's layer holds nothing. The token was read from the shared copy.
-        let err = delete(&stack, "p", &shared.version).unwrap_err();
+        let err = delete(&mut stack, "p", &shared.version).unwrap_err();
         match &err {
             PageWriteError::NotHeld { holders, layer_id, .. } => {
                 assert_eq!(holders, &["shared".to_owned()]);
@@ -3816,15 +3987,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_retried_delete_is_refused_while_another_layer_holds_the_page() {
-        let stack = stack();
+        let mut stack = stack();
         // The writer's draft has the same text as the shared copy, so the two tokens are equal.
-        let shared = put_shared(&stack, "p", SIMPLE).await;
-        let own = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let shared = put_shared(&mut stack, "p", SIMPLE).await;
+        let own = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(own.version, shared.version, "a token does not depend on the layer");
-        delete(&stack, "p", &own.version).unwrap();
+        delete(&mut stack, "p", &own.version).unwrap();
 
         // The retry finds the layer empty and the version before it matches, but the shared copy is still live.
-        let err = delete(&stack, "p", &own.version).unwrap_err();
+        let err = delete(&mut stack, "p", &own.version).unwrap_err();
         match err {
             PageWriteError::NotHeld { holders, .. } => assert_eq!(holders, ["shared"]),
             other => panic!("{other:?}"),
@@ -3834,28 +4005,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_deleted_page_can_be_written_again_and_a_delete_needs_a_token() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        delete(&stack, "p", &v1.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&mut stack, "p", &v1.version).unwrap();
 
-        let again = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let again = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(again.status, PutStatus::Written);
         assert_eq!(again.version, v1.version, "the same text makes the same token");
         assert_eq!(live_ids(&stack, "p").len(), 2);
 
-        let err = delete(&stack, "p", "").unwrap_err();
+        let err = delete(&mut stack, "p", "").unwrap_err();
         assert!(expect_invalid(err).contains("expected_version"));
-        let err = delete(&stack, "C++", ABSENT_VERSION).unwrap_err();
+        let err = delete(&mut stack, "C++", ABSENT_VERSION).unwrap_err();
         assert!(expect_invalid(err).contains("wiki:page:C++"));
     }
 
     #[tokio::test]
     async fn a_delete_leaves_the_pages_around_it_alone() {
-        let stack = stack();
-        let one = put(&stack, "one", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let two = put(&stack, "two", "# A\n\nTwo.\n", ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let one = put(&mut stack, "one", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let two = put(&mut stack, "two", "# A\n\nTwo.\n", ABSENT_VERSION).await.unwrap();
 
-        delete(&stack, "one", &one.version).unwrap();
+        delete(&mut stack, "one", &one.version).unwrap();
 
         assert_eq!(token_of_page(&stack, "two"), two.version);
         assert_eq!(live_ids(&stack, "two"), ["wiki:page:two:a"]);
@@ -3873,7 +4044,7 @@ mod tests {
 
     /// Plans, rescans under `policy` and commits a rename, as the handler does.
     async fn rename_with_policy(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         old: &str,
         new: &str,
         expected: &str,
@@ -3882,12 +4053,12 @@ mod tests {
         let allowlist = Allowlist::empty();
         let mut sections = plan_page_rename(&target(stack), old, new)?;
         rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
-        commit_page_rename(&target(stack), &visible(), old, new, expected, &sections)
+        commit_page_rename(&mut commit_target(stack), &visible(), old, new, expected, &sections)
     }
 
     /// Plans, rescans under `policy` and commits a restore, as the handler does.
     async fn restore_with_policy(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         to_version: &str,
         expected: &str,
@@ -3896,11 +4067,16 @@ mod tests {
         let allowlist = Allowlist::empty();
         let mut sections = plan_page_restore(&target(stack), slug, to_version)?;
         rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
-        commit_page_restore(&target(stack), slug, to_version, expected, &sections)
+        commit_page_restore(&mut commit_target(stack), slug, to_version, expected, &sections)
     }
 
     /// A rename under the reject policy. It runs on its own thread, since the tests that call it are async already.
-    fn rename(stack: &LayerStack, old: &str, new: &str, expected: &str) -> Result<PageRenameOutcome, PageWriteError> {
+    fn rename(
+        stack: &mut LayerStack,
+        old: &str,
+        new: &str,
+        expected: &str,
+    ) -> Result<PageRenameOutcome, PageWriteError> {
         std::thread::scope(|scope| {
             scope
                 .spawn(|| futures_block(rename_with_policy(stack, old, new, expected, SecretScanPolicy::Reject)))
@@ -3911,7 +4087,7 @@ mod tests {
 
     /// Prepares with the test embedder and commits.
     async fn put_embedded(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         markdown: &str,
         expected: &str,
@@ -3920,7 +4096,7 @@ mod tests {
         let page = prepare_with(slug, markdown, SecretScanPolicy::Reject, Some(embedder))
             .await
             .unwrap();
-        commit_page_put(&target(stack), expected, &page).unwrap()
+        commit_page_put(&mut commit_target(stack), expected, &page).unwrap()
     }
 
     /// `(ID, inserted_at, retired_at)` of every copy of the page, retired ones included.
@@ -3936,16 +4112,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_moves_every_section_unchanged_and_pins_each_edge_to_the_copy_it_retired() {
-        let stack = stack();
+        let mut stack = stack();
         let embedder = TestEmbedder::default();
         let paragraph = words("word");
         let other = words("other");
         let markdown = format!("# Big\n\n{paragraph}\n\n{other}\n\n## Tail\n\nTail text.\n");
-        let v1 = put_embedded(&stack, "old", &markdown, ABSENT_VERSION, &embedder).await;
+        let v1 = put_embedded(&mut stack, "old", &markdown, ABSENT_VERSION, &embedder).await;
         assert_eq!(live_ids(&stack, "old").len(), 3, "a split section and a tail");
         // An edit leaves an older retired copy of the tail's ID, which the edge must not pin.
         let edited = markdown.replace("Tail text.", "Tail text, edited.");
-        let v2 = put_embedded(&stack, "old", &edited, &v1.version, &embedder).await;
+        let v2 = put_embedded(&mut stack, "old", &edited, &v1.version, &embedder).await;
         assert_eq!(copies_of(&stack, "old").copies.len(), 4);
 
         let before: BTreeMap<String, (String, Option<Value>)> = live_ids(&stack, "old")
@@ -3963,7 +4139,7 @@ mod tests {
             .map(|c| (c.canonical_id.clone(), c.inserted_at.unwrap()))
             .collect();
 
-        let outcome = rename(&stack, "old", "new", &v2.version).unwrap();
+        let outcome = rename(&mut stack, "old", "new", &v2.version).unwrap();
 
         assert_eq!(outcome.status, RenameStatus::Renamed);
         assert_eq!(outcome.old_page_key, "wiki:page:old");
@@ -4042,37 +4218,42 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_follows_a_title_that_came_from_the_slug_and_keeps_any_other() {
-        let stack = stack();
+        let mut stack = stack();
         // No frontmatter title and no H1: the title is the slug.
-        let v = put(&stack, "old", "Plain text.\n", ABSENT_VERSION).await.unwrap();
+        let v = put(&mut stack, "old", "Plain text.\n", ABSENT_VERSION).await.unwrap();
         assert_eq!(v.title, "old");
-        let renamed = rename(&stack, "old", "new", &v.version).unwrap();
+        let renamed = rename(&mut stack, "old", "new", &v.version).unwrap();
         assert_eq!(renamed.title, "new");
         assert_eq!(text_prop(&stack, "wiki:page:new:_root", "title"), "new");
 
         // A frontmatter title that happens to equal the slug is the author's, and stays.
-        let v = put(&stack, "same", "---\ntitle: same\n---\n\nPlain text.\n", ABSENT_VERSION)
-            .await
-            .unwrap();
-        let renamed = rename(&stack, "same", "other", &v.version).unwrap();
+        let v = put(
+            &mut stack,
+            "same",
+            "---\ntitle: same\n---\n\nPlain text.\n",
+            ABSENT_VERSION,
+        )
+        .await
+        .unwrap();
+        let renamed = rename(&mut stack, "same", "other", &v.version).unwrap();
         assert_eq!(renamed.title, "same");
 
         // A heading title is kept.
-        let v = put(&stack, "headed", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let renamed = rename(&stack, "headed", "renamed", &v.version).unwrap();
+        let v = put(&mut stack, "headed", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let renamed = rename(&mut stack, "headed", "renamed", &v.version).unwrap();
         assert_eq!(renamed.title, "Guide");
     }
 
     #[tokio::test]
     async fn a_renamed_page_is_the_page_a_put_of_the_same_text_would_write() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let renamed = rename(&stack, "old", "new", &v1.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let renamed = rename(&mut stack, "old", "new", &v1.version).unwrap();
         // The text under the new slug has the token the rename returned, so the next put is not a conflict.
         assert_eq!(renamed.version, prepare("new", SIMPLE).await.unwrap().token);
-        let again = put(&stack, "new", SIMPLE, &renamed.version).await.unwrap();
+        let again = put(&mut stack, "new", SIMPLE, &renamed.version).await.unwrap();
         assert_eq!(again.status, PutStatus::Unchanged);
-        let edited = put(&stack, "new", "# Guide\n\nIntro text, edited.\n", &renamed.version)
+        let edited = put(&mut stack, "new", "# Guide\n\nIntro text, edited.\n", &renamed.version)
             .await
             .unwrap();
         assert_eq!(edited.status, PutStatus::Written);
@@ -4080,15 +4261,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_is_refused_loudly_and_changes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let taken = put(&stack, "taken", "# Other\n\nOther text.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let taken = put(&mut stack, "taken", "# Other\n\nOther text.\n", ABSENT_VERSION)
             .await
             .unwrap();
         let snapshot = (stamps(&stack, "old"), stamps(&stack, "taken"));
 
         // The old slug has no live section: nothing to rename, and a typo is not silently accepted.
-        let err = rename(&stack, "typo", "new", ABSENT_VERSION).unwrap_err();
+        let err = rename(&mut stack, "typo", "new", ABSENT_VERSION).unwrap_err();
         match &err {
             PageWriteError::NotHeld {
                 action,
@@ -4105,7 +4286,7 @@ mod tests {
         assert!(err.message().contains("nothing to rename"), "{}", err.message());
 
         // The new slug already has a live section.
-        let err = rename(&stack, "old", "taken", &v1.version).unwrap_err();
+        let err = rename(&mut stack, "old", "taken", &v1.version).unwrap_err();
         match &err {
             PageWriteError::Occupied { page_key, layer_id } => {
                 assert_eq!(page_key, "wiki:page:taken");
@@ -4117,7 +4298,7 @@ mod tests {
 
         // A stale token is a conflict that names the current one. The token of another page is stale too.
         for stale in ["v1:stale", ABSENT_VERSION, &taken.version] {
-            match rename(&stack, "old", "new", stale).unwrap_err() {
+            match rename(&mut stack, "old", "new", stale).unwrap_err() {
                 PageWriteError::VersionMismatch {
                     page_key,
                     current,
@@ -4139,12 +4320,12 @@ mod tests {
             ("old", "n:ew", "wiki:page:n:ew"),
             ("old", "", "no slug"),
         ] {
-            let message = expect_invalid(rename(&stack, old, new, &v1.version).unwrap_err());
+            let message = expect_invalid(rename(&mut stack, old, new, &v1.version).unwrap_err());
             assert!(message.contains(fragment), "{old} -> {new}: {message}");
         }
-        let message = expect_invalid(rename(&stack, "old", "old", &v1.version).unwrap_err());
+        let message = expect_invalid(rename(&mut stack, "old", "old", &v1.version).unwrap_err());
         assert!(message.contains("itself"), "{message}");
-        let message = expect_invalid(rename(&stack, "old", "new", "").unwrap_err());
+        let message = expect_invalid(rename(&mut stack, "old", "new", "").unwrap_err());
         assert!(message.contains("expected_version"), "{message}");
 
         assert_eq!((stamps(&stack, "old"), stamps(&stack, "taken")), snapshot);
@@ -4154,10 +4335,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_never_reaches_a_copy_in_another_layer() {
-        let stack = stack();
+        let mut stack = stack();
         // Only the shared layer holds the page. The writer's layer has nothing to rename.
-        let shared = put_shared(&stack, "old", SIMPLE).await;
-        let err = rename(&stack, "old", "new", &shared.version).unwrap_err();
+        let shared = put_shared(&mut stack, "old", SIMPLE).await;
+        let err = rename(&mut stack, "old", "new", &shared.version).unwrap_err();
         match &err {
             PageWriteError::NotHeld { holders, action, .. } => {
                 assert_eq!(holders, &["shared".to_owned()]);
@@ -4172,8 +4353,8 @@ mod tests {
         );
 
         // When the writer's layer holds a copy too, the rename moves that copy only.
-        let own = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        rename(&stack, "old", "new", &own.version).unwrap();
+        let own = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        rename(&mut stack, "old", "new", &own.version).unwrap();
         assert!(
             copies_of_layer(&stack, "shared", "old")
                 .copies
@@ -4185,10 +4366,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_can_be_renamed_back() {
-        let stack = stack();
-        let v1 = put(&stack, "a", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let there = rename(&stack, "a", "b", &v1.version).unwrap();
-        let back = rename(&stack, "b", "a", &there.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "a", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let there = rename(&mut stack, "a", "b", &v1.version).unwrap();
+        let back = rename(&mut stack, "b", "a", &there.version).unwrap();
         assert_eq!(back.status, RenameStatus::Renamed);
         assert_eq!(live_ids(&stack, "a").len(), 2);
         assert_eq!(back.version, v1.version, "the text and keys are what they were");
@@ -4207,12 +4388,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_of_a_landed_rename_is_reported_as_applied_and_writes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let landed = rename(&stack, "old", "new", &v1.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let landed = rename(&mut stack, "old", "new", &v1.version).unwrap();
         let before = (stamps(&stack, "old"), stamps(&stack, "new"), supersedes_edges(&stack));
 
-        let retry = rename(&stack, "old", "new", &v1.version).unwrap();
+        let retry = rename(&mut stack, "old", "new", &v1.version).unwrap();
 
         assert_eq!(retry.status, RenameStatus::AlreadyApplied);
         assert_eq!(retry.page_key, "wiki:page:new");
@@ -4228,45 +4409,45 @@ mod tests {
     #[tokio::test]
     async fn a_retry_of_a_rename_is_refused_unless_every_condition_holds() {
         // The new page was edited after the rename: it is no longer what the request would produce.
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let landed = rename(&stack, "old", "new", &v1.version).unwrap();
-        put(&stack, "new", "# Guide\n\nIntro, edited.\n", &landed.version)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let landed = rename(&mut stack, "old", "new", &v1.version).unwrap();
+        put(&mut stack, "new", "# Guide\n\nIntro, edited.\n", &landed.version)
             .await
             .unwrap();
-        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
 
         // The token is not the one the old page had before the rename.
-        let stack = self::stack();
-        let v1 = put(&stack, "old", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "old", "# A\n\nTwo.\n", &v1.version).await.unwrap();
-        rename(&stack, "old", "new", &v2.version).unwrap();
-        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        let mut stack = self::stack();
+        let v1 = put(&mut stack, "old", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "old", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        rename(&mut stack, "old", "new", &v2.version).unwrap();
+        let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
-        let err = rename(&stack, "old", "new", ABSENT_VERSION).unwrap_err();
+        let err = rename(&mut stack, "old", "new", ABSENT_VERSION).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
         assert_eq!(
-            rename(&stack, "old", "new", &v2.version).unwrap().status,
+            rename(&mut stack, "old", "new", &v2.version).unwrap().status,
             RenameStatus::AlreadyApplied
         );
 
         // The new page holds the text by a put, and the old page was deleted: no lineage edge links them.
-        let stack = self::stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        delete(&stack, "old", &v1.version).unwrap();
-        put(&stack, "new", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = self::stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&mut stack, "old", &v1.version).unwrap();
+        put(&mut stack, "new", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert!(supersedes_edges(&stack).is_empty());
-        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::NotHeld { .. }), "{err:?}");
 
         // Another visible layer holds a live version of the old slug.
-        let stack = self::stack();
-        let shared = put_shared(&stack, "old", SIMPLE).await;
-        let own = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = self::stack();
+        let shared = put_shared(&mut stack, "old", SIMPLE).await;
+        let own = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(own.version, shared.version, "a token does not depend on the layer");
-        rename(&stack, "old", "new", &own.version).unwrap();
-        let err = rename(&stack, "old", "new", &own.version).unwrap_err();
+        rename(&mut stack, "old", "new", &own.version).unwrap();
+        let err = rename(&mut stack, "old", "new", &own.version).unwrap_err();
         match err {
             PageWriteError::NotHeld { holders, .. } => assert_eq!(holders, ["shared"]),
             other => panic!("{other:?}"),
@@ -4275,13 +4456,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_whose_section_ids_would_pass_the_length_cap_is_refused() {
-        let stack = stack();
+        let mut stack = stack();
         let heading = "x".repeat(DOC_CANONICAL_ID_BYTE_CAP - 40);
-        let v1 = put(&stack, "a", &format!("# {heading}\n\nText.\n"), ABSENT_VERSION)
+        let v1 = put(&mut stack, "a", &format!("# {heading}\n\nText.\n"), ABSENT_VERSION)
             .await
             .unwrap();
         let long = "b".repeat(100);
-        let message = expect_invalid(rename(&stack, "a", &long, &v1.version).unwrap_err());
+        let message = expect_invalid(rename(&mut stack, "a", &long, &v1.version).unwrap_err());
         assert!(
             message.contains("byte") && message.contains("shorter slug"),
             "{message}"
@@ -4291,8 +4472,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_binding_decree_on_a_new_section_refuses_the_whole_rename() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
         let mut props = HashMap::new();
         props.insert(
             "canonical_id".to_owned(),
@@ -4305,7 +4486,7 @@ mod tests {
         );
         stack.get_layer("shared").unwrap().insert_node("Memory", props).unwrap();
 
-        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::DecreeBlocked(_)), "{err:?}");
         assert_eq!(token_of_page(&stack, "old"), v1.version, "the old page is as it was");
         assert!(copies_of(&stack, "new").copies.is_empty());
@@ -4314,7 +4495,7 @@ mod tests {
     // ── Restore ─────────────────────────────────────────────────────
 
     fn restore(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         to_version: &str,
         expected: &str,
@@ -4337,16 +4518,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_writes_a_past_version_as_one_new_write_and_never_unretires_a_node() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let intro_body = text_prop(&stack, "wiki:page:p:guide", "body");
         // The second version edits one section and drops the other.
-        let v2 = put(&stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
+        let v2 = put(&mut stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
             .await
             .unwrap();
         let before = stamps(&stack, "p");
 
-        let outcome = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        let outcome = restore(&mut stack, "p", &v1.version, &v2.version).unwrap();
 
         assert_eq!(outcome.status, PutStatus::Written);
         assert_eq!(
@@ -4385,13 +4566,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_reaches_a_version_from_before_a_section_was_dropped_and_put_again() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
             .await
             .unwrap();
-        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v2 = put(&mut stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
         let v3 = put(
-            &stack,
+            &mut stack,
             "p",
             "# A\n\nOne.\n\n# B\n\nTwo, again, differently.\n",
             &v2.version,
@@ -4400,7 +4581,7 @@ mod tests {
         .unwrap();
         assert_eq!(copies_of(&stack, "p").copies.len(), 3, "b has two copies, a one");
 
-        let outcome = restore(&stack, "p", &v1.version, &v3.version).unwrap();
+        let outcome = restore(&mut stack, "p", &v1.version, &v3.version).unwrap();
 
         assert_eq!(outcome.version, v1.version);
         assert_eq!(outcome.updated, ["wiki:page:p:b"]);
@@ -4414,7 +4595,7 @@ mod tests {
         assert_eq!(b.len(), 3);
         assert_eq!(b.iter().filter(|(_, _, retired)| retired.is_none()).count(), 1);
         // The version between them is reachable too: it holds `a` alone.
-        let back = restore(&stack, "p", &v2.version, &v1.version).unwrap();
+        let back = restore(&mut stack, "p", &v2.version, &v1.version).unwrap();
         assert_eq!(back.version, v2.version);
         assert_eq!(live_ids(&stack, "p"), ["wiki:page:p:a"]);
         assert_eq!(back.retired, ["wiki:page:p:b"]);
@@ -4422,13 +4603,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_after_a_delete_expects_the_absent_version() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        delete(&stack, "p", &v1.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        delete(&mut stack, "p", &v1.version).unwrap();
         assert_eq!(token_of_page(&stack, "p"), ABSENT_VERSION);
 
         // The token of the deleted page is `absent`, not the version before the delete.
-        match restore(&stack, "p", &v1.version, &v1.version).unwrap_err() {
+        match restore(&mut stack, "p", &v1.version, &v1.version).unwrap_err() {
             PageWriteError::VersionMismatch { current, expected, .. } => {
                 assert_eq!(current, ABSENT_VERSION);
                 assert_eq!(expected, v1.version);
@@ -4437,7 +4618,7 @@ mod tests {
         }
         assert!(live_ids(&stack, "p").is_empty());
 
-        let outcome = restore(&stack, "p", &v1.version, ABSENT_VERSION).unwrap();
+        let outcome = restore(&mut stack, "p", &v1.version, ABSENT_VERSION).unwrap();
         assert_eq!(outcome.status, PutStatus::Written);
         assert_eq!(outcome.created.len(), 2);
         assert_eq!(outcome.version, v1.version);
@@ -4448,14 +4629,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_keeps_the_stored_bodies_keys_and_vectors() {
-        let stack = stack();
+        let mut stack = stack();
         let embedder = TestEmbedder::default();
         let secret_text =
             format!("---\ntitle: Kept\ntags: [a, b]\n---\n\n# Guide\n\nIntro text.\n\n## Setup\n\nKey {SECRET}.\n");
         let page = prepare_with("p", &secret_text, SecretScanPolicy::Redact, Some(&embedder))
             .await
             .unwrap();
-        let v1 = commit_page_put(&target(&stack), ABSENT_VERSION, &page).unwrap();
+        let v1 = commit_page_put(&mut commit_target(&mut stack), ABSENT_VERSION, &page).unwrap();
         let original: BTreeMap<String, HashMap<String, Value>> = live_ids(&stack, "p")
             .into_iter()
             .map(|id| {
@@ -4464,11 +4645,11 @@ mod tests {
             })
             .collect();
         assert!(original["wiki:page:p:guide/setup"].contains_key("secret_scan_action"));
-        let v2 = put_embedded(&stack, "p", "# Guide\n\nOther.\n", &v1.version, &embedder).await;
+        let v2 = put_embedded(&mut stack, "p", "# Guide\n\nOther.\n", &v1.version, &embedder).await;
         assert_eq!(*embedder.calls.lock().unwrap(), 2);
 
         // The page was written under the redact policy, and the policy has not changed, so its hits stand.
-        let outcome = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+        let outcome = restore_with_policy(&mut stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
             .await
             .unwrap();
 
@@ -4498,12 +4679,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_version_is_refused_loudly_and_lists_the_versions_the_layer_held() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
         let before = stamps(&stack, "p");
 
-        let message = expect_invalid(restore(&stack, "p", "v1:never-held", &v2.version).unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "p", "v1:never-held", &v2.version).unwrap_err());
         assert!(
             message.contains("wiki:page:p") && message.contains("v1:never-held"),
             "{message}"
@@ -4518,20 +4699,20 @@ mod tests {
         );
 
         // The version of another page is not a version of this one.
-        let other = put(&stack, "q", "# A\n\nOther.\n", ABSENT_VERSION).await.unwrap();
-        let message = expect_invalid(restore(&stack, "p", &other.version, &v2.version).unwrap_err());
+        let other = put(&mut stack, "q", "# A\n\nOther.\n", ABSENT_VERSION).await.unwrap();
+        let message = expect_invalid(restore(&mut stack, "p", &other.version, &v2.version).unwrap_err());
         assert!(message.contains("no past version"), "{message}");
 
         // `absent` is a delete, an empty version is a missing argument, and a page the layer never held has no history.
-        let message = expect_invalid(restore(&stack, "p", ABSENT_VERSION, &v2.version).unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "p", ABSENT_VERSION, &v2.version).unwrap_err());
         assert!(message.contains("delete"), "{message}");
-        let message = expect_invalid(restore(&stack, "p", "", &v2.version).unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "p", "", &v2.version).unwrap_err());
         assert!(message.contains("to_version"), "{message}");
-        let message = expect_invalid(restore(&stack, "p", &v1.version, "").unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "p", &v1.version, "").unwrap_err());
         assert!(message.contains("expected_version"), "{message}");
-        let message = expect_invalid(restore(&stack, "never", &v1.version, ABSENT_VERSION).unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "never", &v1.version, ABSENT_VERSION).unwrap_err());
         assert!(message.contains("held no version"), "{message}");
-        let message = expect_invalid(restore(&stack, "C++", &v1.version, &v2.version).unwrap_err());
+        let message = expect_invalid(restore(&mut stack, "C++", &v1.version, &v2.version).unwrap_err());
         assert!(message.contains("wiki:page:C++"), "{message}");
 
         assert_eq!(stamps(&stack, "p"), before, "no refusal wrote anything");
@@ -4539,11 +4720,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_with_a_stale_token_is_a_conflict_that_names_the_current_one() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
-        let v3 = put(&stack, "p", "# A\n\nThree.\n", &v2.version).await.unwrap();
-        match restore(&stack, "p", &v1.version, &v1.version).unwrap_err() {
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let v3 = put(&mut stack, "p", "# A\n\nThree.\n", &v2.version).await.unwrap();
+        match restore(&mut stack, "p", &v1.version, &v1.version).unwrap_err() {
             PageWriteError::VersionMismatch { current, expected, .. } => {
                 assert_eq!(current, v3.version);
                 assert_eq!(expected, v1.version);
@@ -4555,30 +4736,30 @@ mod tests {
 
     #[tokio::test]
     async fn a_retry_of_a_landed_restore_is_reported_as_applied_and_writes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
-        let v2 = put(&stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
-        let landed = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let v2 = put(&mut stack, "p", "# A\n\nTwo.\n", &v1.version).await.unwrap();
+        let landed = restore(&mut stack, "p", &v1.version, &v2.version).unwrap();
         assert_eq!(landed.status, PutStatus::Written);
         let before = stamps(&stack, "p");
 
-        let retry = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        let retry = restore(&mut stack, "p", &v1.version, &v2.version).unwrap();
 
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, landed.version);
         assert_eq!(retry.write_time, None);
         assert_eq!(stamps(&stack, "p"), before);
         // A restore to another version from a token that is not the one before the current is a conflict.
-        let err = restore(&stack, "p", &v2.version, "v1:stale").unwrap_err();
+        let err = restore(&mut stack, "p", &v2.version, "v1:stale").unwrap_err();
         assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_restore_to_the_version_the_layer_holds_changes_nothing() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let before = stamps(&stack, "p");
-        let outcome = restore(&stack, "p", &v1.version, &v1.version).unwrap();
+        let outcome = restore(&mut stack, "p", &v1.version, &v1.version).unwrap();
         assert_eq!(outcome.status, PutStatus::Unchanged);
         assert_eq!(outcome.write_time, None);
         assert_eq!(outcome.version, v1.version);
@@ -4587,9 +4768,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_stamps_one_write_time_and_writes_lineage_for_what_it_replaced() {
-        let stack = stack();
+        let mut stack = stack();
         let v1 = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## B\n\nThe old second section.\n",
             ABSENT_VERSION,
@@ -4598,7 +4779,7 @@ mod tests {
         .unwrap();
         // The second version re-anchors the second section, so the restore drops the new anchor again.
         let v2 = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
             &v1.version,
@@ -4606,7 +4787,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        let outcome = restore(&mut stack, "p", &v1.version, &v2.version).unwrap();
 
         let write_time = outcome.write_time.unwrap();
         assert_eq!(outcome.created, ["wiki:page:p:intro/b"]);
@@ -4639,10 +4820,10 @@ mod tests {
     // ── Rescan and carried keys ─────────────────────────────────────
 
     /// Writes a page whose one section holds a secret, under `policy`.
-    async fn put_with_secret(stack: &LayerStack, slug: &str, policy: SecretScanPolicy) -> PagePutOutcome {
+    async fn put_with_secret(stack: &mut LayerStack, slug: &str, policy: SecretScanPolicy) -> PagePutOutcome {
         let markdown = format!("# Guide\n\nKey {SECRET} here.\n");
         let page = prepare_with(slug, &markdown, policy, None).await.unwrap();
-        commit_page_put(&target(stack), ABSENT_VERSION, &page).unwrap()
+        commit_page_put(&mut commit_target(stack), ABSENT_VERSION, &page).unwrap()
     }
 
     fn scan_pair(stack: &LayerStack, id: &str) -> (Option<Value>, Option<Value>) {
@@ -4656,11 +4837,11 @@ mod tests {
     #[tokio::test]
     async fn a_rename_rescans_stored_text_under_the_policy_in_force_now() {
         // A body flagged under the flag policy keeps its secret and its hits while the policy is still flag.
-        let stack = stack();
-        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Flag).await;
+        let mut stack = stack();
+        let v1 = put_with_secret(&mut stack, "old", SecretScanPolicy::Flag).await;
         let flagged = scan_pair(&stack, "wiki:page:old:guide");
         assert_eq!(flagged.0, Some(Value::String("flagged".into())));
-        let renamed = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Flag)
+        let renamed = rename_with_policy(&mut stack, "old", "new", &v1.version, SecretScanPolicy::Flag)
             .await
             .unwrap();
         assert_eq!(renamed.status, RenameStatus::Renamed);
@@ -4668,9 +4849,9 @@ mod tests {
         assert!(text_prop(&stack, "wiki:page:new:guide", "body").contains(SECRET));
 
         // The policy turned to reject. A put of this text is refused, and so is moving it.
-        let stack = self::stack();
-        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Flag).await;
-        let err = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
+        let mut stack = self::stack();
+        let v1 = put_with_secret(&mut stack, "old", SecretScanPolicy::Flag).await;
+        let err = rename_with_policy(&mut stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
             .await
             .unwrap_err();
         let message = expect_invalid(err);
@@ -4682,7 +4863,7 @@ mod tests {
         assert!(copies_of(&stack, "new").copies.is_empty());
 
         // The policy turned to redact. Redacting rewrites the body, so the rename refuses and names the remedy.
-        let err = rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
+        let err = rename_with_policy(&mut stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
             .await
             .unwrap_err();
         let message = expect_invalid(err);
@@ -4693,20 +4874,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_keeps_the_hits_of_a_redaction_while_the_policy_is_still_redact() {
-        let stack = stack();
-        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Redact).await;
+        let mut stack = stack();
+        let v1 = put_with_secret(&mut stack, "old", SecretScanPolicy::Redact).await;
         let redacted = scan_pair(&stack, "wiki:page:old:guide");
         assert_eq!(redacted.0, Some(Value::String("redacted".into())));
-        rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
+        rename_with_policy(&mut stack, "old", "new", &v1.version, SecretScanPolicy::Redact)
             .await
             .unwrap();
         assert_eq!(scan_pair(&stack, "wiki:page:new:guide"), redacted);
         assert!(!text_prop(&stack, "wiki:page:new:guide", "body").contains(SECRET));
 
         // Under another policy the stored action no longer matches, so the hits do not stand. The body is clean.
-        let stack = self::stack();
-        let v1 = put_with_secret(&stack, "old", SecretScanPolicy::Redact).await;
-        rename_with_policy(&stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
+        let mut stack = self::stack();
+        let v1 = put_with_secret(&mut stack, "old", SecretScanPolicy::Redact).await;
+        rename_with_policy(&mut stack, "old", "new", &v1.version, SecretScanPolicy::Reject)
             .await
             .unwrap();
         assert_eq!(scan_pair(&stack, "wiki:page:new:guide"), (None, None));
@@ -4715,13 +4896,15 @@ mod tests {
     #[tokio::test]
     async fn a_restore_rescans_stored_text_under_the_policy_in_force_now() {
         // Version one holds a flagged secret. Version two is clean.
-        let stack = stack();
-        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        let mut stack = stack();
+        let v1 = put_with_secret(&mut stack, "p", SecretScanPolicy::Flag).await;
         let flagged = scan_pair(&stack, "wiki:page:p:guide");
-        let v2 = put(&stack, "p", "# Guide\n\nClean text.\n", &v1.version).await.unwrap();
+        let v2 = put(&mut stack, "p", "# Guide\n\nClean text.\n", &v1.version)
+            .await
+            .unwrap();
 
         // Under reject, a put of the stored text is refused, and so is the restore.
-        let err = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Reject)
+        let err = restore_with_policy(&mut stack, "p", &v1.version, &v2.version, SecretScanPolicy::Reject)
             .await
             .unwrap_err();
         let message = expect_invalid(err);
@@ -4732,14 +4915,14 @@ mod tests {
         assert_eq!(token_of_page(&stack, "p"), v2.version, "nothing was written");
 
         // Under redact, the rewrite is the put's job.
-        let err = restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+        let err = restore_with_policy(&mut stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
             .await
             .unwrap_err();
         assert!(expect_invalid(err).contains("page_put"));
         assert_eq!(token_of_page(&stack, "p"), v2.version);
 
         // Under flag, the stored action matches and the hits stand.
-        restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Flag)
+        restore_with_policy(&mut stack, "p", &v1.version, &v2.version, SecretScanPolicy::Flag)
             .await
             .unwrap();
         assert_eq!(scan_pair(&stack, "wiki:page:p:guide"), flagged);
@@ -4748,21 +4931,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_keeps_a_redactions_hits_under_redact_and_rescans_the_metadata_always() {
-        let stack = stack();
-        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Redact).await;
+        let mut stack = stack();
+        let v1 = put_with_secret(&mut stack, "p", SecretScanPolicy::Redact).await;
         let redacted = scan_pair(&stack, "wiki:page:p:guide");
-        let v2 = put(&stack, "p", "# Guide\n\nClean text.\n", &v1.version).await.unwrap();
-        restore_with_policy(&stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
+        let v2 = put(&mut stack, "p", "# Guide\n\nClean text.\n", &v1.version)
+            .await
+            .unwrap();
+        restore_with_policy(&mut stack, "p", &v1.version, &v2.version, SecretScanPolicy::Redact)
             .await
             .unwrap();
         assert_eq!(scan_pair(&stack, "wiki:page:p:guide"), redacted);
 
         // A stored caller key that now holds a secret is found though the body is clean. The test plants it directly.
-        let stack = self::stack();
-        let v1 = put(&stack, "p", "# Guide\n\nClean text.\n", ABSENT_VERSION)
+        let mut stack = self::stack();
+        let v1 = put(&mut stack, "p", "# Guide\n\nClean text.\n", ABSENT_VERSION)
             .await
             .unwrap();
-        let v2 = put(&stack, "p", "# Guide\n\nOther text.\n", &v1.version).await.unwrap();
+        let v2 = put(&mut stack, "p", "# Guide\n\nOther text.\n", &v1.version)
+            .await
+            .unwrap();
         let mut params = HashMap::new();
         params.insert("v".to_owned(), Value::String(format!("key {SECRET}").into()));
         stack
@@ -4776,7 +4963,7 @@ mod tests {
         // The planted key is part of the stored version, so the version token moved with it.
         let planted = previous_token(&page_versions(&copies_of(&stack, "p").copies));
         assert_ne!(planted, v1.version);
-        let err = restore_with_policy(&stack, "p", &planted, &v2.version, SecretScanPolicy::Reject)
+        let err = restore_with_policy(&mut stack, "p", &planted, &v2.version, SecretScanPolicy::Reject)
             .await
             .unwrap_err();
         assert!(expect_invalid(err).contains("secret"), "the metadata is scanned too");
@@ -4799,8 +4986,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_live_section_an_older_server_saved_without_a_stamp_is_refused_with_a_remedy() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
         // An older replica rewrote the section, and its copy has no `inserted_at`. The stamp is not part of the token.
         set_live(
             &stack,
@@ -4811,14 +4998,14 @@ mod tests {
         let snapshot = stamps(&stack, "old");
 
         // A put that drops the section would retire it, and a rename would pin it with an edge.
-        let err = put(&stack, "old", "# Guide\n\nIntro text.\n", &v1.version)
+        let err = put(&mut stack, "old", "# Guide\n\nIntro text.\n", &v1.version)
             .await
             .unwrap_err();
         assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
         let message = err.message();
         assert!(message.contains("wiki:page:old:guide/setup"), "{message}");
         assert!(message.contains("rollout"), "{message}");
-        let err = rename(&stack, "old", "new", &v1.version).unwrap_err();
+        let err = rename(&mut stack, "old", "new", &v1.version).unwrap_err();
         assert!(matches!(err, PageWriteError::Unstamped { .. }), "{err:?}");
         assert!(err.message().contains("pinned by a lineage edge"), "{}", err.message());
 
@@ -4828,8 +5015,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rename_carries_the_server_written_keys_of_the_node_it_moves() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
         set_live(&stack, "wiki:page:old:guide", "created_at", Value::Int64(1000));
         set_live(
             &stack,
@@ -4844,7 +5031,7 @@ mod tests {
             Value::String("kept".into()),
         );
 
-        let renamed = rename(&stack, "old", "new", &v1.version).unwrap();
+        let renamed = rename(&mut stack, "old", "new", &v1.version).unwrap();
 
         let moved = node_properties(&stack, "wiki:page:new:guide");
         assert_eq!(moved.get("created_at"), Some(&Value::Int64(1000)));
@@ -4864,8 +5051,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_restore_carries_the_server_written_keys_of_the_chosen_versions_copy() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         set_live(&stack, "wiki:page:p:guide", "created_at", Value::Int64(1000));
         set_live(
             &stack,
@@ -4873,7 +5060,7 @@ mod tests {
             "_provenance_origin_layer",
             Value::String("v1".into()),
         );
-        let v2 = put(&stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
+        let v2 = put(&mut stack, "p", "# Guide\n\nIntro, edited.\n", &v1.version)
             .await
             .unwrap();
         // The edit carried the keys onto the live copy. The live copy now says something else.
@@ -4884,7 +5071,7 @@ mod tests {
             Value::String("live".into()),
         );
 
-        restore(&stack, "p", &v1.version, &v2.version).unwrap();
+        restore(&mut stack, "p", &v1.version, &v2.version).unwrap();
 
         let restored = node_properties(&stack, "wiki:page:p:guide");
         assert_eq!(restored.get("created_at"), Some(&Value::Int64(1000)));
@@ -4897,10 +5084,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_frontmatter_title_is_no_title_when_a_page_is_renamed() {
-        let stack = stack();
+        let mut stack = stack();
         for (slug, front) in [("blank", "title: \"\""), ("spaces", "title: \"   \"")] {
             let v = put(
-                &stack,
+                &mut stack,
                 slug,
                 &format!("---\n{front}\n---\n\nPlain text.\n"),
                 ABSENT_VERSION,
@@ -4914,7 +5101,7 @@ mod tests {
                 Some(Value::String(s)) if s.trim().is_empty()
             ));
             let new = format!("{slug}-moved");
-            let renamed = rename(&stack, slug, &new, &v.version).unwrap();
+            let renamed = rename(&mut stack, slug, &new, &v.version).unwrap();
             assert_eq!(renamed.title, new, "{slug}");
             assert_eq!(text_prop(&stack, &format!("wiki:page:{new}:_root"), "title"), new);
         }
@@ -4934,7 +5121,7 @@ mod tests {
 
     /// Plans, rescans under `policy` and commits a publish from the writer's layer into `to`, as the handler does.
     async fn publish_with_policy(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         to: &str,
         expected: &str,
@@ -4945,7 +5132,7 @@ mod tests {
     }
 
     async fn publish_from(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         from: &str,
         slug: &str,
         to: &str,
@@ -4967,7 +5154,11 @@ mod tests {
         let mut sections = plan_page_publish(&to_target, &source, slug)?;
         rescan_moved_sections("page", &mut sections, &scan_settings(&allowlist, policy)).await?;
         commit_page_publish(
-            &to_target,
+            &mut PageWriteCommitTarget {
+                stack,
+                layer_id: to,
+                actor: PUBLISHER,
+            },
             &PublishRequest {
                 slug,
                 source,
@@ -4979,7 +5170,7 @@ mod tests {
     }
 
     async fn publish(
-        stack: &LayerStack,
+        stack: &mut LayerStack,
         slug: &str,
         expected: &str,
         expected_source: &str,
@@ -5010,11 +5201,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_publish_copies_every_section_and_leaves_the_source_alone() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let source_stamps = stamps(&stack, "p");
 
-        let outcome = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        let outcome = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
 
         assert_eq!(outcome.status, PutStatus::Written);
         assert_eq!(outcome.layer_id, "shared");
@@ -5035,10 +5226,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_published_copy_records_who_published_it_from_which_layer_and_when() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let before = now_epoch_millis();
-        publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
 
         for id in ["wiki:page:p:guide", "wiki:page:p:guide/setup"] {
             let props = shared_props(&stack, id);
@@ -5067,16 +5258,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_published_copy_keeps_its_origin_through_a_later_rename_and_put_on_the_target() {
-        let stack = stack();
-        let v1 = put(&stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let published = publish(&stack, "old", ABSENT_VERSION, &v1.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "old", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let published = publish(&mut stack, "old", ABSENT_VERSION, &v1.version).await.unwrap();
         let origin = shared_props(&stack, "wiki:page:old:guide");
 
         // A put on the target carries the origin keys of the node it replaces.
         let page = prepare("old", "# Guide\n\nIntro, edited.\n\n## Setup\n\nSetup text.\n")
             .await
             .unwrap();
-        let edited = commit_page_put(&shared_target(&stack), &published.version, &page).unwrap();
+        let edited = commit_page_put(&mut shared_commit_target(&mut stack), &published.version, &page).unwrap();
         let after_put = shared_props(&stack, "wiki:page:old:guide");
         for key in [
             PROVENANCE_PUBLISHED_BY,
@@ -5097,7 +5288,15 @@ mod tests {
         )
         .await
         .unwrap();
-        commit_page_rename(&to_target, &visible(), "old", "new", &edited.version, &sections).unwrap();
+        commit_page_rename(
+            &mut shared_commit_target(&mut stack),
+            &visible(),
+            "old",
+            "new",
+            &edited.version,
+            &sections,
+        )
+        .unwrap();
         let moved = shared_props(&stack, "wiki:page:new:guide");
         for key in [
             PROVENANCE_PUBLISHED_BY,
@@ -5110,12 +5309,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_target_token_is_refused_naming_the_current_one() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         // A newer shared version exists. A draft that expects no page there must not overwrite it.
-        let newer = put_shared(&stack, "p", "# Guide\n\nCurated text.\n").await;
+        let newer = put_shared(&mut stack, "p", "# Guide\n\nCurated text.\n").await;
 
-        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+        let err = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
 
         match &err {
             PageWriteError::VersionMismatch {
@@ -5136,14 +5335,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_source_token_is_refused_so_only_reviewed_text_ships() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         // Another session of the same principal edits the draft after it was read.
-        let v2 = put(&stack, "p", "# Guide\n\nUnreviewed edit.\n", &v1.version)
+        let v2 = put(&mut stack, "p", "# Guide\n\nUnreviewed edit.\n", &v1.version)
             .await
             .unwrap();
 
-        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+        let err = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
 
         match &err {
             PageWriteError::VersionMismatch {
@@ -5163,26 +5362,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_publish_with_no_token_is_refused() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let message = expect_invalid(publish(&stack, "p", "", &v1.version).await.unwrap_err());
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let message = expect_invalid(publish(&mut stack, "p", "", &v1.version).await.unwrap_err());
         assert!(message.contains("expected_version"), "{message}");
-        let message = expect_invalid(publish(&stack, "p", ABSENT_VERSION, "").await.unwrap_err());
+        let message = expect_invalid(publish(&mut stack, "p", ABSENT_VERSION, "").await.unwrap_err());
         assert!(message.contains("expected_source_version"), "{message}");
         assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION);
     }
 
     #[tokio::test]
     async fn a_retry_after_a_lost_reply_is_reported_as_already_applied() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        let first = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let first = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
         let stamps_after = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p")
             .unwrap()
             .copies
             .len();
 
-        let retry = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        let retry = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
 
         assert_eq!(retry.status, PutStatus::AlreadyApplied);
         assert_eq!(retry.version, first.version);
@@ -5191,36 +5390,36 @@ mod tests {
         assert_eq!(copies.copies.len(), stamps_after, "the retry wrote nothing");
 
         // A publish that expects some other version of the target is a conflict, not a retry.
-        let err = publish(&stack, "p", "v1:other", &v1.version).await.unwrap_err();
+        let err = publish(&mut stack, "p", "v1:other", &v1.version).await.unwrap_err();
         assert!(matches!(err, PageWriteError::VersionMismatch { .. }), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_retry_is_not_applied_once_the_source_changed() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
-        publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
-        put(&stack, "p", "# Guide\n\nEdited after.\n", &v1.version)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap();
+        put(&mut stack, "p", "# Guide\n\nEdited after.\n", &v1.version)
             .await
             .unwrap();
 
-        let err = publish(&stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
+        let err = publish(&mut stack, "p", ABSENT_VERSION, &v1.version).await.unwrap_err();
         assert!(matches!(err, PageWriteError::VersionMismatch { ref layer_id, .. } if layer_id == LAYER));
     }
 
     #[tokio::test]
     async fn publishing_the_text_the_target_already_holds_writes_no_copy() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         // The curator wrote the very same text.
-        let curated = put_shared(&stack, "p", SIMPLE).await;
+        let curated = put_shared(&mut stack, "p", SIMPLE).await;
         assert_eq!(curated.version, v1.version);
         let copies = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p")
             .unwrap()
             .copies
             .len();
 
-        let outcome = publish(&stack, "p", &curated.version, &v1.version).await.unwrap();
+        let outcome = publish(&mut stack, "p", &curated.version, &v1.version).await.unwrap();
 
         assert_eq!(outcome.status, PutStatus::Unchanged);
         let after = load_page_copies(stack.get_layer("shared").unwrap(), "wiki:page:p").unwrap();
@@ -5234,7 +5433,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_publish_retires_target_sections_the_source_lacks_and_links_the_lineage() {
-        let stack = stack();
+        let mut stack = stack();
         let shared = {
             let page = prepare(
                 "p",
@@ -5242,10 +5441,10 @@ mod tests {
             )
             .await
             .unwrap();
-            commit_page_put(&shared_target(&stack), ABSENT_VERSION, &page).unwrap()
+            commit_page_put(&mut shared_commit_target(&mut stack), ABSENT_VERSION, &page).unwrap()
         };
         let draft = put(
-            &stack,
+            &mut stack,
             "p",
             "# Intro\n\n## A\n\nKept section.\n\n## C\n\nThe renamed second section.\n",
             ABSENT_VERSION,
@@ -5253,7 +5452,7 @@ mod tests {
         .await
         .unwrap();
 
-        let outcome = publish(&stack, "p", &shared.version, &draft.version).await.unwrap();
+        let outcome = publish(&mut stack, "p", &shared.version, &draft.version).await.unwrap();
 
         assert_eq!(outcome.created, ["wiki:page:p:intro/c"]);
         assert_eq!(
@@ -5291,10 +5490,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_publish_never_falls_back_to_a_different_source_or_an_empty_one() {
-        let stack = stack();
+        let mut stack = stack();
         // Only the shared layer holds the page. The writer's layer, the default source, holds nothing.
-        let curated = put_shared(&stack, "p", SIMPLE).await;
-        let err = publish(&stack, "p", ABSENT_VERSION, &curated.version)
+        let curated = put_shared(&mut stack, "p", SIMPLE).await;
+        let err = publish(&mut stack, "p", ABSENT_VERSION, &curated.version)
             .await
             .unwrap_err();
         match &err {
@@ -5315,7 +5514,7 @@ mod tests {
         // The same layer on both sides is refused.
         let message = expect_invalid(
             publish_from(
-                &stack,
+                &mut stack,
                 "shared",
                 "p",
                 "shared",
@@ -5331,11 +5530,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_shared_page_can_be_copied_into_the_writers_own_layer() {
-        let stack = stack();
-        let curated = put_shared(&stack, "p", SIMPLE).await;
+        let mut stack = stack();
+        let curated = put_shared(&mut stack, "p", SIMPLE).await;
 
         let outcome = publish_from(
-            &stack,
+            &mut stack,
             "shared",
             "p",
             LAYER,
@@ -5363,10 +5562,10 @@ mod tests {
     #[tokio::test]
     async fn a_publish_runs_the_current_secret_policy_over_the_copied_text() {
         // A flagged body is copied only while the policy still flags.
-        let stack = stack();
-        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        let mut stack = stack();
+        let v1 = put_with_secret(&mut stack, "p", SecretScanPolicy::Flag).await;
         publish_with_policy(
-            &stack,
+            &mut stack,
             "p",
             "shared",
             ABSENT_VERSION,
@@ -5381,10 +5580,10 @@ mod tests {
                 .is_some_and(|body| matches!(body, Value::String(s) if s.contains(SECRET)))
         );
 
-        let stack = self::stack();
-        let v1 = put_with_secret(&stack, "p", SecretScanPolicy::Flag).await;
+        let mut stack = self::stack();
+        let v1 = put_with_secret(&mut stack, "p", SecretScanPolicy::Flag).await;
         let err = publish_with_policy(
-            &stack,
+            &mut stack,
             "p",
             "shared",
             ABSENT_VERSION,
@@ -5401,7 +5600,7 @@ mod tests {
         assert_eq!(shared_token(&stack, "p"), ABSENT_VERSION, "nothing was written");
 
         let err = publish_with_policy(
-            &stack,
+            &mut stack,
             "p",
             "shared",
             ABSENT_VERSION,
@@ -5417,8 +5616,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_binding_decree_above_the_target_refuses_the_whole_publish() {
-        let stack = stack();
-        let curated = put_shared(&stack, "p", SIMPLE).await;
+        let mut stack = stack();
+        let curated = put_shared(&mut stack, "p", SIMPLE).await;
         // A binding decree on one section of the shared copy, which outranks the writer's layer.
         stack
             .get_layer("shared")
@@ -5430,7 +5629,7 @@ mod tests {
             .unwrap();
 
         let err = publish_from(
-            &stack,
+            &mut stack,
             "shared",
             "p",
             LAYER,
@@ -5453,12 +5652,12 @@ mod tests {
 
     #[tokio::test]
     async fn versions_are_rebuilt_from_the_stamps_of_the_copies() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n\n# B\n\nTwo.\n", ABSENT_VERSION)
             .await
             .unwrap();
-        let v2 = put(&stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
-        let v3 = put(&stack, "p", "# A\n\nOne, edited.\n\n# B\n\nTwo.\n", &v2.version)
+        let v2 = put(&mut stack, "p", "# A\n\nOne.\n", &v1.version).await.unwrap();
+        let v3 = put(&mut stack, "p", "# A\n\nOne, edited.\n\n# B\n\nTwo.\n", &v2.version)
             .await
             .unwrap();
         let copies = copies_of(&stack, "p");
@@ -5486,8 +5685,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_with_every_section_retired_is_absent_and_its_version_says_so() {
-        let stack = stack();
-        let v1 = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
         // Retire the page through the stack, as a delete would.
         let write_time = v1.write_time.unwrap() + 1;
         stack
@@ -5500,7 +5699,7 @@ mod tests {
         assert_eq!(versions[1].token, ABSENT_VERSION);
         assert!(versions[1].members.is_empty());
         // A put that expects the page absent writes it again.
-        let again = put(&stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
+        let again = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
         assert_eq!(again.created, ["wiki:page:p:a"]);
     }
 
@@ -5508,7 +5707,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_binding_decree_fails_the_whole_call_before_anything_is_written() {
-        let stack = stack();
+        let mut stack = stack();
         // A binding decree on one section ID, in a layer above the writer's.
         let mut props = HashMap::new();
         props.insert(
@@ -5522,7 +5721,7 @@ mod tests {
         );
         stack.get_layer("shared").unwrap().insert_node("Memory", props).unwrap();
 
-        let err = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap_err();
+        let err = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap_err();
         match &err {
             PageWriteError::DecreeBlocked(message) => {
                 assert!(message.contains("wiki:page:p"), "{message}");
@@ -5539,18 +5738,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_write_reads_and_writes_the_target_layer_only() {
-        let stack = stack();
+        let mut stack = stack();
         // The same slug in another layer is another page version.
-        let theirs = PageWriteTarget {
-            stack: &stack,
+        let mut theirs = PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: "shared",
             actor: "tester",
         };
         let page = prepare("p", "# Shared\n\nShared text.\n").await.unwrap();
-        commit_page_put(&theirs, ABSENT_VERSION, &page).unwrap();
+        commit_page_put(&mut theirs, ABSENT_VERSION, &page).unwrap();
 
         // The writer's layer does not hold the page, so a first put there expects it absent.
-        let outcome = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let outcome = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         assert_eq!(outcome.layer_id, LAYER);
         // Nothing in the shared layer was retired.
         let shared = copies_of_layer(&stack, "shared", "p");
@@ -5560,15 +5759,15 @@ mod tests {
 
     #[test]
     fn a_missing_layer_is_a_storage_error() {
-        let stack = stack();
+        let mut stack = stack();
         let page = futures_block(prepare("p", SIMPLE)).unwrap();
-        let missing = PageWriteTarget {
-            stack: &stack,
+        let mut missing = PageWriteCommitTarget {
+            stack: &mut stack,
             layer_id: "nowhere",
             actor: "tester",
         };
         assert!(matches!(
-            commit_page_put(&missing, ABSENT_VERSION, &page),
+            commit_page_put(&mut missing, ABSENT_VERSION, &page),
             Err(PageWriteError::Storage(_))
         ));
     }
@@ -5621,7 +5820,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_binding_decree_refuses_a_put_into_a_layer_that_does_not_exist_yet() {
-        let stack = stack();
+        let mut stack = stack();
         decree_shared_section(&stack, "wiki:page:p:guide/setup");
         let page = prepare("p", SIMPLE).await.unwrap();
 
@@ -5634,15 +5833,15 @@ mod tests {
         }
         // The check is the commit's: a layer below the decree's is refused the same way once created.
         assert!(matches!(
-            put(&stack, "p", SIMPLE, ABSENT_VERSION).await,
+            put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await,
             Err(PageWriteError::DecreeBlocked(_))
         ));
     }
 
     #[tokio::test]
     async fn a_publish_into_a_layer_that_does_not_exist_yet_makes_every_refusal_first() {
-        let stack = stack();
-        let v1 = put(&stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        let mut stack = stack();
+        let v1 = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
         let allowlist = Allowlist::empty();
         let visible = visible();
         let to_target = PageWriteTarget {

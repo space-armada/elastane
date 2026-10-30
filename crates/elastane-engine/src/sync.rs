@@ -1242,6 +1242,7 @@ mod tests {
     impl AdvancingPeer {
         fn entry(id: u64) -> ChangelogEntry {
             ChangelogEntry {
+                outbox_key: None,
                 id,
                 timestamp: UNIX_EPOCH + Duration::from_millis(id * 100),
                 actor: "test".into(),

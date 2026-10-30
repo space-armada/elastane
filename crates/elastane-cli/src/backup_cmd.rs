@@ -1207,7 +1207,7 @@ mod tests {
         Transport::remote_static(base_url, bearer_token)
     }
 
-    fn memory_bodies(db: &grafeo::GrafeoDB) -> Vec<String> {
+    fn memory_bodies(db: &elastane_core::Database) -> Vec<String> {
         let result = db.session().execute("MATCH (n:Memory) RETURN n.body").unwrap();
         let mut bodies: Vec<String> = result
             .rows()

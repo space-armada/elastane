@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use grafeo::{GrafeoDB, Value};
+use elastane_core::Database as GrafeoDB;
+use grafeo::Value;
 
 use elastane_core::{
     CERTIFICATION_RECOVERY_ACTOR, FINGERPRINT_RULE_VERSION, Layer, LayerId, TierHierarchy, TierName,

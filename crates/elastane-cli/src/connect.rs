@@ -3909,8 +3909,10 @@ mod tests {
     #[test]
     fn a_stats_reply_lists_each_layers_namespaces_and_the_timeline_size() {
         let stats = MemoryStatsResponse {
+            fenced_layers: Vec::new(),
             total_memories: 4,
             per_layer: vec![elastane_protocol::LayerStatsDto {
+                pending_page_audit: 0,
                 layer_id: elastane_core::LayerId::new("alice").unwrap(),
                 count: 4,
                 retired: 7,

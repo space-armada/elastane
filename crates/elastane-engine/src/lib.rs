@@ -90,3 +90,6 @@ pub use sync::{
     sync_local_layers_with_options,
 };
 pub use sync_edges::{complete_sync_edges, import_sync_subgraph};
+
+mod write_transaction;
+pub use write_transaction::{LayerStackWrite, drain_outbox, pending_outbox_count};

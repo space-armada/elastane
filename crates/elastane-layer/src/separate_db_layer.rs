@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use grafeo::{Config, GrafeoDB, NodeId, QueryResult, Value};
+use elastane_core::Database as GrafeoDB;
+use grafeo::{Config, NodeId, QueryResult, Value};
 use grafeo_common::types::{PropertyKey, ReadView};
 
 use grafeo_core::graph::GraphStore;
@@ -26,6 +27,7 @@ use crate::Error;
 /// `LpgStore`) to naturally scope to a single layer.
 pub struct SeparateDbLayer {
     db: Arc<GrafeoDB>,
+    transaction: Option<Arc<Mutex<elastane_core::DatabaseSession>>>,
     id: LayerId,
     priority: Priority,
 }
@@ -78,13 +80,23 @@ impl SeparateDbLayer {
                 reason: e.to_string(),
             })?,
         );
-        Ok(Self { db, id, priority })
+        Ok(Self {
+            db,
+            id,
+            priority,
+            transaction: None,
+        })
     }
 
     /// Creates a layer backed by an in-memory database (for tests).
     pub fn new_in_memory(id: LayerId, priority: Priority) -> Self {
         let db = Arc::new(GrafeoDB::new_in_memory());
-        Self { db, id, priority }
+        Self {
+            db,
+            id,
+            priority,
+            transaction: None,
+        }
     }
 
     /// Creates a layer from a pre-opened database.
@@ -92,7 +104,12 @@ impl SeparateDbLayer {
     /// This allows callers (such as `DatabaseManager`) to open the database
     /// themselves and hand it to the layer without re-deriving the filename.
     pub fn from_db(db: Arc<GrafeoDB>, id: LayerId, priority: Priority) -> Self {
-        Self { db, id, priority }
+        Self {
+            db,
+            id,
+            priority,
+            transaction: None,
+        }
     }
 
     /// Creates a layer backed by an in-memory database with CDC enabled (for tests).
@@ -104,7 +121,12 @@ impl SeparateDbLayer {
                     reason: e.to_string(),
                 })?,
             );
-        Ok(Self { db, id, priority })
+        Ok(Self {
+            db,
+            id,
+            priority,
+            transaction: None,
+        })
     }
 
     /// Returns a reference to this layer's database.
@@ -112,8 +134,9 @@ impl SeparateDbLayer {
         &self.db
     }
 
-    /// Resolves raw search hits into [`SearchHit`] values, filtering out
-    /// soft-deleted nodes and truncating to `k` results.
+    /// Resolves index candidates against the committed live graph before exposing a search hit.
+    ///
+    /// Index entries can outlive retirement or rollback. Missing and retired nodes never become hits.
     fn resolve_hits(
         &self,
         raw: impl IntoIterator<Item = (NodeId, f64)>,
@@ -187,10 +210,9 @@ impl SeparateDbLayer {
         fetch: usize,
         allowlist: &HashSet<NodeId>,
     ) -> elastane_core::Result<Option<Vec<(NodeId, f64)>>> {
-        let Some(index) = self.db.store()?.get_text_index(label, property) else {
+        let Some(mut matches) = self.db.text_candidates(label, property, query)? else {
             return Ok(None);
         };
-        let mut matches = index.read().search_with_threshold(query, f64::NEG_INFINITY);
         matches.retain(|(id, _)| allowlist.contains(id));
         matches.truncate(fetch);
         Ok(Some(matches))
@@ -212,7 +234,7 @@ impl SeparateDbLayer {
     ) -> elastane_core::Result<Option<Vec<(NodeId, f32)>>> {
         let store = self.db.store()?;
         let view = self.read_view();
-        let Some(index) = store.get_vector_index(label, property) else {
+        let Some(index) = self.db.vector_index(label, property)? else {
             return Ok(None);
         };
         let config = index.config();
@@ -274,8 +296,7 @@ impl SeparateDbLayer {
     /// This is a convenience for seeding test data; it is intentionally
     /// not part of the read-only [`Layer`] trait.
     pub fn insert(&self, gql: &str) -> elastane_core::Result<QueryResult> {
-        let session = self.db.session();
-        Ok(session.execute(gql)?)
+        self.execute_query_with_params(gql, HashMap::new())
     }
 
     /// Counts the stored copies, live or retired, that carry `canonical_id` and `inserted_at`.
@@ -333,8 +354,7 @@ impl SeparateDbLayer {
             format!("MATCH {pattern}{filter} INSERT (a)-[:{edge_type} {{{props_str}}}]->(b)")
         };
 
-        let session = self.db.session();
-        session.execute_with_params(&query, params)?;
+        self.execute_query_with_params(&query, params)?;
         Ok(())
     }
 }
@@ -392,6 +412,37 @@ pub const ORIGIN_PROVENANCE_KEYS: &[&str] = &[
 ];
 
 impl Layer for SeparateDbLayer {
+    fn begin_write(&self) -> elastane_core::Result<Box<dyn Layer>> {
+        let mut session = self.db.session();
+        session.begin_transaction()?;
+        Ok(Box::new(Self {
+            db: Arc::clone(&self.db),
+            id: self.id.clone(),
+            priority: self.priority,
+            transaction: Some(Arc::new(Mutex::new(session))),
+        }))
+    }
+
+    fn commit_write(&self) -> elastane_core::Result<()> {
+        let session = self
+            .transaction
+            .as_ref()
+            .ok_or_else(|| elastane_core::Error::InvalidCanonicalId("no write transaction".into()))?;
+        Ok(session.lock().expect("transaction session poisoned").commit()?)
+    }
+
+    fn sync_log(&self) -> elastane_core::Result<()> {
+        Ok(self.db.sync_log()?)
+    }
+
+    fn has_write_transaction(&self) -> bool {
+        self.db.transaction_is_active()
+    }
+
+    fn fence_cause(&self) -> Option<String> {
+        self.db.fence_cause()
+    }
+
     fn id(&self) -> &LayerId {
         &self.id
     }
@@ -401,8 +452,7 @@ impl Layer for SeparateDbLayer {
     }
 
     fn execute_query(&self, gql: &str) -> elastane_core::Result<QueryResult> {
-        let session = self.db.session();
-        Ok(session.execute(gql)?)
+        self.execute_query_with_params(gql, HashMap::new())
     }
 
     fn execute_query_with_params(
@@ -410,8 +460,13 @@ impl Layer for SeparateDbLayer {
         gql: &str,
         params: HashMap<String, Value>,
     ) -> elastane_core::Result<QueryResult> {
-        let session = self.db.session();
-        Ok(session.execute_with_params(gql, params)?)
+        match &self.transaction {
+            Some(session) => Ok(session
+                .lock()
+                .expect("transaction session poisoned")
+                .execute_with_params(gql, params)?),
+            None => Ok(self.db.session().execute_with_params(gql, params)?),
+        }
     }
 
     fn nodes_by_label(&self, label: &str) -> elastane_core::Result<QueryResult> {
@@ -445,11 +500,15 @@ impl Layer for SeparateDbLayer {
     }
 
     fn node_count(&self) -> elastane_core::Result<u64> {
-        let result = self.execute_query("MATCH (n) WHERE n.retired_at IS NULL RETURN count(n)")?;
-        match result.rows().first().and_then(|row| row.first()) {
-            Some(Value::Int64(n)) => Ok(*n as u64),
-            _ => Ok(0),
-        }
+        let count = |query| -> elastane_core::Result<u64> {
+            let result = self.execute_query(query)?;
+            Ok(match result.rows().first().and_then(|row| row.first()) {
+                Some(Value::Int64(n)) => *n as u64,
+                _ => 0,
+            })
+        };
+        Ok(count("MATCH (n) WHERE n.retired_at IS NULL RETURN count(n)")?
+            .saturating_sub(count("MATCH (n:_ElastaneOutbox) RETURN count(n)")?))
     }
 
     fn insert_node_at(
@@ -484,8 +543,7 @@ impl Layer for SeparateDbLayer {
         let props_str = prop_parts.join(", ");
         let query = format!("INSERT (:{label} {{{props_str}}})");
 
-        let session = self.db.session();
-        session.execute_with_params(&query, params)?;
+        self.execute_query_with_params(&query, params)?;
         Ok(canonical_id)
     }
 
@@ -585,8 +643,7 @@ impl Layer for SeparateDbLayer {
         let mut delete_params = HashMap::new();
         delete_params.insert("from_cid".to_owned(), Value::String(from_canonical_id.into()));
         delete_params.insert("to_cid".to_owned(), Value::String(to_canonical_id.into()));
-        let session = self.db.session();
-        session.execute_with_params(
+        self.execute_query_with_params(
             &format!(
                 "MATCH (a {{canonical_id: $from_cid}})-[r:{edge_type}]->(b {{canonical_id: $to_cid}}) \
                  DELETE r"
@@ -611,8 +668,7 @@ impl Layer for SeparateDbLayer {
             }),
         );
 
-        let session = self.db.session();
-        session.execute_with_params(
+        self.execute_query_with_params(
             "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.retired_at = $retired",
             params,
         )?;
@@ -674,8 +730,7 @@ impl Layer for SeparateDbLayer {
         params.insert("newest".to_owned(), Value::Int64(newest));
         params.insert("cleared".to_owned(), Value::Null);
 
-        let session = self.db.session();
-        session.execute_with_params(
+        self.execute_query_with_params(
             "MATCH (n {canonical_id: $cid}) WHERE n.retired_at = $newest SET n.retired_at = $cleared",
             params,
         )?;
@@ -817,7 +872,7 @@ impl Layer for SeparateDbLayer {
         filter: &MetadataFilter,
     ) -> elastane_core::Result<Vec<SearchHit>> {
         // The index check comes first, so a filter that matches nothing cannot hide a missing index.
-        if self.db.store()?.get_text_index(label, property).is_none() {
+        if !self.db.has_text_index(label, property)? {
             return Err(missing_index_error("text", label, property).into());
         }
         let allowlist = self.allowlist(label, filter)?;
@@ -1053,6 +1108,68 @@ impl Layer for SeparateDbLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_rechecks_missing_and_retired_graph_nodes() {
+        let layer = SeparateDbLayer::new_in_memory(LayerId::new("search").unwrap(), Priority::new(0));
+        let live = NodeId(0);
+        layer.execute_query("INSERT (:Memory {canonical_id: 'live'})").unwrap();
+        let retired = NodeId(1);
+        layer
+            .execute_query("INSERT (:Memory {canonical_id: 'retired', retired_at: 2})")
+            .unwrap();
+        let hits = layer
+            .resolve_hits([(NodeId(u64::MAX), 3.0), (retired, 2.0), (live, 1.0)], 3)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].canonical_id.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn a_fenced_read_only_layer_rebuilds_indexes_and_answers_search() {
+        let directory = std::env::temp_dir().join(format!(
+            "elastane-readonly-search-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("layer.grafeo");
+        {
+            let db = elastane_core::open_database(&path).unwrap();
+            db.execute_with_params(
+                "INSERT (:Memory {canonical_id: 'live', body: 'recoverable section', embedding: $embedding})",
+                HashMap::from([("embedding".into(), Value::from(&[1.0_f32, 0.0][..]))]),
+            )
+            .unwrap();
+            db.sync_log().unwrap();
+        }
+        {
+            let db = elastane_core::open_database_read_only(&path).unwrap();
+            db.fence("read-write recovery failed");
+            let layer = SeparateDbLayer::from_db(Arc::new(db), LayerId::new("search").unwrap(), Priority::new(0));
+            layer.create_text_index("Memory", "body").unwrap();
+            layer
+                .create_vector_index("Memory", "embedding", Some(2), Some("cosine"))
+                .unwrap();
+            assert_eq!(layer.text_search("Memory", "body", "recoverable", 2).unwrap().len(), 1);
+            assert_eq!(
+                layer
+                    .vector_search("Memory", "embedding", &[1.0, 0.0], 2, None, None)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                layer
+                    .execute_query("INSERT (:Memory {canonical_id: 'refused'})")
+                    .is_err()
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn exact_scoring_limit_is_the_cost_of_one_beam_walk() {
