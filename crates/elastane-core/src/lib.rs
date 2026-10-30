@@ -23,6 +23,9 @@ mod routing;
 mod server_keys;
 mod sync_state;
 mod templates;
+#[cfg(feature = "testing-fault-injection")]
+#[doc(hidden)]
+pub mod testing;
 mod types;
 pub use sync_state::{DatabaseSyncCursor, SyncCheckpoint, SyncKey, SyncProvenanceFilter};
 

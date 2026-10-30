@@ -1,4 +1,4 @@
-.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust bench-page-writes wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
+.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust bench-page-writes wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process test-page-writes update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
 
 # Where cargo writes build output. Honors CARGO_TARGET_DIR when it is exported.
 CARGO_TARGET_DIR ?= target
@@ -51,6 +51,9 @@ test-cli-compile-fail-overwrite: ## Regenerate trybuild .stderr snapshots (commi
 
 test-cli-multi-process: ## Run elastane-cli multi-process advisory-lock contention tests
 	cargo test -p elastane-cli --test multi_process_lock
+
+test-page-writes: ## Run page-service fault and crash tests with coverage diagnostics
+	cargo test -p elastane-cli --bin elastane page_write_service::fault_tests -- --nocapture
 
 update-wiki-schema: ## Regenerate the committed wiki-ingest JSON Schema from its Rust types (commit the result)
 	UPDATE_WIKI_SCHEMA=overwrite cargo test -p elastane-cli --bin elastane wiki_ingest_json::tests::schema_matches_committed

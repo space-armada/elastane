@@ -275,6 +275,15 @@ Your agent now has the following MCP tools available:
 - `elastane_list_tiers` — show the database's tier hierarchy
 - `elastane_list_layers` — list registered layers
 
+Each of the five page write tools commits one whole page version. A process
+crash leaves the old or new version, and an acknowledged page write survives
+power loss when storage honours sync. Multi-request ingestion and sync remain
+separate writes. If a page tool reports “written, not confirmed durable”, keep
+the original `expected_version` and retry it after writes resume. The reply
+states whether the new version is visible now or will be recovered at restart.
+See [page write durability and recovery](architecture/mcp-tools.md#page_put)
+for the failure outcomes and rollback limits.
+
 You can also confirm the database from the shell directly. `elastane` ships a
 `memory` CLI that talks to the local DB without going through an agent —
 useful for verification, scripting, and one-off queries:

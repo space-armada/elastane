@@ -403,6 +403,45 @@ on your first write. The tool takes no target layer, so a page reaches another
 layer only by an operation made for that. The actor of the timeline entries is
 derived from your credentials.
 
+The five page tools (`page_put`, `page_delete`, `page_rename`, `page_restore`
+and `page_publish`) are crash-atomic. Every call leaves one whole old or new version after a
+process crash. An acknowledged write has synced its log and survives power
+loss, subject to the filesystem and storage honouring sync. Audit events
+commit with the page and are copied durably to the timeline. A crash during
+copying leaves pending events for server startup to replay without duplicating
+them.
+
+The write mutex provides isolation; the transaction provides crash atomicity.
+Multi-request document ingestion, batch memory writes and sync are still not
+crash-atomic as a whole. An older build that predates the transaction writes
+each page in several commits.
+
+A storage failure reports what happened and how to retry:
+
+- **Nothing written (500).** Retry with the same `expected_version`. A failure
+  while syncing a new layer's registration says no page was written and asks
+  you to wait until writes resume.
+- **Written, not confirmed durable (500).** The message includes the new
+  version token. If the sync after commit failed, the new version is live now
+  but may not survive power loss. If the commit's own sync failed, the version
+  is not visible yet; restart recovers it unless power loss dropped it. Retry
+  with the original `expected_version` once writes resume. The already-applied
+  rule recognizes a landed write.
+- **Written with audit pending (500).** The page is durable, but timeline
+  copying failed. The message says the write landed. Its entries stay pending
+  and are copied again at server start and after later page writes to that
+  layer. A retry with the same `expected_version` is reported as already
+  applied.
+- **Database fenced (503).** Writes, backup and audit copying are refused
+  until restart; reads continue. Fix the storage fault, stop the server, and
+  start it again. A rolling restart can stall on the database lock. A failed
+  timeline or registry sync fences every layer, since those databases are
+  shared. A layer whose recovery cannot write may start fenced and read-only.
+
+Grafeo 0.6.0 upgraded the database format. Rolling back past that upgrade
+requires restoring the `.pre-0.6` copies and loses writes made since the
+upgrade; an older 0.5.x binary cannot open the new files.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `slug` | yes | The page's name. It must already be normalized: lowercase letters and digits of any script, joined by `-`. A slug that differs from its own normalization is refused, so `C++` is refused and not folded into `c`. At most 256 bytes. The page key is `wiki:page:` and the slug |

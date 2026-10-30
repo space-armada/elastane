@@ -1295,6 +1295,7 @@ dependencies = [
  "glob",
  "grafeo",
  "grafeo-common",
+ "grafeo-engine",
  "htmd",
  "http 1.4.0",
  "http-body-util",

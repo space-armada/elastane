@@ -284,6 +284,8 @@ impl Database {
             read_only: self.inner.session_with_role(grafeo::Role::ReadOnly),
             state: Arc::clone(&self.state),
             transaction: false,
+            #[cfg(feature = "testing-fault-injection")]
+            path: self.inner.path().map(Path::to_path_buf),
         }
     }
 
@@ -298,6 +300,13 @@ impl Database {
     /// Syncs only persistent logs. A persistent database without one cannot acknowledge a durable write.
     pub fn sync_log(&self) -> grafeo::Result<()> {
         self.ensure_writable()?;
+        #[cfg(feature = "testing-fault-injection")]
+        crate::testing::boundary(crate::testing::Boundary {
+            point: "sync.before",
+            statement: None,
+            transaction: false,
+            path: self.inner.path(),
+        })?;
         if !self.inner.is_persistent() {
             return Ok(());
         }
@@ -308,6 +317,15 @@ impl Database {
             .and_then(|log| log.sync().map_err(|e| grafeo::Error::Internal(e.to_string())));
         if let Err(error) = &result {
             self.fence(error.to_string());
+        }
+        #[cfg(feature = "testing-fault-injection")]
+        if result.is_ok() {
+            crate::testing::boundary(crate::testing::Boundary {
+                point: "sync.after",
+                statement: None,
+                transaction: false,
+                path: self.inner.path(),
+            })?;
         }
         result
     }
@@ -328,6 +346,8 @@ pub struct DatabaseSession {
     read_only: grafeo::Session,
     state: Arc<DatabaseState>,
     transaction: bool,
+    #[cfg(feature = "testing-fault-injection")]
+    path: Option<std::path::PathBuf>,
 }
 
 impl DatabaseSession {
@@ -336,6 +356,13 @@ impl DatabaseSession {
     }
 
     pub fn execute_with_params(&self, query: &str, params: HashMap<String, Value>) -> grafeo::Result<QueryResult> {
+        #[cfg(feature = "testing-fault-injection")]
+        crate::testing::boundary(crate::testing::Boundary {
+            point: "statement.before",
+            statement: Some(query),
+            transaction: self.transaction,
+            path: self.path.as_deref(),
+        })?;
         let restricted =
             self.state.cause().is_some() || (!self.transaction && self.state.transaction.load(Ordering::Acquire));
         let result = if restricted {
@@ -350,7 +377,17 @@ impl DatabaseSession {
             tracing::error!(cause = %cause, "refused mutation on fenced database");
             return Err(fenced_error(&cause));
         }
-        self.state.observe(result)
+        let result = self.state.observe(result);
+        #[cfg(feature = "testing-fault-injection")]
+        if result.is_ok() {
+            crate::testing::boundary(crate::testing::Boundary {
+                point: "statement.after",
+                statement: Some(query),
+                transaction: self.transaction,
+                path: self.path.as_deref(),
+            })?;
+        }
+        result
     }
 
     pub fn begin_transaction(&mut self) -> grafeo::Result<()> {
@@ -381,6 +418,13 @@ impl DatabaseSession {
     }
 
     pub fn commit(&mut self) -> grafeo::Result<()> {
+        #[cfg(feature = "testing-fault-injection")]
+        crate::testing::boundary(crate::testing::Boundary {
+            point: "commit.before",
+            statement: None,
+            transaction: self.transaction,
+            path: self.path.as_deref(),
+        })?;
         let result = if let Some(cause) = self.state.cause() {
             Err(fenced_error(&cause))
         } else {
@@ -393,6 +437,15 @@ impl DatabaseSession {
         if self.transaction {
             self.transaction = false;
             self.state.transaction.store(false, Ordering::Release);
+        }
+        #[cfg(feature = "testing-fault-injection")]
+        if result.is_ok() {
+            crate::testing::boundary(crate::testing::Boundary {
+                point: "commit.after",
+                statement: None,
+                transaction: false,
+                path: self.path.as_deref(),
+            })?;
         }
         result
     }

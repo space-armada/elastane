@@ -252,6 +252,30 @@ no-tokens window, the data plane returns 401 while the admin plane stays
 reachable so the `ELASTANE_BOOTSTRAP_TOKEN` → `/admin/token/create` chain
 can mint the first token (see [architecture/admin-api.md](architecture/admin-api.md)).
 
+**Storage faults and restart.** A failed log sync or an unknown commit outcome
+fences that database until the server restarts. Writes and backup are refused;
+reads continue. If the shared timeline or registry is fenced, every layer's
+writes stop. Fix the storage fault first, then stop the server and start it
+again. Stop the old process before starting its replacement, since each
+database directory has one writer and the second process cannot take its lock.
+
+Startup recovers committed page versions and drains their pending audit
+events. If a layer's read-write recovery fails but a read-only open succeeds,
+the layer serves committed reads while fenced. Other layers remain available.
+A later restart after fixing the fault resumes its writes. Failure to open
+the shared registry or timeline still refuses startup. A copier failure after
+opening them keeps audit entries pending and reports the fault.
+
+An acknowledged page-tool write is crash-atomic and synced before its reply.
+A “written, not confirmed durable” reply carries the new token and says whether
+the version is live now or becomes visible after recovery. Retry with the
+original expected token after writes resume. Multi-request ingestion is not
+crash-atomic. See [page tools](architecture/mcp-tools.md#page_put).
+
+Rolling back past the Grafeo 0.6.0 format upgrade requires restoring the
+`.pre-0.6` copies and loses all writes made since the upgrade. A Grafeo 0.5.x
+binary cannot open the upgraded files.
+
 ### elastane ingest-docs
 
 Ingest markdown documents into the knowledge base.
@@ -1408,6 +1432,11 @@ then the same counts split by ID namespace (`ingest:doc:`, `wiki:page:`,
 with the size of the timeline database. A rewrite of a node retires its earlier
 copy and nothing purges it, so the retired counts and the timeline size show how
 much a layer has grown. `--output json` carries the same figures.
+
+The server's stats response also reports `fenced_layers` and each layer's
+`pending_page_audit` count when applicable. Pending audit events do not count as
+memory nodes; they remain until the timeline copy is durable. Use the storage
+fault and [restart procedure](#elastane-serve) to clear a fence after fixing its cause.
 
 ```
 elastane memory stats

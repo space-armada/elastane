@@ -247,6 +247,7 @@ pub(crate) struct PagePutInput<'a> {
 
 /// One section of a prepared page, ready to write.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct PreparedSection {
     pub canonical_id: String,
     /// The stored body: redacted, and with no prefix.
@@ -267,6 +268,7 @@ pub(crate) struct PreparedSection {
 
 /// A page that passed every check that needs only its text, with its sections embedded.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(serde::Serialize))]
 pub(crate) struct PreparedPage {
     pub slug: String,
     pub page_key: String,
@@ -2594,6 +2596,10 @@ fn check_instances_unambiguous(page_key: &str, copies: &[PageCopy]) -> Result<()
     }
     Ok(())
 }
+
+#[cfg(all(test, unix))]
+#[path = "page_write_fault_tests.rs"]
+mod fault_tests;
 
 #[cfg(test)]
 mod tests {

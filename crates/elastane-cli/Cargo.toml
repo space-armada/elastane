@@ -66,6 +66,8 @@ uuid.workspace = true
 yaml-rust2.workspace = true
 
 [dev-dependencies]
+elastane-core = { path = "../elastane-core", features = ["testing-fault-injection"] }
+grafeo-engine = { workspace = true, features = ["testing-crash-injection"] }
 metrics-util = "0.20"
 reqwest.workspace = true
 tempfile = "3"
