@@ -321,13 +321,17 @@ fn memory_list_tool_definition() -> serde_json::Value {
 fn page_list_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_list",
-        "description": "List pages, one row per page, sorted by page key. Pages come from ingested documents and from agents that wrote them with page_put. Each row shows the page key, title, source URL, the layer the page is read from, its section count, and every layer that holds it with its version. A holder marked as your writable layer is your own copy: it can be a draft that a more authoritative layer's copy hides from a default read, so list it with `layer`. Pass the `next_after` value back as `after` for the next page. Use page_get to read a page.",
+        "description": "List pages, one line per page, sorted by page key: the page key, the title, and a one-line summary. Pages come from ingested documents and from agents that wrote them with page_put. The summary is the page's frontmatter `summary`, else its `description`, else its first prose paragraph, cut to 200 characters. This is the catalog of the corpus. Pass `namespace` to list one corpus: `wiki:page:` lists the agent-written pages. A page that your own writable layer holds can be a draft that a more authoritative layer's copy hides from a default read, so list it with `layer`. Pass the `next_after` value back as `after` for the next page. Use page_get to read a page, and to see the layers that hold it and its version.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "layer": {
                     "type": "string",
                     "description": "Optional layer ID. Lists the pages that layer holds, each read from that layer. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                },
+                "namespace": {
+                    "type": "string",
+                    "description": "Optional key prefix. It must end in `:` or `/`, so it matches whole segments. Examples: `wiki:page:`, `ingest:doc:@repo/github.com/org/web:`."
                 },
                 "after": {
                     "type": "string",
@@ -345,7 +349,7 @@ fn page_list_tool_definition() -> serde_json::Value {
 fn page_get_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "page_get",
-        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links also shows one `Citation` line each: resolved, with the layer that answers, retired, with the live successor when one is found, missing, or unchecked. A page over 1000 chunks or 1 MiB is refused, whoever wrote it. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the copy you act on as `expected_version` to page_put, page_delete, page_rename or page_restore. page_publish takes the version of the copy it writes as `expected_version` and the version of the copy it reads from as `expected_source_version`. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
+        "description": "Read a whole page in section order. A page comes from one layer only: the most authoritative layer that holds it, or the layer named in `layer`. The reply names that layer, every layer that holds the page, and any decree section the chosen layer hides. Each section shows its anchor, heading path and text, and flags: order unknown, probably stale, unstripped, non-contiguous, heading path ambiguous. A section that cites other sections with `elastane:` links shows one `Citation` line each. A section that links to other pages with `.md` links or `[[wiki-links]]` shows one `Link` line each. A line says resolved, with the page and the layer that answers, ambiguous, with every page the link could name, retired, with the live successor when one is found, missing, or unchecked. A link also says how its target was found: exact, filename, slug or alias. Titles are never matched. Sections with no `cites` list are counted, since their links are unknown until a full re-ingest. A page over 1000 chunks or 1 MiB is refused, whoever wrote it. Read it one section at a time with `anchor`. A page that an agent wrote with page_put also shows its `Version` per layer and its frontmatter block. Pass the version of the copy you act on as `expected_version` to page_put, page_delete, page_rename or page_restore. page_publish takes the version of the copy it writes as `expected_version` and the version of the copy it reads from as `expected_source_version`. Your own copy is the least authoritative one, so once a more authoritative layer holds the same page, a read without `layer` returns that layer's copy and not your draft. Read your draft with `layer` set to the `Writable layer:` line of the `memory://config` resource. The holder list marks your writable layer.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1355,18 +1359,47 @@ fn page_flags_text(section: &PageSectionDto) -> Vec<String> {
     flags
 }
 
-/// One citation and how it resolved, on one line.
+/// The label of a section's citation line: `Citation` for an `elastane:` address, `Link` for any other entry.
+fn page_citation_label(citation: &PageCitationDto) -> &'static str {
+    if citation.kind == "link" { "Link" } else { "Citation" }
+}
+
+/// One citation or link and how it resolved, on one line.
 fn page_citation_text(citation: &PageCitationDto) -> String {
+    let is_link = citation.kind == "link";
     let address = match (&citation.target, &citation.fragment) {
-        (Some(target), Some(fragment)) => format!("{target}:{fragment}"),
+        (Some(target), Some(fragment)) if !is_link => format!("{target}:{fragment}"),
+        _ if citation.redacted => "a redacted entry".to_owned(),
         _ => citation.raw.clone(),
     };
     let mut text = format!("{address} is {}", citation.status);
+    if is_link {
+        if let Some(page) = &citation.page {
+            text.push_str(&format!(" for page {page}"));
+        }
+        if let Some(section) = &citation.section {
+            text.push_str(&format!(", section {section}"));
+        }
+        if let Some(how) = &citation.match_kind {
+            text.push_str(&format!(", matched by {how}"));
+        }
+    }
     if let Some(layer) = &citation.layer {
         text.push_str(&format!(" in layer {}", layer.as_str()));
     }
     if citation.probably_stale {
         text.push_str(", probably stale");
+    }
+    if !citation.candidates.is_empty() {
+        let named: Vec<String> = citation
+            .candidates
+            .iter()
+            .map(|c| {
+                let layers: Vec<&str> = c.layers.iter().map(|l| l.as_str()).collect();
+                format!("{} (held by {})", c.page_key, layers.join(", "))
+            })
+            .collect();
+        text.push_str(&format!(": {}", named.join("; ")));
     }
     match (&citation.successor, citation.status.as_str()) {
         (Some(successor), _) => text.push_str(&format!(", superseded by {successor}")),
@@ -1409,6 +1442,12 @@ fn format_page_get(response: &PageGetResponse) -> String {
             frontmatter.trim_end()
         ));
     }
+    if response.sections_without_cites > 0 {
+        text.push_str(&format!(
+            "\n{} returned sections carry no `cites` list, so their links are unknown. A full re-ingest adds it",
+            response.sections_without_cites
+        ));
+    }
     if response.unparseable_ids > 0 {
         text.push_str(&format!(
             "\n{} ingested IDs form no page and are left out",
@@ -1443,46 +1482,46 @@ fn format_page_get(response: &PageGetResponse) -> String {
             .collect();
         text.push_str(&format!("\nChunks: {}", chunks.join(", ")));
         for citation in &section.citations {
-            text.push_str(&format!("\nCitation, {}", page_citation_text(citation)));
+            text.push_str(&format!(
+                "\n{}, {}",
+                page_citation_label(citation),
+                page_citation_text(citation)
+            ));
         }
         text.push_str(&format!("\n\n{}", section.text));
     }
     text
 }
 
-/// Renders a page listing, one block per page, then the cursor.
+/// Renders a page listing, one line per page, then the footer and the cursor.
+///
+/// A line holds the page key, the title and the summary. The layers that hold a page and its version are in `page_get`.
 fn format_page_list(response: &PageListResponse) -> String {
     if response.pages.is_empty() && response.undecidable.is_empty() {
         return "No pages found".to_owned();
     }
-    let mut blocks: Vec<String> = response
+    let mut lines: Vec<String> = response
         .pages
         .iter()
         .map(|p| {
-            let mut text = format!("[{}]", p.page_key);
+            let mut line = format!("[{}]", p.page_key);
             if let Some(title) = &p.title {
-                text.push_str(&format!(" {title}"));
+                line.push_str(&format!(" {title}"));
             }
-            if let Some(url) = &p.source_url {
-                text.push_str(&format!("\n  Source: {url}"));
+            if let Some(summary) = &p.summary {
+                line.push_str(&format!(" - {summary}"));
             }
-            text.push_str(&format!(
-                "\n  Read from layer {} (chosen by {}). Held by: {}",
-                p.chosen_layer.as_str(),
-                p.chosen_by,
-                page_holders_text(&p.holders)
-            ));
-            if let Some(version) = &p.version {
-                text.push_str(&format!("\n  Version: {version}"));
-            }
-            text.push_str(&format!(
-                "\n  Sections: {} live, {} probably stale. Hidden decrees: {}",
-                p.section_count, p.probably_stale_count, p.hidden_decree_count
-            ));
-            text
+            line
         })
         .collect();
     let mut footer = Vec::new();
+    let without_cites: usize = response.pages.iter().map(|p| p.sections_without_cites).sum();
+    if without_cites > 0 {
+        footer.push(format!(
+            "{without_cites} sections on these pages carry no `cites` list, so their links are unknown. \
+             A full re-ingest adds it"
+        ));
+    }
     if response.unparseable_ids > 0 {
         footer.push(format!(
             "{} ingested IDs form no page and are not listed",
@@ -1499,8 +1538,8 @@ fn format_page_list(response: &PageListResponse) -> String {
         Some(cursor) => footer.push(format!("More pages. Pass `after`: {cursor}")),
         None => footer.push("End of the list".to_owned()),
     }
-    blocks.push(footer.join("\n"));
-    blocks.join("\n\n")
+    lines.extend(footer);
+    lines.join("\n")
 }
 
 async fn handle_page_list(
@@ -1521,6 +1560,7 @@ async fn handle_page_list(
         layer_id: optional_layer(arguments)?,
         after: optional_string(arguments, "after")?,
         limit,
+        namespace: optional_string(arguments, "namespace")?,
     };
 
     let response_bytes = post_json(transport, "/page/list", &request, session_id)
@@ -3303,10 +3343,36 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(listed.contains("[ingest:doc:docs:guide.md] The Guide"), "{listed}");
-        assert!(listed.contains("Source: https://wiki.example/guide"), "{listed}");
-        assert!(listed.contains("Sections: 2 live, 0 probably stale"), "{listed}");
+        assert!(
+            listed.starts_with("[ingest:doc:docs:guide.md] The Guide - Intro text.\n"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("2 sections on these pages carry no `cites` list"),
+            "{listed}"
+        );
         assert!(listed.contains("End of the list"), "{listed}");
+
+        let wiki_only = tool_text(
+            &handle_page_list(&transport, None, &serde_json::json!({ "namespace": "wiki:page:" }))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(wiki_only, "No pages found");
+        let docs_only = tool_text(
+            &handle_page_list(
+                &transport,
+                None,
+                &serde_json::json!({ "namespace": "ingest:doc:docs:" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(docs_only.starts_with("[ingest:doc:docs:guide.md]"), "{docs_only}");
+        let err = handle_page_list(&transport, None, &serde_json::json!({ "namespace": "ingest:doc:docs" }))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("must end in `:` or `/`"), "{}", err.message);
 
         let page = tool_text(
             &handle_page_get(
@@ -3995,6 +4061,7 @@ mod tests {
             section_count: sections.len(),
             sections,
             probably_stale_count: 1,
+            sections_without_cites: 0,
             hidden_decrees: vec![elastane_protocol::PageHiddenDecreeDto {
                 layer: elastane_core::LayerId::new("shared").unwrap(),
                 strength: "binding".to_owned(),
@@ -4047,10 +4114,17 @@ mod tests {
     #[test]
     fn a_page_shows_how_each_citation_resolved() {
         let cite = |status: &str| elastane_protocol::PageCitationDto {
+            kind: "cite".to_owned(),
+            syntax: Some("md".to_owned()),
             target: Some("wiki:page:other".to_owned()),
             fragment: Some("intro".to_owned()),
             raw: "[x](elastane:wiki:page:other:intro)".to_owned(),
+            redacted: false,
             status: status.to_owned(),
+            match_kind: Some("exact".to_owned()),
+            page: None,
+            section: None,
+            candidates: Vec::new(),
             layer: Some(elastane_core::LayerId::new("shared").unwrap()),
             probably_stale: false,
             successor: None,
@@ -4079,6 +4153,62 @@ mod tests {
     }
 
     #[test]
+    fn a_page_shows_each_link_with_its_status_and_match_kind() {
+        let link = |status: &str| elastane_protocol::PageCitationDto {
+            kind: "link".to_owned(),
+            syntax: Some("wiki".to_owned()),
+            target: Some("Setup".to_owned()),
+            fragment: None,
+            raw: "[[Setup]]".to_owned(),
+            redacted: false,
+            status: status.to_owned(),
+            match_kind: None,
+            page: None,
+            section: None,
+            candidates: Vec::new(),
+            layer: None,
+            probably_stale: false,
+            successor: None,
+            note: None,
+        };
+        let layer = |name: &str| elastane_core::LayerId::new(name).unwrap();
+        let mut resolved = link("resolved");
+        resolved.match_kind = Some("filename".to_owned());
+        resolved.page = Some("ingest:doc:docs:notes/setup.md".to_owned());
+        resolved.section = Some("install".to_owned());
+        resolved.layer = Some(layer("shared"));
+        let mut ambiguous = link("ambiguous");
+        ambiguous.match_kind = Some("exact".to_owned());
+        ambiguous.candidates = vec![
+            elastane_protocol::PageCandidateDto {
+                page_key: "ingest:doc:docs:setup.md".to_owned(),
+                layers: vec![layer("shared"), layer("team")],
+            },
+            elastane_protocol::PageCandidateDto {
+                page_key: "ingest:doc:wiki:12".to_owned(),
+                layers: vec![layer("shared")],
+            },
+        ];
+        let mut redacted = link("unchecked");
+        redacted.redacted = true;
+        redacted.raw = String::new();
+        let mut section = page_section_dto("intro");
+        section.citations = vec![resolved, ambiguous, link("missing"), redacted];
+        let mut response = page_get_response(vec![section]);
+        response.sections_without_cites = 3;
+        let text = format_page_get(&response);
+        for line in [
+            "Link, [[Setup]] is resolved for page ingest:doc:docs:notes/setup.md, section install, matched by filename in layer shared\n",
+            "Link, [[Setup]] is ambiguous, matched by exact: ingest:doc:docs:setup.md (held by shared, team); ingest:doc:wiki:12 (held by shared)\n",
+            "Link, [[Setup]] is missing\n",
+            "Link, a redacted entry is unchecked",
+            "3 returned sections carry no `cites` list",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+    }
+
+    #[test]
     fn a_page_listing_shows_the_cursor_or_the_end() {
         let row = |key: &str| elastane_protocol::PageSummaryDto {
             page_key: key.to_owned(),
@@ -4091,6 +4221,9 @@ mod tests {
             section_count: 3,
             probably_stale_count: 1,
             hidden_decree_count: 2,
+            summary: Some("What it covers.".to_owned()),
+            summary_source: "first_paragraph".to_owned(),
+            sections_without_cites: 2,
         };
         let more = format_page_list(&PageListResponse {
             pages: vec![row("ingest:doc:wiki:1")],
@@ -4098,9 +4231,9 @@ mod tests {
             unparseable_ids: 2,
             undecidable: Vec::new(),
         });
-        assert!(more.contains("[ingest:doc:wiki:1] T"), "{more}");
+        assert!(more.starts_with("[ingest:doc:wiki:1] T - What it covers.\n"), "{more}");
         assert!(
-            more.contains("Sections: 3 live, 1 probably stale. Hidden decrees: 2"),
+            more.contains("2 sections on these pages carry no `cites` list"),
             "{more}"
         );
         assert!(more.contains("More pages. Pass `after`: ingest:doc:wiki:1"), "{more}");
@@ -4146,7 +4279,7 @@ mod tests {
             assert!(get["inputSchema"]["properties"][name].is_object(), "{name}");
         }
         let list = page_list_tool_definition();
-        for name in ["layer", "after", "limit"] {
+        for name in ["layer", "after", "limit", "namespace"] {
             assert!(list["inputSchema"]["properties"][name].is_object(), "{name}");
         }
         let put = page_put_tool_definition();

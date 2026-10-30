@@ -66,11 +66,11 @@ use elastane_protocol::{
     MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
     MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
     MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageChunkDto, PageCitationDto,
-    PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
-    PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
-    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
-    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
+    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageCandidateDto, PageChunkDto,
+    PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto,
+    PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest,
+    PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto,
+    PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
     RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
     SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
     TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
@@ -612,6 +612,11 @@ fn install_metrics_listener(
             crate::llm_metrics::LLM_CALL_DURATION_BUCKETS,
         )
         .map_err(|e| format!("failed to configure LLM duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(crate::page_metrics::PAGE_GET_DURATION_SECONDS.to_string()),
+            crate::page_metrics::PAGE_GET_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure page_get duration histogram buckets: {e}"))?
         .install()
         .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
     info!(bind = %addr, "metrics exporter listening on /metrics");
@@ -7120,7 +7125,7 @@ async fn memory_list(
 fn map_page_error(error: PageError) -> (StatusCode, String) {
     let status = match &error {
         PageError::Refused(_) | PageError::NotFound(_) => StatusCode::NOT_FOUND,
-        PageError::InvalidTarget(_) => StatusCode::BAD_REQUEST,
+        PageError::InvalidTarget(_) | PageError::InvalidFilter(_) => StatusCode::BAD_REQUEST,
         PageError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         PageError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
     };
@@ -7145,8 +7150,19 @@ fn page_holders_dto(holders: Vec<Holder>) -> HandlerResult<Vec<PageHolderDto>> {
         .collect()
 }
 
-/// Maps a citation. It cannot fail the read: a layer ID that does not parse leaves the citation unchecked.
+/// Maps a citation or link. It cannot fail the read: a layer ID that does not parse leaves the entry unchecked.
 fn page_citation_dto(c: Citation) -> PageCitationDto {
+    let candidates: Vec<PageCandidateDto> = c
+        .candidates
+        .iter()
+        .filter_map(|candidate| {
+            let layers: Result<Vec<LayerId>, _> = candidate.layers.iter().map(LayerId::new).collect();
+            layers.ok().map(|layers| PageCandidateDto {
+                page_key: candidate.page_key.clone(),
+                layers,
+            })
+        })
+        .collect();
     let (layer, status, note) = match c.layer.as_deref().map(LayerId::new) {
         Some(Err(e)) => (
             None,
@@ -7160,10 +7176,17 @@ fn page_citation_dto(c: Citation) -> PageCitationDto {
         None => (None, c.status, c.note),
     };
     PageCitationDto {
+        kind: c.kind.as_str().to_owned(),
+        syntax: c.syntax.map(|s| s.as_str().to_owned()),
         target: c.target,
         fragment: c.fragment,
         raw: c.raw,
+        redacted: c.redacted,
         status: status.as_str().to_owned(),
+        match_kind: c.match_kind.map(|m| m.as_str().to_owned()),
+        page: c.page,
+        section: c.section,
+        candidates,
         layer,
         probably_stale: c.probably_stale,
         successor: c.successor,
@@ -7218,6 +7241,7 @@ fn page_get_dto(view: PageView) -> HandlerResult<PageGetResponse> {
         source_url: view.source_url,
         section_count: view.section_count,
         probably_stale_count: view.probably_stale_count,
+        sections_without_cites: view.sections_without_cites,
         hidden_decrees,
         unparseable_ids: view.unparseable_ids,
     })
@@ -7239,6 +7263,14 @@ fn page_list_dto(listing: PageListing) -> HandlerResult<PageListResponse> {
                 section_count: p.section_count,
                 probably_stale_count: p.probably_stale_count,
                 hidden_decree_count: p.hidden_decree_count,
+                summary_source: if p.summary_unreadable {
+                    "unreadable"
+                } else {
+                    p.summary.as_ref().map_or("none", |s| s.source.as_str())
+                }
+                .to_owned(),
+                summary: p.summary.map(|s| s.text),
+                sections_without_cites: p.sections_without_cites,
             })
         })
         .collect::<HandlerResult<Vec<_>>>()?;
@@ -7279,6 +7311,7 @@ async fn page_list(
     let listing = crate::page_service::page_list(
         &ctx,
         request.layer_id.as_ref().map(LayerId::as_str),
+        request.namespace.as_deref(),
         request.after.as_deref(),
         request.limit,
     )
@@ -7307,13 +7340,15 @@ async fn page_get(
         visible: &visible,
         writable_layer: writable_layer.as_deref(),
     };
-    let view = crate::page_service::page_get(
+    let started = std::time::Instant::now();
+    let read = crate::page_service::page_get(
         &ctx,
         &request.target,
         request.anchor.as_deref(),
         request.layer_id.as_ref().map(LayerId::as_str),
-    )
-    .map_err(map_page_error)?;
+    );
+    crate::page_metrics::record_page_get(started, read.is_ok());
+    let view = read.map_err(map_page_error)?;
     let anchors: Vec<String> = view.sections.iter().map(|s| s.anchor.clone()).collect();
     let whole_page = view.whole_page;
     let response = page_get_dto(view)?;

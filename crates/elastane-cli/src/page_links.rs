@@ -33,7 +33,7 @@ pub(crate) const CITES_KEY: &str = "cites";
 const CITE_SCHEME: &str = "elastane:";
 
 /// What a link says about its target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LinkKind {
     /// A citation of a section, by an `elastane:` address.
     Cite,
@@ -51,7 +51,7 @@ impl LinkKind {
 }
 
 /// How the link was written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum LinkSyntax {
     /// A markdown link, `[text](dest)`.
     Md,
@@ -332,7 +332,7 @@ fn has_scheme(dest: &str) -> bool {
 
 /// Decode `%XX` escapes, as a file name with a space is written in a link. Anything that is not a valid escape, or
 /// decodes to invalid UTF-8, stays as written.
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     if !text.contains('%') {
         return text.to_owned();
     }

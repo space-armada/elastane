@@ -43,6 +43,7 @@ mod otlp;
 #[cfg(test)]
 mod page_bench;
 mod page_links;
+mod page_metrics;
 mod page_service;
 mod page_write_service;
 mod policy_cmd;

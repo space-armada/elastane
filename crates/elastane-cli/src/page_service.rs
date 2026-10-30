@@ -17,15 +17,19 @@ use std::sync::OnceLock;
 use elastane_core::{
     DOC_CANONICAL_ID_PREFIX, DecreeStrength, Layer, WIKI_PAGE_ID_PREFIX, decree_strength_from, parse_section_id,
 };
-use elastane_engine::lineage::find_live_successor;
 use elastane_engine::{LayerStack, PageShadowFilter};
 use grafeo::Value;
-use grafeo_common::types::PropertyKey;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
-use crate::page_links::{CITES_KEY, LinkKind};
+use crate::page_links::CITES_KEY;
 use crate::page_write_service::{LayerPageTokens, PAGE_FRONTMATTER_KEY, layer_page_token};
+
+mod links;
+mod summary;
+
+pub(crate) use links::{Citation, CitationStatus, LinkResolver};
+pub(crate) use summary::{Summary, SummarySource};
 
 /// Rows a `page_list` call returns when the caller names no limit.
 pub(crate) const PAGE_LIST_DEFAULT_LIMIT: usize = 50;
@@ -74,6 +78,8 @@ pub(crate) enum PageError {
     Storage(String),
     /// A whole-page read is over the chunk limit. The message points to the by-anchor form.
     TooLarge(String),
+    /// A filter value breaks its rule. The message names the rule.
+    InvalidFilter(String),
 }
 
 /// The refusal of a whole-page read over a limit.
@@ -107,7 +113,8 @@ impl PageError {
             Self::NotFound(message)
             | Self::InvalidTarget(message)
             | Self::Storage(message)
-            | Self::TooLarge(message) => message.clone(),
+            | Self::TooLarge(message)
+            | Self::InvalidFilter(message) => message.clone(),
         }
     }
 }
@@ -166,6 +173,14 @@ struct ChunkRow {
     decree: Option<DecreeStrength>,
     title: Option<String>,
     source_url: Option<String>,
+    /// The chunk's own path-form page key. Only a page-ID chunk that has a path carries one.
+    path_alias: Option<String>,
+    /// The chunk carries a page ID, so its key is not a path.
+    page_id_form: bool,
+    /// The names the page's frontmatter declares. A scalar string counts as one name.
+    aliases: Vec<String>,
+    /// The chunk's `cites` is a list. A chunk written before links were extracted has none.
+    has_cites: bool,
 }
 
 /// One layer's live page chunks, grouped by page key.
@@ -261,12 +276,28 @@ fn unsigned_of(value: Option<&Value>) -> Option<u64> {
     number_of(value).and_then(|n| u64::try_from(n).ok())
 }
 
+/// The names a `frontmatter.aliases` value declares. A scalar string is one name.
+fn aliases_of(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::String(name)) => vec![name.to_string()],
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(name) => Some(name.to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// How much of each chunk a scan reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanDepth {
     /// Only what the choice of a version needs: the ID and the decree.
     Choice,
-    /// Also order, freshness, title and URL, which the page reads need.
+    /// Also order, freshness, title and URL, and what link resolution reads: the path alias, the aliases and whether
+    /// `cites` is there.
     Page,
 }
 
@@ -277,7 +308,7 @@ fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> 
         ScanDepth::Page => {
             "MATCH (n:Memory) WHERE n.retired_at IS NULL \
              RETURN n.canonical_id, n._decree_strength, n.ordinal, n.sub_chunk_index, n.last_ingested_at, \
-             n.title, n.source_url"
+             n.title, n.source_url, n.path_alias, n.source_page_id, n.`frontmatter.aliases`, n.cites"
         }
     };
     let result = layer
@@ -322,6 +353,10 @@ fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> 
             decree,
             title: text_of(row.get(5)),
             source_url: text_of(row.get(6)),
+            path_alias: text_of(row.get(7)),
+            page_id_form: text_of(row.get(8)).is_some(),
+            aliases: aliases_of(row.get(9)),
+            has_cites: matches!(row.get(10), Some(Value::List(_))),
             canonical_id,
         });
     }
@@ -487,6 +522,13 @@ struct SectionPlan<'a> {
     non_contiguous: bool,
 }
 
+impl SectionPlan<'_> {
+    /// At least one chunk of the section carries a `cites` list.
+    fn has_cites(&self) -> bool {
+        self.rows.iter().any(|row| row.has_cites)
+    }
+}
+
 /// Groups a version's chunks into sections and sorts them by ordinal, then anchor.
 ///
 /// A section is probably stale when one of its chunks has a `last_ingested_at` below the version's maximum, or when
@@ -527,20 +569,28 @@ fn plan_sections(rows: &[ChunkRow]) -> Vec<SectionPlan<'_>> {
     plans
 }
 
-/// The title and source URL of a version: the first chunk of its lowest-ordinal section.
+/// The chunk that supplies a version's page-level fields: the first chunk of its lowest-ordinal section that is not
+/// probably stale. A stale chunk at an old ordinal cannot win the title. When every section is flagged, the
+/// lowest-ordinal section supplies them.
+fn supplying_chunk<'a>(plans: &[SectionPlan<'a>]) -> Option<&'a ChunkRow> {
+    let plan = plans
+        .iter()
+        .find(|plan| !plan.probably_stale)
+        .or_else(|| plans.first())?;
+    plan.rows
+        .iter()
+        .min_by(|a, b| {
+            a.sub_chunk_index
+                .unwrap_or(u64::MAX)
+                .cmp(&b.sub_chunk_index.unwrap_or(u64::MAX))
+                .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+        })
+        .copied()
+}
+
+/// The title and source URL of a version, from its supplying chunk.
 fn page_title_and_url(plans: &[SectionPlan<'_>]) -> (Option<String>, Option<String>) {
-    let first = plans.first().and_then(|plan| {
-        plan.rows
-            .iter()
-            .min_by(|a, b| {
-                a.sub_chunk_index
-                    .unwrap_or(u64::MAX)
-                    .cmp(&b.sub_chunk_index.unwrap_or(u64::MAX))
-                    .then_with(|| a.canonical_id.cmp(&b.canonical_id))
-            })
-            .copied()
-    });
-    match first {
+    match supplying_chunk(plans) {
         Some(row) => (row.title.clone(), row.source_url.clone()),
         None => (None, None),
     }
@@ -760,48 +810,11 @@ pub(crate) struct PageSection {
     pub order_unknown: bool,
     pub probably_stale: bool,
     pub non_contiguous: bool,
-    /// The section's `kind: cite` entries, resolved. Other link kinds are not read here.
+    /// The section's `cites` entries of every kind, resolved.
     pub citations: Vec<Citation>,
+    /// At least one chunk of the section carries a `cites` list.
+    pub has_cites: bool,
     pub chunks: Vec<SectionChunk>,
-}
-
-/// How a citation resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CitationStatus {
-    /// The page rule's copy of the page holds the section.
-    Resolved,
-    /// The section is retired. A successor may have been found.
-    Retired,
-    /// No visible layer holds the section, live or retired.
-    Missing,
-    /// The read did not resolve it. The note says why.
-    Unchecked,
-}
-
-impl CitationStatus {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Resolved => "resolved",
-            Self::Retired => "retired",
-            Self::Missing => "missing",
-            Self::Unchecked => "unchecked",
-        }
-    }
-}
-
-/// One citation of a section and how it resolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Citation {
-    pub target: Option<String>,
-    pub fragment: Option<String>,
-    pub raw: String,
-    pub status: CitationStatus,
-    /// The layer of the resolved copy, or of the retired section.
-    pub layer: Option<String>,
-    pub probably_stale: bool,
-    /// The live node that supersedes a retired section.
-    pub successor: Option<String>,
-    pub note: Option<String>,
 }
 
 /// A page read from one layer.
@@ -824,6 +837,8 @@ pub(crate) struct PageView {
     pub section_count: usize,
     /// The probably-stale sections of the chosen version.
     pub probably_stale_count: usize,
+    /// The returned sections that carry no `cites` list.
+    pub sections_without_cites: usize,
     pub hidden_decrees: Vec<HiddenDecree>,
     /// Live `ingest:doc:` IDs in the visible layers that form no page.
     pub unparseable_ids: usize,
@@ -846,6 +861,12 @@ pub(crate) struct PageSummary {
     pub section_count: usize,
     pub probably_stale_count: usize,
     pub hidden_decree_count: usize,
+    /// The one-line summary of the chosen version, and where it came from.
+    pub summary: Option<Summary>,
+    /// The summary could not be read, so the row has none. The catalog call still succeeds.
+    pub summary_unreadable: bool,
+    /// Live sections of the chosen version that carry no `cites` list.
+    pub sections_without_cites: usize,
 }
 
 /// A page of the listing.
@@ -1024,6 +1045,10 @@ fn scan_page_range(layer: &dyn Layer, page_key: &str) -> Result<(LayerScan, bool
             decree,
             title: None,
             source_url: None,
+            path_alias: None,
+            page_id_form: false,
+            aliases: Vec::new(),
+            has_cites: false,
             canonical_id,
         });
     }
@@ -1078,24 +1103,35 @@ fn hidden_decrees(versions: &[Version<'_>], chosen: usize) -> Vec<HiddenDecree> 
 ///
 /// A page whose version cannot be decided is left out of `pages` and named in `undecidable`, with the reason. It never
 /// fails the call and never counts against the limit. `page_get` still fails for that page.
+///
+/// `namespace` keeps the pages whose key starts with it. It must end in `:` or `/`, so it matches whole segments. It is
+/// one key range, and composes with `after`. Each row's summary reads the bodies of at most
+/// [`summary::SUMMARY_MAX_SECTIONS`] sections of the chosen version, so the row cap bounds the reads.
 pub(crate) fn page_list(
     ctx: &PageContext<'_>,
     layer: Option<&str>,
+    namespace: Option<&str>,
     after: Option<&str>,
     limit: Option<usize>,
 ) -> Result<PageListing, PageError> {
     if let Some(layer) = layer {
         require_visible_layer(ctx.visible, layer)?;
     }
-    debug!(actor = ctx.actor, layer, after, "page list");
+    if let Some(namespace) = namespace {
+        validate_namespace(namespace)?;
+    }
+    debug!(actor = ctx.actor, layer, namespace, after, "page list");
     let scan = load_scan(ctx)?;
     let limit = limit.unwrap_or(PAGE_LIST_DEFAULT_LIMIT).clamp(1, PAGE_LIST_MAX_LIMIT);
 
-    // The BTreeSet orders keys by their UTF-8 bytes.
+    // The BTreeSet orders keys by their UTF-8 bytes, so the keys under a prefix are one run. A cursor below the prefix
+    // starts at the prefix, and a cursor inside it starts after itself.
     let keys = scan.page_keys();
-    let start = match after {
-        Some(after) => Bound::Excluded(after),
-        None => Bound::Unbounded,
+    let start = match (after, namespace) {
+        (Some(after), Some(prefix)) if after < prefix => Bound::Included(prefix),
+        (Some(after), _) => Bound::Excluded(after),
+        (None, Some(prefix)) => Bound::Included(prefix),
+        (None, None) => Bound::Unbounded,
     };
     let mut tokens = TokenCache::default();
     let mut pages = Vec::new();
@@ -1103,6 +1139,9 @@ pub(crate) fn page_list(
     let mut last_seen: Option<&str> = None;
     let mut more = false;
     for key in keys.range::<str, _>((start, Bound::Unbounded)) {
+        if namespace.is_some_and(|prefix| !key.starts_with(prefix)) {
+            break;
+        }
         let versions = scan.versions(key);
         let Some((chosen, chosen_by)) = choose(&versions, layer) else {
             last_seen = Some(key);
@@ -1125,6 +1164,11 @@ pub(crate) fn page_list(
         let (title, source_url) = page_title_and_url(&plans);
         let holders = holders_of(ctx, key, &versions, Some(&mut tokens))?;
         let version = holders[chosen].version.clone();
+        let chosen_layer = ctx
+            .stack
+            .get_layer(versions[chosen].layer)
+            .ok_or_else(|| PageError::Storage(format!("layer not found: {}", versions[chosen].layer)))?;
+        let (summary, summary_unreadable) = degrade_summary(key, page_summary(chosen_layer, &plans));
         pages.push(PageSummary {
             page_key: (*key).to_owned(),
             title,
@@ -1136,6 +1180,9 @@ pub(crate) fn page_list(
             section_count: plans.len(),
             probably_stale_count: plans.iter().filter(|p| p.probably_stale).count(),
             hidden_decree_count: hidden_decrees(&versions, chosen).len(),
+            summary,
+            summary_unreadable,
+            sections_without_cites: plans.iter().filter(|p| !p.has_cites()).count(),
         });
     }
     let next_after = more.then(|| last_seen.map(str::to_owned)).flatten();
@@ -1145,6 +1192,63 @@ pub(crate) fn page_list(
         unparseable_ids: scan.unparseable(),
         undecidable,
     })
+}
+
+/// Refuses a namespace that could match half a segment, such as `.../org/web` against `.../org/webapp`.
+fn validate_namespace(namespace: &str) -> Result<(), PageError> {
+    if namespace.ends_with(':') || namespace.ends_with('/') {
+        return Ok(());
+    }
+    Err(PageError::InvalidFilter(format!(
+        "`namespace` must end in `:` or `/`, so that it matches whole key segments. `{namespace}` does not. \
+         Try `wiki:page:` or `ingest:doc:@repo/github.com/org/web:`"
+    )))
+}
+
+/// A row whose summary could not be read has none and says so. One unreadable page must not fail the whole catalog or
+/// stop its cursor, and `page_get` still fails loudly for that page.
+fn degrade_summary(page_key: &str, read: Result<Option<Summary>, PageError>) -> (Option<Summary>, bool) {
+    match read {
+        Ok(summary) => (summary, false),
+        Err(e) => {
+            warn!(page_key, error = %e.message(), "page summary could not be read");
+            (None, true)
+        }
+    }
+}
+
+/// The summary line of a version: its frontmatter `summary`, else its `description`, else its first prose paragraph.
+///
+/// The frontmatter comes from the supplying chunk, so a stale chunk at an old ordinal cannot set it. A value that is not
+/// a string counts as absent. The paragraph search reads the first [`summary::SUMMARY_MAX_SECTIONS`] sections and skips
+/// one whose text came back unstripped, since its prefix would stand in for prose. Nothing is stored.
+fn page_summary(layer: &dyn Layer, plans: &[SectionPlan<'_>]) -> Result<Option<Summary>, PageError> {
+    if let Some(row) = supplying_chunk(plans) {
+        let subgraph = layer
+            .export_subgraph(&row.canonical_id)
+            .map_err(|e| PageError::Storage(format!("section `{}` could not be read: {e}", row.canonical_id)))?;
+        for (key, source) in [
+            ("frontmatter.summary", SummarySource::FrontmatterSummary),
+            ("frontmatter.description", SummarySource::FrontmatterDescription),
+        ] {
+            if let Some(text) = text_of(subgraph.properties.get(key)).and_then(|text| summary::cut_line(&text)) {
+                return Ok(Some(Summary { text, source }));
+            }
+        }
+    }
+    for plan in plans.iter().take(summary::SUMMARY_MAX_SECTIONS) {
+        let built = build_section(layer, plan).map_err(PageError::Storage)?;
+        if !built.section.unstripped.is_empty() {
+            continue;
+        }
+        if let Some(text) = summary::first_paragraph(&built.section.text).and_then(|text| summary::cut_line(&text)) {
+            return Ok(Some(Summary {
+                text,
+                source: SummarySource::FirstParagraph,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1229,16 +1333,21 @@ pub(crate) fn page_get(
         .stack
         .get_layer(version.layer)
         .ok_or_else(|| PageError::Storage(format!("layer not found: {}", version.layer)))?;
-    let mut resolver = CitationResolver::new(ctx);
+    let mut resolver = LinkResolver::new(ctx, &scan);
     let mut sections = Vec::new();
     for plan in &plans {
         if anchor.as_deref().is_some_and(|wanted| wanted != plan.anchor) {
             continue;
         }
-        let (mut section, cites) = build_section(layer_ref, plan).map_err(PageError::Storage)?;
-        section.citations = resolver.resolve_section(&cites);
+        let Built {
+            mut section,
+            links,
+            origin,
+        } = build_section(layer_ref, plan).map_err(PageError::Storage)?;
+        section.citations = resolver.resolve_section(&links, &origin);
         sections.push(section);
     }
+    let sections_without_cites = sections.iter().filter(|s| !s.has_cites).count();
     if let Some(wanted) = &anchor
         && sections.is_empty()
     {
@@ -1268,6 +1377,7 @@ pub(crate) fn page_get(
         sections,
         section_count,
         probably_stale_count,
+        sections_without_cites,
         hidden_decrees: hidden_decrees(&versions, chosen),
         unparseable_ids: scan.unparseable(),
         whole_page,
@@ -1293,38 +1403,18 @@ struct LoadedChunk<'a> {
     offset: StoredOffset,
     heading_path_list: Option<Vec<String>>,
     heading_path: Option<String>,
-    cites: Vec<CiteRef>,
+    links: Vec<links::LinkRef>,
+    /// `cites` is a list, empty or not.
+    has_cites: bool,
+    path_alias: Option<String>,
+    page_id_form: bool,
 }
 
-/// A `kind: cite` entry as stored, before it is resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CiteRef {
-    target: Option<String>,
-    fragment: Option<String>,
-    raw: String,
-}
-
-/// The `kind: cite` entries of a chunk's stored `cites`. An entry of any other kind, or one that is not a map, is left
-/// out.
-fn cite_refs(value: Option<&Value>) -> Vec<CiteRef> {
-    let Some(Value::List(entries)) = value else {
-        return Vec::new();
-    };
-    let kind = PropertyKey::from("kind");
-    entries
-        .iter()
-        .filter_map(|entry| {
-            let Value::Map(map) = entry else { return None };
-            if text_of(map.get(&kind)).as_deref() != Some(LinkKind::Cite.as_str()) {
-                return None;
-            }
-            Some(CiteRef {
-                target: text_of(map.get(&PropertyKey::from("target"))),
-                fragment: text_of(map.get(&PropertyKey::from("fragment"))),
-                raw: text_of(map.get(&PropertyKey::from("raw"))).unwrap_or_default(),
-            })
-        })
-        .collect()
+/// A section built from its chunks, with the link entries it stores and the citing file they came from.
+struct Built {
+    section: PageSection,
+    links: Vec<links::LinkRef>,
+    origin: links::Origin,
 }
 
 fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a>, String> {
@@ -1350,7 +1440,10 @@ fn load_chunk<'a>(layer: &dyn Layer, row: &'a ChunkRow) -> Result<LoadedChunk<'a
         offset,
         heading_path_list,
         heading_path: text_of(properties.get("heading_path")),
-        cites: cite_refs(properties.get(CITES_KEY)),
+        links: links::link_refs(properties.get(CITES_KEY)),
+        has_cites: matches!(properties.get(CITES_KEY), Some(Value::List(_))),
+        path_alias: text_of(properties.get("path_alias")),
+        page_id_form: text_of(properties.get("source_page_id")).is_some(),
     })
 }
 
@@ -1384,9 +1477,9 @@ fn legacy_order<'a>(mut chunks: Vec<LoadedChunk<'a>>, heading_path: &[String]) -
     chunks
 }
 
-/// Builds a section from its chunks. The citations come back unresolved, in chunk order with exact duplicates dropped,
-/// and the section's own `citations` are empty.
-fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<(PageSection, Vec<CiteRef>), String> {
+/// Builds a section from its chunks. The links come back unresolved, in chunk order with exact duplicates dropped, and
+/// the section's own `citations` are empty.
+fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<Built, String> {
     let mut chunks = plan
         .rows
         .iter()
@@ -1436,13 +1529,18 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<(PageSecti
         }
     }
 
-    let mut seen: HashSet<&CiteRef> = HashSet::new();
-    let cites: Vec<CiteRef> = chunks
+    let mut seen: HashSet<&links::LinkRef> = HashSet::new();
+    let links: Vec<links::LinkRef> = chunks
         .iter()
-        .flat_map(|c| c.cites.iter())
-        .filter(|cite| seen.insert(*cite))
+        .flat_map(|c| c.links.iter())
+        .filter(|link| seen.insert(*link))
         .cloned()
         .collect();
+    let origin = links::Origin::of(
+        plan.rows.first().map_or("", |row| row.canonical_id.as_str()),
+        chunks.iter().find_map(|c| c.path_alias.as_deref()),
+        chunks.iter().any(|c| c.page_id_form),
+    );
 
     let section = PageSection {
         anchor: plan.anchor.to_owned(),
@@ -1455,6 +1553,7 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<(PageSecti
         probably_stale: plan.probably_stale,
         non_contiguous: plan.non_contiguous,
         citations: Vec::new(),
+        has_cites: chunks.iter().any(|c| c.has_cites),
         chunks: chunks
             .iter()
             .map(|c| SectionChunk {
@@ -1463,257 +1562,7 @@ fn build_section(layer: &dyn Layer, plan: &SectionPlan<'_>) -> Result<(PageSecti
             })
             .collect(),
     };
-    Ok((section, cites))
-}
-
-// ---------------------------------------------------------------------------
-// Citations
-// ---------------------------------------------------------------------------
-
-/// What one distinct citation resolved to. Shared by every section that cites the same address.
-#[derive(Clone)]
-struct Resolution {
-    status: CitationStatus,
-    layer: Option<String>,
-    probably_stale: bool,
-    successor: Option<String>,
-    note: Option<String>,
-}
-
-impl Resolution {
-    fn of(status: CitationStatus) -> Self {
-        Self {
-            status,
-            layer: None,
-            probably_stale: false,
-            successor: None,
-            note: None,
-        }
-    }
-
-    fn unchecked(note: String) -> Self {
-        Self {
-            note: Some(note),
-            ..Self::of(CitationStatus::Unchecked)
-        }
-    }
-}
-
-/// A page's live chunks in each visible layer, read through the ID range of its key.
-struct PageLookup {
-    scan: PageScan,
-    undecidable: bool,
-}
-
-/// Resolves the citations of one `page_get` call through the page rule.
-///
-/// A citation names a page key and a section anchor, so the version that answers is the one a default read of the
-/// cited page picks, whatever layer the citing read came from. Each cited page is read once, by ID range, and each
-/// distinct citation is resolved once.
-///
-/// Two bounds keep the cost and the reply size in check, and both are [`CITATION_RESOLVE_LIMIT`]. A call resolves at
-/// most that many distinct addresses, and a section lists at most that many citations. The rest of a section collapses
-/// into one unchecked summary entry. A failure to resolve one citation leaves it unchecked and never fails the read.
-struct CitationResolver<'a, 'c> {
-    ctx: &'c PageContext<'a>,
-    /// The visible layers, most authoritative first, or why they could not be ordered.
-    ordered: Result<Vec<String>, String>,
-    pages: HashMap<String, Result<PageLookup, String>>,
-    resolved: HashMap<(String, String), Resolution>,
-}
-
-impl<'a, 'c> CitationResolver<'a, 'c> {
-    fn new(ctx: &'c PageContext<'a>) -> Self {
-        Self {
-            ctx,
-            ordered: order_visible_layers(ctx.stack, ctx.visible),
-            pages: HashMap::new(),
-            resolved: HashMap::new(),
-        }
-    }
-
-    /// Resolves one section's citations, in order. The overflow past either bound is counted and not listed.
-    fn resolve_section(&mut self, cites: &[CiteRef]) -> Vec<Citation> {
-        let mut listed = Vec::new();
-        let mut overflow = 0usize;
-        for cite in cites {
-            if listed.len() >= CITATION_RESOLVE_LIMIT {
-                overflow += 1;
-                continue;
-            }
-            match self.resolve(cite) {
-                Some(citation) => listed.push(citation),
-                None => overflow += 1,
-            }
-        }
-        if overflow > 0 {
-            listed.push(Citation {
-                target: None,
-                fragment: None,
-                raw: String::new(),
-                status: CitationStatus::Unchecked,
-                layer: None,
-                probably_stale: false,
-                successor: None,
-                note: Some(format!(
-                    "{overflow} more citations in this section were not resolved. A read lists at most \
-                     {CITATION_RESOLVE_LIMIT} citations per section and resolves at most {CITATION_RESOLVE_LIMIT} \
-                     distinct addresses"
-                )),
-            });
-        }
-        listed
-    }
-
-    /// `None` when the citation is past the bound on distinct addresses.
-    fn resolve(&mut self, cite: &CiteRef) -> Option<Citation> {
-        let resolution = match (&cite.target, &cite.fragment) {
-            (Some(target), Some(anchor)) => {
-                let key = (target.clone(), anchor.clone());
-                if !self.resolved.contains_key(&key) && self.resolved.len() >= CITATION_RESOLVE_LIMIT {
-                    return None;
-                }
-                self.resolve_address(target, anchor)
-            }
-            _ => Resolution {
-                note: Some("the address names no page and section".to_owned()),
-                ..Resolution::of(CitationStatus::Missing)
-            },
-        };
-        Some(Citation {
-            target: cite.target.clone(),
-            fragment: cite.fragment.clone(),
-            raw: cite.raw.clone(),
-            status: resolution.status,
-            layer: resolution.layer,
-            probably_stale: resolution.probably_stale,
-            successor: resolution.successor,
-            note: resolution.note,
-        })
-    }
-
-    fn resolve_address(&mut self, page_key: &str, anchor: &str) -> Resolution {
-        let key = (page_key.to_owned(), anchor.to_owned());
-        if let Some(found) = self.resolved.get(&key) {
-            return found.clone();
-        }
-        let resolution = self
-            .lookup(page_key, anchor)
-            .unwrap_or_else(|e| Resolution::unchecked(format!("the citation could not be resolved: {e}")));
-        self.resolved.insert(key, resolution.clone());
-        resolution
-    }
-
-    fn page(&mut self, page_key: &str) -> &Result<PageLookup, String> {
-        let ctx = self.ctx;
-        let ordered = &self.ordered;
-        self.pages
-            .entry(page_key.to_owned())
-            .or_insert_with(|| -> Result<PageLookup, String> {
-                let ordered = ordered.as_ref().map_err(Clone::clone)?;
-                let mut layers = Vec::with_capacity(ordered.len());
-                let mut undecidable = false;
-                for id in ordered {
-                    let layer = ctx
-                        .stack
-                        .get_layer(id)
-                        .ok_or_else(|| format!("layer not found: {id}"))?;
-                    let (pages, bad) = scan_page_range(layer, page_key)?;
-                    undecidable |= bad;
-                    layers.push(pages);
-                }
-                Ok(PageLookup {
-                    scan: PageScan { layers },
-                    undecidable,
-                })
-            })
-    }
-
-    fn lookup(&mut self, page_key: &str, anchor: &str) -> Result<Resolution, String> {
-        let ctx = self.ctx;
-        let ordered = self.ordered.clone()?;
-        let lookup = match self.page(page_key) {
-            Ok(lookup) => lookup,
-            Err(e) => return Err(e.clone()),
-        };
-        if lookup.undecidable {
-            return Ok(Resolution::unchecked(
-                "a node of the cited page holds a malformed decree, so its version cannot be decided".to_owned(),
-            ));
-        }
-        let versions = lookup.scan.versions(page_key);
-        let chosen = choose(&versions, None).map(|(i, _)| i);
-        if let Some(i) = chosen {
-            let version = &versions[i];
-            if let Some(plan) = plan_sections(version.rows).into_iter().find(|p| p.anchor == anchor) {
-                return Ok(Resolution {
-                    layer: Some(version.layer.to_owned()),
-                    probably_stale: plan.probably_stale,
-                    ..Resolution::of(CitationStatus::Resolved)
-                });
-            }
-        }
-        // The page rule picked a copy that lacks the section, or no layer holds the page. A retired section is looked
-        // for in the picked copy's layer alone, since a lower layer's copy of the page is shadowed.
-        let layers: Vec<String> = match chosen {
-            Some(i) => vec![versions[i].layer.to_owned()],
-            None => ordered,
-        };
-        for layer_id in layers {
-            let layer = ctx
-                .stack
-                .get_layer(&layer_id)
-                .ok_or_else(|| format!("layer not found: {layer_id}"))?;
-            let retired = retired_section_ids(layer, page_key, anchor)?;
-            if retired.is_empty() {
-                continue;
-            }
-            let found = find_live_successor(layer, &retired).map_err(|e| e.to_string())?;
-            // The walk names one successor. Say so when it set others aside, so a pick is never silent.
-            let note = found.as_ref().filter(|f| f.others > 0).map(|f| {
-                format!(
-                    "{} live successors were found, and the smallest ID is named",
-                    f.others + 1
-                )
-            });
-            return Ok(Resolution {
-                layer: Some(layer_id),
-                successor: found.map(|f| f.canonical_id),
-                note,
-                ..Resolution::of(CitationStatus::Retired)
-            });
-        }
-        Ok(Resolution::of(CitationStatus::Missing))
-    }
-}
-
-/// The IDs of the retired chunks of one section in one layer. A section's chunks share its anchor, and a split section's
-/// chunks carry a `#` suffix.
-fn retired_section_ids(layer: &dyn Layer, page_key: &str, anchor: &str) -> Result<Vec<String>, String> {
-    let lo = format!("{page_key}:{anchor}");
-    // Every ID that starts with the address sorts below the address followed by the highest code point.
-    let hi = format!("{lo}\u{10FFFF}");
-    let mut params = HashMap::new();
-    params.insert("lo".to_owned(), Value::String(lo.into()));
-    params.insert("hi".to_owned(), Value::String(hi.into()));
-    let result = layer
-        .execute_query_with_params(
-            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi AND n.retired_at IS NOT NULL \
-             RETURN DISTINCT n.canonical_id",
-            params,
-        )
-        .map_err(|e| format!("layer `{}` could not be scanned: {e}", layer.id().as_str()))?;
-    let mut ids: Vec<String> = result
-        .rows()
-        .iter()
-        .filter_map(|row| match row.first() {
-            Some(Value::String(id)) => Some(id.to_string()),
-            _ => None,
-        })
-        .filter(|id| parse_section_id(id).is_some_and(|p| p.page_key == page_key && p.anchor == anchor))
-        .collect();
-    ids.sort();
-    Ok(ids)
+    Ok(Built { section, links, origin })
 }
 
 #[cfg(test)]
@@ -1721,6 +1570,8 @@ mod tests {
     use super::*;
     use elastane_core::{LayerId, Priority};
     use elastane_layer::SeparateDbLayer;
+
+    use super::links::MatchKind;
 
     // ── Text ────────────────────────────────────────────────────────
 
@@ -1897,7 +1748,7 @@ mod tests {
             visible: &visible,
             writable_layer: None,
         };
-        page_list(&ctx, layer, after, limit).unwrap()
+        page_list(&ctx, layer, None, after, limit).unwrap()
     }
 
     fn anchors(view: &PageView) -> Vec<&str> {
@@ -2236,7 +2087,7 @@ mod tests {
         assert_eq!(draft.section_count, 2);
 
         // The listing carries the same marks and tokens.
-        let listing = page_list(&ctx, None, None, None).unwrap();
+        let listing = page_list(&ctx, None, None, None, None).unwrap();
         let row = listing.pages.iter().find(|p| p.page_key == page).unwrap();
         assert_eq!(row.holders[1].version, Some(alice));
         assert!(row.holders[1].writable && !row.holders[0].writable);
@@ -2390,7 +2241,7 @@ mod tests {
             visible: &visible,
             writable_layer: None,
         };
-        let listing = page_list(&ctx, Some("nowhere"), None, None).unwrap_err();
+        let listing = page_list(&ctx, Some("nowhere"), None, None, None).unwrap_err();
         assert!(matches!(listing, PageError::Refused(_)));
     }
 
@@ -2602,12 +2453,12 @@ mod tests {
             writable_layer: None,
         };
         // The listing names the bad page and keeps the good one.
-        let listing = page_list(&ctx, None, None, None).unwrap();
+        let listing = page_list(&ctx, None, None, None, None).unwrap();
         assert_eq!(listing.pages.len(), 1);
         assert_eq!(listing.undecidable.len(), 1);
         assert_eq!(listing.undecidable[0].page_key, bad);
         assert!(listing.undecidable[0].reason.contains("mandatory"));
-        let past = page_list(&ctx, None, Some(bad), None).unwrap();
+        let past = page_list(&ctx, None, None, Some(bad), None).unwrap();
         assert!(past.undecidable.is_empty(), "the cursor starts past the bad page");
     }
 
@@ -2717,7 +2568,7 @@ mod tests {
     }
 
     #[test]
-    fn a_citation_resolves_through_the_chosen_copy_and_ignores_links() {
+    fn a_citation_resolves_through_the_chosen_copy_and_a_link_resolves_beside_it() {
         let stack = stack();
         put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
         let link = serde_json::json!({
@@ -2739,12 +2590,18 @@ mod tests {
             vec![
                 CitationStatus::Resolved,
                 CitationStatus::Missing,
-                CitationStatus::Missing
+                CitationStatus::Missing,
+                CitationStatus::Resolved,
             ]
         );
         assert_eq!(found[0].layer.as_deref(), Some("shared"));
         assert!(!found[0].probably_stale);
         assert_eq!(found[0].fragment.as_deref(), Some("one"));
+        assert_eq!(found[0].match_kind, Some(MatchKind::Exact));
+        // The link names the page, and not a section.
+        assert_eq!(found[3].kind, crate::page_links::LinkKind::Link);
+        assert_eq!(found[3].page.as_deref(), Some(PAGE));
+        assert_eq!(found[3].section, None);
     }
 
     #[test]
@@ -2910,5 +2767,871 @@ mod tests {
             note.starts_with(&format!("{} more citations", total - CITATION_RESOLVE_LIMIT)),
             "{note}"
         );
+    }
+
+    // ── Catalog ─────────────────────────────────────────────────────
+
+    /// A markdown chunk like [`put_md`], with `extra` properties that override or add to its own.
+    #[allow(clippy::too_many_arguments)]
+    fn put_with(
+        stack: &LayerStack,
+        layer: &str,
+        cid: &str,
+        ordinal: u64,
+        index: u64,
+        raw: &str,
+        at: i64,
+        extra: &[(&str, Value)],
+    ) {
+        let header = "[Document: guide.md]\n\n";
+        let mut props = vec![
+            ("source_file", s("guide.md")),
+            ("ordinal", s(&ordinal.to_string())),
+            ("sub_chunk_index", s(&index.to_string())),
+            ("body_offset", s(&header.len().to_string())),
+            ("last_ingested_at", Value::Int64(at)),
+            ("title", s("Guide")),
+        ];
+        props.extend(extra.iter().cloned());
+        put(stack, layer, cid, &format!("{header}{raw}"), &props);
+    }
+
+    fn json_list(items: serde_json::Value) -> Value {
+        elastane_core::json_to_grafeo(items)
+    }
+
+    /// A second stack, for a test that already holds a local named `stack`.
+    fn new_stack() -> LayerStack {
+        stack()
+    }
+
+    fn list_in(
+        stack: &LayerStack,
+        namespace: Option<&str>,
+        after: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<PageListing, PageError> {
+        let visible = visible();
+        let ctx = PageContext {
+            actor: "tester",
+            stack,
+            visible: &visible,
+            writable_layer: None,
+        };
+        page_list(&ctx, None, namespace, after, limit)
+    }
+
+    fn only_summary(stack: &LayerStack) -> Option<Summary> {
+        let listing = list(stack, None, None, None);
+        assert_eq!(listing.pages.len(), 1);
+        listing.pages[0].summary.clone()
+    }
+
+    #[test]
+    fn the_title_skips_a_probably_stale_section_unless_every_section_is_flagged() {
+        let stack = stack();
+        // The old section sits at the lowest ordinal and carries an older stamp.
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:old"),
+            0,
+            0,
+            "Old.",
+            40,
+            &[("title", s("Stale"))],
+        );
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:new"),
+            1,
+            0,
+            "New.",
+            100,
+            &[("title", s("Fresh"))],
+        );
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.title.as_deref(), Some("Fresh"));
+        assert_eq!(list(&stack, None, None, None).pages[0].title.as_deref(), Some("Fresh"));
+
+        // Every section flagged: two chunks of each claim one index. The lowest ordinal supplies the title.
+        let flagged = new_stack();
+        for (anchor, ordinal, title) in [("a", 0, "First"), ("b", 1, "Second")] {
+            for hash in 1..=2 {
+                let cid = format!("{PAGE}:{anchor}#0000000{hash}");
+                put_with(&flagged, "shared", &cid, ordinal, 0, "Text.", 5, &[("title", s(title))]);
+            }
+        }
+        let view = get(&flagged, PAGE, None, None).unwrap();
+        assert_eq!(view.probably_stale_count, 2);
+        assert_eq!(view.title.as_deref(), Some("First"));
+    }
+
+    #[test]
+    fn a_summary_comes_from_frontmatter_summary_before_description_or_any_paragraph() {
+        let stack = stack();
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "A paragraph.",
+            5,
+            &[
+                ("frontmatter.summary", s("  The   author's\nline. ")),
+                ("frontmatter.description", s("Ignored.")),
+            ],
+        );
+        let summary = only_summary(&stack).unwrap();
+        assert_eq!(summary.text, "The author's line.");
+        assert_eq!(summary.source, SummarySource::FrontmatterSummary);
+    }
+
+    #[test]
+    fn a_summary_falls_back_to_description_when_summary_is_absent_or_not_a_string() {
+        let stack = stack();
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "A paragraph.",
+            5,
+            &[
+                ("frontmatter.summary", Value::Int64(2024)),
+                ("frontmatter.description", s("Described.")),
+            ],
+        );
+        let summary = only_summary(&stack).unwrap();
+        assert_eq!(summary.text, "Described.");
+        assert_eq!(summary.source, SummarySource::FrontmatterDescription);
+
+        let list_valued = new_stack();
+        put_with(
+            &list_valued,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "The prose.",
+            5,
+            &[("frontmatter.summary", json_list(serde_json::json!(["a", "b"])))],
+        );
+        let summary = only_summary(&list_valued).unwrap();
+        assert_eq!(
+            (summary.text.as_str(), summary.source),
+            ("The prose.", SummarySource::FirstParagraph)
+        );
+    }
+
+    #[test]
+    fn a_summary_falls_back_to_the_first_prose_paragraph_in_section_order() {
+        let stack = stack();
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "- a list\n- of items",
+            5,
+            &[],
+        );
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:b"),
+            1,
+            0,
+            "```\ncode\n```\n\nThe first\nprose.\n\nMore.",
+            5,
+            &[],
+        );
+        let summary = only_summary(&stack).unwrap();
+        assert_eq!(summary.text, "The first prose.");
+        assert_eq!(summary.source, SummarySource::FirstParagraph);
+    }
+
+    #[test]
+    fn a_page_with_no_frontmatter_line_and_no_prose_has_no_summary() {
+        let stack = stack();
+        put_with(&stack, "shared", &format!("{PAGE}:a"), 0, 0, "- only\n- a list", 5, &[]);
+        assert_eq!(only_summary(&stack), None);
+    }
+
+    #[test]
+    fn a_section_that_came_back_unstripped_does_not_supply_the_paragraph() {
+        let stack = stack();
+        // An offset of -1 marks a cut point that redaction made unknown, so the body comes back whole.
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "Text that would read as prose.",
+            5,
+            &[("body_offset", s("-1"))],
+        );
+        put_with(&stack, "shared", &format!("{PAGE}:b"), 1, 0, "The clean prose.", 5, &[]);
+        assert_eq!(only_summary(&stack).unwrap().text, "The clean prose.");
+    }
+
+    #[test]
+    fn the_paragraph_search_reads_at_most_the_fixed_number_of_sections() {
+        let stack = stack();
+        for n in 0..summary::SUMMARY_MAX_SECTIONS {
+            put_with(&stack, "shared", &format!("{PAGE}:s{n}"), n as u64, 0, "- list", 5, &[]);
+        }
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:late"),
+            summary::SUMMARY_MAX_SECTIONS as u64,
+            0,
+            "Past the bound.",
+            5,
+            &[],
+        );
+        assert_eq!(only_summary(&stack), None);
+    }
+
+    #[test]
+    fn a_stale_section_at_a_low_ordinal_does_not_supply_the_frontmatter_line() {
+        let stack = stack();
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:old"),
+            0,
+            0,
+            "Old.",
+            40,
+            &[("frontmatter.summary", s("Stale line."))],
+        );
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:new"),
+            1,
+            0,
+            "New.",
+            100,
+            &[("frontmatter.summary", s("Fresh line."))],
+        );
+        assert_eq!(only_summary(&stack).unwrap().text, "Fresh line.");
+    }
+
+    #[test]
+    fn a_long_summary_is_cut_at_a_word_boundary() {
+        let stack = stack();
+        let long = "word ".repeat(100);
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:a"),
+            0,
+            0,
+            "Text.",
+            5,
+            &[("frontmatter.summary", s(&long))],
+        );
+        let text = only_summary(&stack).unwrap().text;
+        assert!(text.chars().count() <= summary::SUMMARY_MAX_CHARS, "{text}");
+        assert!(text.ends_with("word"), "{text}");
+    }
+
+    #[test]
+    fn a_wiki_page_summary_comes_from_its_typed_frontmatter() {
+        let stack = stack();
+        put(
+            &stack,
+            "shared",
+            "wiki:page:notes:_root",
+            "Body.",
+            &[
+                ("ordinal", s("0")),
+                ("sub_chunk_index", s("0")),
+                ("frontmatter.summary", s("A wiki line.")),
+            ],
+        );
+        let listing = list_in(&stack, Some("wiki:page:"), None, None).unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(
+            listing.pages[0].summary.as_ref().unwrap().source,
+            SummarySource::FrontmatterSummary
+        );
+    }
+
+    #[test]
+    fn a_namespace_must_end_in_a_delimiter_and_matches_whole_segments() {
+        let stack = stack();
+        for key in [
+            "ingest:doc:@repo/h/org/web:a.md",
+            "ingest:doc:@repo/h/org/webapp:a.md",
+            "ingest:doc:@repo/h/org/web2:a.md",
+            "wiki:page:notes",
+        ] {
+            put_md(&stack, "shared", &format!("{key}:one"), 0, 0, "Text.", 5);
+        }
+        let keys = |namespace| {
+            list_in(&stack, Some(namespace), None, None)
+                .unwrap()
+                .pages
+                .into_iter()
+                .map(|p| p.page_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys("ingest:doc:@repo/h/org/web:"),
+            vec!["ingest:doc:@repo/h/org/web:a.md"]
+        );
+        assert_eq!(keys("wiki:page:"), vec!["wiki:page:notes"]);
+        assert_eq!(keys("ingest:doc:").len(), 3);
+        assert!(keys("nothing:").is_empty());
+
+        let refused = list_in(&stack, Some("ingest:doc:@repo/h/org/web"), None, None).unwrap_err();
+        let PageError::InvalidFilter(message) = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(message.contains("must end in `:` or `/`"), "{message}");
+        assert!(matches!(
+            list_in(&stack, Some(""), None, None),
+            Err(PageError::InvalidFilter(_))
+        ));
+    }
+
+    #[test]
+    fn a_namespace_composes_with_the_cursor_and_the_limit() {
+        let stack = stack();
+        for n in 0..5 {
+            put_md(
+                &stack,
+                "shared",
+                &format!("ingest:doc:docs:p{n}.md:one"),
+                0,
+                0,
+                "Text.",
+                5,
+            );
+        }
+        put_md(&stack, "shared", "ingest:doc:zzz:z.md:one", 0, 0, "Text.", 5);
+        let first = list_in(&stack, Some("ingest:doc:docs:"), None, Some(2)).unwrap();
+        let keys: Vec<_> = first.pages.iter().map(|p| p.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:p0.md", "ingest:doc:docs:p1.md"]);
+        let cursor = first.next_after.unwrap();
+        let second = list_in(&stack, Some("ingest:doc:docs:"), Some(&cursor), Some(10)).unwrap();
+        assert_eq!(second.pages.len(), 3);
+        assert_eq!(second.next_after, None, "the run ends at the prefix, not at the corpus");
+
+        // A cursor below the prefix starts at the prefix. A cursor past it ends the run.
+        let below = list_in(&stack, Some("ingest:doc:docs:"), Some("a"), None).unwrap();
+        assert_eq!(below.pages.len(), 5);
+        let past = list_in(&stack, Some("ingest:doc:docs:"), Some("ingest:doc:zzz:z.md"), None).unwrap();
+        assert!(past.pages.is_empty() && past.next_after.is_none());
+    }
+
+    #[test]
+    fn sections_without_a_cites_list_are_counted_per_row_and_per_read() {
+        let stack = stack();
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:has"),
+            0,
+            0,
+            "One.",
+            5,
+            &[("cites", json_list(serde_json::json!([])))],
+        );
+        put_with(&stack, "shared", &format!("{PAGE}:none"), 1, 0, "Two.", 5, &[]);
+        put_with(
+            &stack,
+            "shared",
+            &format!("{PAGE}:text"),
+            2,
+            0,
+            "Three.",
+            5,
+            &[("cites", s("oops"))],
+        );
+        assert_eq!(list(&stack, None, None, None).pages[0].sections_without_cites, 2);
+        assert_eq!(get(&stack, PAGE, None, None).unwrap().sections_without_cites, 2);
+        assert_eq!(get(&stack, PAGE, Some("has"), None).unwrap().sections_without_cites, 0);
+        assert_eq!(get(&stack, PAGE, Some("none"), None).unwrap().sections_without_cites, 1);
+    }
+
+    // ── Links ───────────────────────────────────────────────────────
+
+    fn link(syntax: &str, target: Option<&str>, raw: &str, fragment: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "link", "syntax": syntax, "target": target, "raw": raw, "fragment": fragment,
+        })
+    }
+
+    /// Writes one section that holds `entries` as its stored `cites`, in `shared`, under the citing page `page`.
+    fn put_citer(stack: &LayerStack, page: &str, extra: &[(&str, Value)], entries: Vec<serde_json::Value>) {
+        let mut props = vec![
+            ("ordinal", s("0")),
+            ("sub_chunk_index", s("0")),
+            ("last_ingested_at", Value::Int64(5)),
+            ("cites", json_list(serde_json::Value::Array(entries))),
+        ];
+        props.extend(extra.iter().cloned());
+        // A test may write the citing section again with other entries. The old copy is retired first.
+        let id = format!("{page}:s");
+        let _ = stack.get_layer("shared").unwrap().remove_node(&id);
+        put(stack, "shared", &id, "Links.", &props);
+    }
+
+    fn put_doc(stack: &LayerStack, layer: &str, page: &str, anchor: &str, ordinal: u64, extra: &[(&str, Value)]) {
+        put_with(stack, layer, &format!("{page}:{anchor}"), ordinal, 0, "Text.", 5, extra);
+    }
+
+    /// The entries of the one section of the citing page, resolved.
+    fn resolved_links(stack: &LayerStack, page: &str) -> Vec<Citation> {
+        get(stack, page, None, None).unwrap().sections[0].citations.clone()
+    }
+
+    fn one_link(stack: &LayerStack, entry: serde_json::Value) -> Citation {
+        put_citer(stack, CITER, &[], vec![entry]);
+        resolved_links(stack, CITER).remove(0)
+    }
+
+    #[test]
+    fn a_md_link_resolves_to_the_page_and_a_fragment_names_one_section() {
+        let stack = stack();
+        put_doc(&stack, "shared", PAGE, "setup", 0, &[]);
+        put_doc(&stack, "shared", PAGE, "setup/install", 1, &[]);
+        put_doc(&stack, "shared", PAGE, "other/setup", 2, &[]);
+        let md = |fragment| link("md", Some(PAGE), "[g](guide.md)", fragment);
+
+        let page = one_link(&stack, md(None));
+        assert_eq!(page.status, CitationStatus::Resolved);
+        assert_eq!(page.match_kind, Some(MatchKind::Exact));
+        assert_eq!(page.page.as_deref(), Some(PAGE));
+        assert_eq!((page.section, page.layer.as_deref()), (None, Some("shared")));
+
+        // The fragment is the last heading only. It is slugged like an anchor, and percent escapes are decoded.
+        for (fragment, section) in [("Install", Some("setup/install")), ("%49nstall", Some("setup/install"))] {
+            let found = one_link(&stack, md(Some(fragment)));
+            assert_eq!(found.status, CitationStatus::Resolved, "{fragment}");
+            assert_eq!(found.section.as_deref(), section, "{fragment}");
+            assert_eq!(found.note, None);
+        }
+        // Two anchors end in `setup`, and none ends in `nope`. The link names the page, and the note says why.
+        let several = one_link(&stack, md(Some("Setup")));
+        assert_eq!((several.status, several.section), (CitationStatus::Resolved, None));
+        assert!(several.note.unwrap().contains("2 sections"));
+        let none = one_link(&stack, md(Some("Nope")));
+        assert_eq!((none.status, none.section), (CitationStatus::Resolved, None));
+        assert!(none.note.unwrap().contains("no section"));
+    }
+
+    #[test]
+    fn a_link_to_a_section_of_a_stale_chunk_carries_the_flag() {
+        let stack = stack();
+        put_with(&stack, "shared", &format!("{PAGE}:kept"), 0, 0, "Kept.", 100, &[]);
+        put_with(&stack, "shared", &format!("{PAGE}:old"), 1, 0, "Old.", 40, &[]);
+        let found = one_link(&stack, link("md", Some(PAGE), "[g](guide.md#old)", Some("old")));
+        assert_eq!(found.section.as_deref(), Some("old"));
+        assert!(found.probably_stale);
+    }
+
+    #[test]
+    fn a_md_link_reaches_a_page_id_page_through_its_path_alias() {
+        let stack = stack();
+        let id_page = "ingest:doc:wiki:123";
+        put_doc(
+            &stack,
+            "shared",
+            id_page,
+            "intro",
+            0,
+            &[("source_page_id", s("123")), ("path_alias", s(PAGE))],
+        );
+        let found = one_link(&stack, link("md", Some(PAGE), "[g](guide.md)", None));
+        assert_eq!(found.status, CitationStatus::Resolved);
+        assert_eq!(found.page.as_deref(), Some(id_page));
+        assert_eq!(found.match_kind, Some(MatchKind::Exact));
+
+        // Until the old page is retired, the key and the alias name two live pages. Nothing is picked.
+        put_doc(&stack, "team", PAGE, "old", 0, &[]);
+        let both = one_link(&stack, link("md", Some(PAGE), "[g](guide.md)", None));
+        assert_eq!(both.status, CitationStatus::Ambiguous);
+        assert_eq!(both.page, None);
+        let named: Vec<_> = both
+            .candidates
+            .iter()
+            .map(|c| (c.page_key.as_str(), c.layers.clone()))
+            .collect();
+        assert_eq!(
+            named,
+            vec![(PAGE, vec!["team".to_owned()]), (id_page, vec!["shared".to_owned()])]
+        );
+        assert!(both.note.unwrap().contains("2 pages"));
+    }
+
+    #[test]
+    fn a_link_resolves_through_the_page_rule_not_the_citing_layer() {
+        let stack = stack();
+        put_doc(&stack, "shared", PAGE, "a", 0, &[]);
+        put_doc(&stack, "team", PAGE, "b", 0, &[]);
+        let chosen = get(&stack, PAGE, None, None).unwrap().chosen_layer;
+        let found = one_link(&stack, link("md", Some(PAGE), "[g](guide.md)", None));
+        assert_eq!(found.layer.as_deref(), Some(chosen.as_str()));
+        // A fragment is matched against the chosen copy alone.
+        let shadowed = one_link(&stack, link("md", Some(PAGE), "[g](guide.md#a)", Some("a")));
+        assert_eq!(shadowed.section.is_some(), chosen == "shared");
+    }
+
+    #[test]
+    fn a_wiki_link_matches_a_file_name_inside_the_citers_namespace_only() {
+        let stack = stack();
+        let notes = "ingest:doc:docs:notes/Guide.md";
+        put_doc(&stack, "shared", notes, "a", 0, &[]);
+        put_doc(&stack, "shared", "ingest:doc:other:guide.md", "a", 0, &[]);
+        let found = one_link(&stack, link("wiki", Some("guide"), "[[guide]]", None));
+        assert_eq!(found.status, CitationStatus::Resolved);
+        assert_eq!(found.match_kind, Some(MatchKind::Filename));
+        assert_eq!(found.page.as_deref(), Some(notes));
+
+        // The name may carry the extension or a folder tail, in any case.
+        for name in ["Guide.md", "notes/guide", "NOTES/GUIDE.MD"] {
+            let found = one_link(&stack, link("wiki", Some(name), "[[x]]", None));
+            assert_eq!(found.page.as_deref(), Some(notes), "{name}");
+        }
+        // A path that merely contains the name does not match.
+        let near = one_link(&stack, link("wiki", Some("uide"), "[[uide]]", None));
+        assert_eq!(near.status, CitationStatus::Missing);
+
+        // A second page of the same file name makes the link ambiguous.
+        put_doc(&stack, "shared", "ingest:doc:docs:ref/guide.md", "a", 0, &[]);
+        let both = one_link(&stack, link("wiki", Some("guide"), "[[guide]]", None));
+        assert_eq!(both.status, CitationStatus::Ambiguous);
+        assert_eq!(both.match_kind, Some(MatchKind::Filename));
+        assert_eq!(both.candidates.len(), 2);
+    }
+
+    #[test]
+    fn an_exact_match_decides_before_a_file_name_match() {
+        let stack = stack();
+        put_doc(&stack, "shared", "ingest:doc:docs:guide.md", "a", 0, &[]);
+        put_doc(&stack, "shared", "ingest:doc:docs:notes/guide.md", "a", 0, &[]);
+        let found = one_link(&stack, link("wiki", Some("guide"), "[[guide]]", None));
+        assert_eq!(found.status, CitationStatus::Resolved);
+        assert_eq!(found.match_kind, Some(MatchKind::Exact));
+        assert_eq!(found.page.as_deref(), Some("ingest:doc:docs:guide.md"));
+    }
+
+    #[test]
+    fn a_wiki_link_matches_a_declared_alias_after_the_file_name_step() {
+        let stack = stack();
+        let page = "ingest:doc:docs:notes/x.md";
+        put_doc(
+            &stack,
+            "shared",
+            page,
+            "a",
+            0,
+            &[(
+                "frontmatter.aliases",
+                json_list(serde_json::json!(["Quick Start", "qs"])),
+            )],
+        );
+        let found = one_link(&stack, link("wiki", Some("quick start"), "[[quick start]]", None));
+        assert_eq!(
+            (found.status, found.match_kind),
+            (CitationStatus::Resolved, Some(MatchKind::Alias))
+        );
+        assert_eq!(found.page.as_deref(), Some(page));
+
+        // A scalar string counts as one name.
+        put_doc(
+            &stack,
+            "shared",
+            "ingest:doc:docs:y.md",
+            "a",
+            0,
+            &[("frontmatter.aliases", s("Solo"))],
+        );
+        let solo = one_link(&stack, link("wiki", Some("SOLO"), "[[SOLO]]", None));
+        assert_eq!(solo.page.as_deref(), Some("ingest:doc:docs:y.md"));
+
+        // A file name decides before an alias does.
+        put_doc(&stack, "shared", "ingest:doc:docs:notes/qs.md", "a", 0, &[]);
+        let by_name = one_link(&stack, link("wiki", Some("qs"), "[[qs]]", None));
+        assert_eq!(by_name.match_kind, Some(MatchKind::Filename));
+
+        // Two pages that declare one name are ambiguous.
+        put_doc(
+            &stack,
+            "shared",
+            "ingest:doc:docs:z.md",
+            "a",
+            0,
+            &[("frontmatter.aliases", json_list(serde_json::json!(["quick start"])))],
+        );
+        let two = one_link(&stack, link("wiki", Some("Quick Start"), "[[Quick Start]]", None));
+        assert_eq!((two.status, two.candidates.len()), (CitationStatus::Ambiguous, 2));
+
+        // Titles are never matched.
+        put_doc(
+            &stack,
+            "shared",
+            "ingest:doc:docs:t.md",
+            "a",
+            0,
+            &[("title", s("Unique Title"))],
+        );
+        let by_title = one_link(&stack, link("wiki", Some("Unique Title"), "[[Unique Title]]", None));
+        assert_eq!(by_title.status, CitationStatus::Missing);
+    }
+
+    #[test]
+    fn a_wiki_citer_resolves_by_slug_and_reports_the_match_kind() {
+        let stack = stack();
+        put_citer(
+            &stack,
+            "wiki:page:citer",
+            &[],
+            vec![
+                link("wiki", Some("foo-bar"), "[[foo-bar]]", None),
+                link("wiki", Some("Foo Bar"), "[[Foo Bar]]", None),
+                link("wiki", Some("The Other"), "[[The Other]]", None),
+                link("wiki", Some("nowhere"), "[[nowhere]]", None),
+            ],
+        );
+        put(
+            &stack,
+            "shared",
+            "wiki:page:foo-bar:_root",
+            "Text.",
+            &[("ordinal", s("0"))],
+        );
+        put(
+            &stack,
+            "shared",
+            "wiki:page:z:_root",
+            "Text.",
+            &[
+                ("ordinal", s("0")),
+                ("frontmatter.aliases", json_list(serde_json::json!(["the other"]))),
+            ],
+        );
+        let found = resolved_links(&stack, "wiki:page:citer");
+        let seen: Vec<_> = found
+            .iter()
+            .map(|c| (c.status, c.match_kind, c.page.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    CitationStatus::Resolved,
+                    Some(MatchKind::Exact),
+                    Some("wiki:page:foo-bar")
+                ),
+                (
+                    CitationStatus::Resolved,
+                    Some(MatchKind::Slug),
+                    Some("wiki:page:foo-bar")
+                ),
+                (CitationStatus::Resolved, Some(MatchKind::Alias), Some("wiki:page:z")),
+                (CitationStatus::Missing, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wiki_link_finds_a_page_id_page_in_the_citers_source_system() {
+        let stack = stack();
+        let id_page = "ingest:doc:wiki:123";
+        put_doc(&stack, "shared", id_page, "a", 0, &[("source_page_id", s("123"))]);
+        let citer = "ingest:doc:wiki:456";
+        put_citer(
+            &stack,
+            citer,
+            &[("source_page_id", s("456"))],
+            vec![link("wiki", Some("123"), "[[123]]", None)],
+        );
+        let found = resolved_links(&stack, citer);
+        assert_eq!(
+            (found[0].status, found[0].match_kind),
+            (CitationStatus::Resolved, Some(MatchKind::Exact))
+        );
+        assert_eq!(found[0].page.as_deref(), Some(id_page));
+    }
+
+    #[test]
+    fn a_retired_page_reports_its_successor_and_a_page_never_written_is_missing() {
+        let stack = stack();
+        let layer = stack.get_layer("shared").unwrap();
+        let (old, new) = ("ingest:doc:docs:old.md", "ingest:doc:docs:new.md");
+        put_doc(&stack, "shared", old, "a", 0, &[]);
+        put_doc(&stack, "shared", new, "a", 0, &[]);
+        layer
+            .insert_edge(&format!("{new}:a"), &format!("{old}:a"), "SUPERSEDES", HashMap::new())
+            .unwrap();
+        retire(&stack, "shared", &format!("{old}:a"));
+        let moved = one_link(&stack, link("md", Some(old), "[o](old.md)", None));
+        assert_eq!(moved.status, CitationStatus::Retired);
+        assert_eq!(moved.page.as_deref(), Some(old));
+        assert_eq!(moved.layer.as_deref(), Some("shared"));
+        assert_eq!(moved.successor, Some(format!("{new}:a")));
+
+        // A wiki-link reaches the same page by its exact keys.
+        let named = one_link(&stack, link("wiki", Some("old"), "[[old]]", None));
+        assert_eq!(
+            (named.status, named.match_kind),
+            (CitationStatus::Retired, Some(MatchKind::Exact))
+        );
+        assert_eq!(named.page.as_deref(), Some("ingest:doc:docs:old.md"));
+
+        put_doc(&stack, "shared", "ingest:doc:docs:gone.md", "a", 0, &[]);
+        retire(&stack, "shared", "ingest:doc:docs:gone.md:a");
+        let lost = one_link(
+            &stack,
+            link("md", Some("ingest:doc:docs:gone.md"), "[g](gone.md)", None),
+        );
+        assert_eq!((lost.status, lost.successor), (CitationStatus::Retired, None));
+
+        let never = one_link(
+            &stack,
+            link("md", Some("ingest:doc:docs:never.md"), "[n](never.md)", None),
+        );
+        assert_eq!(never.status, CitationStatus::Missing);
+    }
+
+    #[test]
+    fn a_redacted_entry_and_an_entry_with_no_target_are_reported_and_not_resolved() {
+        let stack = stack();
+        put_doc(&stack, "shared", PAGE, "a", 0, &[]);
+        let redacted = serde_json::json!({"kind": "link", "syntax": "md", "redacted": true});
+        put_citer(
+            &stack,
+            CITER,
+            &[],
+            vec![redacted, link("md", None, "[x](../../out.md)", None)],
+        );
+        let found = resolved_links(&stack, CITER);
+        assert_eq!(found[0].status, CitationStatus::Unchecked);
+        assert!(found[0].redacted);
+        assert_eq!((found[0].target.as_deref(), found[0].raw.as_str()), (None, ""));
+        assert!(found[0].note.as_deref().unwrap().contains("redacted"));
+        assert_eq!(found[1].status, CitationStatus::Missing);
+        assert!(found[1].note.is_some());
+    }
+
+    #[test]
+    fn a_candidate_with_a_malformed_decree_leaves_the_link_unchecked() {
+        let stack = stack();
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Bad.",
+            &[("_decree_strength", s("mandatory"))],
+        );
+        let found = one_link(&stack, link("md", Some(PAGE), "[g](guide.md)", None));
+        assert_eq!(found.status, CitationStatus::Unchecked);
+        assert!(found.note.unwrap().contains("malformed decree"));
+    }
+
+    #[test]
+    fn links_resolve_when_a_page_is_read_by_anchor_too() {
+        let stack = stack();
+        put_doc(&stack, "shared", PAGE, "a", 0, &[]);
+        put_citer(&stack, CITER, &[], vec![link("md", Some(PAGE), "[g](guide.md)", None)]);
+        let view = get(&stack, CITER, Some("s"), None).unwrap();
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].citations[0].status, CitationStatus::Resolved);
+        assert_eq!(view.sections_without_cites, 0);
+    }
+
+    #[test]
+    fn stored_entries_of_an_unknown_kind_or_syntax_are_left_out() {
+        let stack = stack();
+        put_doc(&stack, "shared", PAGE, "a", 0, &[]);
+        let odd_kind =
+            serde_json::json!({"kind": "edge", "syntax": "md", "target": PAGE, "raw": "x", "fragment": null});
+        let odd_syntax =
+            serde_json::json!({"kind": "link", "syntax": "org", "target": PAGE, "raw": "x", "fragment": null});
+        put_citer(
+            &stack,
+            CITER,
+            &[],
+            vec![odd_kind, odd_syntax, link("md", Some(PAGE), "[g](guide.md)", None)],
+        );
+        assert_eq!(resolved_links(&stack, CITER).len(), 1);
+    }
+
+    #[test]
+    fn the_citing_file_decides_the_namespace_of_a_name() {
+        let origin = |id, alias, page_id| links::Origin::of(id, alias, page_id);
+        assert_eq!(origin("wiki:page:a:_root", None, false), links::Origin::Wiki);
+        // A path-form ID names no source system.
+        let path_form = origin("ingest:doc:@repo/h/o/w:docs/a.md:s", None, false);
+        assert_eq!(
+            path_form,
+            links::Origin::Doc {
+                system: None,
+                path_ns: Some("@repo/h/o/w".to_owned())
+            }
+        );
+        let page_id = origin(
+            "ingest:doc:confluence:42:s",
+            Some("ingest:doc:@repo/h/o/w:docs/a.md"),
+            true,
+        );
+        assert_eq!(
+            page_id,
+            links::Origin::Doc {
+                system: Some("confluence".to_owned()),
+                path_ns: Some("@repo/h/o/w".to_owned())
+            }
+        );
+        let connector = origin("ingest:doc:confluence:42:s", None, true);
+        assert_eq!(
+            connector,
+            links::Origin::Doc {
+                system: Some("confluence".to_owned()),
+                path_ns: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_unreadable_summary_degrades_the_row_and_not_the_call() {
+        let failed = degrade_summary("k", Err(PageError::Storage("section could not be read".to_owned())));
+        assert_eq!(failed, (None, true));
+        let none = degrade_summary("k", Ok(None));
+        assert_eq!(none, (None, false));
+    }
+
+    #[test]
+    fn a_forged_source_system_does_not_steer_which_page_id_key_a_name_resolves_to() {
+        let stack = stack();
+        put_doc(
+            &stack,
+            "shared",
+            "ingest:doc:wiki:123",
+            "a",
+            0,
+            &[("source_page_id", s("123"))],
+        );
+        // A path-form note that claims to come from the `wiki` system.
+        put_citer(
+            &stack,
+            CITER,
+            &[("source_system", s("wiki"))],
+            vec![link("wiki", Some("123"), "[[123]]", None)],
+        );
+        let found = resolved_links(&stack, CITER);
+        assert_eq!(found[0].status, CitationStatus::Missing);
+        assert_eq!(found[0].page, None);
     }
 }

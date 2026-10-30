@@ -169,13 +169,13 @@ fn page_list_and_token_timing() {
                 visible: &visible,
                 writable_layer: None,
             };
-            let listing = page_list(&ctx, None, None, Some(PAGES)).unwrap();
+            let listing = page_list(&ctx, None, None, None, Some(PAGES)).unwrap();
             assert_eq!(listing.pages.len(), PAGES);
             assert!(listing.pages.iter().all(|p| p.holders.len() == layers));
             assert!(listing.pages.iter().all(|p| p.version.is_some()));
 
             let list = median(|| {
-                let listing = page_list(&ctx, None, None, Some(PAGES)).unwrap();
+                let listing = page_list(&ctx, None, None, None, Some(PAGES)).unwrap();
                 assert_eq!(listing.pages.len(), PAGES);
             });
             let token = median(|| {
