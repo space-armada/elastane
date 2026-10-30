@@ -42,6 +42,7 @@ mod oidc;
 mod otlp;
 #[cfg(test)]
 mod page_bench;
+mod page_cmd;
 mod page_links;
 mod page_metrics;
 mod page_service;
@@ -548,6 +549,12 @@ enum Command {
     Memory {
         #[command(subcommand)]
         action: memory_cmd::MemoryAction,
+    },
+
+    /// Read pages and the links between them.
+    Page {
+        #[command(subcommand)]
+        action: page_cmd::PageAction,
     },
 
     /// Structural graph queries (neighbors, path, orphans).
@@ -1999,6 +2006,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::SharedLayer { action } => shared_layer_cmd::run_shared_layer(action),
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
+        Command::Page { action } => page_cmd::run_page(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
         Command::IngestRuns { action } => ingest_run_cmd::run_ingest_runs(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),

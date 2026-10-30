@@ -128,13 +128,13 @@ pub(crate) struct Citation {
 /// An entry of a chunk's stored `cites`, before it is resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct LinkRef {
-    kind: LinkKind,
-    syntax: LinkSyntax,
-    target: Option<String>,
+    pub(super) kind: LinkKind,
+    pub(super) syntax: LinkSyntax,
+    pub(super) target: Option<String>,
     fragment: Option<String>,
     raw: String,
     /// The server redacted the entry, so it holds no target, fragment or text.
-    redacted: bool,
+    pub(super) redacted: bool,
 }
 
 /// The entries of a chunk's stored `cites`. An entry that is not a map, or whose kind or syntax is unknown, is left out.
@@ -423,6 +423,8 @@ pub(crate) struct LinkResolver<'a, 'c> {
     ordered: Result<Vec<String>, String>,
     index: Option<LinkIndex>,
     resolved: HashMap<ResolveKey, Resolution>,
+    /// The most distinct entries the resolver resolves.
+    distinct_limit: usize,
 }
 
 impl<'a, 'c> LinkResolver<'a, 'c> {
@@ -433,6 +435,19 @@ impl<'a, 'c> LinkResolver<'a, 'c> {
             ordered: order_visible_layers(ctx.stack, ctx.visible),
             index: None,
             resolved: HashMap::new(),
+            distinct_limit: CITATION_RESOLVE_LIMIT,
+        }
+    }
+
+    /// A resolver with no bound on distinct entries.
+    ///
+    /// A backlinks call resolves only the entries that could name its target, so a popular target may have more than
+    /// [`CITATION_RESOLVE_LIMIT`] of them. An entry past a bound would be dropped from the answer, and that would hide
+    /// a link.
+    pub(super) fn unbounded(ctx: &'c PageContext<'a>, scan: &'c PageScan) -> Self {
+        Self {
+            distinct_limit: usize::MAX,
+            ..Self::new(ctx, scan)
         }
     }
 
@@ -477,7 +492,7 @@ impl<'a, 'c> LinkResolver<'a, 'c> {
     }
 
     /// `None` when the entry is past the bound on distinct entries.
-    fn resolve(&mut self, link: &LinkRef, origin: &Origin) -> Option<Citation> {
+    pub(super) fn resolve(&mut self, link: &LinkRef, origin: &Origin) -> Option<Citation> {
         let key = match (link.redacted, link.kind, &link.target, &link.fragment) {
             (true, ..) => None,
             (false, LinkKind::Cite, Some(page_key), Some(anchor)) => Some(ResolveKey::Cite {
@@ -494,7 +509,7 @@ impl<'a, 'c> LinkResolver<'a, 'c> {
         };
         let resolution = match key {
             Some(key) => {
-                if !self.resolved.contains_key(&key) && self.resolved.len() >= CITATION_RESOLVE_LIMIT {
+                if !self.resolved.contains_key(&key) && self.resolved.len() >= self.distinct_limit {
                     return None;
                 }
                 self.resolve_cached(key)

@@ -25,9 +25,11 @@ use crate::copy_policy::{CopyRefusal, quoted_layers, require_visible_layer};
 use crate::page_links::CITES_KEY;
 use crate::page_write_service::{LayerPageTokens, PAGE_FRONTMATTER_KEY, layer_page_token};
 
+mod backlinks;
 mod links;
 mod summary;
 
+pub(crate) use backlinks::{Backlinks, page_backlinks};
 pub(crate) use links::{Citation, CitationStatus, LinkResolver};
 pub(crate) use summary::{Summary, SummarySource};
 
@@ -181,6 +183,8 @@ struct ChunkRow {
     aliases: Vec<String>,
     /// The chunk's `cites` is a list. A chunk written before links were extracted has none.
     has_cites: bool,
+    /// The chunk's `cites` entries. Only a scan of [`ScanDepth::Links`] keeps them.
+    links: Vec<links::LinkRef>,
 }
 
 /// One layer's live page chunks, grouped by page key.
@@ -299,13 +303,15 @@ enum ScanDepth {
     /// Also order, freshness, title and URL, and what link resolution reads: the path alias, the aliases and whether
     /// `cites` is there.
     Page,
+    /// Everything [`ScanDepth::Page`] reads, and the `cites` entries themselves. Only a backlinks call needs them.
+    Links,
 }
 
 fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> {
     let layer_id = layer.id().as_str().to_owned();
     let query = match depth {
         ScanDepth::Choice => "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n._decree_strength",
-        ScanDepth::Page => {
+        ScanDepth::Page | ScanDepth::Links => {
             "MATCH (n:Memory) WHERE n.retired_at IS NULL \
              RETURN n.canonical_id, n._decree_strength, n.ordinal, n.sub_chunk_index, n.last_ingested_at, \
              n.title, n.source_url, n.path_alias, n.source_page_id, n.`frontmatter.aliases`, n.cites"
@@ -357,6 +363,11 @@ fn scan_layer(layer: &dyn Layer, depth: ScanDepth) -> Result<LayerScan, String> 
             page_id_form: text_of(row.get(8)).is_some(),
             aliases: aliases_of(row.get(9)),
             has_cites: matches!(row.get(10), Some(Value::List(_))),
+            links: if depth == ScanDepth::Links {
+                links::link_refs(row.get(10))
+            } else {
+                Vec::new()
+            },
             canonical_id,
         });
     }
@@ -378,8 +389,12 @@ fn scan_layers(stack: &LayerStack, ordered: &[String], depth: ScanDepth) -> Resu
 }
 
 fn load_scan(ctx: &PageContext<'_>) -> Result<PageScan, PageError> {
+    load_scan_at(ctx, ScanDepth::Page)
+}
+
+fn load_scan_at(ctx: &PageContext<'_>, depth: ScanDepth) -> Result<PageScan, PageError> {
     let ordered = order_visible_layers(ctx.stack, ctx.visible).map_err(PageError::Storage)?;
-    scan_layers(ctx.stack, &ordered, ScanDepth::Page).map_err(PageError::Storage)
+    scan_layers(ctx.stack, &ordered, depth).map_err(PageError::Storage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,6 +1064,7 @@ fn scan_page_range(layer: &dyn Layer, page_key: &str) -> Result<(LayerScan, bool
             page_id_form: false,
             aliases: Vec::new(),
             has_cites: false,
+            links: Vec::new(),
             canonical_id,
         });
     }

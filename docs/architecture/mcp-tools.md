@@ -12,12 +12,12 @@ binary's `tools/list` response; this document is a higher-level reference.
 
 ## Access-control categories
 
-The twenty-two tools fall into four categories that map onto the operation
+The twenty-three tools fall into four categories that map onto the operation
 classes in [access-control.md](access-control.md):
 
 | Category | Behavior | Tools |
 |----------|----------|-------|
-| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
+| **Read** | Returns memories or metadata. Filtered by `read_scope`; no write check. | `memory_search`, `memory_related`, `memory_extract`, `memory_list`, `page_list`, `page_get`, `page_backlinks`, `memory_history`, `memory_stats`, `elastane_list_tiers`, `elastane_list_layers` |
 | **Write to own layer** | Writes to the session's writable layer. Subject to `check_write_authorization` and the tier's `write_scope`. | `memory_add`, `memory_add_batch`, `memory_update`, `memory_delete`, `memory_delete_all`, `memory_summarize`, `page_put`, `page_delete`, `page_rename`, `page_restore` |
 | **Write to another layer** | A page tool that names a layer other than the writable one. Passes the target layer's write-scope check, or needs a `page_publish` grant on it. | `page_publish`, and `page_delete`, `page_rename`, `page_restore` with `layer` |
 | **Cross-layer copy** | Reads from one layer, writes a derived copy to the writable layer. The write half goes through the same authorization as a `memory_add`. | `elastane_internalize` |
@@ -297,6 +297,88 @@ the `elastane_page_get_duration_seconds` histogram with an `outcome` label of
 `ok` or `error`. It is exported on the `--metrics-bind` listener. Every call
 scans the visible layers and builds its name index from that scan. A p95 above two
 seconds is the signal to store a link index.
+
+#### `page_backlinks`
+
+List the pages that link to a page or to one of its sections. Use it to see
+what depends on a page before you change, rename or delete it.
+
+| Parameter | Required | Description |
+|-----------|----------|-------------|
+| `target` | yes | A page key, or the ID of one of its sections. A section ID keeps only the links that resolve to that section |
+| `layer` | no | Read the citing pages from this layer only. An unknown or invisible layer is refused by name |
+| `after` | no | The `next_after` cursor from the previous page |
+| `limit` | no | Citing pages per call. Defaults to 50. At most 200 |
+
+The links live on the citing sections, as their `cites` entries, so the call
+reads them from every visible layer and resolves each one that could name the
+target. It uses the same page rule and the same resolution as `page_get`. An
+entry counts when it resolves to the target page, when it is `ambiguous` among
+pages that include the target, or when it is `retired` and names a page or
+section that the target replaced.
+
+A citing page is read from the version that `page_get` would read. A draft that
+a more authoritative layer's copy hides counts only when you pass `layer`. A
+page never counts as linking to itself.
+
+The reply has one row for each citing page, sorted by page key. A row lists the
+entries of its sections that name the target. Each entry gives the citing
+section, the kind of link, how the target was found (`exact`, `filename`,
+`slug` or `alias`), the fragment, the status, and whether the citing section is
+probably stale. The status is one of `resolved`, `ambiguous`, `retired` or
+`missing`. A `retired` entry names the live successor when the lineage walk
+finds one.
+
+The target page's own history is walked as well. A link to the old key of a
+renamed page is returned as `retired`, with the successor. The walk follows at
+most 8 steps and 64 nodes from the target's sections, reads the retired copies
+of each step, and the reply lists the pages it found as `predecessors`. When
+the walk stops at a bound with more to follow, `predecessors_truncated` is set
+and a link to an older name may be missing.
+
+Each row and the reply name the layers that hold the citing page and the
+target, with their live section counts, so a reader can see the copies that the
+chosen version hides.
+
+A link that could name the target but could not be resolved is not listed. The
+reply counts these as `entries_withheld`, for example when a page it would
+resolve to has a malformed decree. A link that the server redacted for a secret
+holds no target, so it cannot be told apart and is not counted.
+
+A server that predates this tool answers 404 with no message. The CLI and the
+MCP bridge report that the server must be upgraded.
+
+A target that no visible layer holds live still answers. The rows are the
+entries that name its key, as `retired` when its sections are retired and
+`missing` when it never existed. A deleted page then shows who still links to
+it. `target_live` is false in that reply.
+
+A section ID returns the entries whose fragment or `elastane:` address resolves
+to that section. A page key returns both kinds.
+
+The reply counts the live sections that carry no `cites` list, over every page
+it read. Their links are unknown, so they cannot be returned. A full re-ingest
+adds the list.
+
+Pass `next_after` back as `after` for the next page. The scan covers every
+layer on every call, and the cursor and limit bound only the resolving. A call
+costs more than `page_list`.
+
+Over HTTP this is `POST /page/backlinks`, with `layer_id` in place of `layer`. A
+bad target is a 400, and an unknown or invisible layer is a 404. The request
+rejects unknown fields. The response carries `rows`, each with `page_key`,
+`title`, `layer`, `holders` and `entries`, and `target_live`, `target_layer`,
+`target_holders`, `predecessors`, `predecessors_truncated`, `entries_withheld`,
+`next_after`, `sections_without_cites` and `undecidable`. An
+entry carries `{section, kind, syntax, match, fragment, raw, status, page,
+target_section, successor, note, probably_stale}`. The CLI form is
+`elastane page backlinks TARGET`, with `--layer`, `--after` and `--limit`.
+
+The server records how long each call takes in the page service, as the
+`elastane_page_backlinks_duration_seconds` histogram with an `outcome` label of
+`ok` or `error`. It is exported on the `--metrics-bind` listener beside the
+`page_get` histogram. A p95 above two seconds is the signal to store a link
+index.
 
 #### Metadata filters
 

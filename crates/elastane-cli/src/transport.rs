@@ -313,6 +313,9 @@ pub(crate) async fn post_json(
 pub(crate) struct PostFailure {
     pub status: Option<u16>,
     pub message: String,
+    /// The server answered 404 with no body. A handler's own 404 always carries a message, so this is a route the
+    /// server does not have.
+    pub route_missing: bool,
 }
 
 impl PostFailure {
@@ -320,15 +323,24 @@ impl PostFailure {
         Self {
             status: Some(status.as_u16()),
             message: format!("server returned {status}: {}", String::from_utf8_lossy(body)),
+            route_missing: status == http::StatusCode::NOT_FOUND && body.is_empty(),
         }
     }
 }
 
 impl From<String> for PostFailure {
     fn from(message: String) -> Self {
-        Self { status: None, message }
+        Self {
+            status: None,
+            message,
+            route_missing: false,
+        }
     }
 }
+
+/// The message for a client that calls `/page/backlinks` on a server that has no such route.
+pub(crate) const BACKLINKS_UNSUPPORTED: &str =
+    "the server does not have `/page/backlinks`, so it predates `page_backlinks`. Upgrade the server";
 
 /// Like [`post_json`], but a failure carries the HTTP status. A caller can then act on a 404 without matching text.
 pub(crate) async fn post_json_status(
@@ -741,6 +753,14 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::TRANSPORT_ENV_LOCK;
     use super::*;
+
+    #[test]
+    fn a_404_with_no_body_is_a_missing_route_and_one_with_a_message_is_not() {
+        assert!(PostFailure::http(http::StatusCode::NOT_FOUND, b"").route_missing);
+        assert!(!PostFailure::http(http::StatusCode::NOT_FOUND, b"layer not visible").route_missing);
+        assert!(!PostFailure::http(http::StatusCode::BAD_REQUEST, b"").route_missing);
+        assert!(!PostFailure::from("request failed".to_owned()).route_missing);
+    }
 
     #[test]
     fn resolve_instance_env_var_takes_precedence() {

@@ -260,6 +260,7 @@ Your agent now has the following MCP tools available:
 - `memory_list` — paginated list of memories
 - `page_list` — list pages, from ingested documents and from agents
 - `page_get` — read a whole page, or one section, from a single layer
+- `page_backlinks` — list the pages that link to a page or a section
 - `page_put` — write a whole markdown page into the writable layer
 - `page_delete` — remove a page from the writable layer, or from a layer you name
 - `page_rename` — move a page to a new slug in the writable layer, or in a layer you name

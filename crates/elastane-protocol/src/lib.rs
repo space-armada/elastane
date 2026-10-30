@@ -564,6 +564,117 @@ pub struct PageGetResponse {
     pub unparseable_ids: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageBacklinksRequest {
+    /// A page key or a section `canonical_id`.
+    pub target: String,
+    /// Read the citing pages from this layer only. A shadowed draft counts only with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// Cursor: the `next_after` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Rows per page. Defaults to 50 and is capped at 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+/// One entry of a citing section that names the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinkEntryDto {
+    /// The anchor of the citing section.
+    pub section: String,
+    /// `cite` for an `elastane:` address, `link` for a `.md` link or a wiki-link.
+    pub kind: String,
+    /// `md` or `wiki`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<String>,
+    /// How the target was found: `exact`, `filename`, `slug` or `alias`.
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<String>,
+    /// The cited anchor for a `cite`. The heading fragment as written for a link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment: Option<String>,
+    /// The link as written in the citing section.
+    #[serde(default)]
+    pub raw: String,
+    /// `resolved`, `ambiguous`, `retired` or `missing`. `ambiguous` is a link that more than one page answers, the target
+    /// among them. `retired` is a link to a page or section that the target superseded, or to a target that is gone.
+    #[serde(default)]
+    pub status: String,
+    /// The page the entry names: the target, or a page it superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
+    /// For a link whose fragment names exactly one section of the target, that section's anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_section: Option<String>,
+    /// For `retired`, the canonical ID of the live node that supersedes what the entry named, when the walk finds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor: Option<String>,
+    /// Why the status is what it is, when the status alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The citing section is probably stale. It is not the flag of the section that the entry names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probably_stale: bool,
+}
+
+/// One citing page and the entries of its sections that name the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinkDto {
+    pub page_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The layer whose version of the citing page was read.
+    pub layer: LayerId,
+    /// Every visible layer with a live section of the citing page, most authoritative first. No version token.
+    #[serde(default)]
+    pub holders: Vec<PageHolderDto>,
+    pub entries: Vec<PageBacklinkEntryDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBacklinksResponse {
+    /// The target page.
+    pub page_key: String,
+    /// The target section, when the request named a section address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// A visible layer holds a live section of the target page. When false, rows are the entries that name its key.
+    #[serde(default)]
+    pub target_live: bool,
+    /// The layer whose version of the target a default read picks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_layer: Option<LayerId>,
+    /// Every visible layer with a live section of the target page, most authoritative first. No version token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_holders: Vec<PageHolderDto>,
+    /// Pages the target's sections superseded. A link to one reads `retired`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub predecessors: Vec<String>,
+    /// The walk for `predecessors` hit its step or node bound with more to follow, so a link to an older name may be
+    /// missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub predecessors_truncated: bool,
+    /// Entries that could name the target and did not resolve, so they are in no row. A redacted entry holds no target
+    /// and is not counted.
+    #[serde(default)]
+    pub entries_withheld: usize,
+    /// One row per citing page, sorted by page key.
+    pub rows: Vec<PageBacklinkDto>,
+    /// Pass as `after` for the next page. Absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after: Option<String>,
+    /// Live sections of the scanned citing versions that carry no `cites` list, so their links are unknown. A full
+    /// re-ingest adds it.
+    #[serde(default)]
+    pub sections_without_cites: usize,
+    /// Pages the call passed over because their version cannot be decided. `page_get` fails for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undecidable: Vec<PageUndecidableDto>,
+}
+
 /// Writes a whole page into the caller's own writable layer.
 ///
 /// There is no target layer and no actor. The server derives both from the caller. A first write into a layer creates it.
@@ -4382,6 +4493,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!((row.summary, row.sections_without_cites), (None, 0));
+    }
+
+    #[test]
+    fn a_backlinks_request_is_strict_and_its_response_ignores_unknown_fields() {
+        let request: PageBacklinksRequest =
+            serde_json::from_str(r#"{"target":"t","layer_id":"shared","after":"k","limit":5}"#).unwrap();
+        assert_eq!((request.after.as_deref(), request.limit), (Some("k"), Some(5)));
+        assert!(serde_json::from_str::<PageBacklinksRequest>(r#"{"target":"t","future":1}"#).is_err());
+        assert!(serde_json::from_str::<PageBacklinksRequest>(r#"{}"#).is_err());
+        let reply: PageBacklinksResponse = serde_json::from_str(
+            r#"{"page_key":"k","rows":[{"page_key":"c","layer":"shared","entries":[
+                {"section":"s","kind":"link","match":"filename","status":"resolved","future":1}]}],"future":1}"#,
+        )
+        .unwrap();
+        assert_eq!(reply.rows[0].entries[0].match_kind.as_deref(), Some("filename"));
+        assert_eq!((reply.sections_without_cites, reply.target_live), (0, false));
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.contains(r#""match":"filename""#), "{json}");
+        assert_eq!(serde_json::from_str::<PageBacklinksResponse>(&json).unwrap(), reply);
     }
 
     #[test]

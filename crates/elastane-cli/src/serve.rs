@@ -66,11 +66,12 @@ use elastane_protocol::{
     MemoryImportRequest, MemoryImportResponse, MemoryListItem, MemoryListRequest, MemoryListResponse,
     MemoryRelatedRequest, MemoryRelatedResponse, MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest,
     MemoryStatsResponse, MemorySummarizeRequest, MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse,
-    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageCandidateDto, PageChunkDto,
-    PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto,
-    PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest,
-    PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto,
-    PageSummaryDto, PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
+    NamespaceStatsDto, NeighborNodeDto, OptionalSubgraphResponse, OrphanCandidateDto, PageBacklinkDto,
+    PageBacklinkEntryDto, PageBacklinksRequest, PageBacklinksResponse, PageCandidateDto, PageChunkDto, PageCitationDto,
+    PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
+    PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
+    PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
+    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
     RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
     SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
     TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
@@ -85,7 +86,7 @@ use crate::oidc::{
     TokenIntrospector,
 };
 use crate::page_service::{
-    Citation, CitationStatus, Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection,
+    Backlinks, Citation, CitationStatus, Holder, PAGE_GET_MAX_BYTES, PageContext, PageError, PageListing, PageSection,
     PageVersionFilter, PageView, whole_page_refusal,
 };
 use crate::page_write_service::{
@@ -429,6 +430,7 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/list",
     "/page/list",
     "/page/get",
+    "/page/backlinks",
     "/page/put",
     "/page/rename",
     "/page/restore",
@@ -617,6 +619,13 @@ fn install_metrics_listener(
             crate::page_metrics::PAGE_GET_DURATION_BUCKETS,
         )
         .map_err(|e| format!("failed to configure page_get duration histogram buckets: {e}"))?
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full(
+                crate::page_metrics::PAGE_BACKLINKS_DURATION_SECONDS.to_string(),
+            ),
+            crate::page_metrics::PAGE_BACKLINKS_DURATION_BUCKETS,
+        )
+        .map_err(|e| format!("failed to configure page_backlinks duration histogram buckets: {e}"))?
         .install()
         .map_err(|e| format!("failed to install metrics exporter on `{addr}`: {e}"))?;
     info!(bind = %addr, "metrics exporter listening on /metrics");
@@ -1208,6 +1217,7 @@ pub(crate) async fn router(
         .route("/memory/list", post(memory_list))
         .route("/page/list", post(page_list))
         .route("/page/get", post(page_get))
+        .route("/page/backlinks", post(page_backlinks))
         .route("/page/put", post(page_put))
         .route("/page/rename", post(page_rename))
         .route("/page/restore", post(page_restore))
@@ -7378,6 +7388,92 @@ async fn page_get(
     Ok(Json(response))
 }
 
+fn page_backlinks_dto(found: Backlinks) -> HandlerResult<PageBacklinksResponse> {
+    let rows = found
+        .rows
+        .into_iter()
+        .map(|row| {
+            Ok(PageBacklinkDto {
+                page_key: row.page_key,
+                title: row.title,
+                layer: page_layer_id(&row.layer)?,
+                holders: page_holders_dto(row.holders)?,
+                entries: row
+                    .entries
+                    .into_iter()
+                    .map(|e| PageBacklinkEntryDto {
+                        section: e.section,
+                        kind: e.kind.as_str().to_owned(),
+                        syntax: e.syntax.map(|s| s.as_str().to_owned()),
+                        match_kind: e.match_kind.map(|m| m.as_str().to_owned()),
+                        fragment: e.fragment,
+                        raw: e.raw,
+                        status: e.status.as_str().to_owned(),
+                        page: e.page,
+                        target_section: e.target_section,
+                        successor: e.successor,
+                        note: e.note,
+                        probably_stale: e.probably_stale,
+                    })
+                    .collect(),
+            })
+        })
+        .collect::<HandlerResult<Vec<_>>>()?;
+    let target_layer = found.target_layer.as_deref().map(page_layer_id).transpose()?;
+    Ok(PageBacklinksResponse {
+        page_key: found.page_key,
+        section: found.section,
+        target_live: found.target_live,
+        target_layer,
+        target_holders: page_holders_dto(found.target_holders)?,
+        predecessors: found.predecessors,
+        predecessors_truncated: found.predecessors_truncated,
+        entries_withheld: found.entries_withheld,
+        rows,
+        next_after: found.next_after,
+        sections_without_cites: found.sections_without_cites,
+        undecidable: found
+            .undecidable
+            .into_iter()
+            .map(|u| PageUndecidableDto {
+                page_key: u.page_key,
+                reason: u.reason,
+            })
+            .collect(),
+    })
+}
+
+/// Lists the pages that link to a page or a section. A thin adapter over the page service.
+async fn page_backlinks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<PageBacklinksRequest>,
+) -> ApiResult<PageBacklinksResponse> {
+    let manager = lock_manager(&state)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let actor = resolve_operator_identity(auth).identity;
+    let (stack, visible) = visible_stack(&headers, &state, &manager)?;
+    let writable_layer = principal_writable_layer(&state, &headers, &manager, auth)?.filter(|w| visible.contains(w));
+    let ctx = PageContext {
+        actor: &actor,
+        stack: &stack,
+        visible: &visible,
+        writable_layer: writable_layer.as_deref(),
+    };
+    let started = std::time::Instant::now();
+    let read = crate::page_service::page_backlinks(
+        &ctx,
+        &request.target,
+        request.layer_id.as_ref().map(LayerId::as_str),
+        request.after.as_deref(),
+        request.limit,
+    );
+    crate::page_metrics::record_page_backlinks(started, read.is_ok());
+    let found = read.map_err(map_page_error)?;
+    Ok(Json(page_backlinks_dto(found)?))
+}
+
 fn map_page_write_error(error: PageWriteError) -> (StatusCode, String) {
     let status = match &error {
         PageWriteError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -11289,6 +11385,7 @@ mod tests {
                     .route("/memory/list", post(memory_list))
                     .route("/page/list", post(page_list))
                     .route("/page/get", post(page_get))
+                    .route("/page/backlinks", post(page_backlinks))
                     .route("/page/put", post(page_put))
                     .route("/page/rename", post(page_rename))
                     .route("/page/restore", post(page_restore))
@@ -12302,6 +12399,66 @@ mod tests {
         // Neither a page key nor a section ID.
         let resp = post_page(&server, "/page/get", serde_json::json!({ "target": "notes:plain" }));
         assert_eq!(resp.status(), 400);
+    }
+
+    #[test]
+    fn page_backlinks_lists_citing_pages_and_refuses_what_page_get_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        with_layer(dir.path(), "shared", |layer| {
+            insert_page_chunk(layer, "ingest:doc:docs:guide.md:intro", 0, "Intro text.");
+            insert_page_chunk(layer, "ingest:doc:docs:b.md:one", 0, "No links.");
+            let link = serde_json::json!([{
+                "kind": "link", "syntax": "md", "target": "ingest:doc:docs:guide.md",
+                "raw": "[g](guide.md)", "fragment": null,
+            }]);
+            let mut props = HashMap::new();
+            props.insert(
+                "canonical_id".to_owned(),
+                Value::String("ingest:doc:docs:a.md:one".into()),
+            );
+            props.insert("body".to_owned(), Value::String("Links.".into()));
+            props.insert("cites".to_owned(), elastane_core::json_to_grafeo(link));
+            layer.insert_node("Memory", props).unwrap();
+        });
+        let server = spawn_server(dir.path().to_path_buf());
+
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+        );
+        assert_eq!(resp.status(), 200);
+        let found: PageBacklinksResponse = resp.json().unwrap();
+        assert!(found.target_live);
+        let keys: Vec<&str> = found.rows.iter().map(|r| r.page_key.as_str()).collect();
+        assert_eq!(keys, vec!["ingest:doc:docs:a.md"]);
+        let entry = &found.rows[0].entries[0];
+        assert_eq!(
+            (entry.status.as_str(), entry.match_kind.as_deref()),
+            ("resolved", Some("exact"))
+        );
+        // The sections of the target and of `b.md` have no `cites` list.
+        assert_eq!(found.sections_without_cites, 2);
+
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "layer_id": "nowhere" }),
+        );
+        assert_eq!(resp.status(), 404);
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "notes:plain" }),
+        );
+        assert_eq!(resp.status(), 400);
+        let resp = post_page(
+            &server,
+            "/page/backlinks",
+            serde_json::json!({ "target": "ingest:doc:docs:guide.md", "future": 1 }),
+        );
+        assert!(resp.status().is_client_error());
     }
 
     #[test]
@@ -22446,11 +22603,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 9, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 32, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 33, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            41,
-            "total data-plane endpoint count drifted from audited surface (41)"
+            42,
+            "total data-plane endpoint count drifted from audited surface (42)"
         );
     }
 

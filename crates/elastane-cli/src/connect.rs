@@ -10,16 +10,16 @@ use elastane_protocol::{
     MemoryDeleteRequest, MemoryDeleteResponse, MemoryExtractRequest, MemoryExtractResponse, MemoryHistoryRequest,
     MemoryHistoryResponse, MemoryListRequest, MemoryListResponse, MemoryRelatedRequest, MemoryRelatedResponse,
     MemorySearchRequest, MemorySearchResponse, MemoryStatsRequest, MemoryStatsResponse, MemorySummarizeRequest,
-    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageCitationDto, PageDeleteRequest,
-    PageDeleteResponse, PageGetRequest, PageGetResponse, PageHolderDto, PageListRequest, PageListResponse,
-    PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse, PageRenameRequest, PageRenameResponse,
-    PageRestoreRequest, PageRestoreResponse, PageSectionDto, PerLayerFusionDto, RankedHitDto, SessionDestroyRequest,
-    TextQueryDto, WRITE_REVISION,
+    MemorySummarizeResponse, MemoryUpdateRequest, MemoryUpdateResponse, PageBacklinkEntryDto, PageBacklinksRequest,
+    PageBacklinksResponse, PageCitationDto, PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse,
+    PageHolderDto, PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest,
+    PagePutResponse, PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto,
+    PerLayerFusionDto, RankedHitDto, SessionDestroyRequest, TextQueryDto, WRITE_REVISION,
 };
 
 #[cfg(test)]
 use crate::transport::build_unix_client;
-use crate::transport::{Transport, connect_transport, post_json};
+use crate::transport::{BACKLINKS_UNSUPPORTED, Transport, connect_transport, post_json, post_json_status};
 use crate::{CliError, CliResult};
 
 // ---------------------------------------------------------------------------
@@ -364,6 +364,35 @@ fn page_get_tool_definition() -> serde_json::Value {
                 "layer": {
                     "type": "string",
                     "description": "Read this layer's version of the page. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                }
+            },
+            "required": ["target"]
+        }
+    })
+}
+
+fn page_backlinks_tool_definition() -> serde_json::Value {
+    serde_json::json!({
+        "name": "page_backlinks",
+        "description": "List the pages that link to a page or to one of its sections, one entry per link, grouped by the citing page and sorted by page key. Use it to see what depends on a page before you change, rename or delete it. A link is an `elastane:` citation, a `.md` link, or a `[[wiki-link]]`. Each entry names the citing section, the kind of link, how the target was found (exact, filename, slug or alias), and the status: resolved, ambiguous with the target among the pages the link could name, retired when the link names a page or section that the target replaced, or missing. A target that no layer holds live still answers with the links that name its key, as retired or missing, so a deleted page shows who still links to it. A page is read from the version that page_get would read, so a draft that a more authoritative layer hides counts only when you pass `layer`. A page's links to itself are left out. Sections with no `cites` list are counted, since their links are unknown until a full re-ingest. Pass the `next_after` value back as `after` for the next page. The call reads every layer's links, so it costs more than page_list. Use page_get to read a citing page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "A page key such as `ingest:doc:wiki:123`, or the ID of one of its sections. A section ID returns only the links that resolve to that section."
+                },
+                "layer": {
+                    "type": "string",
+                    "description": "Read the citing pages from this layer only. Your own writable layer is the `Writable layer:` line of the `memory://config` resource."
+                },
+                "after": {
+                    "type": "string",
+                    "description": "The `next_after` cursor from the previous page."
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Citing pages per call. Defaults to 50. At most 200."
                 }
             },
             "required": ["target"]
@@ -1542,24 +1571,166 @@ fn format_page_list(response: &PageListResponse) -> String {
     lines.join("\n")
 }
 
+/// Renders one entry of a backlinks row: the citing section, the link, and how it resolved.
+fn backlink_entry_text(entry: &PageBacklinkEntryDto) -> String {
+    let mut text = format!("  in section `{}`: {}", entry.section, entry.kind);
+    if let Some(syntax) = &entry.syntax {
+        text.push_str(&format!(" ({syntax})"));
+    }
+    if !entry.raw.is_empty() {
+        text.push_str(&format!(" {}", entry.raw));
+    }
+    text.push_str(&format!(" is {}", entry.status));
+    if let Some(how) = &entry.match_kind {
+        text.push_str(&format!(", matched by {how}"));
+    }
+    if let Some(section) = &entry.target_section {
+        text.push_str(&format!(", section {section}"));
+    } else if let Some(fragment) = &entry.fragment {
+        text.push_str(&format!(", fragment {fragment}"));
+    }
+    if let Some(page) = &entry.page {
+        text.push_str(&format!(", for page {page}"));
+    }
+    match (&entry.successor, entry.status.as_str()) {
+        (Some(successor), _) => text.push_str(&format!(", superseded by {successor}")),
+        (None, "retired") => text.push_str(", no live successor found"),
+        _ => {}
+    }
+    if let Some(note) = &entry.note {
+        text.push_str(&format!(" ({note})"));
+    }
+    if entry.probably_stale {
+        text.push_str(". The citing section is probably stale");
+    }
+    text
+}
+
+/// Renders the pages that link to a target, one block per citing page, then the footer and the cursor.
+fn format_page_backlinks(response: &PageBacklinksResponse) -> String {
+    let mut text = format!("Links to {}", response.page_key);
+    if let Some(section) = &response.section {
+        text.push_str(&format!(", section {section}"));
+    }
+    if !response.target_live {
+        text.push_str(
+            "\nNo visible layer holds this page live. The rows are the links that name its key, as retired or missing",
+        );
+    } else if let Some(layer) = &response.target_layer {
+        text.push_str(&format!(
+            "\nThe page is read from layer {}. Held by: {}",
+            layer.as_str(),
+            page_holders_text(&response.target_holders)
+        ));
+    }
+    if !response.predecessors.is_empty() {
+        text.push_str(&format!(
+            "\nPages it replaced, whose links read retired: {}",
+            response.predecessors.join(", ")
+        ));
+    }
+    if response.predecessors_truncated {
+        text.push_str(
+            "\nThe walk over replaced pages hit its bound, so a link to an older name of this page may be missing",
+        );
+    }
+    if response.rows.is_empty() {
+        text.push_str("\nNo page links to it");
+    }
+    for row in &response.rows {
+        text.push_str(&format!("\n\n[{}]", row.page_key));
+        if let Some(title) = &row.title {
+            text.push_str(&format!(" {title}"));
+        }
+        text.push_str(&format!(
+            " (read from layer {}. Held by: {})",
+            row.layer.as_str(),
+            page_holders_text(&row.holders)
+        ));
+        for entry in &row.entries {
+            text.push_str(&format!("\n{}", backlink_entry_text(entry)));
+        }
+    }
+    let mut footer = Vec::new();
+    if response.sections_without_cites > 0 {
+        footer.push(format!(
+            "{} sections carry no `cites` list, so their links are unknown. A full re-ingest adds it",
+            response.sections_without_cites
+        ));
+    }
+    if response.entries_withheld > 0 {
+        footer.push(format!(
+            "{} links could name this page but could not be resolved, so they are not listed. Read the citing page with \
+             page_get to see why",
+            response.entries_withheld
+        ));
+    }
+    for page in &response.undecidable {
+        footer.push(format!(
+            "Not searched, cannot be read: {} ({})",
+            page.page_key, page.reason
+        ));
+    }
+    match &response.next_after {
+        Some(cursor) => footer.push(format!("More pages. Pass `after`: {cursor}")),
+        None => footer.push("End of the list".to_owned()),
+    }
+    text.push_str(&format!("\n\n{}", footer.join("\n")));
+    text
+}
+
+/// Reads the optional `limit` argument.
+fn optional_limit(arguments: &serde_json::Value) -> Result<Option<usize>, JsonRpcError> {
+    match arguments.get("limit") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => {
+            Ok(Some(value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(
+                || invalid_params("`limit` must be a non-negative integer".to_owned()),
+            )?))
+        }
+    }
+}
+
+async fn handle_page_backlinks(
+    transport: &Transport,
+    session_id: Option<&str>,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, JsonRpcError> {
+    let target = optional_string(arguments, "target")?
+        .ok_or_else(|| invalid_params("missing required parameter `target`".to_owned()))?;
+    let request = PageBacklinksRequest {
+        target,
+        layer_id: optional_layer(arguments)?,
+        after: optional_string(arguments, "after")?,
+        limit: optional_limit(arguments)?,
+    };
+
+    let response_bytes = post_json_status(transport, "/page/backlinks", &request, session_id)
+        .await
+        .map_err(|failure| {
+            internal_error(if failure.route_missing {
+                BACKLINKS_UNSUPPORTED.to_owned()
+            } else {
+                failure.message
+            })
+        })?;
+    let response: PageBacklinksResponse = serde_json::from_slice(&response_bytes)
+        .map_err(|e| internal_error(format!("failed to parse page backlinks response: {e}")))?;
+
+    Ok(serde_json::json!({
+        "content": [{ "type": "text", "text": format_page_backlinks(&response) }]
+    }))
+}
+
 async fn handle_page_list(
     transport: &Transport,
     session_id: Option<&str>,
     arguments: &serde_json::Value,
 ) -> Result<serde_json::Value, JsonRpcError> {
-    let limit = match arguments.get("limit") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(
-            value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| invalid_params("`limit` must be a non-negative integer".to_owned()))?,
-        ),
-    };
     let request = PageListRequest {
         layer_id: optional_layer(arguments)?,
         after: optional_string(arguments, "after")?,
-        limit,
+        limit: optional_limit(arguments)?,
         namespace: optional_string(arguments, "namespace")?,
     };
 
@@ -2408,6 +2579,7 @@ async fn handle_tools_call(
         "memory_list" => handle_memory_list(transport, session_id, arguments).await,
         "page_list" => handle_page_list(transport, session_id, arguments).await,
         "page_get" => handle_page_get(transport, session_id, arguments).await,
+        "page_backlinks" => handle_page_backlinks(transport, session_id, arguments).await,
         "page_put" => handle_page_put(transport, session_id, arguments).await,
         "page_delete" => handle_page_delete(transport, session_id, arguments).await,
         "page_rename" => handle_page_rename(transport, session_id, arguments).await,
@@ -2619,6 +2791,7 @@ async fn dispatch(transport: &Transport, session_id: Option<&str>, request: &Jso
                     memory_list_tool_definition(),
                     page_list_tool_definition(),
                     page_get_tool_definition(),
+                    page_backlinks_tool_definition(),
                     page_put_tool_definition(),
                     page_delete_tool_definition(),
                     page_rename_tool_definition(),
@@ -2792,7 +2965,7 @@ mod tests {
         let response = rt.block_on(dispatch(&transport, None, &request));
         let result = response.result.unwrap();
         let tools = result["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"memory_search"));
         assert!(names.contains(&"memory_related"));
@@ -2805,6 +2978,7 @@ mod tests {
         assert!(names.contains(&"memory_list"));
         assert!(names.contains(&"page_list"));
         assert!(names.contains(&"page_get"));
+        assert!(names.contains(&"page_backlinks"));
         assert!(names.contains(&"page_put"));
         assert!(names.contains(&"page_delete"));
         assert!(names.contains(&"page_rename"));
@@ -3327,6 +3501,130 @@ mod tests {
                 ("source_url".to_owned(), string("https://wiki.example/guide")),
             ]);
             layer.insert_node("Memory", props).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_backlinks_answers_through_the_server_and_refuses_bad_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::transport::ensure_database_exists(dir.path()).unwrap();
+        seed_page(dir.path());
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+        let transport = Transport::remote_static(server.base_url.clone(), None);
+
+        let text = tool_text(
+            &handle_page_backlinks(
+                &transport,
+                None,
+                &serde_json::json!({ "target": "ingest:doc:docs:guide.md" }),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(text.starts_with("Links to ingest:doc:docs:guide.md\n"), "{text}");
+        assert!(text.contains("No page links to it"), "{text}");
+        assert!(text.contains("2 sections carry no `cites` list"), "{text}");
+        assert!(text.contains("End of the list"), "{text}");
+
+        let err = handle_page_backlinks(&transport, None, &serde_json::json!({ "target": "notes:plain" }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.message.contains("neither a page key nor a section ID"),
+            "{}",
+            err.message
+        );
+        let err = handle_page_backlinks(&transport, None, &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("`target`"), "{}", err.message);
+        let err = handle_page_backlinks(
+            &transport,
+            None,
+            &serde_json::json!({ "target": "ingest:doc:docs:guide.md", "limit": "ten" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.message.contains("`limit`"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_backlinks_listing_shows_each_entry_the_footer_and_the_cursor() {
+        let layer = |name: &str| elastane_core::LayerId::new(name).unwrap();
+        let entry = |section: &str, status: &str| PageBacklinkEntryDto {
+            section: section.to_owned(),
+            kind: "link".to_owned(),
+            syntax: Some("wiki".to_owned()),
+            match_kind: Some("filename".to_owned()),
+            fragment: None,
+            raw: "[[guide]]".to_owned(),
+            status: status.to_owned(),
+            page: None,
+            target_section: None,
+            successor: None,
+            note: None,
+            probably_stale: false,
+        };
+        let mut stale = entry("two", "retired");
+        stale.successor = Some("ingest:doc:docs:new.md:intro".to_owned());
+        stale.probably_stale = true;
+        let text = format_page_backlinks(&PageBacklinksResponse {
+            page_key: "ingest:doc:docs:new.md".to_owned(),
+            section: None,
+            target_live: true,
+            target_layer: Some(layer("shared")),
+            target_holders: vec![holder("shared", 1, None, false)],
+            predecessors: vec!["ingest:doc:docs:old.md".to_owned()],
+            predecessors_truncated: true,
+            entries_withheld: 2,
+            rows: vec![elastane_protocol::PageBacklinkDto {
+                page_key: "ingest:doc:docs:a.md".to_owned(),
+                title: Some("A".to_owned()),
+                layer: layer("shared"),
+                holders: vec![holder("shared", 2, None, false)],
+                entries: vec![entry("one", "resolved"), stale],
+            }],
+            next_after: Some("ingest:doc:docs:a.md".to_owned()),
+            sections_without_cites: 4,
+            undecidable: Vec::new(),
+        });
+        for line in [
+            "Pages it replaced, whose links read retired: ingest:doc:docs:old.md",
+            "[ingest:doc:docs:a.md] A (read from layer shared. Held by: shared (2 sections))\n",
+            "  in section `one`: link (wiki) [[guide]] is resolved, matched by filename\n",
+            "is retired, matched by filename, superseded by ingest:doc:docs:new.md:intro. The citing section is probably stale",
+            "4 sections carry no `cites` list",
+            "hit its bound, so a link to an older name",
+            "2 links could name this page but could not be resolved",
+            "(read from layer shared. Held by: ",
+            "More pages. Pass `after`: ingest:doc:docs:a.md",
+        ] {
+            assert!(text.contains(line), "missing {line}: {text}");
+        }
+        let gone = format_page_backlinks(&PageBacklinksResponse {
+            page_key: "ingest:doc:docs:gone.md".to_owned(),
+            section: Some("intro".to_owned()),
+            target_live: false,
+            target_layer: None,
+            target_holders: Vec::new(),
+            predecessors: Vec::new(),
+            predecessors_truncated: false,
+            entries_withheld: 0,
+            rows: Vec::new(),
+            next_after: None,
+            sections_without_cites: 0,
+            undecidable: Vec::new(),
+        });
+        assert!(gone.contains("section intro"), "{gone}");
+        assert!(gone.contains("No visible layer holds this page live"), "{gone}");
+    }
+
+    #[test]
+    fn the_backlinks_tool_schema_declares_its_arguments() {
+        let definition = page_backlinks_tool_definition();
+        assert_eq!(definition["inputSchema"]["required"], serde_json::json!(["target"]));
+        for name in ["target", "layer", "after", "limit"] {
+            assert!(definition["inputSchema"]["properties"][name].is_object(), "{name}");
         }
     }
 

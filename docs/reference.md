@@ -1676,6 +1676,47 @@ under `memory internalize`: the root ID starts with `ingest:doc:`, `wiki:page:` 
 exported fact that points at chunks still imports, and so does an `ingest:commit:`
 node.
 
+### elastane page
+
+Read queries over pages and the links between them. It is a **data-plane read**,
+reachable both locally and remotely, and it runs the same page service as the
+`page_*` MCP tools.
+
+Common flags:
+
+| Flag | Description |
+|------|-------------|
+| `--output table\|json\|jsonl` | Output format (default: `table`) |
+| `--project PATH` | Instance resolution: project directory |
+| `--instance URI` | Instance resolution: explicit instance URI |
+
+#### page backlinks
+
+List the pages that link to a page or to one of its sections.
+
+```
+elastane page backlinks TARGET [--layer ID] [--after KEY] [--limit N]
+```
+
+`TARGET` is a page key, such as `ingest:doc:docs:guide.md`, or the ID of one of
+its sections. A section ID keeps only the links that resolve to that section.
+
+| Flag | Description |
+|------|-------------|
+| `--layer ID` | Read the citing pages from this layer only. A draft that a more authoritative layer hides counts only with it |
+| `--after KEY` | Cursor: the `next_after` of the previous page |
+| `--limit N` | Citing pages per call (default 50, at most 200) |
+
+The table has one line for each link, with the citing page, the citing section,
+the kind of link, how the target was found, the status and the link as written.
+`json` prints the whole response, and `jsonl` prints one citing page per line.
+The footer, on stderr, gives the cursor and the count of sections with no `cites`
+list, whose links are unknown until a full re-ingest.
+
+A target that no layer holds live still answers with the links that name its key.
+See [`page_backlinks`](architecture/mcp-tools.md#page_backlinks) for the statuses,
+the walk over renamed pages, and the cost of the scan.
+
 ### elastane graph
 
 Structural read queries over the resolved entity graph — the query classes

@@ -609,6 +609,113 @@ pub fn find_live_successor(layer: &dyn Layer, retired: &[String]) -> Result<Opti
     Ok(None)
 }
 
+/// The nodes that the sections of a page superseded, and whether the walk was cut short.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagePredecessors {
+    /// The IDs reached, sorted, without the starting sections.
+    pub ids: Vec<String>,
+    /// The walk stopped at a bound with more left to follow, so a predecessor may be missing.
+    pub truncated: bool,
+}
+
+/// Finds the nodes that the sections of a page superseded, following `SUPERSEDES` edges from successor to predecessor.
+///
+/// The walk starts at every node whose ID is a section of `page_key`, and reads the edges that leave any copy of each
+/// ID, retired copies included, because an edit leaves the edge on a retired copy. Each step follows the edges of the
+/// IDs the previous step found. It stops after [`SUCCESSOR_WALK_MAX_STEPS`] steps or [`SUCCESSOR_WALK_MAX_NODES`]
+/// nodes, so a long or fanned-out history is cut and not followed to its end. The result says when it was cut.
+pub fn find_page_predecessors(layer: &dyn Layer, page_key: &str) -> Result<PagePredecessors> {
+    let mut params = HashMap::new();
+    params.insert("lo".to_owned(), Value::String(format!("{page_key}:").into()));
+    params.insert("hi".to_owned(), Value::String(format!("{page_key};").into()));
+    let result = layer.execute_query_with_params(
+        "MATCH (s)-[:SUPERSEDES]->(t) WHERE s.canonical_id >= $lo AND s.canonical_id < $hi \
+         RETURN DISTINCT s.canonical_id, t.canonical_id",
+        params,
+    )?;
+    let own = |id: &str| parse_section_id(id).is_some_and(|parsed| parsed.page_key == page_key);
+    let mut walk = PredecessorWalk::default();
+    let mut frontier: Vec<String> = Vec::new();
+    for row in result.rows() {
+        if let (Some(Value::String(source)), Some(Value::String(target))) = (row.first(), row.get(1))
+            && own(source)
+        {
+            walk.admit(target.to_string(), &own, &mut frontier);
+        }
+    }
+    let superseded_by = |id: &str| -> Result<Vec<String>> {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), Value::String(id.into()));
+        let result = layer.execute_query_with_params(
+            "MATCH (s {canonical_id: $cid})-[:SUPERSEDES]->(t) RETURN DISTINCT t.canonical_id",
+            params,
+        )?;
+        Ok(result
+            .rows()
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(Value::String(target)) => Some(target.to_string()),
+                _ => None,
+            })
+            .collect())
+    };
+    let mut cut_by_steps = false;
+    for step in 1..=SUCCESSOR_WALK_MAX_STEPS {
+        if frontier.is_empty() {
+            break;
+        }
+        frontier.sort();
+        // Step one was the range read above. The last step only looks for more, and follows nothing.
+        if step == SUCCESSOR_WALK_MAX_STEPS {
+            for id in &frontier {
+                if superseded_by(id)?.iter().any(|t| !own(t) && !walk.seen.contains(t)) {
+                    cut_by_steps = true;
+                    break;
+                }
+            }
+            break;
+        }
+        let mut next: Vec<String> = Vec::new();
+        for id in &frontier {
+            for target in superseded_by(id)? {
+                walk.admit(target, &own, &mut next);
+            }
+        }
+        frontier = next;
+    }
+    walk.found.sort();
+    Ok(PagePredecessors {
+        ids: walk.found,
+        truncated: walk.truncated || cut_by_steps,
+    })
+}
+
+/// What a predecessor walk has reached.
+#[derive(Default)]
+struct PredecessorWalk {
+    seen: HashSet<String>,
+    found: Vec<String>,
+    /// A new node was left out because of the node bound.
+    truncated: bool,
+}
+
+impl PredecessorWalk {
+    /// Admits a target that is new and not a section of the page itself. A new target past the node bound sets
+    /// `truncated`.
+    fn admit(&mut self, target: String, own: &dyn Fn(&str) -> bool, into: &mut Vec<String>) {
+        if own(&target) || self.seen.contains(&target) {
+            return;
+        }
+        if self.seen.len() >= SUCCESSOR_WALK_MAX_NODES {
+            self.truncated = true;
+            return;
+        }
+        self.seen.insert(target.clone());
+        self.found.push(target.clone());
+        into.push(target);
+    }
+}
+
 fn has_live_copy(layer: &dyn Layer, canonical_id: &str) -> Result<bool> {
     let mut params = HashMap::new();
     params.insert("cid".to_owned(), Value::String(canonical_id.into()));
@@ -1629,6 +1736,63 @@ mod tests {
                 find_live_successor(layer, &["wiki:page:p:old".to_owned()]).unwrap(),
                 None
             );
+        });
+    }
+
+    #[test]
+    fn page_predecessors_follow_a_rename_chain_and_read_retired_copies() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:old:intro", "x", Some(100));
+            insert_memory(layer, "wiki:page:mid:intro", "y", Some(200));
+            insert_memory(layer, "wiki:page:new:intro", "z", Some(300));
+            link(layer, "wiki:page:mid:intro", "wiki:page:old:intro");
+            link(layer, "wiki:page:new:intro", "wiki:page:mid:intro");
+            // The newest section was edited later, so its edge sits on a retired copy.
+            insert_memory(layer, "wiki:page:new:intro", "z2", None);
+            insert_memory(layer, "wiki:page:other:intro", "w", None);
+            let found = find_page_predecessors(layer, "wiki:page:new").unwrap();
+            assert_eq!(
+                found.ids,
+                vec!["wiki:page:mid:intro".to_owned(), "wiki:page:old:intro".to_owned()]
+            );
+            assert!(!found.truncated);
+            assert!(find_page_predecessors(layer, "wiki:page:other").unwrap().ids.is_empty());
+        });
+    }
+
+    #[test]
+    fn page_predecessors_stop_at_the_step_bound() {
+        with_layer(|layer| {
+            let ids: Vec<String> = (0..=SUCCESSOR_WALK_MAX_STEPS + 1)
+                .map(|n| format!("wiki:page:p{n:02}:intro"))
+                .collect();
+            for id in &ids {
+                insert_memory(layer, id, "x", None);
+            }
+            // Each page supersedes the one before it, so the last page walks back through all the others.
+            for pair in ids.windows(2) {
+                link(layer, &pair[1], &pair[0]);
+            }
+            let last = format!("wiki:page:p{:02}", SUCCESSOR_WALK_MAX_STEPS + 1);
+            let found = find_page_predecessors(layer, &last).unwrap();
+            assert_eq!(found.ids.len(), SUCCESSOR_WALK_MAX_STEPS);
+            assert!(!found.ids.contains(&ids[0]));
+            assert!(found.truncated);
+        });
+    }
+
+    #[test]
+    fn page_predecessors_stop_at_the_node_bound_and_say_so() {
+        with_layer(|layer| {
+            insert_memory(layer, "wiki:page:hub:intro", "x", None);
+            for n in 0..=SUCCESSOR_WALK_MAX_NODES {
+                let old = format!("wiki:page:old{n:03}:intro");
+                insert_memory(layer, &old, "y", Some(100));
+                link(layer, "wiki:page:hub:intro", &old);
+            }
+            let found = find_page_predecessors(layer, "wiki:page:hub").unwrap();
+            assert_eq!(found.ids.len(), SUCCESSOR_WALK_MAX_NODES);
+            assert!(found.truncated);
         });
     }
 
