@@ -400,9 +400,8 @@ impl DatabaseManager {
         let db_path = self.base_dir.join(&registration.filename);
         Self::validate_path_containment(&self.base_dir, &db_path)?;
 
-        // Publish the registration durably before attempting the layer's first
-        // write. A cut-back sentinel failure must not leave an acknowledged
-        // retry pointing at a registration that can disappear on restart.
+        // Publish the registration durably before attempting the layer's first write. A cut-back sentinel failure must
+        // not leave an acknowledged retry pointing at a registration that can disappear on restart.
         registry.db().sync_log().map_err(elastane_core::Error::from)?;
 
         // Open database.
@@ -1601,6 +1600,66 @@ mod tests {
         std::fs::write(directory.path().join(TIMELINE_FILENAME), b"invalid database image").unwrap();
         let mut manager = DatabaseManager::open(directory.path()).unwrap();
         assert!(manager.drain_page_outboxes().is_err());
+    }
+
+    /// A shared layer that holds no data but one committed audit event that no one has copied.
+    fn shared_layer_with_pending_audit() -> (tempfile::TempDir, DatabaseManager, LayerId, Arc<GrafeoDB>) {
+        let directory = tempfile::tempdir().unwrap();
+        let org = TierName::new("org").unwrap();
+        let user = TierName::new("user").unwrap();
+        let mut manager =
+            DatabaseManager::open_with_registry(directory.path(), TierHierarchy::new(vec![org.clone(), user]).unwrap())
+                .unwrap();
+        let id = LayerId::new("shared").unwrap();
+        let db = manager
+            .create_layer(&id, "shared", &org, None, &BTreeMap::new())
+            .unwrap();
+        let timeline = manager.open_timeline().unwrap();
+        let mut stack = crate::LayerStack::new();
+        stack.add_layer(Box::new(SeparateDbLayer::from_db(
+            db,
+            id.clone(),
+            elastane_core::Priority::new(0),
+        )));
+        stack.set_timeline(Arc::new(
+            elastane_timeline::Timeline::from_db(Arc::clone(&timeline)).unwrap(),
+        ));
+        let write = stack.begin_write("shared", 100).unwrap();
+        write.outbox.as_ref().unwrap().record(
+            write.get_layer("shared").unwrap(),
+            "actor",
+            elastane_timeline::ChangeAction::Delete,
+            "gone",
+            None,
+            None,
+            None,
+        );
+        write.commit().unwrap();
+        (directory, manager, id, timeline)
+    }
+
+    #[test]
+    fn removing_a_shared_layer_copies_its_pending_audit_first() {
+        let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit();
+        manager.remove_shared_layer(&id).unwrap();
+        let entries = elastane_timeline::Timeline::from_db(timeline)
+            .unwrap()
+            .query_entity("gone")
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].actor, "actor");
+        assert!(manager.get_layer(&id).is_none());
+    }
+
+    #[test]
+    fn a_shared_layer_is_kept_when_its_pending_audit_cannot_be_copied() {
+        let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit();
+        timeline.fence("timeline sync failed");
+        assert!(manager.remove_shared_layer(&id).is_err());
+        assert!(manager.registry().unwrap().get_layer(&id).unwrap().is_some());
+        let db = manager.get_layer(&id).expect("the handle stays open");
+        let layer = SeparateDbLayer::from_db(db, id, elastane_core::Priority::new(0));
+        assert_eq!(crate::pending_outbox_count(&layer).unwrap(), 1);
     }
 
     #[test]

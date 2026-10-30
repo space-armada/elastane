@@ -4457,8 +4457,8 @@ fn ensure_request_writable_layer(
         )
         .map_err(map_error)?;
 
-    // Initialization can be interrupted after registration. A real retry must
-    // finish index declarations even when the manager now resolves Existing.
+    // Initialization can be interrupted after registration. A real retry must finish index declarations even when the
+    // manager now resolves Existing.
     if create_if_missing {
         match &ensured {
             EnsuredLayer::Existing { layer_id, db } | EnsuredLayer::Created { layer_id, db, .. } => {
@@ -7475,8 +7475,11 @@ fn provision_own_layer(
     Ok(())
 }
 
-/// A retained registration can bypass lazy provisioning on retry. Complete
-/// its durable metadata and indexes at every actual page commit adapter.
+/// A retained registration can bypass lazy provisioning on retry. Complete its durable metadata and indexes before
+/// every page commit.
+///
+/// Like `provision_own_layer`, this is a helper the handlers call, not handler logic. It stays beside the provisioning
+/// helpers because it needs the application state's embedding dimensions and the manager lock the handler holds.
 fn complete_page_layer_initialization(
     state: &AppState,
     manager: &mut DatabaseManager,
@@ -20311,15 +20314,8 @@ mod tests {
         assert!(db.vector_index("Memory", "embedding").unwrap().is_some());
     }
 
-    #[tokio::test]
-    async fn page_put_retry_completes_a_registered_layers_initialization() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut manager = DatabaseManager::open_with_registry(dir.path(), four_tier_hierarchy()).unwrap();
-        let (id, tier, identity) = request_writable_layer_target(&manager, None).unwrap();
-        let selectors = BTreeMap::from([(tier.as_str().to_string(), identity.clone())]);
-        let db = manager.create_layer(&id, &identity, &tier, None, &selectors).unwrap();
-        db.execute("MATCH (n:_ElastaneMeta) DELETE n").unwrap();
-        let state = AppState {
+    fn page_test_state(dir: &Path, manager: DatabaseManager) -> AppState {
+        AppState {
             manager: Arc::new(Mutex::new(manager)),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             embedding_provider: None,
@@ -20332,7 +20328,7 @@ mod tests {
             secret_scan_context_chars: elastane_secret_scanner::DEFAULT_CONTEXT_CHARS,
             sync_scan_enabled: false,
             graph_expansion: Arc::new(RwLock::new(GraphExpansionConfig::default())),
-            backup_root: dir.path().join("_test_backups"),
+            backup_root: dir.join("_test_backups"),
             oidc: None,
             bearer_header: None,
             #[cfg(feature = "ui")]
@@ -20341,12 +20337,26 @@ mod tests {
             oidc_pending: Arc::new(RwLock::new(HashMap::new())),
             #[cfg(feature = "ui")]
             authcode_client: Arc::new(crate::oidc::HttpOidcClient::new().unwrap()),
-        };
-        let request: PagePutRequest = serde_json::from_value(serde_json::json!({
+        }
+    }
+
+    fn notes_put_request() -> PagePutRequest {
+        serde_json::from_value(serde_json::json!({
             "slug": "notes", "markdown": "# Notes\n\nsearchable retry text", "expected_version": "absent"
         }))
-        .unwrap();
-        let _ = page_put(State(state), HeaderMap::new(), None, Json(request))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn page_put_retry_completes_a_registered_layers_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir.path(), four_tier_hierarchy()).unwrap();
+        let (id, tier, identity) = request_writable_layer_target(&manager, None).unwrap();
+        let selectors = BTreeMap::from([(tier.as_str().to_string(), identity.clone())]);
+        let db = manager.create_layer(&id, &identity, &tier, None, &selectors).unwrap();
+        db.execute("MATCH (n:_ElastaneMeta) DELETE n").unwrap();
+        let state = page_test_state(dir.path(), manager);
+        let _ = page_put(State(state), HeaderMap::new(), None, Json(notes_put_request()))
             .await
             .unwrap();
         assert!(db.has_text_index("Memory", "body").unwrap());
@@ -20357,6 +20367,95 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_registry_sync_failure_while_provisioning_writes_no_page_and_fences_the_registry() {
+        use grafeo_common::testing::crash::with_failure_at;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut found = false;
+        for step in 1..=128 {
+            let dir = tempfile::tempdir().unwrap();
+            let manager = DatabaseManager::open_with_registry(dir.path(), four_tier_hierarchy()).unwrap();
+            let (id, _, _) = request_writable_layer_target(&manager, None).unwrap();
+            let state = page_test_state(dir.path(), manager);
+            let result = with_failure_at(step, || {
+                runtime.block_on(page_put(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    None,
+                    Json(notes_put_request()),
+                ))
+            });
+            let manager = state.manager.lock().unwrap();
+            let Err((_, message)) = result else {
+                break;
+            };
+            // Other steps fail the registry's commit or a later database. Keep the one whose log sync failed.
+            let registry_sync = message.contains("_registry.grafeo") && message.contains("wal:sync");
+            if !registry_sync || manager.registry().unwrap().db().fence_cause().is_none() {
+                continue;
+            }
+            found = true;
+            assert!(message.contains("No page was written"), "step {step}: {message}");
+            assert!(!message.contains("v1:"), "step {step}: no version token: {message}");
+            if let Some(db) = manager.get_layer(&id) {
+                assert!(
+                    db.execute("MATCH (n:Memory) RETURN n").unwrap().is_empty(),
+                    "step {step}"
+                );
+            }
+            drop(manager);
+            let retry = runtime.block_on(page_put(
+                State(state.clone()),
+                HeaderMap::new(),
+                None,
+                Json(notes_put_request()),
+            ));
+            assert!(retry.is_err(), "step {step}: a fenced registry takes no write");
+            break;
+        }
+        assert!(found, "no injected failure reached the registry's log sync");
+    }
+
+    #[test]
+    fn a_fenced_page_write_answers_503_and_a_pending_audit_answers_500() {
+        let (status, _) = map_page_write_error(PageWriteError::Fenced("fenced".into()));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, _) = map_page_write_error(PageWriteError::WrittenAuditPending("pending".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn memory_stats_lists_fenced_layers_and_counts_pending_page_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |manager| {
+            let alice = manager.get_layer(&LayerId::new("alice").unwrap()).unwrap();
+            alice
+                .execute("INSERT (:_ElastaneOutbox {format_version: 1, write_time: 1, ordinal: 0, outbox_key: 'k', payload: '{}'})")
+                .unwrap();
+            alice.fence("injected log failure");
+        });
+
+        let resp = post_page(&server, "/memory/stats", serde_json::json!({}));
+        assert_eq!(resp.status(), 200);
+        let stats: MemoryStatsResponse = resp.json().unwrap();
+        assert_eq!(stats.fenced_layers, vec!["alice".to_owned()]);
+        let pending = |layer: &str| {
+            stats
+                .per_layer
+                .iter()
+                .find(|l| l.layer_id.as_str() == layer)
+                .unwrap()
+                .pending_page_audit
+        };
+        assert_eq!(pending("alice"), 1);
+        assert_eq!(pending("shared"), 0);
     }
 
     #[test]

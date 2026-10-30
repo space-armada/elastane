@@ -851,6 +851,14 @@ fn actual_page_commit_and_sync_report_real_io_failures_and_fence_only_uncertain_
                             .backup_full(&directory.path().join("refused-backup"))
                             .is_err()
                     );
+                    assert!(
+                        fixture
+                            .db
+                            .backup_incremental(&directory.path().join("refused-incremental"))
+                            .is_err()
+                    );
+                    let refusal = fixture.stack.drain_page_outbox(LAYER).unwrap_err().to_string();
+                    assert!(refusal.contains("fenced"), "{refusal}");
                     drop(fixture);
                     let (_manager, mut reopened) = recover(directory.path());
                     assert!(reopened.db.fence_cause().is_none());
@@ -874,5 +882,138 @@ fn actual_page_commit_and_sync_report_real_io_failures_and_fence_only_uncertain_
     }
     for outcome in ["batch-cut-back", "inline-fsync", "postcommit-fsync"] {
         assert!(found.contains(outcome), "{outcome} missing from {found:?}");
+    }
+}
+
+fn is_database(event: &Boundary<'_>, name: &str) -> bool {
+    event.path.and_then(Path::file_name).is_some_and(|file| file == name)
+}
+
+#[test]
+fn a_timeline_sync_failure_after_the_commit_reports_audit_pending_and_fences_everything_until_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::open(directory.path(), batch());
+    let work = fixture.seed(Tool::Put);
+    let before = snapshot(layer(&fixture));
+    let timeline = Arc::clone(&fixture.timeline);
+    // A failed sync fences the timeline before it reports. The observer does the same, so the real fence path runs.
+    let result = with_observer(
+        move |event| {
+            if event.point == "sync.before" && is_database(event, "_timeline.grafeo") {
+                timeline.db().fence("injected timeline sync failure");
+                return Err(grafeo::Error::Internal("injected timeline sync failure".into()));
+            }
+            Ok(())
+        },
+        || fixture.execute(&work),
+    );
+    let Err(PageWriteError::WrittenAuditPending(message)) = result else {
+        panic!("expected audit-pending, got {result:?}");
+    };
+    assert!(message.contains(&work.page.token), "{message}");
+    assert!(message.contains("Stop the server and start it again"), "{message}");
+
+    // The write is live and durable. The timeline and every layer refuse writes until a restart.
+    assert_ne!(snapshot(layer(&fixture)), before);
+    assert!(fixture.timeline.db().fence_cause().is_some());
+    assert!(fixture.db.fence_cause().is_some());
+    assert!(fixture.stack.get_layer("shared").unwrap().fence_cause().is_some());
+    let refused = fixture.execute(&work).unwrap_err();
+    assert!(matches!(refused, PageWriteError::Fenced(_)), "{refused:?}");
+
+    // The audit events stay in the outbox, and neither the copier nor a backup moves while fenced.
+    let pending = elastane_engine::pending_outbox_count(layer(&fixture)).unwrap();
+    assert!(pending > 0);
+    let refusal = fixture.stack.drain_page_outbox(LAYER).unwrap_err().to_string();
+    assert!(refusal.contains("fenced"), "{refusal}");
+    assert!(
+        fixture
+            .db
+            .backup_incremental(&directory.path().join("refused-incremental"))
+            .is_err()
+    );
+    assert_eq!(elastane_engine::pending_outbox_count(layer(&fixture)).unwrap(), pending);
+
+    // A restart opens unfenced and copies each event once.
+    drop(fixture);
+    let (_manager, mut reopened) = recover(directory.path());
+    assert!(reopened.db.fence_cause().is_none());
+    assert!(reopened.timeline.db().fence_cause().is_none());
+    assert_eq!(elastane_engine::pending_outbox_count(layer(&reopened)).unwrap(), 0);
+    let keys: Vec<_> = reopened
+        .timeline
+        .query_layer_after_entry_id(&LayerId::new(LAYER).unwrap(), 0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|entry| entry.outbox_key)
+        .collect();
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(keys.len(), distinct.len(), "an event was copied twice: {keys:?}");
+    assert_timeline_matches_current(&reopened);
+    let retry = commit_page_put(&mut reopened.target(), &work.expected, &work.page).unwrap();
+    assert_eq!(retry.status, PutStatus::AlreadyApplied);
+}
+
+#[test]
+fn an_already_applied_retry_syncs_the_layer_before_it_replies() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::open(directory.path(), batch());
+    let work = fixture.seed(Tool::Put);
+    fixture.execute(&work).unwrap();
+    let synced = Rc::new(RefCell::new(false));
+    let seen = Rc::clone(&synced);
+    // The first reply may have been lost before its sync. The retry must not confirm a write that is not durable.
+    let result = with_observer(
+        move |event| {
+            if event.point == "sync.before" && is_database(event, "alice.grafeo") {
+                *seen.borrow_mut() = true;
+                return Err(grafeo::Error::Internal("injected layer sync failure".into()));
+            }
+            Ok(())
+        },
+        || fixture.execute(&work),
+    );
+    assert!(*synced.borrow(), "the retry replied without syncing");
+    let Err(PageWriteError::WrittenNotDurable(message)) = result else {
+        panic!("expected written-not-durable, got {result:?}");
+    };
+    assert!(message.contains(&work.page.token), "{message}");
+}
+
+#[test]
+fn an_uninterrupted_page_write_copies_each_event_once_and_adds_no_recovery_entry() {
+    for tool in TOOLS {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fixture = Fixture::open(directory.path(), batch());
+        let work = fixture.seed(tool);
+        let layer_id = LayerId::new(LAYER).unwrap();
+        let last = fixture
+            .timeline
+            .query_layer_after_entry_id(&layer_id, 0)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id)
+            .max()
+            .unwrap_or(0);
+        let events = Rc::new(RefCell::new(0usize));
+        let counted = Rc::clone(&events);
+        with_observer(
+            move |event| {
+                if event_name(event).as_deref() == Some("alice.grafeo:statement.after:outbox.insert") {
+                    *counted.borrow_mut() += 1;
+                }
+                Ok(())
+            },
+            || fixture.execute(&work),
+        )
+        .unwrap();
+        let events = *events.borrow();
+        let added = fixture.timeline.query_layer_after_entry_id(&layer_id, last).unwrap();
+        assert!(events > 0, "{tool:?}");
+        assert_eq!(added.len(), events, "{tool:?}: one timeline entry per outbox event");
+        assert!(
+            added.iter().all(|entry| entry.actor == "fault-test"),
+            "{tool:?}: a late-copy entry was added: {added:?}"
+        );
     }
 }

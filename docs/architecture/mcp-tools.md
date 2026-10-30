@@ -429,9 +429,10 @@ A storage failure reports what happened and how to retry:
   rule recognizes a landed write.
 - **Written with audit pending (500).** The page is durable, but timeline
   copying failed. The message says the write landed. Its entries stay pending
-  and are copied again at server start and after later page writes to that
-  layer. A retry with the same `expected_version` is reported as already
-  applied.
+  and are copied again at server start. When the failure did not fence a
+  database, a later page write to that layer copies them too. A failed timeline
+  sync does fence, and then nothing copies until the server restarts. A retry
+  with the same `expected_version` is reported as already applied.
 - **Database fenced (503).** Writes, backup and audit copying are refused
   until restart; reads continue. Fix the storage fault, stop the server, and
   start it again. A rolling restart can stall on the database lock. A failed

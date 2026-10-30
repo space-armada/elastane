@@ -140,9 +140,8 @@ pub fn drain_outbox(layer: &dyn Layer, timeline: &Timeline) -> Result<u64> {
         events.push((key.to_string(), event, copied));
     }
     for (key, event, copied) in &events {
-        // Wall clocks do not order mutations: a later live state may have an
-        // equal or earlier timestamp. Compare the replay's after-image with
-        // the authoritative graph, and also validate the existing history.
+        // Wall clocks do not order mutations: a later live state may have an equal or earlier timestamp. Compare the
+        // replay's after-image with the authoritative graph, and also validate the existing history.
         let history = timeline.query_entity(&event.entity_id)?;
         let after = if layer.node_by_canonical_id(&event.entity_id)?.is_some() {
             Some(

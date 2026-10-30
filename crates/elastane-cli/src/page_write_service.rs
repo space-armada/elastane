@@ -1171,8 +1171,15 @@ fn finish_page_write(
     }
     if let Err(error) = stack.drain_page_outbox(layer_id) {
         tracing::error!(layer = layer_id, error = %error, "page write is durable; audit outbox remains pending");
+        // A fence stops every copy, so only a restart moves the entries. Otherwise the next page write to the layer or
+        // the next server start copies them.
+        let when = if stack.get_layer(layer_id).and_then(Layer::fence_cause).is_some() {
+            "Stop the server and start it again to copy them"
+        } else {
+            "They are copied at the next server start or page write to this layer"
+        };
         return Err(PageWriteError::WrittenAuditPending(format!(
-            "page version `{version}` was written and is durable, but its audit entries remain pending: {error}"
+            "page version `{version}` was written and is durable, but its audit entries remain pending. {when}: {error}"
         )));
     }
     Ok(())
