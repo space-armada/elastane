@@ -164,6 +164,11 @@ fn check_one_id_source(item: &MemoryAddRequest) -> Result<(), IngestError> {
 /// request never reaches the LLM.
 pub(crate) fn validate_single_add(request: &MemoryAddRequest) -> Result<Option<String>, IngestError> {
     check_write_revision(request.write_revision)?;
+    if request.coordinates.is_some() {
+        return Err(IngestError::Invalid(
+            "`coordinates` belongs on an add-batch item, not on a single add".to_owned(),
+        ));
+    }
     if request.infer.unwrap_or(false) {
         if request.canonical_id.is_some() {
             return Err(IngestError::Invalid(
@@ -218,6 +223,98 @@ pub(crate) struct BatchItemPlan {
     pub canonical_id: String,
     /// The item's caller keys as typed values, without `canonical_id`.
     pub caller_keys: HashMap<String, Value>,
+    /// The item's source coordinates as the server-written keys they become, checked against the item's ID. Empty when
+    /// the item names none.
+    pub coordinates: HashMap<String, Value>,
+}
+
+/// The most bytes a coordinate may take. A path is bounded by a doc ID, which caps at 2048 bytes.
+const MAX_COORDINATE_BYTES: usize = 2048;
+
+/// Checks an item's source coordinates against its ID and returns the server keys they become.
+///
+/// Coordinates belong on a document chunk, whose ID starts with `ingest:doc:`. A doc source must be a repo or corpus
+/// first segment. A path-form ID starts `ingest:doc:{source}:{path}:`, and the coordinates must name the same source
+/// and path. That keeps a client from filing a page under another source or path than its ID names. A page-ID chunk's
+/// ID holds neither, so they cannot be checked for it. A connector source is `{source_system}:{source_collection}`
+/// with a base URL, and its ID must be `ingest:doc:{source_system}:{page ID}:` with a system that is no repo or corpus.
+/// The error never repeats a value in full.
+fn plan_coordinates(
+    coordinates: Option<&elastane_protocol::SourceCoordinates>,
+    canonical_id: &str,
+) -> Result<HashMap<String, Value>, IngestError> {
+    let Some(c) = coordinates else {
+        return Ok(HashMap::new());
+    };
+    let bad = |reason: &str| IngestError::Invalid(format!("`coordinates` {reason}"));
+    for (name, value) in [("source", c.source.as_str()), ("path", c.path.as_str())] {
+        if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+            return Err(bad(&format!(
+                "`{name}` must not be empty, padded with whitespace, or hold control characters"
+            )));
+        }
+        if value.len() > MAX_COORDINATE_BYTES {
+            return Err(bad(&format!("`{name}` is over the {MAX_COORDINATE_BYTES} byte cap")));
+        }
+    }
+    let Some(rest) = canonical_id.strip_prefix(elastane_core::DOC_CANONICAL_ID_PREFIX) else {
+        return Err(bad("belongs on a document chunk, whose ID starts with `ingest:doc:`"));
+    };
+    let first_segment = rest.split(':').next().unwrap_or_default();
+    if let Some(url) = &c.base_url {
+        if url.is_empty() || url.len() > MAX_COORDINATE_BYTES || url.chars().any(char::is_control) {
+            return Err(bad(
+                "`base_url` must be non-empty, without control characters, and within the byte cap",
+            ));
+        }
+        // A connector's page ID is the path, and its system is the source's first part.
+        let Some((system, _collection)) = c.source.split_once(':') else {
+            return Err(bad(
+                "`source` for a connector must be `{source_system}:{source_collection}`",
+            ));
+        };
+        // A connector page's ID starts with its system and page ID. A repo or corpus first segment would put a
+        // connector's coordinates on a doc chunk.
+        if elastane_core::is_scoped_first_segment(system) || elastane_core::is_scoped_first_segment(first_segment) {
+            return Err(bad("for a connector cannot name a repo or corpus"));
+        }
+        let expected = format!("{}{system}:{}:", elastane_core::DOC_CANONICAL_ID_PREFIX, c.path);
+        if !canonical_id.starts_with(&expected) {
+            return Err(bad("names a connector page that is not the page the item's ID names"));
+        }
+    } else {
+        if !elastane_core::is_scoped_first_segment(&c.source) {
+            return Err(bad("`source` for a doc must start with `@repo/` or `@corpus/`"));
+        }
+        // A path-form ID is `ingest:doc:{source}:{path}:{anchor}`, so it names both. A page-ID chunk's ID starts with
+        // its source system and page ID, so neither the repo nor the path is in it and there is nothing to compare.
+        // The server cannot check those. A writer to the layer can already write any item to it.
+        if elastane_core::is_scoped_first_segment(first_segment) {
+            let expected = format!("{}{}:{}:", elastane_core::DOC_CANONICAL_ID_PREFIX, c.source, c.path);
+            if !canonical_id.starts_with(&expected) {
+                return Err(bad(
+                    "`source` and `path` are not the repo or corpus and path the item's ID names",
+                ));
+            }
+        }
+    }
+    let mut keys = HashMap::from([
+        (
+            elastane_core::COORDINATE_SOURCE_KEY.to_owned(),
+            Value::String(c.source.as_str().into()),
+        ),
+        (
+            elastane_core::COORDINATE_PATH_KEY.to_owned(),
+            Value::String(c.path.as_str().into()),
+        ),
+    ]);
+    if let Some(url) = &c.base_url {
+        keys.insert(
+            elastane_core::COORDINATE_BASE_URL_KEY.to_owned(),
+            Value::String(url.as_str().into()),
+        );
+    }
+    Ok(keys)
 }
 
 /// Validates one add-batch item and decides its ID.
@@ -259,9 +356,12 @@ pub(crate) fn plan_batch_item(item: &MemoryAddRequest) -> Result<BatchItemPlan, 
             }
         }
     }
+    let canonical_id = canonical_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let coordinates = plan_coordinates(item.coordinates.as_ref(), &canonical_id)?;
     Ok(BatchItemPlan {
-        canonical_id: canonical_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        canonical_id,
         caller_keys,
+        coordinates,
     })
 }
 
@@ -694,8 +794,8 @@ pub(crate) struct MemoryDraft {
 ///
 /// - Identity, body-derived keys and the scanner's keys follow the draft and are never carried.
 /// - `retired_at` and `inserted_at` are never carried.
-/// - `last_ingested_at`, `memory_type`, `created_at`, `extraction_group`, `summarized`,
-///   `_decree_*`, `_certification_*`, unknown `_` keys and origin `_provenance_*` keys are carried.
+/// - `last_ingested_at`, `memory_type`, `created_at`, `extraction_group`, `summarized`, the source
+///   coordinates, `_decree_*`, `_certification_*`, unknown `_` keys and origin `_provenance_*` keys are carried.
 ///   A value the draft names wins.
 /// - Agreement keys are carried too, unless the write changes a property consensus compares. Then
 ///   they would claim agreement on content no layer agreed on, so they are dropped.
@@ -754,7 +854,9 @@ pub(crate) fn compose_properties(
         }
         // Caller keys are replaced. The other classes follow the draft or are
         // never carried.
-        if let Some(ServerKeyClass::IngestionStamp | ServerKeyClass::Other) = server_key_class(key) {
+        if let Some(ServerKeyClass::IngestionStamp | ServerKeyClass::Coordinates | ServerKeyClass::Other) =
+            server_key_class(key)
+        {
             properties.entry(key.clone()).or_insert_with(|| value.clone());
         }
     }
@@ -821,6 +923,9 @@ mod tests {
             "extraction_group",
             "summarized",
             "canonical_id",
+            "_coord_source",
+            "_coord_path",
+            "_coord_base_url",
         ] {
             let list = keys(&[key]);
             let err = gate_metadata_keys(&list).unwrap_err().to_string();
@@ -841,6 +946,171 @@ mod tests {
             "meta.priority",
         ]);
         gate_metadata_keys(&list).unwrap();
+    }
+
+    // ── source coordinates ──────────────────────────────────────────
+
+    fn with_coordinates(canonical_id: &str, source: &str, path: &str, base_url: Option<&str>) -> MemoryAddRequest {
+        MemoryAddRequest {
+            coordinates: Some(elastane_protocol::SourceCoordinates {
+                source: source.to_owned(),
+                path: path.to_owned(),
+                base_url: base_url.map(str::to_owned),
+            }),
+            // An ingest ID rides in the metadata of an add-batch item.
+            ..batch_item(serde_json::json!({ "canonical_id": canonical_id }))
+        }
+    }
+
+    fn coordinate_refusal(item: &MemoryAddRequest) -> String {
+        match plan_batch_item(item) {
+            Ok(_) => panic!("expected the coordinates to be refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_doc_item_names_the_repo_or_corpus_its_id_names() {
+        let item = with_coordinates(
+            "ingest:doc:@repo/github.com/o/r:docs/a.md:intro",
+            "@repo/github.com/o/r",
+            "docs/a.md",
+            None,
+        );
+        let plan = plan_batch_item(&item).unwrap();
+        assert_eq!(
+            plan.coordinates.get("_coord_source"),
+            Some(&Value::String("@repo/github.com/o/r".into()))
+        );
+        assert_eq!(
+            plan.coordinates.get("_coord_path"),
+            Some(&Value::String("docs/a.md".into()))
+        );
+        assert!(!plan.coordinates.contains_key("_coord_base_url"));
+
+        // A page-ID chunk's ID names its source system, so the coordinates are the only place the repo appears.
+        let page_id = with_coordinates("ingest:doc:wiki:P-1:intro", "@repo/github.com/o/r", "docs/a.md", None);
+        assert_eq!(plan_batch_item(&page_id).unwrap().coordinates.len(), 2);
+
+        let other_repo = with_coordinates(
+            "ingest:doc:@repo/github.com/o/other:docs/a.md:intro",
+            "@repo/github.com/o/r",
+            "docs/a.md",
+            None,
+        );
+        assert!(coordinate_refusal(&other_repo).contains("not the repo or corpus"));
+        let legacy = with_coordinates("ingest:doc:docs:a.md:intro", "docs", "a.md", None);
+        assert!(coordinate_refusal(&legacy).contains("@repo/"));
+    }
+
+    #[test]
+    fn a_connector_item_names_the_page_its_id_names_and_a_base_url() {
+        let item = with_coordinates(
+            "ingest:doc:confluence:12345:intro",
+            "confluence:ENG",
+            "12345",
+            Some("https://wiki.example.com"),
+        );
+        let plan = plan_batch_item(&item).unwrap();
+        assert_eq!(
+            plan.coordinates.get("_coord_base_url"),
+            Some(&Value::String("https://wiki.example.com".into()))
+        );
+
+        let wrong_page = with_coordinates(
+            "ingest:doc:confluence:99:intro",
+            "confluence:ENG",
+            "12345",
+            Some("https://wiki.example.com"),
+        );
+        assert!(coordinate_refusal(&wrong_page).contains("not the page"));
+        let no_collection = with_coordinates(
+            "ingest:doc:confluence:12345:intro",
+            "confluence",
+            "12345",
+            Some("https://wiki.example.com"),
+        );
+        assert!(coordinate_refusal(&no_collection).contains("source_collection"));
+    }
+
+    #[test]
+    fn coordinates_are_bound_to_the_item_they_ride_on() {
+        // A path-form ID names both the source and the path, so the path must match too.
+        let wrong_path = with_coordinates("ingest:doc:@corpus/wiki:a.md:intro", "@corpus/wiki", "b.md", None);
+        assert!(coordinate_refusal(&wrong_path).contains("path"));
+        let right = with_coordinates(
+            "ingest:doc:@corpus/wiki:sub/a.md:intro",
+            "@corpus/wiki",
+            "sub/a.md",
+            None,
+        );
+        assert!(plan_batch_item(&right).is_ok());
+        // A path that only starts like the ID's path is a different path.
+        let prefix_only = with_coordinates("ingest:doc:@corpus/wiki:sub/a.md:intro", "@corpus/wiki", "sub", None);
+        assert!(plan_batch_item(&prefix_only).is_err());
+
+        // An item that is no document chunk takes no coordinates, for a doc source and a connector alike.
+        for id in ["ingest:commit:abc123", "ingest:run:x:alice"] {
+            let doc = with_coordinates(id, "@corpus/wiki", "a.md", None);
+            assert!(coordinate_refusal(&doc).contains("ingest:doc:"), "{id}");
+            let connector = with_coordinates(id, "confluence:ENG", "1", Some("https://wiki.example.com"));
+            assert!(coordinate_refusal(&connector).contains("ingest:doc:"), "{id}");
+        }
+
+        // A connector's coordinates cannot land on a doc chunk, whether the source or the ID names a repo or corpus.
+        let on_doc_chunk = with_coordinates(
+            "ingest:doc:@corpus/wiki:a.md:intro",
+            "confluence:ENG",
+            "a.md",
+            Some("https://wiki.example.com"),
+        );
+        assert!(coordinate_refusal(&on_doc_chunk).contains("cannot name a repo or corpus"));
+        let scoped_system = with_coordinates(
+            "ingest:doc:@corpus/wiki:a.md:intro",
+            "@corpus/wiki:ENG",
+            "a.md",
+            Some("https://wiki.example.com"),
+        );
+        assert!(coordinate_refusal(&scoped_system).contains("cannot name a repo or corpus"));
+        // The ID's first segment must be the source's system.
+        let other_system = with_coordinates(
+            "ingest:doc:mediawiki:12345:intro",
+            "confluence:ENG",
+            "12345",
+            Some("https://wiki.example.com"),
+        );
+        assert!(coordinate_refusal(&other_system).contains("not the page"));
+    }
+
+    #[test]
+    fn coordinates_are_checked_for_shape() {
+        let id = "ingest:doc:@corpus/wiki:a.md:intro";
+        for (source, path) in [
+            ("", "a.md"),
+            ("@corpus/wiki", ""),
+            ("@corpus/wiki", " a.md"),
+            ("@corpus/wiki", "a\nb"),
+        ] {
+            let item = with_coordinates(id, source, path, None);
+            assert!(plan_batch_item(&item).is_err(), "{source:?} {path:?}");
+        }
+        let long = "a".repeat(MAX_COORDINATE_BYTES + 1);
+        assert!(coordinate_refusal(&with_coordinates(id, "@corpus/wiki", &long, None)).contains("byte cap"));
+        // An item with no coordinates plans none.
+        assert!(
+            plan_batch_item(&batch_item(serde_json::json!({})))
+                .unwrap()
+                .coordinates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_single_add_refuses_coordinates() {
+        // The coordinates check runs before the metadata `canonical_id`, which a single add refuses on its own.
+        let request = with_coordinates("ingest:doc:@corpus/wiki:a.md:intro", "@corpus/wiki", "a.md", None);
+        let err = validate_single_add(&request).unwrap_err().to_string();
+        assert!(err.contains("add-batch"), "{err}");
     }
 
     #[test]
@@ -903,6 +1173,7 @@ mod tests {
             infer: None,
             decree_strength: None,
             write_revision: None,
+            coordinates: None,
         }
     }
 

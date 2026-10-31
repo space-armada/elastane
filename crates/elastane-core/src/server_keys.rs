@@ -23,6 +23,27 @@ pub const SYNC_EDGES_COMPLETE: &str = "_sync_edges_complete";
 /// live span runs from `inserted_at` to `retired_at`.
 pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at", "inserted_at", SYNC_EDGES_COMPLETE];
 
+/// The source identity a document chunk belongs to. A doc chunk holds the first segment of its repo or corpus ID. A
+/// connector chunk holds `{source_system}:{source_collection}`.
+pub const COORDINATE_SOURCE_KEY: &str = "_coord_source";
+
+/// The chunk's path within its source. A doc chunk holds the source-relative path. A connector chunk holds the page ID.
+pub const COORDINATE_PATH_KEY: &str = "_coord_path";
+
+/// The normalized base URL of the connector that fetched the chunk. A doc chunk has none.
+pub const COORDINATE_BASE_URL_KEY: &str = "_coord_base_url";
+
+/// Keys that place a chunk in its source.
+///
+/// The client names the coordinates and the server writes them, so a caller cannot set them as metadata. They are left
+/// out of the unchanged-content diff and refreshed in place on every send, as the ingestion stamp is. A write that
+/// names none carries the stored values.
+pub const COORDINATE_KEYS: &[&str] = &[COORDINATE_SOURCE_KEY, COORDINATE_PATH_KEY, COORDINATE_BASE_URL_KEY];
+
+/// The version of the coordinate format. A skip record or a connector state written under an older version is read as
+/// changed, so the pages it covers are sent again once and gain the coordinates.
+pub const COORDINATE_SCHEMA_VERSION: u32 = 1;
+
 /// Other server-written keys. A write carries them unless the request names a
 /// value.
 pub const OTHER_SERVER_KEYS: &[&str] = &[
@@ -61,6 +82,8 @@ pub enum ServerKeyClass {
     IngestionStamp,
     /// Written by the secret scanner.
     SecretScan,
+    /// Places a chunk in its source. Carried unless the request names a value.
+    Coordinates,
     /// Dropped by every write.
     NeverCarried,
     /// Carried forward unless the request names a value.
@@ -75,6 +98,8 @@ pub fn server_key_class(key: &str) -> Option<ServerKeyClass> {
         Some(ServerKeyClass::BodyDerived)
     } else if INGESTION_STAMP_KEYS.contains(&key) {
         Some(ServerKeyClass::IngestionStamp)
+    } else if COORDINATE_KEYS.contains(&key) {
+        Some(ServerKeyClass::Coordinates)
     } else if NEVER_CARRIED_KEYS.contains(&key) {
         Some(ServerKeyClass::NeverCarried)
     } else if key.starts_with(SECRET_SCAN_KEY_PREFIX) {
@@ -114,6 +139,9 @@ mod tests {
         for key in NEVER_CARRIED_KEYS {
             assert_eq!(server_key_class(key), Some(ServerKeyClass::NeverCarried));
         }
+        for key in COORDINATE_KEYS {
+            assert_eq!(server_key_class(key), Some(ServerKeyClass::Coordinates));
+        }
         for key in OTHER_SERVER_KEYS {
             assert_eq!(server_key_class(key), Some(ServerKeyClass::Other));
         }
@@ -124,6 +152,16 @@ mod tests {
         assert_eq!(server_key_class("inserted_at"), Some(ServerKeyClass::NeverCarried));
         assert!(is_server_written_key("inserted_at"));
         assert!(!is_recomputed_key("inserted_at"));
+    }
+
+    #[test]
+    fn coordinates_are_reserved_keys_the_ingestion_stamp_does_not_cover() {
+        for key in COORDINATE_KEYS {
+            assert!(is_server_written_key(key), "{key}");
+            assert!(!INGESTION_STAMP_KEYS.contains(key), "{key}");
+            assert!(key.starts_with(RESERVED_KEY_PREFIX), "{key}");
+            assert!(!is_recomputed_key(key), "{key}");
+        }
     }
 
     #[test]

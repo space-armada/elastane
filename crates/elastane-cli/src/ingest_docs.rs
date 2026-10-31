@@ -15,7 +15,8 @@ use elastane_core::{LayerId, mint_doc_page_key};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
     CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, UpsertOutcome,
+    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile,
+    SourceCoordinates, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
@@ -24,11 +25,11 @@ use crate::git_tree::{self, UncommittedFile};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
 use crate::page_links;
-use crate::project_config;
+use crate::project_config::{self, CorpusRoot};
 use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
     HEADING_PATH_LIST_KEY, SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata_with_alias,
-    frontmatter_passthrough, path_alias, resolve_frontmatter_identity,
+    doc_coordinates, frontmatter_passthrough, path_alias, resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
@@ -596,6 +597,19 @@ struct DocKeying {
     path_root: PathBuf,
     /// The `--directory`. The legacy page's path is measured from it, whatever the form.
     directory: PathBuf,
+    /// Where the corpus's root lies. Only a corpus-form run reads it.
+    corpus_root: CorpusRoot,
+}
+
+/// Whether a run's source has a root that its files' paths can be measured from.
+///
+/// A source with a fixed root gives each file one source-relative path whatever `--directory` was. Chunks of such a
+/// source carry coordinates, and a run over it can record a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceRoot {
+    Fixed,
+    /// The source has no fixed root. The reason says what to change.
+    Unrooted(String),
 }
 
 impl DocKeying {
@@ -606,6 +620,7 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: directory.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
         }
     }
 
@@ -616,6 +631,7 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: toplevel.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
         }
     }
 
@@ -626,6 +642,54 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: directory.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
+        }
+    }
+
+    /// The same keying with the corpus root the config files give. Only a corpus-form run reads it.
+    fn rooted_at(mut self, corpus_root: CorpusRoot) -> Self {
+        self.corpus_root = corpus_root;
+        self
+    }
+
+    /// Whether the source has a fixed root.
+    ///
+    /// A repo's root is its git toplevel. A corpus's is the directory whose `.elastane.toml` names it, and a corpus named
+    /// only on the command line, or by two files, has none. A legacy-form source names no source at all.
+    fn source_root(&self) -> SourceRoot {
+        match self.form {
+            DocIdForm::Repo => SourceRoot::Fixed,
+            DocIdForm::Corpus => match self.corpus_root.unrooted_reason() {
+                None => SourceRoot::Fixed,
+                Some(reason) => SourceRoot::Unrooted(reason),
+            },
+            DocIdForm::Legacy => SourceRoot::Unrooted(
+                "it has no repo identity or corpus name. Pass `--repo-name`, or name the corpus in `.elastane.toml`"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Whether this run's chunks carry source coordinates, and its skip entries the coordinate version.
+    fn records_coordinates(&self) -> bool {
+        self.source_root() == SourceRoot::Fixed
+    }
+
+    /// The coordinates of a file, given its source-relative path, or `None` when the source has no fixed root.
+    fn coordinates(&self, source_relative_path: &str) -> Option<SourceCoordinates> {
+        self.records_coordinates()
+            .then(|| doc_coordinates(&self.first_segment, source_relative_path))
+    }
+
+    /// A note for the user when a named corpus has no fixed root, so its chunks carry no coordinates and a run over it
+    /// can record no listing. A legacy-form run needs no note, since it names no source.
+    fn unrooted_corpus_note(&self) -> Option<String> {
+        match (&self.form, self.source_root()) {
+            (DocIdForm::Corpus, SourceRoot::Unrooted(reason)) => Some(format!(
+                "note: corpus `{}` records no source coordinates and no deletion listing, because {reason}",
+                self.first_segment.trim_start_matches(CORPUS_MARKER)
+            )),
+            _ => None,
         }
     }
 
@@ -870,6 +934,9 @@ fn build_source_document(
 
     // `source_dir` holds the first segment of the path form, which is what the doc IDs and the skip key start with.
     // The collection stays the plain directory name.
+    // The coordinates name the source and the file's path from its root, which a page-ID file has too, since its ID
+    // carries neither.
+    let coordinates = keying.coordinates(&relative_path_str);
     let mut doc = SourceDocument {
         source_system: resolved_system,
         source_collection: keying.legacy_dir.clone(),
@@ -878,6 +945,7 @@ fn build_source_document(
         title: identity.title,
         source_dir: keying.first_segment.clone(),
         relative_path: relative_path_str,
+        coordinates,
         updated_at: None,
         revision_id: None,
         content_hash: content_hash.to_string(),
@@ -1027,6 +1095,7 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites
                     infer: Some(false),
                     decree_strength: None,
                     write_revision: None,
+                    coordinates: doc.coordinates.clone(),
                 });
             }
         }
@@ -1176,6 +1245,9 @@ enum SkipSet {
         /// Doc key, then relative path, then the alias form the file was chunked with. `None` when the target does not
         /// record forms, so the form of an entry is not compared.
         forms: Option<BTreeMap<String, BTreeMap<String, String>>>,
+        /// Doc key, then relative path, then the coordinate version the file was sent with. `None` when the target
+        /// does not record versions, so a missing version is not a change.
+        coordinate_versions: Option<BTreeMap<String, BTreeMap<String, u32>>>,
     },
 }
 
@@ -1185,17 +1257,42 @@ impl SkipSet {
         Self::Held {
             hashes: BTreeMap::new(),
             forms: None,
+            coordinate_versions: None,
         }
     }
 
     /// The target's entries as the server or the local registry served them.
     ///
     /// With `forms_recorded`, the target records the alias form of each page-ID file, and an entry without one is read
-    /// as a different form.
-    fn held(state: &elastane_protocol::CatchUpState, forms_recorded: bool) -> Self {
+    /// as a different form. With `versions_recorded`, it records the coordinate version of each file, and an entry
+    /// without one or with an older one is read as changed.
+    fn held(state: &elastane_protocol::CatchUpState, forms_recorded: bool, versions_recorded: bool) -> Self {
         Self::Held {
             hashes: state.doc_skip.clone(),
             forms: forms_recorded.then(|| state.doc_skip_forms.clone()),
+            coordinate_versions: versions_recorded.then(|| state.doc_skip_coordinate_versions.clone()),
+        }
+    }
+
+    /// Whether a file's entry was sent with the current coordinate version, or the target does not say.
+    ///
+    /// A file written before coordinates existed has no version, and one written under an older format has a lower
+    /// one. Either is sent again once, so it gains the current coordinates. The server skips unchanged files before
+    /// they reach it, so without this the backlog would never gain them.
+    fn has_current_coordinates(&self, key: &str, relative_path: &str) -> bool {
+        match self {
+            Self::Client(_)
+            | Self::Held {
+                coordinate_versions: None,
+                ..
+            } => true,
+            Self::Held {
+                coordinate_versions: Some(versions),
+                ..
+            } => versions
+                .get(key)
+                .and_then(|held| held.get(relative_path))
+                .is_some_and(|version| *version >= elastane_core::COORDINATE_SCHEMA_VERSION),
         }
     }
 
@@ -1325,7 +1422,8 @@ struct Scan {
 /// Filter files to only those whose content hash differs from what the run already holds, and list them all.
 ///
 /// A page-ID file also counts as changed when its entry holds a different alias form than this run mints, since its
-/// chunks carry the old one.
+/// chunks carry the old one. A file of a source with a fixed root counts as changed too when its entry was sent with an
+/// older coordinate version, or with none, so its chunks gain the coordinates.
 ///
 /// With `head` set, a file's content is its committed content, and a file that is not in it is skipped.
 fn filter_changed(
@@ -1353,7 +1451,8 @@ fn filter_changed(
         scan.listing.push(migrated_file(keying, path, source_system, &content));
         let is_page_id = source_system.is_some() && content_has_page_id(&content);
         let current = skip.hash_of(&key, &rel) == Some(hash.as_str())
-            && (!is_page_id || skip.has_form(&key, &rel, &keying.first_segment));
+            && (!is_page_id || skip.has_form(&key, &rel, &keying.first_segment))
+            && (!keying.records_coordinates() || skip.has_current_coordinates(&key, &rel));
         if !current {
             scan.changed.push((path.clone(), content, hash));
         }
@@ -1594,6 +1693,11 @@ pub(crate) fn run(
         None => RepoIdentity::Unknown("the directory is outside git".to_string()),
     };
 
+    // The corpus root decides whether a corpus's chunks can carry source-relative paths. It is the nearest
+    // `.elastane.toml` that sets the corpus name, and it only serves coordinates and listings. Every other setting still
+    // comes from the file `plan_run` picked.
+    let corpus_root = project_config::find_corpus_root(&directory);
+
     // The target layer's registration holds the skip entries of the keys this run may write under. The query goes out
     // before the route resolves, so it names the keys of every form the run might mint.
     let catch_up_query = CatchUpQuery {
@@ -1627,12 +1731,15 @@ pub(crate) fn run(
                 resolved_source_system.as_deref(),
                 true,
                 shared_tier(identity_target, target),
-            )?;
+            )?
+            .rooted_at(corpus_root);
+            announce_unrooted_corpus(&keying, json);
 
             // A resolved local route keeps its skip entries in the local registry.
             let held = route.as_ref().map(|route| &route.catch_up);
             // A local registry always records the alias form of a page-ID file.
-            let skip = skip_set(mode, held, true, &state_path);
+            // It records the coordinate version too.
+            let skip = skip_set(mode, held, true, true, &state_path);
             let inputs = DocInputs {
                 keying: &keying,
                 source_system: resolved_source_system.as_deref(),
@@ -1744,14 +1851,22 @@ pub(crate) fn run(
                     resolved_source_system.as_deref(),
                     route.repo_scoped_doc_ids && route.server_holds_state(),
                     shared_tier(route.identity_target, route.target.as_ref()),
-                )?;
+                )?
+                .rooted_at(corpus_root);
+                announce_unrooted_corpus(&keying, json);
 
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
                 // the run keeps its client file and never touches the server's records.
                 let held = route
                     .server_holds_state()
                     .then(|| route.catch_up.clone().unwrap_or_default());
-                let skip = skip_set(mode, held.as_ref(), route.retires_identity_forms, &state_path);
+                let skip = skip_set(
+                    mode,
+                    held.as_ref(),
+                    route.retires_identity_forms,
+                    route.source_coordinates,
+                    &state_path,
+                );
                 let inputs = DocInputs {
                     keying: &keying,
                     source_system: resolved_source_system.as_deref(),
@@ -1828,17 +1943,19 @@ pub(crate) fn run(
 /// A bulk run skips nothing. A catch-up run skips what the target holds, which is the server's or the local registry's
 /// skip entries once the route resolved. Against a server that predates routing it is the client file.
 ///
-/// `forms_recorded` says the target records the alias form of a page-ID file's entry.
+/// `forms_recorded` says the target records the alias form of a page-ID file's entry. `versions_recorded` says it
+/// records the coordinate version of an entry.
 fn skip_set(
     mode: IngestMode,
     held: Option<&elastane_protocol::CatchUpState>,
     forms_recorded: bool,
+    versions_recorded: bool,
     state_path: &Path,
 ) -> SkipSet {
     match (mode, held) {
         (IngestMode::Bulk, Some(_)) => SkipSet::held_empty(),
         (IngestMode::Bulk, None) => SkipSet::Client(DocState::default()),
-        (IngestMode::CatchUp, Some(state)) => SkipSet::held(state, forms_recorded),
+        (IngestMode::CatchUp, Some(state)) => SkipSet::held(state, forms_recorded, versions_recorded),
         (IngestMode::CatchUp, None) => SkipSet::Client(load_doc_state(state_path)),
     }
 }
@@ -1979,6 +2096,16 @@ struct Extras<'a> {
 /// The shared tier a run writes, when its target is not the principal's own layer.
 fn shared_tier(identity_target: bool, target: Option<&TargetReport>) -> Option<&str> {
     (!identity_target).then(|| target.map_or("shared", |target| target.tier.as_str()))
+}
+
+/// Tells the user, in text mode, that a named corpus has no fixed root.
+fn announce_unrooted_corpus(keying: &DocKeying, json: bool) {
+    if json {
+        return;
+    }
+    if let Some(note) = keying.unrooted_corpus_note() {
+        println!("{note}");
+    }
 }
 
 /// Tells the user what the form migration found or did, in text mode.
@@ -2560,6 +2687,9 @@ fn chunk_total(doc: &SourceDocument) -> usize {
 ///
 /// With `with_forms`, a page-ID file also names the first segment of the path-form key its chunks were minted with,
 /// which the target records beside the hash. A target that does not record it must not be sent the field.
+///
+/// A file whose chunks carry coordinates also names the coordinate version. A target that does not record it must not be
+/// sent the field either.
 fn doc_file_entries(docs: &[&SourceDocument], with_forms: bool) -> Vec<DocFileDone> {
     let mut first_item = 0usize;
     let mut entries = Vec::new();
@@ -2574,6 +2704,11 @@ fn doc_file_entries(docs: &[&SourceDocument], with_forms: bool) -> Vec<DocFileDo
                 first_item,
                 item_count,
                 alias_form: (with_forms && doc.source_page_id.is_some()).then(|| doc.source_dir.clone()),
+                // The chunks carry coordinates, so the target may record that this file gained them.
+                coordinate_version: doc
+                    .coordinates
+                    .is_some()
+                    .then_some(elastane_core::COORDINATE_SCHEMA_VERSION),
             });
         }
         first_item += item_count;
@@ -2733,7 +2868,7 @@ pub(crate) async fn persist_documents_remote(
     }
 
     let keep_files_whole = record_files && route.server_holds_state();
-    for batch in plan_doc_batches(
+    for mut batch in plan_doc_batches(
         prepared,
         REMOTE_BATCH_SIZE,
         REMOTE_BATCH_MAX_BYTES,
@@ -2741,6 +2876,15 @@ pub(crate) async fn persist_documents_remote(
         route.scans_cites,
         route.retires_identity_forms,
     ) {
+        // A server that does not write coordinates would refuse the field, so it never sees one.
+        if !route.source_coordinates {
+            for item in &mut batch.items {
+                item.coordinates = None;
+            }
+            for file in &mut batch.files {
+                file.coordinate_version = None;
+            }
+        }
         let request = MemoryAddBatchRequest {
             items: batch.items,
             ingestion_run: Some(ingestion_run.clone()),
@@ -3356,6 +3500,30 @@ mod tests {
         SkipSet::Held {
             hashes: map,
             forms: None,
+            coordinate_versions: None,
+        }
+    }
+
+    /// Entries from a target that records coordinate versions: `(key, path, hash, version)`.
+    fn held_with_versions(entries: &[(&str, &str, &str, Option<u32>)]) -> SkipSet {
+        let mut hashes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut versions: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        for (key, path, hash, version) in entries {
+            hashes
+                .entry(key.to_string())
+                .or_default()
+                .insert(path.to_string(), hash.to_string());
+            if let Some(version) = version {
+                versions
+                    .entry(key.to_string())
+                    .or_default()
+                    .insert(path.to_string(), *version);
+            }
+        }
+        SkipSet::Held {
+            hashes,
+            forms: None,
+            coordinate_versions: Some(versions),
         }
     }
 
@@ -3378,6 +3546,7 @@ mod tests {
         SkipSet::Held {
             hashes,
             forms: Some(forms),
+            coordinate_versions: None,
         }
     }
 
@@ -4545,6 +4714,177 @@ mod tests {
             assert_eq!(key, first_segment);
             assert_eq!(doc_skip_key_for_content(&keying, Some("wiki"), GUIDE), first_segment);
         }
+    }
+
+    // ── source coordinates ──────────────────────────────────────────
+
+    fn coords(doc: &SourceDocument) -> Option<(&str, &str)> {
+        doc.coordinates.as_ref().map(|c| (c.source.as_str(), c.path.as_str()))
+    }
+
+    #[test]
+    fn a_repo_chunk_carries_the_repo_and_the_toplevel_relative_path_whatever_directory_was_passed() {
+        let from_docs = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        let from_root = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        assert_eq!(coords(&from_docs), Some(("@repo/github.com/o/web", "docs/guide.md")));
+        assert_eq!(coords(&from_docs), coords(&from_root));
+        assert_eq!(from_docs.coordinates.as_ref().unwrap().base_url, None);
+    }
+
+    #[test]
+    fn a_page_id_chunk_joins_its_source_through_the_coordinates() {
+        let content = "---\npage_id: P-1\n---\n# Guide\n\nbody\n";
+        let from_docs = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            "/work/web/docs/guide.md",
+            content,
+        );
+        let from_root = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/docs/guide.md",
+            content,
+        );
+        // Its ID names the source system and the page ID, and neither names the repo.
+        assert_eq!(first_id(&from_docs), "ingest:doc:wiki:P-1:guide");
+        assert_eq!(coords(&from_docs), Some(("@repo/github.com/o/web", "docs/guide.md")));
+        assert_eq!(coords(&from_docs), coords(&from_root));
+
+        // A moved file keeps its ID and takes the new path.
+        let moved = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/guides/guide.md",
+            content,
+        );
+        assert_eq!(first_id(&moved), first_id(&from_docs));
+        assert_eq!(coords(&moved), Some(("@repo/github.com/o/web", "guides/guide.md")));
+    }
+
+    #[test]
+    fn a_rooted_corpus_chunk_carries_the_corpus_and_the_root_relative_path() {
+        let keying = DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Directory);
+        let doc = doc_in(&keying, "/notes/sub/a.md", GUIDE);
+        assert_eq!(coords(&doc), Some(("@corpus/wiki", "sub/a.md")));
+        assert_eq!(keying.unrooted_corpus_note(), None);
+    }
+
+    #[test]
+    fn a_corpus_without_a_fixed_root_and_a_legacy_source_carry_no_coordinates() {
+        let named_on_the_command_line =
+            DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Unnamed);
+        let doc = doc_in(&named_on_the_command_line, "/notes/a.md", GUIDE);
+        assert_eq!(coords(&doc), None);
+        assert!(!named_on_the_command_line.records_coordinates());
+        let note = named_on_the_command_line.unrooted_corpus_note().unwrap();
+        assert!(
+            note.contains("corpus `wiki`") && note.contains(".elastane.toml"),
+            "{note}"
+        );
+
+        let nested = DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Nested {
+            ancestor: PathBuf::from("/.elastane.toml"),
+        });
+        assert_eq!(coords(&doc_in(&nested, "/notes/a.md", GUIDE)), None);
+        assert!(nested.unrooted_corpus_note().unwrap().contains("/.elastane.toml"));
+
+        // A legacy-form source names no source, and its summary stays as it was.
+        let legacy = DocKeying::legacy("docs", Path::new("/work/docs"));
+        assert_eq!(coords(&doc_in(&legacy, "/work/docs/a.md", GUIDE)), None);
+        assert!(matches!(legacy.source_root(), SourceRoot::Unrooted(_)));
+        assert_eq!(legacy.unrooted_corpus_note(), None);
+    }
+
+    #[test]
+    fn every_chunk_of_a_document_carries_its_coordinates_and_its_file_entry_names_the_version() {
+        let keying = repo_keying("github.com/o/web", "/work/web", "/work/web/docs");
+        let doc = doc_in(&keying, "/work/web/docs/guide.md", "# One\n\na\n\n# Two\n\nb\n");
+        let items = source_documents_to_items(std::slice::from_ref(&doc), false);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            let carried = item.coordinates.as_ref().unwrap();
+            assert_eq!(carried.source, "@repo/github.com/o/web");
+            assert_eq!(carried.path, "docs/guide.md");
+            // They ride outside the metadata a caller may set.
+            assert!(
+                item.metadata
+                    .as_ref()
+                    .unwrap()
+                    .keys()
+                    .all(|key| !elastane_core::COORDINATE_KEYS.contains(&key.as_str())),
+                "the coordinates must not be metadata"
+            );
+        }
+        let files = doc_file_entries(&[&doc], true);
+        assert_eq!(
+            files[0].coordinate_version,
+            Some(elastane_core::COORDINATE_SCHEMA_VERSION)
+        );
+
+        let legacy = doc_in(
+            &DocKeying::legacy("docs", Path::new("/work/docs")),
+            "/work/docs/a.md",
+            GUIDE,
+        );
+        assert!(
+            source_documents_to_items(std::slice::from_ref(&legacy), false)[0]
+                .coordinates
+                .is_none()
+        );
+        assert_eq!(doc_file_entries(&[&legacy], true)[0].coordinate_version, None);
+    }
+
+    #[test]
+    fn a_file_is_changed_until_its_entry_holds_the_current_coordinate_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let plain = docs.join("plain.md");
+        fs::write(&plain, GUIDE).unwrap();
+        let hash = hash_content(GUIDE);
+        let repo = DocKeying::repo("github.com/o/web", "docs", dir.path(), &docs);
+        let key = "@repo/github.com/o/web";
+        let changed = |keying: &DocKeying, skip: &SkipSet| {
+            !filter_changed(std::slice::from_ref(&plain), keying, skip, None, None)
+                .changed
+                .is_empty()
+        };
+        let current = elastane_core::COORDINATE_SCHEMA_VERSION;
+
+        // The entry was sent with this version.
+        assert!(!changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, Some(current))])
+        ));
+        // The entry predates coordinates, so the unchanged file is sent again once.
+        assert!(changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, None)])
+        ));
+        // The entry was sent under an older format.
+        assert!(changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, Some(current - 1))])
+        ));
+        // A target that records no versions would otherwise be sent every file on every run.
+        assert!(!changed(&repo, &held(&[(key, "docs/plain.md", &hash)])));
+        // A source whose chunks carry no coordinates has nothing to gain from a second send.
+        let legacy = DocKeying::legacy("docs", &docs);
+        assert!(!changed(
+            &legacy,
+            &held_with_versions(&[("docs", "plain.md", &hash, None)])
+        ));
+        let unrooted = DocKeying::corpus("wiki", "docs", &docs).rooted_at(CorpusRoot::Unnamed);
+        assert!(!changed(
+            &unrooted,
+            &held_with_versions(&[("@corpus/wiki", "plain.md", &hash, None)])
+        ));
     }
 
     fn setup_for(toplevel: Option<&str>) -> RunSetup {

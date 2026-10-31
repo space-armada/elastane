@@ -145,6 +145,7 @@ mod tests {
                 content_hash: "h".to_string(),
                 frontmatter: BTreeMap::new(),
                 sections: vec![],
+                coordinates: None,
             })
         }
     }

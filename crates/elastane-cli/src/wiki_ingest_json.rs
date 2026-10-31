@@ -192,6 +192,8 @@ fn document_to_source(doc: FromJsonDocument) -> CliResult<SourceDocument> {
         content_hash,
         frontmatter,
         sections,
+        // The hatch names no connector base URL, so its chunks carry no coordinates.
+        coordinates: None,
     };
     assign_canonical_ids(&mut source)?;
     Ok(source)

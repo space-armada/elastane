@@ -235,6 +235,31 @@ pub struct MemoryAddRequest {
     /// The write contract revision the client expects. See [`WRITE_REVISION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_revision: Option<u32>,
+    /// Where the item sits in its source. Only add-batch accepts it, and the server writes it as server keys. Omitted,
+    /// never null, so a server that predates coordinates never sees the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<SourceCoordinates>,
+}
+
+/// Where a document chunk sits in its source.
+///
+/// It rides outside `metadata`, which a caller may not use for server-written keys. The server checks it against the
+/// item's ID and writes it to the chunk, then refreshes it in place on every send.
+///
+/// A doc chunk names its repo or corpus and its path within it. A connector chunk names its source system and
+/// collection, its page ID, and the connector's normalized base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCoordinates {
+    /// A doc source is the first segment of its doc IDs, marker included, such as `@repo/github.com/org/web`. A
+    /// connector source is `{source_system}:{source_collection}`.
+    pub source: String,
+    /// A doc source's path is relative to its git toplevel or its corpus root. A connector source's is the page ID.
+    pub path: String,
+    /// The connector's base URL, lowercased in scheme and host and without a trailing slash. Set only for a connector
+    /// chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1370,6 +1395,13 @@ pub struct CatchUpState {
     /// read it ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub doc_skip_forms: BTreeMap<String, BTreeMap<String, String>>,
+    /// For each requested doc key, the coordinate version of the files whose chunks were sent with coordinates, by
+    /// relative path.
+    ///
+    /// A file with no entry here was recorded before coordinates existed, so a run that writes them reads it as
+    /// changed. A client that does not read it ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub doc_skip_coordinate_versions: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 /// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
@@ -1407,6 +1439,14 @@ pub struct RouteResolveResponse {
     /// `false`, so the client sends the narrower shape or none.
     #[serde(default)]
     pub retires_identity_forms: bool,
+    /// Whether the server writes the source coordinates an item carries, and records the coordinate version of each
+    /// skip entry.
+    ///
+    /// A client sends coordinates and the version only when this is true. A response without the field reads as
+    /// `false`, so an older server never sees a field it would refuse, and the client does not read a missing version as
+    /// a change.
+    #[serde(default)]
+    pub source_coordinates: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1445,6 +1485,10 @@ pub struct DocFileDone {
     /// server that retires identity forms. The server records it beside the hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_form: Option<String>,
+    /// The coordinate version the file's chunks were sent with. Set only against a server that records coordinates. The
+    /// server refuses it unless every chunk of the file carries coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_version: Option<u32>,
 }
 
 /// Why the write to the routed layer is allowed.
@@ -4089,6 +4133,56 @@ mod tests {
         assert!(with.repo_scoped_doc_ids);
         assert!(with.scans_cites);
         assert!(with.retires_identity_forms);
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_writes_coordinates_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" }
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(!absent.source_coordinates);
+        let mut with = base;
+        with["source_coordinates"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .source_coordinates
+        );
+    }
+
+    #[test]
+    fn coordinates_ride_outside_metadata_and_are_omitted_when_absent() {
+        let item = |coordinates: Option<SourceCoordinates>| MemoryAddRequest {
+            content: "c".to_owned(),
+            canonical_id: None,
+            layer_id: None,
+            actor: "a".to_owned(),
+            memory_type: None,
+            metadata: None,
+            infer: None,
+            decree_strength: None,
+            write_revision: None,
+            coordinates,
+        };
+        // A client that has none sends no field, so a server that predates it never sees one.
+        assert!(serde_json::to_value(item(None)).unwrap().get("coordinates").is_none());
+
+        let coordinates = SourceCoordinates {
+            source: "@repo/github.com/o/r".to_owned(),
+            path: "docs/a.md".to_owned(),
+            base_url: None,
+        };
+        let json = serde_json::to_value(item(Some(coordinates.clone()))).unwrap();
+        assert_eq!(json["coordinates"]["path"], "docs/a.md");
+        assert!(json["coordinates"].get("base_url").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<MemoryAddRequest>(json).unwrap().coordinates,
+            Some(coordinates)
+        );
+
+        let bad = serde_json::json!({ "source": "s", "path": "p", "extra": 1 });
+        assert!(serde_json::from_value::<SourceCoordinates>(bad).is_err());
     }
 
     #[test]

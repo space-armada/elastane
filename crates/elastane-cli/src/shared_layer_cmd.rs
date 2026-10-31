@@ -600,6 +600,7 @@ mod tests {
                         entry: elastane_core::DocSkipEntry {
                             hash: "h".to_string(),
                             form: None,
+                            coordinate_version: None,
                         },
                     }],
                 )

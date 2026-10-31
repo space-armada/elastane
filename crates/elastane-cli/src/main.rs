@@ -4571,10 +4571,23 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         reason: format!("failed to create tokio runtime: {e}"),
     })?;
     let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
+    // A state older than the current coordinate version is a reason to fetch every page only when the target will
+    // write the coordinates. A state that is current needs no answer.
+    let records_coordinates = prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION
+        || connectors::runner::target_records_coordinates(Some(&instance_str), config_path, &route_flags);
     // MediaWiki lists its whole source every run, so the listing is complete and
     // the next state is rebuilt from it (a page gone from the source drops out).
-    let (planned, next_state) =
-        connectors::runner::plan_fetches(&summaries, mode, &prev_state, connectors::runner::StatePolicy::Rebuild);
+    let (planned, mut next_state) = connectors::runner::plan_fetches(
+        &summaries,
+        mode,
+        &prev_state,
+        connectors::runner::StatePolicy::Rebuild,
+        records_coordinates,
+    );
 
     if run.dry_run {
         drop(runtime);
@@ -4607,11 +4620,7 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         "mediawiki".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
-    let route_flags = ingest_route::RouteFlags {
-        branch: None,
-        target_tier: run.target_tier,
-    };
-    connectors::runner::ingest_documents(
+    let wrote_coordinates = connectors::runner::ingest_documents(
         &docs,
         Some(&instance_str),
         config_path,
@@ -4620,6 +4629,11 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         run.json,
     )?;
 
+    // Every listed page was fetched when the state was older than the current coordinate version and the target was
+    // known to write coordinates. Only then can the state claim the current version, and only if the ingest wrote them.
+    if wrote_coordinates && records_coordinates {
+        next_state.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
+    }
     // Persist sync state only after the ingest succeeded.
     connectors::state::save_connector_state(&state_path, &next_state)
 }
@@ -4723,8 +4737,18 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
     // window and merges onto prior state (an out-of-window page is preserved, not
     // pruned). A fresh or wiped cache, or a bulk run, lists the whole space and
     // rebuilds state from it — the disposable-cache fallback that stays idempotent.
+    // State written under an older coordinate version lists the whole space too, since
+    // every page must be sent again once, not only the ones in the window. That holds only
+    // when the target will write the coordinates, so a target that will not changes nothing.
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
+    let state_current = prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION;
+    let records_coordinates =
+        state_current || connectors::runner::target_records_coordinates(Some(&instance_str), config_path, &route_flags);
     let (summaries, policy) = match (mode, prev_state.last_sync) {
-        (SyncMode::CatchUp, Some(last_sync)) => {
+        (SyncMode::CatchUp, Some(last_sync)) if state_current || !records_coordinates => {
             let since = catch_up_window_start(last_sync);
             let summaries = runtime.block_on(connector.list_window_summaries(Some(&since)))?;
             (summaries, StatePolicy::Merge)
@@ -4734,7 +4758,8 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
             (summaries, StatePolicy::Rebuild)
         }
     };
-    let (planned, mut next_state) = connectors::runner::plan_fetches(&summaries, mode, &prev_state, policy);
+    let (planned, mut next_state) =
+        connectors::runner::plan_fetches(&summaries, mode, &prev_state, policy, records_coordinates);
 
     if run.dry_run {
         drop(runtime);
@@ -4766,11 +4791,7 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         "confluence".to_string(),
         if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
     ];
-    let route_flags = ingest_route::RouteFlags {
-        branch: None,
-        target_tier: run.target_tier,
-    };
-    connectors::runner::ingest_documents(
+    let wrote_coordinates = connectors::runner::ingest_documents(
         &report.documents,
         Some(&instance_str),
         config_path,
@@ -4778,6 +4799,13 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         argv_subset,
         run.json,
     )?;
+
+    // A full listing fetched every page, so the state can claim the current coordinate version once the target wrote
+    // the coordinates. A windowed listing fetched only some pages, so it never raises the version. A target not known
+    // to write them when the run planned did not get a forced full fetch, so it does not raise it either.
+    if wrote_coordinates && records_coordinates && matches!(policy, StatePolicy::Rebuild) {
+        next_state.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
+    }
 
     // Stamp the sync time the next catch-up windows from (the connector never reads
     // the clock; the CLI does) and persist state only after the ingest succeeded.
@@ -4893,7 +4921,7 @@ fn cmd_ingest_wiki_from_json(
         branch: None,
         target_tier,
     };
-    connectors::runner::ingest_documents(&docs, instance, config_path, &route_flags, argv_subset, json)
+    connectors::runner::ingest_documents(&docs, instance, config_path, &route_flags, argv_subset, json).map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]

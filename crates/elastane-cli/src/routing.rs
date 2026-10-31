@@ -265,6 +265,8 @@ impl ResolvedRoute {
             scans_cites: true,
             // Every server that resolves a route also runs the widened form-migration step and records alias forms.
             retires_identity_forms: true,
+            // Every server that resolves a route also writes the source coordinates and records skip entry versions.
+            source_coordinates: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

@@ -166,6 +166,12 @@ impl<A: WikiApi> MediaWikiConnector<A> {
             content_hash,
             frontmatter: BTreeMap::new(),
             sections,
+            coordinates: Some(crate::source_document::connector_coordinates(
+                SOURCE_SYSTEM,
+                &self.source_collection,
+                page_id,
+                &self.base_url,
+            )),
         };
         assign_canonical_ids(&mut doc)?;
         Ok(doc)

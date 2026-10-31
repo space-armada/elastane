@@ -32,6 +32,11 @@ pub(crate) struct ConnectorState {
     /// `serde(default)` keeps state files written before this field loadable.
     #[serde(default)]
     pub last_sync: Option<u64>,
+    /// The coordinate version every page in `pages` was last sent with. A state written before coordinates existed
+    /// reads as `0`, and one written under an older format reads lower than the current version. Either way the next
+    /// catch-up fetches every page once, so each gains the current coordinates.
+    #[serde(default)]
+    pub schema_version: u32,
 }
 
 /// Filename for a connector's sync state inside the per-instance cache directory.
@@ -167,6 +172,18 @@ mod tests {
         let state = load_connector_state(&path);
         assert_eq!(state.pages.get("1").map(String::as_str), Some("rev-100"));
         assert_eq!(state.last_sync, None);
+    }
+
+    #[test]
+    fn load_state_without_a_schema_version_reads_as_version_zero() {
+        // A state file written before coordinates existed has no version. It reads as older than any real one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wiki-confluence-eng.json");
+        std::fs::write(&path, r#"{"pages":{"1":"rev-100"},"last_sync":5}"#).unwrap();
+
+        let state = load_connector_state(&path);
+        assert_eq!(state.schema_version, 0);
+        assert!(state.schema_version < elastane_core::COORDINATE_SCHEMA_VERSION);
     }
 
     #[test]

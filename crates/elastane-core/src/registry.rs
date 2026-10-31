@@ -391,6 +391,9 @@ pub struct DocSkipEntry {
     /// The first segment of the `path_alias` the chunks were minted with. `None` for a path-form file, and for an
     /// entry written before the form was recorded.
     pub form: Option<String>,
+    /// The coordinate version the chunks were sent with. `None` for an entry written before coordinates existed, which
+    /// a run that writes coordinates reads as changed.
+    pub coordinate_version: Option<u32>,
 }
 
 /// A skip entry to write: the doc key and relative path it is filed under, and what it holds.
@@ -2150,7 +2153,8 @@ impl LayerRegistry {
         params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
         params.insert("p1".to_owned(), Value::String(key.into()));
         let result = self.db.session().execute_with_params(
-            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) RETURN n.relpath, n.hash, n.form",
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1) \
+             RETURN n.relpath, n.hash, n.form, n.coord_version",
             params,
         )?;
         Ok(result
@@ -2162,6 +2166,10 @@ impl LayerRegistry {
                     DocSkipEntry {
                         hash: value_as_str(&row[1]).unwrap_or_default().to_string(),
                         form: value_as_str(&row[2]).map(str::to_string),
+                        coordinate_version: match &row[3] {
+                            Value::Int64(version) => u32::try_from(*version).ok(),
+                            _ => None,
+                        },
                     },
                 )
             })
@@ -2216,15 +2224,18 @@ impl LayerRegistry {
             }
             existing.insert(relative_path.clone(), entry.clone());
             params.insert("p3".to_owned(), Value::String(entry.hash.as_str().into()));
-            // A missing form is a missing property, so a path-form row stays the shape it always had.
-            let insert = match &entry.form {
-                Some(form) => {
-                    params.insert("p4".to_owned(), Value::String(form.as_str().into()));
-                    "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3, form: $p4})"
-                }
-                None => "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3})",
-            };
-            session.execute_with_params(insert, params)?;
+            // A missing form or version is a missing property, so a row stays the shape it always had.
+            let mut insert = "INSERT (:_DocSkip {layer_id: $p0, key: $p1, relpath: $p2, hash: $p3".to_owned();
+            if let Some(form) = &entry.form {
+                params.insert("p4".to_owned(), Value::String(form.as_str().into()));
+                insert.push_str(", form: $p4");
+            }
+            if let Some(version) = entry.coordinate_version {
+                params.insert("p5".to_owned(), Value::Int64(i64::from(version)));
+                insert.push_str(", coord_version: $p5");
+            }
+            insert.push_str("})");
+            session.execute_with_params(&insert, params)?;
         }
         Ok(records.len())
     }
@@ -4624,8 +4635,30 @@ mod tests {
             entry: DocSkipEntry {
                 hash: hash.to_string(),
                 form: form.map(str::to_string),
+                coordinate_version: None,
             },
         }
+    }
+
+    #[test]
+    fn a_skip_entry_keeps_its_coordinate_version_and_a_new_version_replaces_it() {
+        let (reg, layer) = registry_with_layer("alice");
+        let with_version = |path: &str, version: Option<u32>| {
+            let mut record = skip_record("docs", path, "h1", None);
+            record.entry.coordinate_version = version;
+            record
+        };
+        reg.store_doc_skip(&layer, &[with_version("a.md", Some(1)), with_version("b.md", None)])
+            .unwrap();
+        let held = reg.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(held["a.md"].coordinate_version, Some(1));
+        assert_eq!(held["b.md"].coordinate_version, None, "an old row has no version");
+
+        // The same hash under a newer version is a different entry.
+        reg.store_doc_skip(&layer, &[with_version("b.md", Some(2))]).unwrap();
+        let held = reg.load_doc_skip(&layer, "docs").unwrap();
+        assert_eq!(held["b.md"].coordinate_version, Some(2));
+        assert_eq!(held.len(), 2);
     }
 
     #[test]

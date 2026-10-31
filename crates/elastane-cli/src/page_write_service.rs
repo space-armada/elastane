@@ -343,6 +343,7 @@ pub(crate) async fn prepare_page_put(input: &PagePutInput<'_>) -> Result<Prepare
         content_hash: String::new(),
         frontmatter: BTreeMap::new(),
         sections,
+        coordinates: None,
     };
     for (section, anchor) in doc.sections.iter_mut().zip(&anchors) {
         // The section anchor of the stored keys is this recipe's, not the ingest recipe's.

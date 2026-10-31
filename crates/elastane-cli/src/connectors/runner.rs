@@ -94,24 +94,41 @@ fn staleness_marker(summary: &PageSummary) -> Option<&str> {
 /// drops out (a deletion), while [`StatePolicy::Merge`] starts from `prev` so a
 /// page absent from a *partial* (windowed) listing is preserved. `last_sync` is
 /// owned by the caller, which stamps it after a successful run.
+///
+/// A `prev` written under an older coordinate version, or none, makes catch-up fetch every listed page, so each is sent
+/// again once and gains the current coordinates. The next state keeps `prev`'s version. The caller raises it after an
+/// ingest that wrote coordinates, since only then does the state describe pages that carry them.
+///
+/// `target_records_coordinates` says the target will write the coordinates. A target that will not gains nothing from
+/// a second fetch, so an older version is not a reason to fetch against it. Otherwise every run would fetch every page
+/// and never raise the version.
 pub(crate) fn plan_fetches(
     summaries: &[PageSummary],
     mode: SyncMode,
     prev: &ConnectorState,
     policy: StatePolicy,
+    target_records_coordinates: bool,
 ) -> (Vec<PageSummary>, ConnectorState) {
     let mut to_fetch: Vec<PageSummary> = Vec::new();
     let mut next = match policy {
-        StatePolicy::Rebuild => ConnectorState::default(),
+        StatePolicy::Rebuild => ConnectorState {
+            schema_version: prev.schema_version,
+            ..ConnectorState::default()
+        },
         StatePolicy::Merge => prev.clone(),
     };
+    let coordinates_current =
+        !target_records_coordinates || prev.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION;
     for summary in summaries {
         let marker = staleness_marker(summary);
         let needs_fetch = match (mode, marker) {
             // Bulk re-fetches everything; a markerless page can never be skipped.
             (SyncMode::Bulk, _) | (SyncMode::CatchUp, None) => true,
-            // Catch-up skips a page only when its marker matches the stored one.
-            (SyncMode::CatchUp, Some(m)) => prev.pages.get(&summary.source_page_id).map(String::as_str) != Some(m),
+            // Catch-up skips a page only when its marker matches the stored one and its chunks carry the current
+            // coordinates.
+            (SyncMode::CatchUp, Some(m)) => {
+                !coordinates_current || prev.pages.get(&summary.source_page_id).map(String::as_str) != Some(m)
+            }
         };
         if needs_fetch {
             to_fetch.push(summary.clone());
@@ -336,6 +353,9 @@ pub(crate) fn report_dry_run(planned: &[PageSummary], total_listed: usize, json:
 /// `ELASTANE_INSTANCE`, then project config, then `local://default`); a local
 /// target persists in-process and a remote target posts to `/memory/add-batch`.
 /// No sync state is written — a connector run is a full, idempotent re-list.
+///
+/// Returns whether the target wrote the pages' source coordinates. The caller records the coordinate version in its sync
+/// state only then, so a server that cannot write them does not make the state claim pages that lack them.
 pub(crate) fn ingest_documents(
     docs: &[SourceDocument],
     instance_override: Option<&str>,
@@ -343,7 +363,7 @@ pub(crate) fn ingest_documents(
     route_flags: &RouteFlags,
     argv_subset: Vec<String>,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<bool> {
     let instance_str = match instance_override {
         Some(inst) => inst.to_string(),
         None => transport::resolve_instance(Some(config_path))?,
@@ -375,7 +395,9 @@ pub(crate) fn ingest_documents(
                 route.as_ref().and_then(|route| route.routed_layer.as_ref()),
                 json,
             )?;
-            report_local(&result, target, json)
+            report_local(&result, target, json)?;
+            // A local database writes the coordinates itself.
+            Ok(true)
         }
         ResolvedInstance::Remote { base_url } => {
             let runtime = tokio::runtime::Runtime::new().map_err(|e| crate::CliError::IngestWiki {
@@ -402,6 +424,49 @@ pub(crate) fn ingest_documents(
     }
 }
 
+/// Whether the target of a run will write the pages' source coordinates, found before the run plans its fetches.
+///
+/// A local database does. A server says so in its route answer. Any failure to find out counts as no, with no notice,
+/// since the run itself resolves the route again and reports the real problem. Planning then fetches no extra pages.
+pub(crate) fn target_records_coordinates(
+    instance_override: Option<&str>,
+    config_path: &Path,
+    route_flags: &RouteFlags,
+) -> bool {
+    let Ok(instance_str) = (match instance_override {
+        Some(inst) => Ok(inst.to_string()),
+        None => transport::resolve_instance(Some(config_path)),
+    }) else {
+        return false;
+    };
+    let Ok(target) = transport::resolve_instance_target(&instance_str) else {
+        return false;
+    };
+    match target {
+        ResolvedInstance::Local { .. } => true,
+        ResolvedInstance::Remote { .. } => {
+            let Ok(setup) = ingest_route::plan_connector_run(config_path, route_flags) else {
+                return false;
+            };
+            let Ok(runtime) = tokio::runtime::Runtime::new() else {
+                return false;
+            };
+            let Ok((conn, session_id)) = runtime.block_on(ingest_route::connect(&setup, &instance_str)) else {
+                return false;
+            };
+            let records = runtime.block_on(ingest_route::probe_source_coordinates(
+                &conn,
+                session_id.as_deref(),
+                &setup,
+            ));
+            if let Some(sid) = session_id.as_deref() {
+                runtime.block_on(destroy_session(&conn, sid));
+            }
+            records
+        }
+    }
+}
+
 /// The run's audit argv: the caller's arguments, then the routing override the run named.
 fn audited_argv(mut argv: Vec<String>, route_flags: &RouteFlags) -> Vec<String> {
     argv.extend(route_flags.argv());
@@ -419,7 +484,7 @@ fn persist_remote(
     docs: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     json: bool,
-) -> CliResult<()> {
+) -> CliResult<bool> {
     let route = runtime.block_on(ingest_route::resolve_remote(
         RunKind::Wiki,
         transport,
@@ -439,7 +504,8 @@ fn persist_remote(
         false,
         json,
     ))?;
-    report_remote(&result, route.target.as_ref(), json)
+    report_remote(&result, route.target.as_ref(), json)?;
+    Ok(route.source_coordinates)
 }
 
 /// Report a completed local connector ingest.
@@ -511,6 +577,16 @@ mod tests {
     use super::*;
     use crate::connectors::{PageListing, PageSummary};
     use crate::source_document::{SourceChunk, SourceSection};
+
+    /// [`super::plan_fetches`] against a target that writes coordinates, which is what most cases assume.
+    fn plan_fetches(
+        summaries: &[PageSummary],
+        mode: SyncMode,
+        prev: &ConnectorState,
+        policy: StatePolicy,
+    ) -> (Vec<PageSummary>, ConnectorState) {
+        super::plan_fetches(summaries, mode, prev, policy, true)
+    }
 
     fn run_meta() -> IngestionRunMeta {
         IngestionRunMeta {
@@ -617,6 +693,7 @@ mod tests {
                 revision_id: None,
                 content_hash: ingest_docs::hash_content(&body),
                 frontmatter: BTreeMap::new(),
+                coordinates: None,
                 sections: vec![SourceSection {
                     heading_path: vec![format!("Page {page_id}")],
                     source_section_id: None,
@@ -696,7 +773,7 @@ mod tests {
             summary("2", Some("r2-new")),
             summary("3", Some("r3")),
         ];
-        let mut prev = ConnectorState::default();
+        let mut prev = current_state();
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2-old".into());
 
@@ -707,6 +784,67 @@ mod tests {
         assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
         assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
         assert_eq!(next.pages.get("3").map(String::as_str), Some("r3"));
+    }
+
+    /// A state written under the current coordinate version, so its pages carry the current coordinates.
+    fn current_state() -> ConnectorState {
+        ConnectorState {
+            schema_version: elastane_core::COORDINATE_SCHEMA_VERSION,
+            ..ConnectorState::default()
+        }
+    }
+
+    #[test]
+    fn catch_up_fetches_every_page_once_when_the_state_lacks_the_current_coordinate_version() {
+        // Both pages match their stored markers, but the state predates coordinates. Each is fetched and sent again.
+        let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
+        let mut older = ConnectorState::default();
+        older.pages.insert("1".into(), "r1".into());
+        older.pages.insert("2".into(), "r2".into());
+        assert_eq!(older.schema_version, 0);
+
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild);
+        assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
+        // Planning does not claim the current version. The caller raises it after an ingest that wrote coordinates.
+        assert_eq!(next.schema_version, 0);
+
+        // Once the state holds the current version, the same listing fetches nothing.
+        let mut now_current = next;
+        now_current.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
+        let (to_fetch, _) = plan_fetches(&summaries, SyncMode::CatchUp, &now_current, StatePolicy::Rebuild);
+        assert!(to_fetch.is_empty());
+    }
+
+    #[test]
+    fn an_older_state_is_no_reason_to_fetch_against_a_target_that_writes_no_coordinates() {
+        // An old server never writes coordinates, so the version is never raised there. Forcing a fetch would repeat
+        // on every run and gain nothing.
+        let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
+        let mut older = ConnectorState::default();
+        older.pages.insert("1".into(), "r1".into());
+        older.pages.insert("2".into(), "r2-old".into());
+
+        let (to_fetch, next) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild, false);
+        assert_eq!(fetched_ids(&to_fetch), ["2"], "only the page whose marker changed");
+        assert_eq!(
+            next.schema_version, 0,
+            "the state stays old, so a later upgrade backfills"
+        );
+
+        // The same state against a target that writes them fetches every page.
+        let (to_fetch, _) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild, true);
+        assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
+    }
+
+    #[test]
+    fn a_windowed_merge_never_raises_the_state_version_it_carries() {
+        let mut older = ConnectorState::default();
+        older.pages.insert("1".into(), "r1".into());
+        let windowed = vec![summary("2", Some("r2"))];
+
+        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &older, StatePolicy::Merge);
+        assert_eq!(fetched_ids(&to_fetch), ["2"]);
+        assert_eq!(next.schema_version, 0, "page 1 was not fetched, so the state stays old");
     }
 
     #[test]
@@ -753,7 +891,7 @@ mod tests {
         // 3 are unchanged and outside the window. Merge must keep their markers
         // rather than read their absence as a deletion.
         let windowed = vec![summary("2", Some("r2-new"))];
-        let mut prev = ConnectorState::default();
+        let mut prev = current_state();
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2-old".into());
         prev.pages.insert("3".into(), "r3".into());
@@ -773,7 +911,7 @@ mod tests {
         // A page can fall inside the lastmodified window yet be unchanged (date
         // granularity, overlap). Its matching marker means no re-fetch.
         let windowed = vec![summary("2", Some("r2"))];
-        let mut prev = ConnectorState::default();
+        let mut prev = current_state();
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2".into());
 
@@ -856,6 +994,9 @@ mod tests {
         let prev = load_connector_state(&path);
         let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
         assert_eq!(fetched_ids(&planned), ["1", "2"]);
+        // The ingest wrote coordinates, so the caller records the current version.
+        let mut next = next;
+        next.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
         save_connector_state(&path, &next).unwrap();
 
         // Run 2: identical listing -> nothing changed, nothing to fetch.

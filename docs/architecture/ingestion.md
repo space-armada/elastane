@@ -521,6 +521,47 @@ The point of the provenance link is operational: when something goes wrong
 that the run touched, so the standard memory tooling can locate and revert
 just those nodes.
 
+## Source coordinates
+
+A chunk's ID does not always say where its page came from. A page-ID chunk's ID
+names its source system and its page ID, and neither names the repo. So every
+chunk of a named source also carries its coordinates, as three server-written
+keys:
+
+- `_coord_source` is the source. For a doc chunk it is the first segment of the
+  repo or corpus ID, such as `@repo/github.com/org/web` or `@corpus/wiki`. For a
+  connector chunk it is `{source_system}:{source_collection}`.
+- `_coord_path` is the chunk's path within the source. For a doc chunk it is
+  relative to the git toplevel (repo) or the corpus root. For a connector chunk
+  it is the page ID.
+- `_coord_base_url` is a connector's base URL, with the scheme and host in
+  lowercase and no trailing slash. A doc chunk has none.
+
+The CLI sends the coordinates on each batch item, outside `metadata`. The server
+checks them against the item's ID and writes them. A caller cannot set them as
+metadata, and a single `memory add` refuses them.
+
+The coordinates stay out of the unchanged-content diff. A chunk whose content is
+the same keeps its node, and the send refreshes its coordinates in place as it
+refreshes `last_ingested_at`. A re-send therefore never re-embeds. A moved
+page-ID file keeps its ID and takes its new path.
+
+A corpus has a fixed root only when the ingested directory's own
+`.elastane.toml` sets `source_system`, and no `.elastane.toml` above it sets one
+too. The lookup above reads only `source_system`, and it never chooses the
+instance or the selectors. A corpus named only with `--source-system`, named by
+two files, or with an unreadable file above it carries no coordinates, and the
+run says so. A legacy-form source (a repo with no
+identity and no `--repo-name`, or a directory with no corpus name) carries none
+either.
+
+The coordinate format has a version. A skip entry and a connector's sync state
+record the version they were written under. One written before coordinates
+existed, or under an older version, counts as changed. The next run sends those
+pages once, so they gain the coordinates. A server that does not write
+coordinates says so in its route answer, and the CLI then sends none and reads
+no missing version as a change.
+
 ## Catch-up state
 
 `--catch-up` mode remembers what the target layer already holds. The records
@@ -531,7 +572,10 @@ belong to the layer's registration, in the database's registry:
   a secret scan rejected stays on its tip's known-missing list and is sent
   again on every later run.
 - `ingest-docs` records the content hash of each file whose chunks all
-  landed, so the next catch-up walk skips unchanged files.
+  landed, so the next catch-up walk skips unchanged files. It also records the
+  coordinate version the file's chunks were sent with (see
+  [Source coordinates](#source-coordinates)). A file with no version, or an
+  older one, counts as changed and is sent again once.
 
 Local runs read and write the local registry. Remote runs ask the server,
 which writes the records after the batch lands. Deleting the layer deletes

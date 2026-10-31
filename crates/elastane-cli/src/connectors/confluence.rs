@@ -448,6 +448,12 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
             content_hash,
             frontmatter,
             sections,
+            coordinates: Some(crate::source_document::connector_coordinates(
+                SOURCE_SYSTEM,
+                &self.source_collection,
+                page_id,
+                &self.base_url,
+            )),
         };
         assign_canonical_ids(&mut doc)?;
         Ok(doc)
@@ -2380,7 +2386,7 @@ mod tests {
         let (report, next_state) = rt
             .block_on(async {
                 let summaries = list_all_summaries(&connector).await?;
-                let (planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                let (planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild, true);
                 let report = fetch_planned_resilient(&connector, &planned).await?;
                 reconcile_skipped(&prev, &mut next, &report.skipped);
                 Ok::<_, CliError>((report, next))
@@ -2445,7 +2451,7 @@ mod tests {
         let docs = rt
             .block_on(async {
                 let summaries = list_all_summaries(&replay).await?;
-                let (planned, _next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                let (planned, _next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild, true);
                 Ok::<_, CliError>(fetch_planned_resilient(&replay, &planned).await?.documents)
             })
             .unwrap();
