@@ -594,6 +594,64 @@ instances keep separate cursors. In every mode the server's deterministic-ID
 upsert dedup stays the correctness guarantee. The records only avoid
 re-sending, and re-embedding, unchanged items on every run.
 
+## Source listings
+
+A run that lists its whole source records what it saw. The listing is the one
+signal that tells a deleted page from an unchanged one, since a catch-up run
+sends only what changed.
+
+Three kinds of run record one: `ingest-docs` over a repo or a corpus with a
+fixed root, and `ingest-wiki` for MediaWiki and Confluence (every run of
+either, in both modes), and `ingest-wiki --from-json` when the payload declares
+`listing_complete`. Each follows the same steps:
+
+1. The pre-flight answer says whether the target takes listings. A run against
+   a server that does not ingests as before, records no listing, and warns once
+   that deletion detection is off for that server.
+2. Before the run walks its source, it stamps a pending-run record keyed by
+   its run UUID. The target uses its own clock and records the principal. A
+   dry run stamps nothing. A pending record that is still there after seven
+   days is dropped, so a run that died part-way leaves nothing.
+3. After its last batch, or with no batch at all, the run sends the listing in
+   pages. Entries have set semantics, so a page sent again replaces itself. The
+   last page carries the completion marker, and the target stamps the run
+   complete then. Another principal's pages are refused, and so is a source in
+   the legacy form.
+
+A run that changed nothing still sends its listing, since a deletion usually
+changes nothing the run would write. It writes no item, so it creates no run
+node.
+
+What a listing holds:
+
+- **The source.** `@repo/{identity}` or `@corpus/{name}` for documents, and
+  `{source_system}:{source_collection}` for a connector. A source in the legacy
+  form (a directory basename) names no source, so it records no listing. The
+  run's summary says to pass `--repo-name` or to name the corpus in
+  `.elastane.toml`.
+- **The scope.** The source-relative directory the run walked, such as `docs`,
+  with no trailing slash. It is empty for the source's root, and for a
+  connector.
+- **The entries.** The source-relative path of each file, or the page ID of each
+  connector page. A file that was listed but not written still counts as
+  present: a secret-rejected file, a file the run could not read, and a
+  connector page whose body could no longer be fetched. A run reports the files
+  it could not read.
+- **For git, the commit and the tracked flag.** The listing records the commit
+  `HEAD` named, and each entry records whether git tracked the file at that
+  commit. A file that git does not track is listed as present.
+
+A walk that hit an error records no listing, since it may have missed files. A
+walk that finds no markdown files records none either: an empty or missing
+directory is more often a wrong path than a deletion. A connector listing whose
+end is ambiguous fails the run. MediaWiki ends a listing only when the response
+has no `continue` and does have `batchcomplete`. Confluence ends one only when
+the response has no `_links.next`, and a `next` link without a cursor is an error.
+
+The listing belongs to the layer's registration, with the catch-up state. It is
+never a graph node, sync never copies it, and deleting the layer deletes it. A
+new listing replaces the earlier one of the same source and scope.
+
 ## Stale and deleted source pages
 
 A wiki sync must cope with pages that are edited, moved, and deleted. Edits and
@@ -604,7 +662,8 @@ Catch-up ingestion never auto-retires a node. In catch-up mode only changed
 files are re-sent, so a page that is simply absent from a run is
 indistinguishable from one that is unchanged and therefore not re-sent. Acting
 on that absence would silently retire live pages, so catch-up has no
-"this page was deleted" signal at all.
+"this page was deleted" signal at all. A [source listing](#source-listings)
+records what a complete run saw. Recording one retires nothing.
 
 Deletion surfaces only through a **full-sweep orphan scan**, which is sound
 precisely because a full sweep touches every live page in one run. The scan

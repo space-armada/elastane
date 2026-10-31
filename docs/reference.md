@@ -329,6 +329,17 @@ carries `path_alias`, the page key of its own file. A server that predates the
 re-ingest (`--bulk`). See
 [architecture/ingestion.md](architecture/ingestion.md#source-metadata-on-chunks).
 
+A run over a repo with an identity, or over a corpus whose own `.elastane.toml` names it,
+also records a source listing in the target layer's registration: the source, the directory it
+walked, and each file's path from the source's root. Each entry of a git listing says whether git
+tracked the file at `HEAD`. A run that changed nothing still records one. The run's `--json`
+output has a `listing` object that says whether it was recorded, and why not when it was not. A
+dry run, a source in the legacy form (pass `--repo-name` or name the corpus), a walk that found
+no markdown files, and a walk that hit an error record none. A file the run could not read is
+listed as present and named in `listing.unreadable`. Against a server that does not take
+listings the run ingests as before and warns once. See
+[architecture/ingestion.md](architecture/ingestion.md#source-listings).
+
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
 embeddings as part of the upsert. See
@@ -414,7 +425,13 @@ has a matching flag override with **flag > config > default** precedence. As
 with `ingest-docs`, a `local://` target writes nodes without embeddings and an
 `http(s)://` target embeds server-side. The `--from-json` payload is validated
 against a versioned JSON Schema (`schema_version`) and rejected loudly on an
-unknown version. See
+unknown version. Version 2 adds `source_base_url`, which gives the pages source
+coordinates, and `listing_complete`, which says the documents are every page of
+the source. It defaults to `false`. A payload that declares it also names
+`source_system`, `source_collection` and `source_base_url`, and the run records a
+listing of the page IDs. A version 1 payload still ingests, and never records one.
+Every in-tree connector run lists its whole source and records a listing on its
+own. See
 [operations/wiki-connector-setup.md](operations/wiki-connector-setup.md) for
 the end-to-end flow.
 

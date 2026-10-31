@@ -469,6 +469,9 @@ pub(crate) struct RemoteRoute {
     /// entry. A server that predates it, and a response that does not say, read as `false`. The run then sends no
     /// coordinates and no version, and reads no missing version as a change.
     pub source_coordinates: bool,
+    /// Whether the server takes the run-start and run-completion requests of a source listing. A server that predates
+    /// them, and a response that does not say, read as `false`. The run then records no listing and warns once.
+    pub source_listings: bool,
 }
 
 impl RemoteRoute {
@@ -483,7 +486,13 @@ impl RemoteRoute {
             scans_cites: false,
             retires_identity_forms: false,
             source_coordinates: false,
+            source_listings: false,
         }
+    }
+
+    /// Whether the run can send a listing: the server resolved the route and says it takes one.
+    pub(crate) fn takes_listings(&self) -> bool {
+        self.source_listings && self.routing.is_some()
     }
 
     /// Whether the server holds this run's catch-up records. Only a server that resolved the route does.
@@ -540,6 +549,7 @@ pub(crate) async fn resolve_remote(
                 scans_cites: response.scans_cites,
                 retires_identity_forms: response.retires_identity_forms,
                 source_coordinates: response.source_coordinates,
+                source_listings: response.source_listings,
             })
         }
         Err(failure) if failure.status == Some(404) => {
@@ -563,27 +573,6 @@ pub(crate) async fn resolve_remote(
             "could not resolve the run's target before any write: {}",
             failure.message
         ))),
-    }
-}
-
-/// Asks the server whether it writes source coordinates, without the notices and errors of [`resolve_remote`].
-///
-/// A server that predates routing, one that refuses the run, and any failure all read as no. The run's own resolution
-/// reports them.
-pub(crate) async fn probe_source_coordinates(
-    transport: &Transport,
-    session_id: Option<&str>,
-    setup: &RunSetup,
-) -> bool {
-    let request = RouteResolveRequest {
-        source: setup.source.clone(),
-        default_branch: setup.default_branch.clone(),
-        write_target: setup.write_target.clone(),
-        catch_up: None,
-    };
-    match post_json_status(transport, "/route/resolve", &request, session_id).await {
-        Ok(bytes) => serde_json::from_slice::<RouteResolveResponse>(&bytes).is_ok_and(|r| r.source_coordinates),
-        Err(_) => false,
     }
 }
 

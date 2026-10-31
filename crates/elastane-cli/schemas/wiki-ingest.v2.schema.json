@@ -1,0 +1,123 @@
+{
+  "$defs": {
+    "FromJsonDocument": {
+      "additionalProperties": false,
+      "description": "One normalized page from an out-of-tree connector.",
+      "properties": {
+        "body": {
+          "description": "The page rendered to Markdown. The shared chunker sections it by headings\nand splits oversized sections.",
+          "type": "string"
+        },
+        "frontmatter": {
+          "additionalProperties": true,
+          "default": {},
+          "description": "Non-identity metadata to carry through as queryable properties. Raw keys;\nthey are namespaced on the way in.",
+          "type": "object"
+        },
+        "revision_id": {
+          "default": null,
+          "description": "Source-reported revision/version marker, for staleness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_collection": {
+          "description": "Logical grouping within the system (a space, namespace, or notebook).",
+          "type": "string"
+        },
+        "source_page_id": {
+          "description": "Stable source page ID; the second keying field of the page-ID identity\nform. Required: a connector exists because its source exposes a stable ID.",
+          "type": "string"
+        },
+        "source_system": {
+          "description": "Origin system tag; the first keying field of the page-ID identity form.",
+          "type": "string"
+        },
+        "source_url": {
+          "default": null,
+          "description": "Human-facing URL for provenance. Metadata only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "default": null,
+          "description": "Page title. Metadata only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "default": null,
+          "description": "Source-reported last-modified marker, for staleness.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "source_system",
+        "source_collection",
+        "source_page_id",
+        "body"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The version 2 stdin envelope: the documents, the source they came from, and whether they are all of it.",
+  "properties": {
+    "documents": {
+      "items": {
+        "$ref": "#/$defs/FromJsonDocument"
+      },
+      "type": "array"
+    },
+    "listing_complete": {
+      "default": false,
+      "description": "Whether `documents` is every page of the source. The default is `false`. When it is `true` the run records what\nit saw, and a page that is missing from it later reads as deleted at the source. Declare it only when the\nexport covers the whole source. It requires `source_system`, `source_collection` and `source_base_url`.",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "description": "Contract version. Validated from the raw JSON before deserialization, as in version 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "source_base_url": {
+      "default": null,
+      "description": "The base URL of the source, such as the wiki's address. It names the source for every page, so two wikis whose\npage IDs collide stay apart. With it the pages carry source coordinates. Required with `listing_complete`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_collection": {
+      "default": null,
+      "description": "The collection the listing speaks for. Every document must carry the same one. Required with\n`listing_complete`. It may be the empty string.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "source_system": {
+      "default": null,
+      "description": "The origin system the listing speaks for. Every document must carry the same one. Required with\n`listing_complete`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "documents"
+  ],
+  "title": "FromJsonEnvelopeV2",
+  "type": "object"
+}

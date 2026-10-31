@@ -14,14 +14,15 @@ use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_core::{LayerId, mint_doc_page_key};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile,
-    SourceCoordinates, UpsertOutcome,
+    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta, ListingEntry,
+    ListingSourceKind, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
+    MigratedFile, SourceCoordinates, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
 use crate::git_tree::{self, UncommittedFile};
+use crate::ingest_listing::{self, ListingPayload, ListingReport, PlannedListing};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
 use crate::page_links;
@@ -1107,17 +1108,39 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites
 // Document discovery and sorting
 // ---------------------------------------------------------------------------
 
+/// What a directory walk found: the files, and the errors the walk hit on the way.
+#[derive(Debug, Default)]
+struct Discovery {
+    files: Vec<PathBuf>,
+    /// One text per directory or entry the walk could not read. A walk that hit one may have missed files.
+    errors: Vec<String>,
+}
+
 /// Recursively find markdown files matching a glob pattern.
-fn discover_documents(directory: &Path, pattern: &str) -> CliResult<Vec<PathBuf>> {
+///
+/// An entry the walk cannot read is not a file that is gone, so it is reported. The caller records no deletion listing
+/// from a walk that hit one.
+fn discover_documents(directory: &Path, pattern: &str) -> CliResult<Discovery> {
     let full_pattern = directory.join(pattern).display().to_string();
-    let paths: Vec<PathBuf> = glob::glob(&full_pattern)
-        .map_err(|e| CliError::IngestDocs {
-            reason: format!("invalid glob pattern `{full_pattern}`: {e}"),
-        })?
-        .filter_map(|entry| entry.ok())
-        .filter(|p| p.is_file())
-        .collect();
-    Ok(paths)
+    let mut found = Discovery::default();
+    for entry in glob::glob(&full_pattern).map_err(|e| CliError::IngestDocs {
+        reason: format!("invalid glob pattern `{full_pattern}`: {e}"),
+    })? {
+        match entry {
+            Ok(path) => {
+                // A symlink that points nowhere, or at a target the run cannot reach, is not a file to `is_file`. It
+                // is still a path the source holds, so it joins the walk and is reported as unreadable when the run
+                // reads it. Leaving it out would make a page ingested earlier look deleted.
+                if path.is_file() || fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    found.files.push(path);
+                }
+            }
+            Err(error) => found
+                .errors
+                .push(format!("{}: {}", error.path().display(), error.error())),
+        }
+    }
+    Ok(found)
 }
 
 /// Parse a date string from frontmatter (YYYY-MM-DD) to a sortable timestamp.
@@ -1417,6 +1440,9 @@ struct Scan {
     changed: Vec<(PathBuf, String, String)>,
     /// Every file the run read, changed or not, with the pages that name it.
     listing: Vec<MigratedFile>,
+    /// The files the run could not read. They are not in `listing`, since it needs their content, and the deletion
+    /// listing counts them as present.
+    unreadable: Vec<PathBuf>,
 }
 
 /// Filter files to only those whose content hash differs from what the run already holds, and list them all.
@@ -1436,6 +1462,7 @@ fn filter_changed(
     let mut scan = Scan {
         changed: Vec::new(),
         listing: Vec::new(),
+        unreadable: Vec::new(),
     };
     for path in files {
         let content = match head {
@@ -1443,6 +1470,7 @@ fn filter_changed(
             None => fs::read_to_string(path).ok(),
         };
         let Some(content) = content else {
+            scan.unreadable.push(path.clone());
             continue;
         };
         let hash = hash_content(&content);
@@ -1491,6 +1519,9 @@ struct HeadDocs {
     /// The committed markdown files, keyed by `directory.join(relative path)`. That is the path form the working-tree
     /// read produces, so both forms derive the same document IDs and skip keys.
     contents: BTreeMap<PathBuf, String>,
+    /// The committed markdown files that are not UTF-8, keyed as `contents` is. They are not ingested, and the
+    /// deletion listing counts them as present.
+    unreadable: Vec<PathBuf>,
     /// The markdown files under the directory that the commit does not hold as they are on disk.
     uncommitted: Vec<UncommittedFile>,
 }
@@ -1529,16 +1560,21 @@ fn open_head_docs(setup: &RunSetup, directory: &Path, identity_target: bool) -> 
     let oids: Vec<String> = entries.iter().map(|entry| entry.oid.clone()).collect();
     let blobs = git_tree::read_blobs(toplevel, &oids)?;
     let mut contents = BTreeMap::new();
+    let mut unreadable = Vec::new();
     for (entry, blob) in entries.iter().zip(blobs) {
         // A file that is not UTF-8 is skipped, as the working-tree read skips one it cannot read.
-        if let Ok(text) = String::from_utf8(blob) {
-            contents.insert(directory.join(&entry.path), text);
+        match String::from_utf8(blob) {
+            Ok(text) => {
+                contents.insert(directory.join(&entry.path), text);
+            }
+            Err(_) => unreadable.push(directory.join(&entry.path)),
         }
     }
     let uncommitted = git_tree::uncommitted_markdown(toplevel, dir_rel)?;
     Ok(Some(HeadDocs {
         sha,
         contents,
+        unreadable,
         uncommitted,
     }))
 }
@@ -1572,7 +1608,7 @@ fn announce_head_read(head: Option<&HeadDocs>, json: bool) {
 /// falling back to `"local"`. The first write creates this layer (and locks the
 /// tier hierarchy); a later write resolves the same layer. `create_if_missing`
 /// is `false` for dry-run, which resolves and reports without side effects.
-fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -> CliResult<EnsuredLayer> {
+pub(crate) fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -> CliResult<EnsuredLayer> {
     let identity_tier = manager
         .hierarchy()
         .ok_or_else(|| CliError::IngestDocs {
@@ -1735,6 +1771,15 @@ pub(crate) fn run(
             .rooted_at(corpus_root);
             announce_unrooted_corpus(&keying, json);
 
+            // A run over a named source with a fixed root records a listing of what it walks. The pending-run record is
+            // stamped before the walk, so a file written after this moment is newer than the listing. A dry run
+            // records nothing.
+            let unlisted = if dry_run { None } else { unlisted_reason(&keying) };
+            let wants_listing = !dry_run && unlisted.is_none();
+            if wants_listing {
+                ingest_listing::start_local(RunKind::Docs, &db_dir, routed_layer, &run_uuid, json)?;
+            }
+
             // A resolved local route keeps its skip entries in the local registry.
             let held = route.as_ref().map(|route| &route.catch_up);
             // A local registry always records the alias form of a page-ID file.
@@ -1760,10 +1805,29 @@ pub(crate) fn run(
                         resolved_source_system.as_deref(),
                         dry_run,
                     )?;
+                    // A run that changed nothing still says what it saw. That is the usual deletion case.
+                    let listing_report = match (wants_listing, doc_walk_of(&empty)) {
+                        (true, Some(walk)) => {
+                            let planned = doc_listing(&keying, &setup, &directory, head.as_ref(), walk)?;
+                            if let PlannedListing::Send(payload, _) = &planned {
+                                ingest_listing::complete_local(
+                                    RunKind::Docs,
+                                    &db_dir,
+                                    routed_layer,
+                                    &run_uuid,
+                                    payload,
+                                )?;
+                            }
+                            Some(ListingReport::of(&planned))
+                        }
+                        (true, None) => Some(ListingReport::skipped(no_files_reason(no_files_errors(&empty)))),
+                        (false, _) => unlisted.clone(),
+                    };
                     let extras = Extras {
                         target,
                         uncommitted,
                         migration: migration.as_ref(),
+                        listing: listing_report.as_ref(),
                     };
                     return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
                 }
@@ -1780,6 +1844,7 @@ pub(crate) fn run(
                     target,
                     uncommitted,
                     migration: migration.as_ref(),
+                    listing: None,
                 };
                 report_dry_run(&ready, extras, json)?;
                 // Preview the layer the real run would write to or create. A routed layer already exists.
@@ -1800,6 +1865,11 @@ pub(crate) fn run(
                 }
                 return Ok(());
             }
+            let planned = if wants_listing {
+                Some(doc_listing(&keying, &setup, &directory, head.as_ref(), &ready.walk)?)
+            } else {
+                None
+            };
             run_local(
                 &db_dir,
                 &ready.prepared,
@@ -1810,6 +1880,8 @@ pub(crate) fn run(
                 uncommitted,
                 routed_layer,
                 target,
+                planned.as_ref(),
+                unlisted.as_ref(),
                 infer,
                 json,
             )
@@ -1855,6 +1927,26 @@ pub(crate) fn run(
                 .rooted_at(corpus_root);
                 announce_unrooted_corpus(&keying, json);
 
+                // A run over a named source with a fixed root records a listing, if the server takes one. The run is
+                // stamped before the walk, so a file written after this moment is newer than the listing. A dry run
+                // records nothing. Against a server that cannot, the run ingests as before and says so once.
+                let mut unlisted = if dry_run { None } else { unlisted_reason(&keying) };
+                let mut wants_listing = !dry_run && unlisted.is_none();
+                if wants_listing && !route.takes_listings() {
+                    ingest_listing::warn_server_without_listings();
+                    unlisted = Some(ListingReport::skipped("the server does not take source listings").announced());
+                    wants_listing = false;
+                }
+                if wants_listing {
+                    runtime.block_on(ingest_listing::start_remote(
+                        RunKind::Docs,
+                        &transport,
+                        session_id.as_deref(),
+                        &route,
+                        &ingestion_run.run_uuid,
+                    ))?;
+                }
+
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
                 // the run keeps its client file and never touches the server's records.
                 let held = route
@@ -1888,10 +1980,30 @@ pub(crate) fn run(
                             resolved_source_system.as_deref(),
                             dry_run,
                         ))?;
+                        // A run that changed nothing still says what it saw. That is the usual deletion case.
+                        let listing_report = match (wants_listing, doc_walk_of(&empty)) {
+                            (true, Some(walk)) => {
+                                let planned = doc_listing(&keying, &setup, &directory, head.as_ref(), walk)?;
+                                if let PlannedListing::Send(payload, _) = &planned {
+                                    runtime.block_on(ingest_listing::complete_remote(
+                                        RunKind::Docs,
+                                        &transport,
+                                        session_id.as_deref(),
+                                        &route,
+                                        &ingestion_run.run_uuid,
+                                        payload,
+                                    ))?;
+                                }
+                                Some(ListingReport::of(&planned))
+                            }
+                            (true, None) => Some(ListingReport::skipped(no_files_reason(no_files_errors(&empty)))),
+                            (false, _) => unlisted.clone(),
+                        };
                         let extras = Extras {
                             target: route.target.as_ref(),
                             uncommitted,
                             migration: migration.as_ref(),
+                            listing: listing_report.as_ref(),
                         };
                         return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
                     }
@@ -1910,9 +2022,15 @@ pub(crate) fn run(
                         target: route.target.as_ref(),
                         uncommitted,
                         migration: migration.as_ref(),
+                        listing: None,
                     };
                     return report_dry_run(&ready, extras, json);
                 }
+                let planned = if wants_listing {
+                    Some(doc_listing(&keying, &setup, &directory, head.as_ref(), &ready.walk)?)
+                } else {
+                    None
+                };
                 runtime.block_on(run_remote(
                     &transport,
                     session_id.as_deref(),
@@ -1926,6 +2044,8 @@ pub(crate) fn run(
                     &state_path,
                     ready.files_skipped,
                     uncommitted,
+                    planned.as_ref(),
+                    unlisted.as_ref(),
                     json,
                 ))
             })();
@@ -1974,13 +2094,19 @@ struct DocInputs<'a> {
 
 /// The documents a run ingests, or why it ingests none.
 enum DocSelection {
-    /// The directory holds no markdown files.
-    NoFiles,
+    /// The directory holds no markdown files. A run that finds none records no deletion listing, since an empty or
+    /// missing directory is more often a wrong path than a deletion.
+    NoFiles {
+        /// The errors the walk hit. They are reported with the reason no listing was recorded.
+        walk_errors: Vec<String>,
+    },
     /// Every file is up to date.
     NothingChanged {
         files_skipped: usize,
         /// Every file the run read, for the form migration.
         listing: Vec<MigratedFile>,
+        /// Every file the walk found, for the deletion listing.
+        walk: DeletionWalk,
     },
     Ready(ReadyDocs),
 }
@@ -1989,11 +2115,39 @@ impl DocSelection {
     /// The files the form migration covers, whatever the selection.
     fn listing(&self) -> &[MigratedFile] {
         match self {
-            Self::NoFiles => &[],
+            Self::NoFiles { .. } => &[],
             Self::NothingChanged { listing, .. } => listing,
             Self::Ready(ready) => &ready.listing,
         }
     }
+}
+
+/// What a selection walked, or `None` when the walk found no files.
+fn doc_walk_of(selection: &DocSelection) -> Option<&DeletionWalk> {
+    match selection {
+        DocSelection::NothingChanged { walk, .. } => Some(walk),
+        DocSelection::Ready(ready) => Some(&ready.walk),
+        DocSelection::NoFiles { .. } => None,
+    }
+}
+
+/// The errors the walk hit when it found no files.
+fn no_files_errors(selection: &DocSelection) -> &[String] {
+    match selection {
+        DocSelection::NoFiles { walk_errors } => walk_errors,
+        _ => &[],
+    }
+}
+
+/// What a directory walk saw of the source, for the deletion listing.
+#[derive(Debug, Clone, Default)]
+struct DeletionWalk {
+    /// Every file the walk found, readable or not, as the walk produced the path.
+    files: Vec<PathBuf>,
+    /// The files among them that could not be read. They are still present.
+    unreadable: Vec<PathBuf>,
+    /// The errors the walk hit. A walk that hit one may have missed files, so it makes the listing incomplete.
+    errors: Vec<String>,
 }
 
 struct ReadyDocs {
@@ -2005,6 +2159,8 @@ struct ReadyDocs {
     total_chunks: usize,
     /// Every file the run read, changed or skipped, for the form migration.
     listing: Vec<MigratedFile>,
+    /// Every file the walk found, for the deletion listing.
+    walk: DeletionWalk,
 }
 
 /// Discovers the documents, applies the catch-up skip set, and builds the source documents.
@@ -2019,13 +2175,32 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     } = *inputs;
 
     let head_contents = head.map(|head| &head.contents);
-    let mut all_files = match head_contents {
-        Some(contents) => contents.keys().cloned().collect(),
-        None => discover_documents(&keying.directory, "**/*.md")?,
+    let (mut all_files, mut walk) = match head {
+        Some(head) => (
+            head.contents.keys().cloned().collect::<Vec<_>>(),
+            DeletionWalk {
+                files: head.unreadable.clone(),
+                unreadable: head.unreadable.clone(),
+                errors: Vec::new(),
+            },
+        ),
+        None => {
+            let found = discover_documents(&keying.directory, "**/*.md")?;
+            (
+                found.files,
+                DeletionWalk {
+                    errors: found.errors,
+                    ..DeletionWalk::default()
+                },
+            )
+        }
     };
-    if all_files.is_empty() {
-        return Ok(DocSelection::NoFiles);
+    if all_files.is_empty() && walk.files.is_empty() {
+        return Ok(DocSelection::NoFiles {
+            walk_errors: walk.errors,
+        });
     }
+    walk.files.extend(all_files.iter().cloned());
 
     sort_by_date(&mut all_files, head_contents);
 
@@ -2037,13 +2212,19 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     let Scan {
         changed: to_process,
         listing,
+        unreadable,
     } = filter_changed(&all_files, keying, skip, source_system, head_contents);
+    walk.unreadable.extend(unreadable);
 
     let files_skipped = all_files.len() - to_process.len();
     let total = to_process.len();
 
     if to_process.is_empty() {
-        return Ok(DocSelection::NothingChanged { files_skipped, listing });
+        return Ok(DocSelection::NothingChanged {
+            files_skipped,
+            listing,
+            walk,
+        });
     }
 
     let mut prepared: Vec<SourceDocument> = Vec::new();
@@ -2082,15 +2263,136 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
         files_skipped,
         total_chunks,
         listing,
+        walk,
     }))
 }
 
-/// What a run prints besides its counts: the target, the files it left out, and the form migration.
+/// What a run prints besides its counts: the target, the files it left out, the form migration, and the listing.
 #[derive(Clone, Copy, Default)]
 struct Extras<'a> {
     target: Option<&'a TargetReport>,
     uncommitted: &'a [UncommittedFile],
     migration: Option<&'a FormMigrationReport>,
+    /// What the run did about its deletion listing. `None` for a dry run, which records none.
+    listing: Option<&'a ListingReport>,
+}
+
+/// The source-relative directory a run walked, with `/` separators and no trailing slash. It is empty for the source's
+/// root.
+fn listing_scope(keying: &DocKeying, directory: &Path) -> Option<String> {
+    let relative = directory.strip_prefix(&keying.path_root).ok()?.to_str()?;
+    Some(relative.replace('\\', "/").trim_matches('/').to_string())
+}
+
+/// Turns what a run walked into the listing it sends, or the reason it sends none.
+///
+/// Every file the walk found is listed, whether the run read it or not. For a git source each entry records whether
+/// git tracked the file at HEAD, and the listing records HEAD. A walk that hit errors may have missed files, so it
+/// makes no listing.
+fn doc_listing(
+    keying: &DocKeying,
+    setup: &RunSetup,
+    directory: &Path,
+    head: Option<&HeadDocs>,
+    walk: &DeletionWalk,
+) -> CliResult<PlannedListing> {
+    if let Some(first) = walk.errors.first() {
+        return Ok(PlannedListing::Skip(format!(
+            "the directory walk hit {} error(s), the first being {first}",
+            walk.errors.len()
+        )));
+    }
+    let Some(scope) = listing_scope(keying, directory) else {
+        return Ok(PlannedListing::Skip(format!(
+            "`{}` is not inside the source root `{}`",
+            directory.display(),
+            keying.path_root.display()
+        )));
+    };
+    let (revision, tracked) = match setup.toplevel.as_deref() {
+        Some(toplevel) => {
+            let sha = match head {
+                Some(head) => Some(head.sha.clone()),
+                None => git_tree::resolve_head_commit(toplevel)?,
+            };
+            // A checkout with no commit tracks nothing at HEAD.
+            let tracked: std::collections::BTreeSet<String> = match &sha {
+                Some(sha) => git_tree::list_markdown(toplevel, sha, &scope)?
+                    .into_iter()
+                    .map(|entry| {
+                        if scope.is_empty() {
+                            entry.path
+                        } else {
+                            format!("{scope}/{}", entry.path)
+                        }
+                    })
+                    .collect(),
+                None => std::collections::BTreeSet::new(),
+            };
+            (sha, Some(tracked))
+        }
+        None => (None, None),
+    };
+    let relative = |path: &Path| keying.relative_path(path).display().to_string().replace('\\', "/");
+    let entries = walk
+        .files
+        .iter()
+        .map(|path| {
+            let path = relative(path);
+            ListingEntry {
+                tracked: tracked.as_ref().map(|set| set.contains(&path)),
+                path,
+            }
+        })
+        .collect();
+    Ok(PlannedListing::Send(
+        ListingPayload {
+            kind: ListingSourceKind::Doc,
+            source: keying.first_segment.clone(),
+            scope,
+            revision,
+            base_url: None,
+            entries,
+        },
+        walk.unreadable.iter().map(|path| relative(path)).collect(),
+    ))
+}
+
+/// Why a run records no listing when the walk found no files.
+fn no_files_reason(walk_errors: &[String]) -> String {
+    match walk_errors.first() {
+        Some(first) => format!(
+            "the directory walk found no markdown files and hit {} error(s), the first being {first}",
+            walk_errors.len()
+        ),
+        None => "the walk found no markdown files, which is more often a wrong path than a deletion".to_string(),
+    }
+}
+
+/// Why a run over this keying cannot record a listing, or `None` when it can.
+fn unlisted_reason(keying: &DocKeying) -> Option<ListingReport> {
+    match keying.source_root() {
+        SourceRoot::Fixed => None,
+        SourceRoot::Unrooted(reason) => {
+            let report = ListingReport::skipped(format!("the source has no fixed root, because {reason}"));
+            // A named corpus already got a note that says so.
+            Some(if keying.form == DocIdForm::Corpus {
+                report.announced()
+            } else {
+                report
+            })
+        }
+    }
+}
+
+/// Tells the user, in text mode, what the run did about its deletion listing.
+fn announce_listing(listing: Option<&ListingReport>, json: bool) {
+    if json {
+        return;
+    }
+    if let Some(listing) = listing {
+        listing.announce();
+    }
 }
 
 /// The shared tier a run writes, when its target is not the principal's own layer.
@@ -2141,11 +2443,12 @@ fn report_empty_selection(
     json: bool,
 ) -> CliResult<()> {
     match selection {
-        DocSelection::NoFiles => {
+        DocSelection::NoFiles { .. } => {
             if json {
                 emit_run_json_local(0, 0, 0, 0, &[], extras)?;
             } else {
                 println!("No markdown files found in {}.", directory.display());
+                announce_listing(extras.listing, json);
             }
         }
         DocSelection::NothingChanged { files_skipped, .. } => {
@@ -2162,6 +2465,7 @@ fn report_empty_selection(
                     files_skipped
                 );
                 announce_migration(extras.migration, dry_run, json);
+                announce_listing(extras.listing, json);
             }
         }
         DocSelection::Ready(_) => {}
@@ -2195,6 +2499,8 @@ struct IngestDocsOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2211,6 +2517,8 @@ struct IngestDocsRemoteOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2238,6 +2546,8 @@ struct IngestDocsEnrichedOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2264,6 +2574,7 @@ fn emit_run_json_local_enriched(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2291,6 +2602,7 @@ fn emit_run_json_local(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2320,6 +2632,7 @@ fn emit_run_json_remote(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2511,6 +2824,8 @@ fn run_local(
     uncommitted: &[UncommittedFile],
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
+    planned_listing: Option<&PlannedListing>,
+    unlisted: Option<&ListingReport>,
     infer: bool,
     json: bool,
 ) -> CliResult<()> {
@@ -2551,10 +2866,27 @@ fn run_local(
             .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?,
         )
     };
+    // Record what the run saw of its source. The run's content has landed, so the listing is last.
+    let listing_report = match planned_listing {
+        Some(planned) => {
+            if let PlannedListing::Send(payload, _) = planned {
+                ingest_listing::complete_in_registry(
+                    RunKind::Docs,
+                    registry,
+                    &layer_id,
+                    &ingestion_run.run_uuid,
+                    payload,
+                )?;
+            }
+            Some(ListingReport::of(planned))
+        }
+        None => unlisted.cloned(),
+    };
     let extras = Extras {
         target,
         uncommitted,
         migration: migration.as_ref(),
+        listing: listing_report.as_ref(),
     };
 
     // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
@@ -2605,6 +2937,7 @@ fn run_local(
             processed, chunk_count, already_ingested, files_skipped
         );
         announce_migration(extras.migration, false, json);
+        announce_listing(extras.listing, json);
         if let Some(counts) = &enrich {
             println!(
                 "Enriched {} chunk(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s).",
@@ -3057,6 +3390,8 @@ async fn run_remote(
     state_path: &Path,
     files_skipped: usize,
     uncommitted: &[UncommittedFile],
+    planned_listing: Option<&PlannedListing>,
+    unlisted: Option<&ListingReport>,
     json: bool,
 ) -> CliResult<()> {
     let RemotePersistResult {
@@ -3101,10 +3436,29 @@ async fn run_remote(
         false,
     )
     .await?;
+    // Record what the run saw of its source. The run's content has landed, so the listing is last.
+    let listing_report = match planned_listing {
+        Some(planned) => {
+            if let PlannedListing::Send(payload, _) = planned {
+                ingest_listing::complete_remote(
+                    RunKind::Docs,
+                    transport,
+                    session_id,
+                    route,
+                    &ingestion_run.run_uuid,
+                    payload,
+                )
+                .await?;
+            }
+            Some(ListingReport::of(planned))
+        }
+        None => unlisted.cloned(),
+    };
     let extras = Extras {
         target: route.target.as_ref(),
         uncommitted,
         migration: migration.as_ref(),
+        listing: listing_report.as_ref(),
     };
 
     if json {
@@ -3123,6 +3477,7 @@ async fn run_remote(
             total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
         );
         announce_migration(extras.migration, false, json);
+        announce_listing(extras.listing, json);
     }
 
     Ok(())
@@ -3777,7 +4132,121 @@ mod tests {
         fs::write(dir.path().join("sub/nested.md"), "# Nested").unwrap();
 
         let found = discover_documents(dir.path(), "**/*.md").unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.files.len(), 2);
+        assert!(found.errors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_reports_a_directory_it_cannot_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("readme.md"), "# Hello").unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.md"), "# Hidden").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::read_dir(&locked).is_ok();
+
+        let found = discover_documents(dir.path(), "**/*.md").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if readable_anyway {
+            return; // The test runs as a user the permission does not bind.
+        }
+        assert_eq!(found.files.len(), 1, "the readable file is still found");
+        assert_eq!(found.errors.len(), 1, "the walk says it could not read a directory");
+        assert!(found.errors[0].contains("locked"), "{:?}", found.errors);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_symlink_that_points_nowhere_is_found_and_scanned_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("good.md"), "# Good\n\nbody").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing-target.md"), dir.path().join("dangling.md")).unwrap();
+
+        let found = discover_documents(dir.path(), "**/*.md").unwrap();
+        assert_eq!(found.files.len(), 2, "the dangling link is a path the source holds");
+        assert!(found.errors.is_empty());
+
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let scan = filter_changed(&found.files, &keying, &SkipSet::held_empty(), None, None);
+        assert_eq!(scan.unreadable, [dir.path().join("dangling.md")]);
+    }
+
+    fn corpus_setup(dir: &Path) -> RunSetup {
+        RunSetup {
+            source: elastane_protocol::RouteSourceDto::NotAGitSource,
+            toplevel: None,
+            config_path: dir.join(".elastane.toml"),
+            instance_config: dir.join(".elastane.toml"),
+            default_branch: None,
+            write_target: BTreeMap::new(),
+            directory: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_scanned_as_unreadable_and_listed_as_present() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("good.md"), "# Good\n\nbody").unwrap();
+        // Not UTF-8, so the run cannot read it as text.
+        fs::write(dir.path().join("bad.md"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let files = vec![dir.path().join("bad.md"), dir.path().join("good.md")];
+        let scan = filter_changed(&files, &keying, &SkipSet::held_empty(), None, None);
+        assert_eq!(scan.changed.len(), 1);
+        assert_eq!(scan.unreadable, [dir.path().join("bad.md")]);
+
+        let walk = DeletionWalk {
+            files: files.clone(),
+            unreadable: scan.unreadable,
+            errors: Vec::new(),
+        };
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk).unwrap();
+        let PlannedListing::Send(payload, unreadable) = planned else {
+            panic!("a clean walk sends a listing");
+        };
+        assert_eq!(payload.source, "@corpus/wiki");
+        assert_eq!(payload.scope, "");
+        assert_eq!(payload.revision, None);
+        let paths: Vec<&str> = payload.entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, ["bad.md", "good.md"], "the unreadable file is present");
+        assert!(
+            payload.entries.iter().all(|entry| entry.tracked.is_none()),
+            "a corpus is not git"
+        );
+        assert_eq!(unreadable, ["bad.md"]);
+    }
+
+    #[test]
+    fn a_walk_that_hit_an_error_sends_no_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let walk = DeletionWalk {
+            files: vec![dir.path().join("a.md")],
+            unreadable: Vec::new(),
+            errors: vec!["sub: permission denied".to_string()],
+        };
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk).unwrap();
+        let PlannedListing::Skip(reason) = planned else {
+            panic!("a walk with an error is incomplete");
+        };
+        assert!(reason.contains("permission denied"), "{reason}");
+        assert!(no_files_reason(&[]).contains("wrong path"));
+    }
+
+    #[test]
+    fn a_legacy_form_run_and_an_unrooted_corpus_record_no_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = DocKeying::legacy("docs", dir.path());
+        let report = unlisted_reason(&legacy).expect("a legacy run records no listing");
+        assert!(report.reason.as_deref().unwrap().contains("--repo-name"), "{report:?}");
+        assert!(!report.announced_elsewhere);
+
+        let corpus = DocKeying::corpus("wiki", "wiki", dir.path());
+        assert!(unlisted_reason(&corpus).is_none(), "a rooted corpus records one");
     }
 
     // ── sort_by_date ────────────────────────────────────────────────

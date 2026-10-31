@@ -23,6 +23,7 @@ mod identity_cmd;
 mod idp_cmd;
 mod ingest_commits;
 mod ingest_docs;
+mod ingest_listing;
 mod ingest_route;
 mod ingest_run_cmd;
 mod ingest_state;
@@ -4565,28 +4566,52 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         SyncMode::Bulk => connectors::state::ConnectorState::default(),
     };
 
-    // List (cheap) and plan on a fetch runtime; the persistence core makes its own
-    // runtime, so this one must be dropped before persisting.
-    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
-        reason: format!("failed to create tokio runtime: {e}"),
-    })?;
-    let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
+    // Open the run before the source is listed. The pre-flight call tells the run whether the target writes
+    // coordinates, which decides what it fetches, and a target that takes listings stamps the run's start now, so a
+    // page written after this moment is newer than the listing.
     let route_flags = ingest_route::RouteFlags {
         branch: None,
         target_tier: run.target_tier,
     };
+    let argv_subset = vec![
+        "ingest-wiki".to_string(),
+        "mediawiki".to_string(),
+        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
+    ];
+    let purpose = if run.dry_run {
+        connectors::runner::RunPurpose::DryRun
+    } else {
+        connectors::runner::RunPurpose::Listed
+    };
+    let mut target_run = connectors::runner::ConnectorRun::begin(
+        Some(&instance_str),
+        config_path,
+        &route_flags,
+        argv_subset,
+        run.json,
+        purpose,
+    )?;
+
+    // List (cheap) and plan on a fetch runtime; the persistence core makes its own
+    // runtime, so this one must be dropped before persisting. A listing whose end
+    // is ambiguous fails here, so a short listing is never taken for the whole source.
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+        reason: format!("failed to create tokio runtime: {e}"),
+    })?;
+    let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
     // A state older than the current coordinate version is a reason to fetch every page only when the target will
     // write the coordinates. A state that is current needs no answer.
-    let records_coordinates = prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION
-        || connectors::runner::target_records_coordinates(Some(&instance_str), config_path, &route_flags);
+    let records_coordinates =
+        prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION || target_run.records_coordinates();
     // MediaWiki lists its whole source every run, so the listing is complete and
     // the next state is rebuilt from it (a page gone from the source drops out).
-    let (planned, mut next_state) = connectors::runner::plan_fetches(
+    let (planned, mut next_state) =
+        connectors::runner::plan_fetches(&summaries, mode, &prev_state, records_coordinates);
+    let listing = connectors::runner::connector_listing(
+        connector.source_system(),
+        connector.source_collection(),
+        connector.base_url(),
         &summaries,
-        mode,
-        &prev_state,
-        connectors::runner::StatePolicy::Rebuild,
-        records_coordinates,
     );
 
     if run.dry_run {
@@ -4597,7 +4622,8 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
     if planned.is_empty() {
         drop(runtime);
         // Nothing changed, but the refreshed baseline (e.g. pages dropped at the
-        // source) is still worth recording.
+        // source) is still worth recording. So is the listing: a deletion usually
+        // changes nothing the run would write.
         connectors::state::save_connector_state(&state_path, &next_state)?;
         if run.json {
             print_json_report(&serde_json::json!({
@@ -4609,25 +4635,14 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         } else {
             println!("No changed pages to ingest ({} listed).", summaries.len());
         }
-        return Ok(());
+        let report = target_run.finish(&listing)?;
+        return connectors::runner::report_listing(&report, run.json);
     }
 
     let docs = runtime.block_on(connectors::runner::fetch_planned(&connector, &planned))?;
     drop(runtime);
 
-    let argv_subset = vec![
-        "ingest-wiki".to_string(),
-        "mediawiki".to_string(),
-        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
-    ];
-    let wrote_coordinates = connectors::runner::ingest_documents(
-        &docs,
-        Some(&instance_str),
-        config_path,
-        &route_flags,
-        argv_subset,
-        run.json,
-    )?;
+    let wrote_coordinates = target_run.persist(&docs)?;
 
     // Every listed page was fetched when the state was older than the current coordinate version and the target was
     // known to write coordinates. Only then can the state claim the current version, and only if the ingest wrote them.
@@ -4635,7 +4650,9 @@ fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
         next_state.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
     }
     // Persist sync state only after the ingest succeeded.
-    connectors::state::save_connector_state(&state_path, &next_state)
+    connectors::state::save_connector_state(&state_path, &next_state)?;
+    let report = target_run.finish(&listing)?;
+    connectors::runner::report_listing(&report, run.json)
 }
 
 /// Resolved arguments for one Confluence connector run.
@@ -4653,14 +4670,14 @@ struct ConfluenceRun {
     json: bool,
 }
 
-/// Run the Confluence connector: list a space (full re-list, or an incremental CQL
-/// `lastmodified` window in catch-up), fetch the changed pages resiliently, surface
-/// access restrictions, persist through the shared ingestion service, and record the
-/// refreshed sync state.
+/// Run the Confluence connector: list every page in a space (in both modes), fetch the
+/// changed pages resiliently, surface access restrictions, persist through the shared
+/// ingestion service, record the refreshed sync state, and send the listing.
 ///
 /// Two behaviors set this apart from the MediaWiki path. A listed page whose body
-/// has become unreadable is skipped (not aborted on) and its ID is recorded so the
-/// orphan scan never mistakes lost read-access for a deletion. And the run surfaces
+/// has become unreadable is skipped (not aborted on) and its ID is recorded, and it
+/// still counts as present in the listing, so lost read-access is not mistaken for a
+/// deletion. And the run surfaces
 /// the source's access restrictions loudly: per-page restricted counts plus the
 /// non-enforcement notice, and a best-effort space-level restriction read — ingested
 /// restricted content is not re-restricted by source ACLs, so the operator must
@@ -4669,8 +4686,7 @@ struct ConfluenceRun {
 #[cfg(feature = "connector-confluence")]
 fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
     use crate::connectors::Connector;
-    use crate::connectors::confluence::catch_up_window_start;
-    use crate::connectors::runner::{StatePolicy, SyncMode};
+    use crate::connectors::runner::SyncMode;
 
     let config_path = Path::new(".elastane.toml");
     let overrides = connector_config::ConnectorOverrides {
@@ -4708,9 +4724,7 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
 
     if run.stale_report {
         // Always the last recorded cursor (never the empty bulk baseline) diffed
-        // against a fresh, complete listing — bypassing the CQL `lastmodified`
-        // window entirely, since a windowed listing can't tell "outside the
-        // window" from "gone from the source". Reports without ingesting or
+        // against a fresh, complete listing. Reports without ingesting or
         // touching sync state.
         let prev_state = connectors::state::load_connector_state(&state_path);
         let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
@@ -4727,39 +4741,54 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
         SyncMode::Bulk => connectors::state::ConnectorState::default(),
     };
 
+    // Open the run before the space is listed. The pre-flight call tells the run whether the target writes
+    // coordinates, which decides what it fetches, and a target that takes listings stamps the run's start now, so a
+    // page written after this moment is newer than the listing.
+    let route_flags = ingest_route::RouteFlags {
+        branch: None,
+        target_tier: run.target_tier,
+    };
+    let argv_subset = vec![
+        "ingest-wiki".to_string(),
+        "confluence".to_string(),
+        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
+    ];
+    let purpose = if run.dry_run {
+        connectors::runner::RunPurpose::DryRun
+    } else {
+        connectors::runner::RunPurpose::Listed
+    };
+    let mut target_run = connectors::runner::ConnectorRun::begin(
+        Some(&instance_str),
+        config_path,
+        &route_flags,
+        argv_subset,
+        run.json,
+        purpose,
+    )?;
+
     // List (cheap) and plan on a fetch runtime; the persistence core makes its own
     // runtime, so this one must be dropped before persisting.
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
         reason: format!("failed to create tokio runtime: {e}"),
     })?;
 
-    // Catch-up with a prior sync narrows the listing to the CQL `lastmodified`
-    // window and merges onto prior state (an out-of-window page is preserved, not
-    // pruned). A fresh or wiped cache, or a bulk run, lists the whole space and
-    // rebuilds state from it — the disposable-cache fallback that stays idempotent.
-    // State written under an older coordinate version lists the whole space too, since
-    // every page must be sent again once, not only the ones in the window. That holds only
-    // when the target will write the coordinates, so a target that will not changes nothing.
-    let route_flags = ingest_route::RouteFlags {
-        branch: None,
-        target_tier: run.target_tier,
-    };
-    let state_current = prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION;
+    // Every run lists every page summary in the space, whatever its mode, and rebuilds
+    // the sync state from that listing. The mode only decides which bodies to fetch,
+    // so a page that left the space drops out of the state and a page whose access
+    // returned is fetched back. A state written under an older coordinate version
+    // fetches every page once, and only when the target will write the coordinates.
     let records_coordinates =
-        state_current || connectors::runner::target_records_coordinates(Some(&instance_str), config_path, &route_flags);
-    let (summaries, policy) = match (mode, prev_state.last_sync) {
-        (SyncMode::CatchUp, Some(last_sync)) if state_current || !records_coordinates => {
-            let since = catch_up_window_start(last_sync);
-            let summaries = runtime.block_on(connector.list_window_summaries(Some(&since)))?;
-            (summaries, StatePolicy::Merge)
-        }
-        _ => {
-            let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
-            (summaries, StatePolicy::Rebuild)
-        }
-    };
+        prev_state.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION || target_run.records_coordinates();
+    let summaries = runtime.block_on(connectors::runner::list_all_summaries(&connector))?;
     let (planned, mut next_state) =
-        connectors::runner::plan_fetches(&summaries, mode, &prev_state, policy, records_coordinates);
+        connectors::runner::plan_fetches(&summaries, mode, &prev_state, records_coordinates);
+    let listing = connectors::runner::connector_listing(
+        connector.source_system(),
+        connector.source_collection(),
+        connector.base_url(),
+        &summaries,
+    );
 
     if run.dry_run {
         drop(runtime);
@@ -4786,31 +4815,20 @@ fn cmd_ingest_wiki_confluence(run: ConfluenceRun) -> CliResult<()> {
     // Restricted-page count, the non-enforcement notice, and recorded skips.
     connectors::runner::report_run_summary(&report, run.json)?;
 
-    let argv_subset = vec![
-        "ingest-wiki".to_string(),
-        "confluence".to_string(),
-        if run.catch_up { "--catch-up" } else { "--bulk" }.to_string(),
-    ];
-    let wrote_coordinates = connectors::runner::ingest_documents(
-        &report.documents,
-        Some(&instance_str),
-        config_path,
-        &route_flags,
-        argv_subset,
-        run.json,
-    )?;
+    let wrote_coordinates = target_run.persist(&report.documents)?;
 
-    // A full listing fetched every page, so the state can claim the current coordinate version once the target wrote
-    // the coordinates. A windowed listing fetched only some pages, so it never raises the version. A target not known
-    // to write them when the run planned did not get a forced full fetch, so it does not raise it either.
-    if wrote_coordinates && records_coordinates && matches!(policy, StatePolicy::Rebuild) {
+    // The run fetched every page it needed to, so the state can claim the current coordinate version once the target
+    // wrote the coordinates. A target not known to write them when the run planned did not get a forced full fetch,
+    // so it does not raise it either.
+    if wrote_coordinates && records_coordinates {
         next_state.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
     }
 
-    // Stamp the sync time the next catch-up windows from (the connector never reads
-    // the clock; the CLI does) and persist state only after the ingest succeeded.
-    next_state.last_sync = Some(now_epoch_secs());
-    connectors::state::save_connector_state(&state_path, &next_state)
+    // Persist state only after the ingest succeeded. A page listed but skipped at fetch for lost access is in the
+    // listing, so it counts as present.
+    connectors::state::save_connector_state(&state_path, &next_state)?;
+    let listing_report = target_run.finish(&listing)?;
+    connectors::runner::report_listing(&listing_report, run.json)
 }
 
 /// The numeric Confluence space ID carried on the first fetched page's metadata, the
@@ -4857,16 +4875,6 @@ fn report_space_restriction(status: &connectors::confluence::SpaceRestrictionSta
     Ok(())
 }
 
-/// Current wall-clock time as whole seconds since the Unix epoch, for stamping the
-/// connector sync state. Saturates to `0` before the epoch.
-#[cfg(feature = "connector-confluence")]
-fn now_epoch_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Print a JSON value to stdout with the unstable-report formatting.
 #[cfg(any(feature = "connector-mediawiki", feature = "connector-confluence"))]
 fn print_json_report(report: &serde_json::Value) -> CliResult<()> {
@@ -4907,7 +4915,7 @@ fn cmd_ingest_wiki_from_json(
         })?
     };
 
-    let docs = wiki_ingest_json::parse_from_json(&raw)?;
+    let input = wiki_ingest_json::parse_from_json(&raw)?;
 
     // No directory accompanies a stdin/file payload, so instance resolution falls
     // back to the working-directory project config (then env / default).
@@ -4921,7 +4929,26 @@ fn cmd_ingest_wiki_from_json(
         branch: None,
         target_tier,
     };
-    connectors::runner::ingest_documents(&docs, instance, config_path, &route_flags, argv_subset, json).map(|_| ())
+    // Only a payload that declares its documents are the whole source records a listing. Any other payload, and every
+    // version 1 payload, ingests as before.
+    let purpose = if input.listing.is_some() {
+        connectors::runner::RunPurpose::Listed
+    } else {
+        connectors::runner::RunPurpose::Unlisted
+    };
+    let mut run =
+        connectors::runner::ConnectorRun::begin(instance, config_path, &route_flags, argv_subset, json, purpose)?;
+    // The payload is ingested even when it holds no documents, as before. Then the run has nothing to write and only
+    // sends its listing.
+    run.persist(&input.documents)?;
+    match &input.listing {
+        Some(declared) => {
+            let listing = connectors::runner::declared_listing_payload(declared, &input.page_ids());
+            let report = run.finish(&listing)?;
+            connectors::runner::report_listing(&report, json)
+        }
+        None => Ok(()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

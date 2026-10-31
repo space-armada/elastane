@@ -36,7 +36,7 @@ const MAX_CLAIMED_BYTES: usize = 1024 * 1024;
 /// by this as well as by count.
 pub(crate) const MAX_MIGRATION_FILE_BYTES: usize = 512 * 1024;
 /// The body limit the server's JSON extractor applies to a route that sets none, such as `/memory/add-batch`.
-const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 // A request at both caps must fit the body limit, with room for the batch's other fields.
 const _: () = assert!(MAX_CLAIMED_BYTES + MAX_MIGRATION_FILE_BYTES + 256 * 1024 <= JSON_BODY_LIMIT);
 

@@ -88,7 +88,6 @@ pub(crate) fn doc_coordinates(first_segment: &str, source_relative_path: &str) -
 }
 
 /// The coordinates of a connector page: its source system and collection, its page ID, and the connector's base URL.
-#[cfg(any(test, feature = "connector-mediawiki", feature = "connector-confluence"))]
 pub(crate) fn connector_coordinates(
     source_system: &str,
     source_collection: &str,
@@ -106,7 +105,6 @@ pub(crate) fn connector_coordinates(
 ///
 /// The scheme and host are lowercased and a default port is dropped, both by URL parsing. Trailing slashes go. A string
 /// that is not a URL keeps its text and loses only the trailing slashes, since a coordinate must exist for it too.
-#[cfg(any(test, feature = "connector-mediawiki", feature = "connector-confluence"))]
 pub(crate) fn normalize_base_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let normalized = reqwest::Url::parse(trimmed).map_or_else(|_| trimmed.to_string(), |url| url.to_string());

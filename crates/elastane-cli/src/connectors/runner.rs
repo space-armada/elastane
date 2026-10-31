@@ -15,14 +15,15 @@
 //! mode-aware glue — bulk vs catch-up staleness ([`plan_fetches`]) and the dry-run
 //! preview ([`report_dry_run`]) — composes those pieces.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use elastane_protocol::IngestionRunMeta;
+use elastane_protocol::{IngestionRunMeta, ListingEntry, ListingSourceKind};
 
 use super::state::ConnectorState;
 use super::{Connector, Cursor, PageSummary};
 use crate::ingest_docs::{self, LocalPersistResult, RemotePersistResult};
-use crate::ingest_route::{self, RouteFlags, RunKind, TargetReport};
+use crate::ingest_listing::{self, ListingPayload, ListingReport};
+use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::source_document::SourceDocument;
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session};
 use crate::{CliError, CliResult};
@@ -37,32 +38,15 @@ pub(crate) enum SyncMode {
     CatchUp,
 }
 
-/// How [`plan_fetches`] folds the current listing into the next sync state.
-///
-/// The distinction turns on whether the listing is *complete* — does it cover
-/// every page that currently exists at the source?
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatePolicy {
-    /// Rebuild the next state from this listing alone. Correct only for a
-    /// complete listing (a full re-list, or a source listed in its entirety
-    /// every run): a page absent from the listing is a deletion and rightly
-    /// drops out of state.
-    Rebuild,
-    /// Merge this listing onto the previous state, updating the pages it carries
-    /// and preserving the rest. Correct for a *partial* listing — a windowed
-    /// catch-up that only returns recently-changed pages — where an absent page
-    /// means "outside the window", not "deleted". Retirement is handled solely
-    /// by the full-sweep prune, never by a windowed catch-up.
-    Merge,
-}
-
 /// Walk a connector's listing to exhaustion, returning every page summary in
 /// listing order without fetching any body.
 ///
 /// Listing from a `None` cursor until `next_cursor == None` is the cheap,
 /// metadata-only half of a run: it carries enough per-page version information
 /// (revision/updated markers) to decide which pages actually need their full body
-/// re-fetched.
+/// re-fetched. Every run lists the whole source, so the listing is also what the
+/// source holds: a connector whose end-of-list is ambiguous fails here instead of
+/// returning a short list.
 pub(crate) async fn list_all_summaries(connector: &dyn Connector) -> CliResult<Vec<PageSummary>> {
     let mut summaries: Vec<PageSummary> = Vec::new();
     let mut cursor: Option<Cursor> = None;
@@ -89,11 +73,9 @@ fn staleness_marker(summary: &PageSummary) -> Option<&str> {
 /// Pure and synchronous, so the policy is unit-testable without a live source.
 /// Bulk fetches every page. Catch-up fetches a page when it is new or its marker
 /// differs from the stored one, and always fetches a page whose source exposes no
-/// marker. [`StatePolicy`] decides how the next state is folded from this listing:
-/// [`StatePolicy::Rebuild`] starts empty so a page absent from a complete listing
-/// drops out (a deletion), while [`StatePolicy::Merge`] starts from `prev` so a
-/// page absent from a *partial* (windowed) listing is preserved. `last_sync` is
-/// owned by the caller, which stamps it after a successful run.
+/// marker. The next state is rebuilt from the listing alone, since every run lists
+/// the whole source: a page absent from the listing is gone from the source and
+/// drops out of the state.
 ///
 /// A `prev` written under an older coordinate version, or none, makes catch-up fetch every listed page, so each is sent
 /// again once and gains the current coordinates. The next state keeps `prev`'s version. The caller raises it after an
@@ -106,16 +88,12 @@ pub(crate) fn plan_fetches(
     summaries: &[PageSummary],
     mode: SyncMode,
     prev: &ConnectorState,
-    policy: StatePolicy,
     target_records_coordinates: bool,
 ) -> (Vec<PageSummary>, ConnectorState) {
     let mut to_fetch: Vec<PageSummary> = Vec::new();
-    let mut next = match policy {
-        StatePolicy::Rebuild => ConnectorState {
-            schema_version: prev.schema_version,
-            ..ConnectorState::default()
-        },
-        StatePolicy::Merge => prev.clone(),
+    let mut next = ConnectorState {
+        schema_version: prev.schema_version,
+        ..ConnectorState::default()
     };
     let coordinates_current =
         !target_records_coordinates || prev.schema_version >= elastane_core::COORDINATE_SCHEMA_VERSION;
@@ -345,126 +323,379 @@ pub(crate) fn report_dry_run(planned: &[PageSummary], total_listed: usize, json:
     }
 }
 
-/// Persist already-normalized documents to the resolved target instance, reusing
-/// the shared persistence cores.
+/// What a connector run holds open between its pre-flight and its end: the target, the minted run, and the decision
+/// about the source listing.
 ///
-/// The whole batch rides under one minted ingestion run. The target is resolved
-/// with the project's standard precedence (the `--instance` flag, then
-/// `ELASTANE_INSTANCE`, then project config, then `local://default`); a local
-/// target persists in-process and a remote target posts to `/memory/add-batch`.
-/// No sync state is written — a connector run is a full, idempotent re-list.
-///
-/// Returns whether the target wrote the pages' source coordinates. The caller records the coordinate version in its sync
-/// state only then, so a server that cannot write them does not make the state claim pages that lack them.
-pub(crate) fn ingest_documents(
-    docs: &[SourceDocument],
-    instance_override: Option<&str>,
-    config_path: &Path,
-    route_flags: &RouteFlags,
-    argv_subset: Vec<String>,
+/// A run opens it before it lists the source, so the pre-flight answer is known, the target's coordinate support decides
+/// the fetch plan, and the pending-run record is stamped before the walk. It then persists whatever it fetched, and
+/// finally sends the listing. A run that fetched nothing still sends the listing, and creates no run node.
+pub(crate) struct ConnectorRun {
+    ingestion_run: IngestionRunMeta,
     json: bool,
-) -> CliResult<bool> {
-    let instance_str = match instance_override {
-        Some(inst) => inst.to_string(),
-        None => transport::resolve_instance(Some(config_path))?,
-    };
-    let target = transport::resolve_instance_target(&instance_str)?;
+    target: RunTarget,
+    listing: ListingState,
+}
 
-    // A connector has no git checkout, so it sends `not-a-git-source` unless it names `--target-tier`.
-    let setup = ingest_route::plan_connector_run(config_path, route_flags)?;
+enum RunTarget {
+    Local {
+        db_dir: PathBuf,
+        route: Option<ingest_route::LocalRoute>,
+    },
+    Remote {
+        runtime: tokio::runtime::Runtime,
+        transport: Transport,
+        session_id: Option<String>,
+        base_url: String,
+        route: Box<RemoteRoute>,
+    },
+}
 
-    // One run UUID per invocation; connectors have no source repository revision.
-    let ingestion_run = IngestionRunMeta {
-        run_uuid: uuid::Uuid::new_v4().to_string(),
-        source_repo_revision: None,
-        argv: audited_argv(argv_subset, route_flags),
-    };
+/// Whether a run sends a listing, and what it tells the user when it does not.
+enum ListingState {
+    /// The run stamped its start and will send a listing.
+    On,
+    /// The run sends none, and this is why. `None` for a dry run, which says nothing.
+    Off(Option<ListingReport>),
+}
 
-    match target {
-        ResolvedInstance::Local { db_dir } => {
-            let route = ingest_route::resolve_local(RunKind::Wiki, &db_dir, &setup, None)?;
-            let target = route.as_ref().map(|route| &route.target);
-            ingest_route::announce_target(target, json);
-            // `persist_documents_local` spins up its own runtime for the async scan
-            // step, so it is called from this synchronous context — never from
-            // inside a `block_on`, which would panic on a nested runtime.
-            let result = ingest_docs::persist_documents_local(
-                &db_dir,
-                docs,
-                &ingestion_run,
-                route.as_ref().and_then(|route| route.routed_layer.as_ref()),
-                json,
-            )?;
-            report_local(&result, target, json)?;
-            // A local database writes the coordinates itself.
-            Ok(true)
-        }
-        ResolvedInstance::Remote { base_url } => {
-            let runtime = tokio::runtime::Runtime::new().map_err(|e| crate::CliError::IngestWiki {
-                reason: format!("failed to create tokio runtime: {e}"),
-            })?;
-            let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+/// What a run does with its target. A preview opens the target for its answers and stamps nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunPurpose {
+    /// A write of a source it lists whole, so it stamps its start and sends a listing.
+    Listed,
+    /// A write that does not claim to list its source, such as `--from-json` without a complete listing.
+    Unlisted,
+    DryRun,
+}
 
-            let outcome = persist_remote(
-                &runtime,
-                &transport,
-                session_id.as_deref(),
-                &base_url,
-                &setup,
-                docs,
-                &ingestion_run,
-                json,
-            );
+impl RunPurpose {
+    fn writes(self) -> bool {
+        self != Self::DryRun
+    }
 
-            if let Some(sid) = session_id.as_deref() {
-                runtime.block_on(destroy_session(&transport, sid));
+    fn lists(self) -> bool {
+        self == Self::Listed
+    }
+}
+
+impl ConnectorRun {
+    /// Resolves the instance and the route, announces the target, and stamps the run's start.
+    ///
+    /// The target is resolved with the project's standard precedence (the `--instance` flag, then `ELASTANE_INSTANCE`,
+    /// then project config, then `local://default`). A local target persists in-process and a remote target posts to
+    /// `/memory/add-batch`. A connector has no git checkout, so it sends `not-a-git-source` unless it names
+    /// `--target-tier`.
+    ///
+    /// A write against a target that takes listings stamps a pending-run record now, before the caller lists the source.
+    /// A server that does not take them gets the ingest as before, and one warning that deletion detection is off. A dry
+    /// run stamps nothing. A local dry run does not open the database at all.
+    pub(crate) fn begin(
+        instance_override: Option<&str>,
+        config_path: &Path,
+        route_flags: &RouteFlags,
+        argv_subset: Vec<String>,
+        json: bool,
+        purpose: RunPurpose,
+    ) -> CliResult<Self> {
+        let instance_str = match instance_override {
+            Some(inst) => inst.to_string(),
+            None => transport::resolve_instance(Some(config_path))?,
+        };
+        let target = transport::resolve_instance_target(&instance_str)?;
+        let setup = ingest_route::plan_connector_run(config_path, route_flags)?;
+
+        // One run UUID per invocation; connectors have no source repository revision.
+        let ingestion_run = IngestionRunMeta {
+            run_uuid: uuid::Uuid::new_v4().to_string(),
+            source_repo_revision: None,
+            argv: audited_argv(argv_subset, route_flags),
+        };
+
+        match target {
+            ResolvedInstance::Local { db_dir } => {
+                // A preview of a local target needs no answer from the database. A local target writes coordinates.
+                let route = if purpose.writes() {
+                    ingest_route::resolve_local(RunKind::Wiki, &db_dir, &setup, None)?
+                } else {
+                    None
+                };
+                ingest_route::announce_target(route.as_ref().map(|route| &route.target), json);
+                let listing = if purpose.lists() {
+                    ingest_listing::start_local(
+                        RunKind::Wiki,
+                        &db_dir,
+                        route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                        &ingestion_run.run_uuid,
+                        json,
+                    )?;
+                    ListingState::On
+                } else {
+                    ListingState::Off(None)
+                };
+                Ok(Self {
+                    ingestion_run,
+                    json,
+                    target: RunTarget::Local { db_dir, route },
+                    listing,
+                })
             }
-            outcome
+            ResolvedInstance::Remote { base_url } => {
+                let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::IngestWiki {
+                    reason: format!("failed to create tokio runtime: {e}"),
+                })?;
+                let (transport, session_id) = runtime.block_on(ingest_route::connect(&setup, &instance_str))?;
+                Self::open_remote(
+                    runtime,
+                    transport,
+                    session_id,
+                    base_url,
+                    &setup,
+                    ingestion_run,
+                    json,
+                    purpose,
+                )
+            }
+        }
+    }
+
+    /// Resolves the route over an open session and, for a write, stamps the run's start. The session is closed when the
+    /// run is dropped, including when this fails.
+    #[allow(clippy::too_many_arguments)]
+    fn open_remote(
+        runtime: tokio::runtime::Runtime,
+        transport: Transport,
+        session_id: Option<String>,
+        base_url: String,
+        setup: &ingest_route::RunSetup,
+        ingestion_run: IngestionRunMeta,
+        json: bool,
+        purpose: RunPurpose,
+    ) -> CliResult<Self> {
+        let resolved = runtime.block_on(ingest_route::resolve_remote(
+            RunKind::Wiki,
+            &transport,
+            session_id.as_deref(),
+            setup,
+            None,
+        ));
+        let route = match resolved {
+            Ok(route) => route,
+            Err(error) => {
+                if let Some(sid) = session_id.as_deref() {
+                    runtime.block_on(destroy_session(&transport, sid));
+                }
+                return Err(error);
+            }
+        };
+        ingest_route::announce_target(route.target.as_ref(), json);
+        let mut run = Self {
+            ingestion_run,
+            json,
+            target: RunTarget::Remote {
+                runtime,
+                transport,
+                session_id,
+                base_url,
+                route: Box::new(route),
+            },
+            listing: ListingState::Off(None),
+        };
+        if purpose.lists() {
+            run.listing = run.stamp_remote_start()?;
+        }
+        Ok(run)
+    }
+
+    /// Stamps the start of a remote write, or warns that the server cannot take a listing.
+    fn stamp_remote_start(&self) -> CliResult<ListingState> {
+        let RunTarget::Remote {
+            runtime,
+            transport,
+            session_id,
+            route,
+            ..
+        } = &self.target
+        else {
+            return Ok(ListingState::Off(None));
+        };
+        if !route.takes_listings() {
+            ingest_listing::warn_server_without_listings();
+            return Ok(ListingState::Off(Some(
+                ListingReport::skipped("the server does not take source listings").announced(),
+            )));
+        }
+        runtime.block_on(ingest_listing::start_remote(
+            RunKind::Wiki,
+            transport,
+            session_id.as_deref(),
+            route,
+            &self.ingestion_run.run_uuid,
+        ))?;
+        Ok(ListingState::On)
+    }
+
+    /// Whether the target will write the pages' source coordinates, known from the pre-flight before the run plans its
+    /// fetches. A local database does. A server says so in its route answer, and one that predates routing does not.
+    pub(crate) fn records_coordinates(&self) -> bool {
+        match &self.target {
+            RunTarget::Local { .. } => true,
+            RunTarget::Remote { route, .. } => route.source_coordinates,
+        }
+    }
+
+    /// Persists already-normalized documents to the target, reusing the shared persistence cores.
+    ///
+    /// The whole batch rides under the run minted at [`begin`](Self::begin). No sync state is written. A connector run is
+    /// a full, idempotent re-list. Returns whether the target wrote the pages' source coordinates. The caller records
+    /// the coordinate version in its sync state only then, so a server that cannot write them does not make the state
+    /// claim pages that lack them.
+    pub(crate) fn persist(&mut self, docs: &[SourceDocument]) -> CliResult<bool> {
+        let json = self.json;
+        match &self.target {
+            RunTarget::Local { db_dir, route } => {
+                // `persist_documents_local` spins up its own runtime for the async scan
+                // step, so it is called from this synchronous context — never from
+                // inside a `block_on`, which would panic on a nested runtime.
+                let result = ingest_docs::persist_documents_local(
+                    db_dir,
+                    docs,
+                    &self.ingestion_run,
+                    route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                    json,
+                )?;
+                report_local(&result, route.as_ref().map(|route| &route.target), json)?;
+                // A local database writes the coordinates itself.
+                Ok(true)
+            }
+            RunTarget::Remote {
+                runtime,
+                transport,
+                session_id,
+                base_url,
+                route,
+            } => persist_remote(
+                runtime,
+                transport,
+                session_id.as_deref(),
+                base_url,
+                route,
+                docs,
+                &self.ingestion_run,
+                json,
+            ),
+        }
+    }
+
+    /// Sends the run's listing and closes the run. The listing is every page the source held, whether the run fetched
+    /// it or not. A run that is not recording a listing returns what it decided about it.
+    pub(crate) fn finish(self, listing: &ListingPayload) -> CliResult<ListingReport> {
+        match &self.listing {
+            ListingState::Off(report) => Ok(report.clone().unwrap_or_default()),
+            ListingState::On => {
+                match &self.target {
+                    RunTarget::Local { db_dir, route } => ingest_listing::complete_local(
+                        RunKind::Wiki,
+                        db_dir,
+                        route.as_ref().and_then(|route| route.routed_layer.as_ref()),
+                        &self.ingestion_run.run_uuid,
+                        listing,
+                    )?,
+                    RunTarget::Remote {
+                        runtime,
+                        transport,
+                        session_id,
+                        route,
+                        ..
+                    } => runtime.block_on(ingest_listing::complete_remote(
+                        RunKind::Wiki,
+                        transport,
+                        session_id.as_deref(),
+                        route,
+                        &self.ingestion_run.run_uuid,
+                        listing,
+                    ))?,
+                }
+                Ok(ListingReport::recorded(listing, Vec::new()))
+            }
+        }
+    }
+
+    /// Whether the run is recording a listing, so the caller knows to build one.
+    pub(crate) fn records_listing(&self) -> bool {
+        matches!(self.listing, ListingState::On)
+    }
+}
+
+impl Drop for ConnectorRun {
+    fn drop(&mut self) {
+        if let RunTarget::Remote {
+            runtime,
+            transport,
+            session_id: Some(sid),
+            ..
+        } = &self.target
+        {
+            runtime.block_on(destroy_session(transport, sid));
         }
     }
 }
 
-/// Whether the target of a run will write the pages' source coordinates, found before the run plans its fetches.
-///
-/// A local database does. A server says so in its route answer. Any failure to find out counts as no, with no notice,
-/// since the run itself resolves the route again and reports the real problem. Planning then fetches no extra pages.
-pub(crate) fn target_records_coordinates(
-    instance_override: Option<&str>,
-    config_path: &Path,
-    route_flags: &RouteFlags,
-) -> bool {
-    let Ok(instance_str) = (match instance_override {
-        Some(inst) => Ok(inst.to_string()),
-        None => transport::resolve_instance(Some(config_path)),
-    }) else {
-        return false;
-    };
-    let Ok(target) = transport::resolve_instance_target(&instance_str) else {
-        return false;
-    };
-    match target {
-        ResolvedInstance::Local { .. } => true,
-        ResolvedInstance::Remote { .. } => {
-            let Ok(setup) = ingest_route::plan_connector_run(config_path, route_flags) else {
-                return false;
-            };
-            let Ok(runtime) = tokio::runtime::Runtime::new() else {
-                return false;
-            };
-            let Ok((conn, session_id)) = runtime.block_on(ingest_route::connect(&setup, &instance_str)) else {
-                return false;
-            };
-            let records = runtime.block_on(ingest_route::probe_source_coordinates(
-                &conn,
-                session_id.as_deref(),
-                &setup,
-            ));
-            if let Some(sid) = session_id.as_deref() {
-                runtime.block_on(destroy_session(&conn, sid));
-            }
-            records
-        }
+/// The listing of a connector run: every page ID the source listed, under the source's coordinates.
+pub(crate) fn connector_listing(
+    source_system: &str,
+    source_collection: &str,
+    base_url: &str,
+    summaries: &[PageSummary],
+) -> ListingPayload {
+    listing_payload(
+        source_system,
+        source_collection,
+        base_url,
+        summaries.iter().map(|summary| summary.source_page_id.clone()),
+    )
+}
+
+/// The listing a `--from-json` payload declares complete: the page IDs it carries, under the source it names.
+pub(crate) fn declared_listing_payload(
+    declared: &crate::wiki_ingest_json::DeclaredListing,
+    page_ids: &[String],
+) -> ListingPayload {
+    listing_payload(
+        &declared.source_system,
+        &declared.source_collection,
+        &declared.base_url,
+        page_ids.iter().cloned(),
+    )
+}
+
+/// A connector listing has no scope. Its source, `{system}:{collection}`, is already the unit a listing speaks for.
+fn listing_payload(
+    source_system: &str,
+    source_collection: &str,
+    base_url: &str,
+    page_ids: impl Iterator<Item = String>,
+) -> ListingPayload {
+    let coordinates = crate::source_document::connector_coordinates(source_system, source_collection, "", base_url);
+    ListingPayload {
+        kind: ListingSourceKind::Connector,
+        source: coordinates.source,
+        scope: String::new(),
+        revision: None,
+        base_url: coordinates.base_url,
+        entries: page_ids.map(|path| ListingEntry { path, tracked: None }).collect(),
     }
+}
+
+/// Tells the user, in text mode, what a connector run did about its listing.
+pub(crate) fn report_listing(report: &ListingReport, json: bool) -> CliResult<()> {
+    if json {
+        if report.recorded || report.reason.is_some() {
+            return print_json(&serde_json::json!({ "listing": report }));
+        }
+        return Ok(());
+    }
+    report.announce();
+    Ok(())
 }
 
 /// The run's audit argv: the caller's arguments, then the routing override the run named.
@@ -473,26 +704,18 @@ fn audited_argv(mut argv: Vec<String>, route_flags: &RouteFlags) -> Vec<String> 
     argv
 }
 
-/// Resolves the route over an open session, then posts the documents with the routing input it produced.
+/// Posts the documents with the routing input the pre-flight produced.
 #[allow(clippy::too_many_arguments)]
 fn persist_remote(
     runtime: &tokio::runtime::Runtime,
     transport: &Transport,
     session_id: Option<&str>,
     base_url: &str,
-    setup: &ingest_route::RunSetup,
+    route: &RemoteRoute,
     docs: &[SourceDocument],
     ingestion_run: &IngestionRunMeta,
     json: bool,
 ) -> CliResult<bool> {
-    let route = runtime.block_on(ingest_route::resolve_remote(
-        RunKind::Wiki,
-        transport,
-        session_id,
-        setup,
-        None,
-    ))?;
-    ingest_route::announce_target(route.target.as_ref(), json);
     // A connector keeps its own sync state, so the server records no skip entries for its files.
     let result = runtime.block_on(ingest_docs::persist_documents_remote(
         transport,
@@ -500,7 +723,7 @@ fn persist_remote(
         base_url,
         docs,
         ingestion_run,
-        &route,
+        route,
         false,
         json,
     ))?;
@@ -583,9 +806,8 @@ mod tests {
         summaries: &[PageSummary],
         mode: SyncMode,
         prev: &ConnectorState,
-        policy: StatePolicy,
     ) -> (Vec<PageSummary>, ConnectorState) {
-        super::plan_fetches(summaries, mode, prev, policy, true)
+        super::plan_fetches(summaries, mode, prev, true)
     }
 
     fn run_meta() -> IngestionRunMeta {
@@ -756,7 +978,7 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::Bulk, &prev);
 
         // Bulk ignores the stored markers and re-fetches both, but still records
         // the current markers as the next baseline.
@@ -777,7 +999,7 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2-old".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
 
         assert_eq!(fetched_ids(&to_fetch), ["2", "3"]);
         // Next state reflects the current listing for every page, changed or not.
@@ -803,7 +1025,7 @@ mod tests {
         older.pages.insert("2".into(), "r2".into());
         assert_eq!(older.schema_version, 0);
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &older);
         assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
         // Planning does not claim the current version. The caller raises it after an ingest that wrote coordinates.
         assert_eq!(next.schema_version, 0);
@@ -811,7 +1033,7 @@ mod tests {
         // Once the state holds the current version, the same listing fetches nothing.
         let mut now_current = next;
         now_current.schema_version = elastane_core::COORDINATE_SCHEMA_VERSION;
-        let (to_fetch, _) = plan_fetches(&summaries, SyncMode::CatchUp, &now_current, StatePolicy::Rebuild);
+        let (to_fetch, _) = plan_fetches(&summaries, SyncMode::CatchUp, &now_current);
         assert!(to_fetch.is_empty());
     }
 
@@ -824,7 +1046,7 @@ mod tests {
         older.pages.insert("1".into(), "r1".into());
         older.pages.insert("2".into(), "r2-old".into());
 
-        let (to_fetch, next) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild, false);
+        let (to_fetch, next) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, false);
         assert_eq!(fetched_ids(&to_fetch), ["2"], "only the page whose marker changed");
         assert_eq!(
             next.schema_version, 0,
@@ -832,31 +1054,15 @@ mod tests {
         );
 
         // The same state against a target that writes them fetches every page.
-        let (to_fetch, _) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, StatePolicy::Rebuild, true);
+        let (to_fetch, _) = super::plan_fetches(&summaries, SyncMode::CatchUp, &older, true);
         assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
-    }
-
-    #[test]
-    fn a_windowed_merge_never_raises_the_state_version_it_carries() {
-        let mut older = ConnectorState::default();
-        older.pages.insert("1".into(), "r1".into());
-        let windowed = vec![summary("2", Some("r2"))];
-
-        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &older, StatePolicy::Merge);
-        assert_eq!(fetched_ids(&to_fetch), ["2"]);
-        assert_eq!(next.schema_version, 0, "page 1 was not fetched, so the state stays old");
     }
 
     #[test]
     fn catch_up_with_empty_state_fetches_all() {
         // The cache-wipe case: no prior state means every page reads as new.
         let summaries = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
-        let (to_fetch, _next) = plan_fetches(
-            &summaries,
-            SyncMode::CatchUp,
-            &ConnectorState::default(),
-            StatePolicy::Rebuild,
-        );
+        let (to_fetch, _next) = plan_fetches(&summaries, SyncMode::CatchUp, &ConnectorState::default());
         assert_eq!(fetched_ids(&to_fetch), ["1", "2"]);
     }
 
@@ -868,7 +1074,7 @@ mod tests {
         let mut prev = ConnectorState::default();
         prev.pages.insert("1".into(), "stale".into());
 
-        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
         assert_eq!(fetched_ids(&to_fetch), ["1"]);
         assert!(next.pages.is_empty(), "markerless page must not be recorded");
     }
@@ -881,58 +1087,8 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2".into());
 
-        let (_to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (_to_fetch, next) = plan_fetches(&summaries, SyncMode::CatchUp, &prev);
         assert_eq!(next.pages.keys().cloned().collect::<Vec<_>>(), ["1"]);
-    }
-
-    #[test]
-    fn merge_preserves_pages_outside_a_windowed_listing() {
-        // A windowed catch-up lists only the recently-changed page 2; pages 1 and
-        // 3 are unchanged and outside the window. Merge must keep their markers
-        // rather than read their absence as a deletion.
-        let windowed = vec![summary("2", Some("r2-new"))];
-        let mut prev = current_state();
-        prev.pages.insert("1".into(), "r1".into());
-        prev.pages.insert("2".into(), "r2-old".into());
-        prev.pages.insert("3".into(), "r3".into());
-
-        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &prev, StatePolicy::Merge);
-
-        // Only the page in the window, whose marker changed, is fetched.
-        assert_eq!(fetched_ids(&to_fetch), ["2"]);
-        // The window page advances; the out-of-window pages are preserved.
-        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
-        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
-        assert_eq!(next.pages.get("3").map(String::as_str), Some("r3"));
-    }
-
-    #[test]
-    fn merge_skips_an_unchanged_page_inside_the_window() {
-        // A page can fall inside the lastmodified window yet be unchanged (date
-        // granularity, overlap). Its matching marker means no re-fetch.
-        let windowed = vec![summary("2", Some("r2"))];
-        let mut prev = current_state();
-        prev.pages.insert("1".into(), "r1".into());
-        prev.pages.insert("2".into(), "r2".into());
-
-        let (to_fetch, next) = plan_fetches(&windowed, SyncMode::CatchUp, &prev, StatePolicy::Merge);
-
-        assert!(to_fetch.is_empty(), "unchanged in-window page must not be re-fetched");
-        // State is unchanged: the window page kept its marker, page 1 preserved.
-        assert_eq!(next.pages.get("1").map(String::as_str), Some("r1"));
-        assert_eq!(next.pages.get("2").map(String::as_str), Some("r2"));
-    }
-
-    #[test]
-    fn merge_carries_prior_last_sync_forward() {
-        // Merge clones the prior state, so the caller's `last_sync` survives a run
-        // that the caller has not yet restamped.
-        let mut prev = ConnectorState::default();
-        prev.pages.insert("1".into(), "r1".into());
-        prev.last_sync = Some(1_700_000_000);
-
-        let (_to_fetch, next) = plan_fetches(&[], SyncMode::CatchUp, &prev, StatePolicy::Merge);
-        assert_eq!(next.last_sync, Some(1_700_000_000));
     }
 
     #[test]
@@ -992,7 +1148,7 @@ mod tests {
         // Run 1: empty state -> fetch all, then persist the refreshed baseline.
         let listing = vec![summary("1", Some("r1")), summary("2", Some("r1"))];
         let prev = load_connector_state(&path);
-        let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (planned, next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
         assert_eq!(fetched_ids(&planned), ["1", "2"]);
         // The ingest wrote coordinates, so the caller records the current version.
         let mut next = next;
@@ -1001,18 +1157,18 @@ mod tests {
 
         // Run 2: identical listing -> nothing changed, nothing to fetch.
         let prev = load_connector_state(&path);
-        let (planned, _next) = plan_fetches(&listing, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (planned, _next) = plan_fetches(&listing, SyncMode::CatchUp, &prev);
         assert!(planned.is_empty(), "unchanged pages must not be re-fetched");
 
         // Run 3: page 2 bumped -> only page 2 re-fetched.
         let bumped = vec![summary("1", Some("r1")), summary("2", Some("r2"))];
-        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
         assert_eq!(fetched_ids(&planned), ["2"]);
 
         // A wiped cache falls back to a full re-list with no correctness loss.
         std::fs::remove_file(&path).unwrap();
         let prev = load_connector_state(&path);
-        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev, StatePolicy::Rebuild);
+        let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
         assert_eq!(fetched_ids(&planned), ["1", "2"]);
     }
 
@@ -1067,7 +1223,7 @@ mod tests {
         prev.pages.insert("1".into(), "r1".into());
         prev.pages.insert("2".into(), "r2-old".into());
 
-        let (_planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+        let (_planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev);
         assert_eq!(next.pages.get("2").map(String::as_str), Some("r2-new"));
 
         reconcile_skipped(&prev, &mut next, &["2".to_string()]);
@@ -1081,12 +1237,7 @@ mod tests {
         // A page first seen this run that is immediately inaccessible has no prior
         // marker to keep, so its advanced marker is dropped (re-listed next run).
         let summaries = vec![summary("9", Some("r9"))];
-        let (_planned, mut next) = plan_fetches(
-            &summaries,
-            SyncMode::Bulk,
-            &ConnectorState::default(),
-            StatePolicy::Rebuild,
-        );
+        let (_planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &ConnectorState::default());
         assert_eq!(next.pages.get("9").map(String::as_str), Some("r9"));
 
         reconcile_skipped(&ConnectorState::default(), &mut next, &["9".to_string()]);
@@ -1161,10 +1312,11 @@ mod tests {
                 let body = serde_json::from_slice(&raw[head_len..(head_len + body_len).min(raw.len())])
                     .unwrap_or(serde_json::Value::Null);
                 sink.lock().unwrap().push((path.clone(), body));
-                let reply = if path == "/route/resolve" {
-                    resolve_reply
-                } else {
-                    r#"{"results":[]}"#
+                let reply = match path.as_str() {
+                    "/route/resolve" => resolve_reply,
+                    "/ingest/run-start" => r#"{"started_at_ms":1}"#,
+                    "/ingest/run-complete" => r#"{"complete":true}"#,
+                    _ => r#"{"results":[]}"#,
                 };
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
@@ -1175,6 +1327,18 @@ mod tests {
             }
         });
         (format!("http://{addr}"), recorded)
+    }
+
+    /// Resolves the route of a connector run against a recording server, as a run's pre-flight does.
+    fn resolved(rt: &tokio::runtime::Runtime, transport: &Transport, setup: &ingest_route::RunSetup) -> RemoteRoute {
+        rt.block_on(ingest_route::resolve_remote(
+            RunKind::Wiki,
+            transport,
+            Some("s1"),
+            setup,
+            None,
+        ))
+        .unwrap()
     }
 
     fn fetched_docs(rt: &tokio::runtime::Runtime) -> Vec<SourceDocument> {
@@ -1195,7 +1359,8 @@ mod tests {
         let setup =
             ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default()).unwrap();
 
-        persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+        let route = resolved(&rt, &transport, &setup);
+        persist_remote(&rt, &transport, Some("s1"), &base, &route, &docs, &run_meta(), true).unwrap();
 
         let calls = recorded.lock().unwrap();
         let resolve = calls
@@ -1211,6 +1376,158 @@ mod tests {
         assert_eq!(batch.1["routing"]["target_layer_id"], "@shared/project/project=web");
     }
 
+    const LISTS: &str = r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"},"source_coordinates":true,"source_listings":true}"#;
+
+    /// Opens a remote connector run over a recording server, as `begin` does after it connects.
+    fn open_run(rt: tokio::runtime::Runtime, base: &str, purpose: RunPurpose) -> ConnectorRun {
+        let transport = Transport::remote_static(base.to_string(), None);
+        let setup =
+            ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default()).unwrap();
+        ConnectorRun::open_remote(
+            rt,
+            transport,
+            Some("s1".to_string()),
+            base.to_string(),
+            &setup,
+            run_meta(),
+            true,
+            purpose,
+        )
+        .unwrap()
+    }
+
+    fn paths(recorded: &Recorded) -> Vec<String> {
+        recorded.lock().unwrap().iter().map(|(path, _)| path.clone()).collect()
+    }
+
+    fn list_of(ids: &[&str]) -> Vec<PageSummary> {
+        ids.iter().map(|id| summary(id, Some("r1"))).collect()
+    }
+
+    #[test]
+    fn a_run_stamps_its_start_before_the_walk_and_sends_its_listing_after_the_last_batch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server_answering(&rt, LISTS);
+        let docs = fetched_docs(&rt);
+        let mut run = open_run(rt, &base, RunPurpose::Listed);
+        assert!(run.records_listing());
+        assert!(run.records_coordinates());
+        // The start is stamped at open, before the caller lists anything.
+        assert_eq!(paths(&recorded), ["/route/resolve", "/ingest/run-start"]);
+
+        run.persist(&docs).unwrap();
+        let report = run
+            .finish(&connector_listing(
+                "fake",
+                "wiki",
+                "https://Wiki.Test:443/",
+                &list_of(&["2", "1"]),
+            ))
+            .unwrap();
+        assert!(report.recorded);
+        assert_eq!(report.entries, 2);
+
+        let calls = recorded.lock().unwrap();
+        let order: Vec<&str> = calls.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "/route/resolve",
+                "/ingest/run-start",
+                "/memory/add-batch",
+                "/ingest/run-complete",
+                "/session/destroy"
+            ]
+        );
+        let start = &calls[1].1;
+        let complete = &calls[3].1;
+        assert_eq!(start["run_uuid"], complete["run_uuid"]);
+        assert_eq!(start["run_uuid"], calls[2].1["ingestion_run"]["run_uuid"]);
+        assert_eq!(complete["routing"]["target_layer_id"], "alice");
+        assert_eq!(complete["entries"], serde_json::json!([{"path": "1"}, {"path": "2"}]));
+        let completion = &complete["completion"];
+        assert_eq!(completion["kind"], "connector");
+        assert_eq!(completion["source"], "fake:wiki");
+        assert_eq!(completion["scope"], "");
+        assert_eq!(completion["base_url"], "https://wiki.test");
+        assert_eq!(
+            (completion["total_pages"].as_u64(), completion["total_entries"].as_u64()),
+            (Some(1), Some(2))
+        );
+    }
+
+    #[test]
+    fn a_run_that_fetched_nothing_still_sends_its_listing_and_writes_no_batch() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server_answering(&rt, LISTS);
+        let run = open_run(rt, &base, RunPurpose::Listed);
+        run.finish(&connector_listing(
+            "fake",
+            "wiki",
+            "https://wiki.test",
+            &list_of(&["1"]),
+        ))
+        .unwrap();
+        let order = paths(&recorded);
+        assert!(order.contains(&"/ingest/run-complete".to_string()), "{order:?}");
+        assert!(!order.contains(&"/memory/add-batch".to_string()), "{order:?}");
+    }
+
+    #[test]
+    fn an_empty_valid_listing_is_one_empty_page_that_completes() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server_answering(&rt, LISTS);
+        let run = open_run(rt, &base, RunPurpose::Listed);
+        let report = run
+            .finish(&connector_listing("fake", "wiki", "https://wiki.test", &[]))
+            .unwrap();
+        assert!(report.recorded);
+        let calls = recorded.lock().unwrap();
+        let complete = calls.iter().find(|(path, _)| path == "/ingest/run-complete").unwrap();
+        assert_eq!(complete.1["entries"], serde_json::json!([]));
+        assert_eq!(complete.1["completion"]["total_entries"], 0);
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_takes_listings_gets_the_ingest_and_no_listing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        const SILENT: &str = r#"{"layer_id":"alice","tier":"user","authorization":{"basis":"own-layer"}}"#;
+        let (base, recorded) = recording_server_answering(&rt, SILENT);
+        let docs = fetched_docs(&rt);
+        let mut run = open_run(rt, &base, RunPurpose::Listed);
+        assert!(!run.records_listing());
+        assert!(!run.records_coordinates());
+        run.persist(&docs).unwrap();
+        let report = run
+            .finish(&connector_listing(
+                "fake",
+                "wiki",
+                "https://wiki.test",
+                &list_of(&["1"]),
+            ))
+            .unwrap();
+        assert!(!report.recorded);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("the server does not take source listings")
+        );
+        let order = paths(&recorded);
+        assert!(order.contains(&"/memory/add-batch".to_string()), "{order:?}");
+        assert!(!order.iter().any(|path| path.starts_with("/ingest/run-")), "{order:?}");
+    }
+
+    #[test]
+    fn a_dry_run_makes_the_pre_flight_call_and_sends_no_start_and_no_listing() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (base, recorded) = recording_server_answering(&rt, LISTS);
+        let run = open_run(rt, &base, RunPurpose::DryRun);
+        assert!(run.records_coordinates(), "the pre-flight still answers");
+        assert!(!run.records_listing());
+        drop(run);
+        let order = paths(&recorded);
+        assert_eq!(order, ["/route/resolve", "/session/destroy"]);
+    }
+
     /// The `cites` of the one item a connector run posted, or `None` when the item carries no such key.
     fn posted_cites(rt: &tokio::runtime::Runtime, resolve_reply: &'static str) -> Option<serde_json::Value> {
         let (base, recorded) = recording_server_answering(rt, resolve_reply);
@@ -1222,7 +1539,8 @@ mod tests {
         let setup =
             ingest_route::plan_connector_run(Path::new("/nowhere/.elastane.toml"), &RouteFlags::default()).unwrap();
 
-        persist_remote(rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+        let route = resolved(rt, &transport, &setup);
+        persist_remote(rt, &transport, Some("s1"), &base, &route, &docs, &run_meta(), true).unwrap();
 
         let calls = recorded.lock().unwrap();
         let batch = calls
@@ -1268,7 +1586,8 @@ mod tests {
         };
         let setup = ingest_route::plan_connector_run(&config, &flags).unwrap();
 
-        persist_remote(&rt, &transport, Some("s1"), &base, &setup, &docs, &run_meta(), true).unwrap();
+        let route = resolved(&rt, &transport, &setup);
+        persist_remote(&rt, &transport, Some("s1"), &base, &route, &docs, &run_meta(), true).unwrap();
 
         let calls = recorded.lock().unwrap();
         let resolve = calls

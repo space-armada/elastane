@@ -267,6 +267,8 @@ impl ResolvedRoute {
             retires_identity_forms: true,
             // Every server that resolves a route also writes the source coordinates and records skip entry versions.
             source_coordinates: true,
+            // Every server that resolves a route also takes the run-start and run-completion requests of a listing.
+            source_listings: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

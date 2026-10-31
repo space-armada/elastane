@@ -24,12 +24,10 @@ pub(crate) struct ConnectorState {
     /// `source_page_id` -> last-seen revision marker (the page's `revision_id`
     /// when the source reports one, else its `updated_at`).
     pub pages: BTreeMap<String, String>,
-    /// Epoch seconds of the last successful sync, recorded by connectors that
-    /// drive a time-windowed catch-up (Confluence's CQL `lastmodified` filter).
-    /// The window start is derived from this with a fixed overlap, so it is only
-    /// ever an optimization: losing it falls back to a full re-list. Connectors
-    /// that list their whole source every run (MediaWiki) leave it `None`.
-    /// `serde(default)` keeps state files written before this field loadable.
+    /// Epoch seconds of the last successful sync, written by builds that drove a
+    /// time-windowed catch-up. Every connector now lists its whole source on every
+    /// run, so nothing reads or writes it. It stays so a state file written by an
+    /// older build still loads, and one written by this build still loads there.
     #[serde(default)]
     pub last_sync: Option<u64>,
     /// The coordinate version every page in `pages` was last sent with. A state written before coordinates existed

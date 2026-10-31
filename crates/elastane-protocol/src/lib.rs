@@ -1447,6 +1447,12 @@ pub struct RouteResolveResponse {
     /// a change.
     #[serde(default)]
     pub source_coordinates: bool,
+    /// Whether the server takes the run-start and run-completion requests that record a source listing.
+    ///
+    /// A client sends either only when this is true. A response without the field reads as `false`, so the client
+    /// ingests as before, records no listing, and warns once that deletion detection is off for that server.
+    #[serde(default)]
+    pub source_listings: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1584,6 +1590,91 @@ pub struct FormMigrationReport {
     /// The `SUPERSEDES` edges written. Zero on a dry run.
     #[serde(default)]
     pub edges: usize,
+}
+
+/// Marks the start of a run that will send a source listing, before the run walks its source.
+///
+/// The server stamps a pending-run record with its own clock, keyed by `run_uuid`, and records the principal. A page
+/// written after that moment is newer than the listing. The request is a class-1 data-plane write of one record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingRunStartRequest {
+    pub run_uuid: String,
+    /// The routing input the run's batches carry. The server resolves it again, as for a batch.
+    pub routing: RoutingInput,
+}
+
+/// The server's answer to a run-start request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingRunStartResponse {
+    /// The server time of the stamp, in milliseconds since the Unix epoch.
+    pub started_at_ms: i64,
+}
+
+/// What kind of source a listing speaks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingSourceKind {
+    /// A doc source: `@repo/{identity}` or `@corpus/{name}`. Entries are source-relative paths.
+    Doc,
+    /// A connector source: `{source_system}:{source_collection}`. Entries are page IDs.
+    Connector,
+}
+
+/// One source page or file a run saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingEntry {
+    /// The source-relative path of a doc, or the page ID of a connector page.
+    pub path: String,
+    /// Whether git tracked the file at the run's HEAD. Set on every entry of a git listing, and on none other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked: Option<bool>,
+}
+
+/// The last page of a listing carries this, and the server stamps the run complete when it arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingCompletion {
+    pub kind: ListingSourceKind,
+    /// The source: `@repo/{identity}`, `@corpus/{name}` or `{source_system}:{source_collection}`.
+    pub source: String,
+    /// The source-relative directory the run walked, with `/` separators and no trailing slash. Empty for the source's
+    /// root and for a connector.
+    pub scope: String,
+    /// How many pages the listing has, this one included.
+    pub total_pages: u32,
+    /// How many entries the pages hold in all.
+    pub total_entries: u64,
+    /// The commit a git listing was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The normalized base URL a connector listing speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// One page of a run's listing. Entries have set semantics, and a page sent again replaces itself.
+///
+/// The last page carries `completion`. The server refuses a principal other than the one that started the run, and a
+/// source in the legacy form. A page sent again, or the stamp sent again, changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingCompleteRequest {
+    pub run_uuid: String,
+    pub routing: RoutingInput,
+    /// The page's number, from zero.
+    pub page: u32,
+    pub entries: Vec<ListingEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<ListingCompletion>,
+}
+
+/// The server's answer to a listing page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingCompleteResponse {
+    /// Whether the run is now stamped complete.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4149,6 +4240,42 @@ mod tests {
                 .unwrap()
                 .source_coordinates
         );
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_takes_listings_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" }
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(!absent.source_listings);
+        let mut with = base;
+        with["source_listings"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .source_listings
+        );
+    }
+
+    #[test]
+    fn listing_requests_refuse_unknown_fields_and_omit_absent_ones() {
+        let routing = serde_json::json!({
+            "source": { "kind": "not-a-git-source" },
+            "target_layer_id": "alice"
+        });
+        let start = serde_json::json!({ "run_uuid": "u", "routing": routing, "extra": 1 });
+        assert!(serde_json::from_value::<ListingRunStartRequest>(start).is_err());
+        let page = serde_json::json!({
+            "run_uuid": "u", "routing": routing, "page": 0,
+            "entries": [{ "path": "a.md" }]
+        });
+        let parsed: ListingCompleteRequest = serde_json::from_value(page).unwrap();
+        assert_eq!(parsed.entries[0].tracked, None);
+        assert!(parsed.completion.is_none());
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert!(json.get("completion").is_none());
+        assert!(json["entries"][0].get("tracked").is_none());
     }
 
     #[test]

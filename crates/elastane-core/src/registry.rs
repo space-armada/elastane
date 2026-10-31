@@ -16,6 +16,10 @@ use crate::{
     RoutingRule, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName, TierPolicy, TokenRecord, WriteScope,
 };
 
+mod listing;
+
+pub use listing::{ListingEntryRow, ListingHead, PENDING_RUN_TTL_MS, PendingRun};
+
 /// An explicit identity-to-selector override stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityMapping {
@@ -367,6 +371,10 @@ pub struct RoutingRuleAdded {
     /// What the operator should know before relying on the rule.
     pub warnings: Vec<String>,
 }
+
+/// The labels of the records a layer registration owns for ingestion. Deleting the registration deletes them all, and
+/// sync, which never reads the registry, copies none.
+const INGEST_STATE_LABELS: [&str; 5] = ["_IngestTip", "_DocSkip", "_PendingRun", "_ListingPage", "_Listing"];
 
 /// Most ingested tips kept per (layer registration, repo identity). The oldest are evicted first.
 pub const MAX_INGEST_TIPS: usize = 128;
@@ -2267,10 +2275,10 @@ impl LayerRegistry {
         Ok(deleted)
     }
 
-    /// Removes every tip and doc skip entry of a layer.
+    /// Removes every tip, doc skip entry and listing record of a layer.
     fn delete_ingest_state(&self, layer_id: &LayerId) -> Result<()> {
         let session = self.db.session();
-        for label in ["_IngestTip", "_DocSkip"] {
+        for label in INGEST_STATE_LABELS {
             let mut params = HashMap::new();
             params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
             session.execute_with_params(&format!("MATCH (n:{label} WHERE n.layer_id = $p0) DELETE n"), params)?;
@@ -4749,6 +4757,282 @@ mod tests {
             "other layers keep theirs"
         );
         assert_eq!(reg.load_doc_skip(&bob, "docs").unwrap().len(), 1);
+    }
+
+    fn listing_row(path: &str, tracked: Option<bool>) -> ListingEntryRow {
+        ListingEntryRow {
+            path: path.to_string(),
+            tracked,
+        }
+    }
+
+    fn listing_head(
+        run_uuid: &str,
+        principal: &str,
+        source: &str,
+        scope: &str,
+        pages: u32,
+        entries: u64,
+    ) -> ListingHead {
+        ListingHead {
+            run_uuid: run_uuid.to_string(),
+            principal: principal.to_string(),
+            kind: "doc".to_string(),
+            source: source.to_string(),
+            scope: scope.to_string(),
+            revision: None,
+            base_url: None,
+            pages,
+            entries,
+            started_at_ms: 0,
+            completed_at_ms: 0,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn a_listing_is_stored_in_pages_and_stamped_when_complete() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "run-1", "alice", 1_000).unwrap();
+        // A page sent twice replaces itself.
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", Some(true))])
+            .unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", Some(true))])
+            .unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 1, &[listing_row("b.md", Some(false))])
+            .unwrap();
+
+        let head = reg
+            .complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "docs", 2, 2), 5_000)
+            .unwrap();
+        assert_eq!(head.started_at_ms, 1_000, "the start is the pending record's");
+        assert_eq!(head.completed_at_ms, 5_000);
+        assert!(reg.pending_run(&layer, "run-1").unwrap().is_none());
+        assert_eq!(
+            reg.load_listing_entries(&layer, "run-1").unwrap(),
+            [listing_row("a.md", Some(true)), listing_row("b.md", Some(false))]
+        );
+
+        // The stamp sent again changes nothing.
+        let again = reg
+            .complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "docs", 2, 2), 9_000)
+            .unwrap();
+        assert_eq!(again.completed_at_ms, 5_000);
+        assert_eq!(reg.list_listing_heads(&layer).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_listing_replaces_the_earlier_one_of_its_source_and_scope_only() {
+        let (reg, layer) = registry_with_layer("alice");
+        for (run, scope, path) in [("r1", "docs", "a.md"), ("r2", "other", "b.md"), ("r3", "docs", "c.md")] {
+            reg.start_pending_run(&layer, run, "alice", 1).unwrap();
+            reg.store_listing_page(&layer, run, "alice", 0, &[listing_row(path, None)])
+                .unwrap();
+            reg.complete_listing(&layer, listing_head(run, "alice", "@repo/x", scope, 1, 1), 2)
+                .unwrap();
+        }
+        let runs: Vec<String> = reg
+            .list_listing_heads(&layer)
+            .unwrap()
+            .into_iter()
+            .map(|head| head.run_uuid)
+            .collect();
+        assert_eq!(runs, ["r2", "r3"]);
+        assert!(
+            reg.load_listing_entries(&layer, "r1").unwrap().is_empty(),
+            "the replaced listing's pages go with it"
+        );
+    }
+
+    #[test]
+    fn a_listing_is_refused_for_another_principal_a_missing_run_and_missing_pages() {
+        let (reg, layer) = registry_with_layer("alice");
+        // No run was started.
+        assert!(
+            reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", None)])
+                .is_err()
+        );
+        reg.start_pending_run(&layer, "run-1", "alice", 1).unwrap();
+        assert!(reg.start_pending_run(&layer, "run-1", "mallory", 2).is_err());
+        assert!(
+            reg.store_listing_page(&layer, "run-1", "mallory", 0, &[listing_row("a.md", None)])
+                .is_err()
+        );
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", None)])
+            .unwrap();
+        assert!(
+            reg.complete_listing(&layer, listing_head("run-1", "mallory", "@repo/x", "", 1, 1), 3)
+                .is_err()
+        );
+        // A page is missing, and the entry count is wrong.
+        assert!(
+            reg.complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "", 2, 1), 3)
+                .is_err()
+        );
+        assert!(
+            reg.complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "", 1, 5), 3)
+                .is_err()
+        );
+        assert!(reg.list_listing_heads(&layer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pending_run_is_dropped_after_seven_days_with_its_pages() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "old", "alice", 1_000).unwrap();
+        reg.store_listing_page(&layer, "old", "alice", 0, &[listing_row("a.md", None)])
+            .unwrap();
+        reg.start_pending_run(&layer, "young", "alice", PENDING_RUN_TTL_MS)
+            .unwrap();
+
+        // Exactly at the limit nothing is dropped. One millisecond past it, the oldest goes.
+        reg.start_pending_run(&layer, "third", "alice", 1_000 + PENDING_RUN_TTL_MS)
+            .unwrap();
+        assert!(reg.pending_run(&layer, "old").unwrap().is_some());
+        reg.start_pending_run(&layer, "fourth", "alice", 1_001 + PENDING_RUN_TTL_MS)
+            .unwrap();
+        assert!(reg.pending_run(&layer, "old").unwrap().is_none());
+        assert!(reg.pending_run(&layer, "young").unwrap().is_some());
+        assert!(reg.load_listing_entries(&layer, "old").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_run_start_for_a_finished_run_arms_nothing_and_the_sweep_spares_its_pages() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "run-1", "alice", 1_000).unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", None)])
+            .unwrap();
+        reg.complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "", 1, 1), 2_000)
+            .unwrap();
+
+        // A duplicate start arrives after the stamp. It answers with the run's own start and records nothing.
+        let again = reg.start_pending_run(&layer, "run-1", "alice", 3_000).unwrap();
+        assert_eq!(again.started_at_ms, 1_000);
+        assert!(reg.pending_run(&layer, "run-1").unwrap().is_none());
+
+        // Long after, another run's start sweeps. The finished listing is whole.
+        reg.start_pending_run(&layer, "run-2", "alice", 3_000 + PENDING_RUN_TTL_MS)
+            .unwrap();
+        assert_eq!(reg.load_listing_entries(&layer, "run-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_sweep_never_deletes_the_pages_of_a_run_that_has_a_head() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "run-1", "alice", 1_000).unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", None)])
+            .unwrap();
+        reg.complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "", 1, 1), 2_000)
+            .unwrap();
+        // A stale pending record for the finished run, as an older build could have left.
+        let mut params = std::collections::HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
+        reg.db
+            .session()
+            .execute_with_params(
+                "INSERT (:_PendingRun {layer_id: $p0, run_uuid: 'run-1', principal: 'alice', started_ms: 1})",
+                params,
+            )
+            .unwrap();
+        reg.start_pending_run(&layer, "run-2", "alice", 1 + PENDING_RUN_TTL_MS + 10)
+            .unwrap();
+        assert!(
+            reg.pending_run(&layer, "run-1").unwrap().is_none(),
+            "the stale record goes"
+        );
+        assert_eq!(reg.load_listing_entries(&layer, "run-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_finished_listing_with_a_missing_page_reads_as_an_error_not_an_empty_list() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "run-1", "alice", 1).unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 0, &[listing_row("a.md", None)])
+            .unwrap();
+        reg.store_listing_page(&layer, "run-1", "alice", 1, &[listing_row("b.md", None)])
+            .unwrap();
+        reg.complete_listing(&layer, listing_head("run-1", "alice", "@repo/x", "", 2, 2), 2)
+            .unwrap();
+        assert_eq!(reg.load_listing_entries(&layer, "run-1").unwrap().len(), 2);
+        // A run that never finished reads as nothing.
+        assert!(reg.load_listing_entries(&layer, "no-such-run").unwrap().is_empty());
+
+        let mut params = std::collections::HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
+        reg.db
+            .session()
+            .execute_with_params(
+                "MATCH (n:_ListingPage WHERE n.layer_id = $p0 AND n.page = 1) DELETE n",
+                params,
+            )
+            .unwrap();
+        let error = reg.load_listing_entries(&layer, "run-1").unwrap_err().to_string();
+        assert!(error.contains("not whole") || error.contains("pages"), "{error}");
+    }
+
+    #[test]
+    fn pending_runs_are_capped_per_layer_and_the_oldest_makes_room() {
+        let (reg, layer) = registry_with_layer("alice");
+        for n in 0..listing::MAX_PENDING_RUNS {
+            reg.start_pending_run(&layer, &format!("run-{n}"), "alice", 10 + n as i64)
+                .unwrap();
+        }
+        assert_eq!(reg.list_pending_runs(&layer).unwrap().len(), listing::MAX_PENDING_RUNS);
+        reg.start_pending_run(&layer, "newest", "alice", 10_000).unwrap();
+        let pending = reg.list_pending_runs(&layer).unwrap();
+        assert_eq!(pending.len(), listing::MAX_PENDING_RUNS);
+        assert!(pending.iter().any(|run| run.run_uuid == "newest"));
+        assert!(
+            !pending.iter().any(|run| run.run_uuid == "run-0"),
+            "the oldest made room"
+        );
+    }
+
+    #[test]
+    fn one_start_sweeps_a_bounded_number_of_expired_runs() {
+        let (reg, layer) = registry_with_layer("alice");
+        for n in 0..70 {
+            reg.start_pending_run(&layer, &format!("old-{n}"), "alice", 10 + n)
+                .unwrap();
+        }
+        reg.start_pending_run(&layer, "fresh", "alice", 100 + PENDING_RUN_TTL_MS)
+            .unwrap();
+        // 64 of the 70 expired records went, and the other 6 wait for the next start.
+        assert_eq!(reg.list_pending_runs(&layer).unwrap().len(), 70 - 64 + 1);
+        reg.start_pending_run(&layer, "fresh-2", "alice", 100 + PENDING_RUN_TTL_MS)
+            .unwrap();
+        assert_eq!(reg.list_pending_runs(&layer).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deleting_a_layer_deletes_its_listing_state_and_the_labels_are_all_listed() {
+        let (reg, alice) = registry_with_layer("alice");
+        let bob = layer_id("bob");
+        reg.register_layer(&bob, "bob", &tier("user"), None, &sel(&[("user", "bob")]))
+            .unwrap();
+        for layer in [&alice, &bob] {
+            reg.start_pending_run(layer, "pending", "p", 1).unwrap();
+            reg.start_pending_run(layer, "done", "p", 1).unwrap();
+            reg.store_listing_page(layer, "done", "p", 0, &[listing_row("a.md", None)])
+                .unwrap();
+            reg.complete_listing(layer, listing_head("done", "p", "@repo/x", "", 1, 1), 2)
+                .unwrap();
+            reg.start_pending_run(layer, "mid", "p", 1).unwrap();
+            reg.store_listing_page(layer, "mid", "p", 0, &[listing_row("b.md", None)])
+                .unwrap();
+        }
+        assert!(reg.holds_listing_state(&alice).unwrap());
+
+        reg.delete_layer_registration(&alice).unwrap();
+
+        assert!(!reg.holds_listing_state(&alice).unwrap());
+        assert!(reg.holds_listing_state(&bob).unwrap(), "other layers keep theirs");
+        for label in listing::LISTING_LABELS {
+            assert!(
+                INGEST_STATE_LABELS.contains(&label),
+                "{label} is not deleted with a registration"
+            );
+        }
     }
 
     #[test]
