@@ -7977,11 +7977,13 @@ new_parent_layer_id = "shared"
                         all_layers,
                         dry_run,
                         force,
+                        force_source,
                     } => {
                         assert_eq!(layer.as_deref(), Some("L1"));
                         assert!(!all_layers);
                         assert!(!dry_run);
                         assert!(!force);
+                        assert!(force_source.is_empty());
                     }
                     other => panic!("expected GcAction::Scan, got {other:?}"),
                 }
@@ -8019,6 +8021,38 @@ new_parent_layer_id = "shared"
                 assert!(all_layers);
                 assert!(dry_run);
                 assert!(force);
+            }
+            other => panic!("expected db gc scan command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_repeated_force_source_apart_from_force() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "db",
+            "gc",
+            "mydb",
+            "scan",
+            "--all-layers",
+            "--force-source",
+            "@repo/github.com/org/web",
+            "--force-source",
+            "confluence:ENG",
+        ]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::Gc {
+                        action:
+                            gc_cmd::GcAction::Scan {
+                                force, force_source, ..
+                            },
+                        ..
+                    },
+            } => {
+                assert!(!force, "a forced source does not force the layer cap");
+                assert_eq!(force_source, vec!["@repo/github.com/org/web", "confluence:ENG"]);
             }
             other => panic!("expected db gc scan command, got {other:?}"),
         }

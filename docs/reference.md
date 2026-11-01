@@ -673,6 +673,69 @@ move the spill directory aside and reopen. Count the live `Memory` nodes that
 hold no embedding. If there are none, delete the moved directory. Otherwise run
 `db reembed`.
 
+### elastane db gc scan
+
+Flag the orphans a layer holds and soft-mark them, unless `--dry-run`. The scan
+flags two kinds of page. A page with a section the latest run no longer sends is
+flagged by the per-namespace high-water mark. A page whose source judged its
+file deleted is flagged by the presence check (see
+[architecture/ingestion.md](architecture/ingestion.md#deletion-detection)). The
+presence check reads only the listings the layer itself holds, and skips copies
+that sync brought in.
+
+```
+elastane db gc [NAME] scan (--layer ID | --all-layers) [--dry-run] [--force] [--force-source SOURCE]...
+elastane db gc [NAME] revive --layer ID CANONICAL_ID...
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Scan a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Scan every registered layer in sequence |
+| `--dry-run` | List what a real run would flag, and what it would refuse. Nothing is marked |
+| `--force` | Override the layer cap: more than 10% of a layer's live nodes flagged by the high-water mark |
+| `--force-source` | Override the per-source cap for one source, by the form a refusal prints. Repeat it for more sources |
+
+A source has one printed form. A document source prints as its first ID
+segment, such as `@repo/github.com/org/web` or `@corpus/wiki`. A connector source
+prints as `SYSTEM:COLLECTION`, such as `confluence:ENG`.
+
+The per-source cap is the larger of 3 pages and 10% of the source's live pages,
+rounded up. It counts pages, not chunks. No flag or config key changes the
+fraction or the floor. A source over its cap is refused as a whole, and the
+refusal prints the exact `--force-source` argument. Bare `--force` does not
+override it.
+
+A refusal never stops the run. A refused source leaves the other sources in its
+layer alone. A layer refused by the layer cap leaves the other layers alone, and
+the pages the presence check flagged in it are still marked. The command prints
+each refusal as it happens and exits non-zero at the end, naming them all. A
+dry run prints the refusals it would make and exits zero.
+
+A scope whose protecting set is full refuses to flag any page under it. The
+refusal names `db gc listings drop`, and `--force-source` does not lift it. A
+page flagged by mistake comes back with `db gc revive`. The next scan flags it
+again while its source's listings still omit it.
+
+`POST /admin/gc/scan` runs the same scan through the same code. It runs the
+presence check only when the request sets `presence: true`, because a client
+that does not read `presence_refusals` must not have pages marked that it never
+sees. A request without it flags the high-water candidates only. `force_sources`
+takes the same source forms and needs `presence: true`. The response lists
+`presence_candidates` and `presence_refusals`, each refusal with the
+`force_source` that overrides it. An older server rejects a request that sends
+either field.
+
+A scan reads at most 1,000,000 listing entries to learn which pages the
+protecting listings still list. A source whose listings hold more is refused as
+unreadable. The refusal names `db gc listings drop`, and releasing listings that
+are no longer needed brings the source back under the limit.
+
+`db gc lineage` follows the same rules for its layer cap: a refused layer does
+not stop the others, the command exits non-zero at the end, and a dry run
+reports the refusal and exits zero.
+
 ### elastane db gc listings
 
 List or drop the source listings that a layer holds. A listing records what a

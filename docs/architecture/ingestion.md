@@ -735,9 +735,12 @@ files are re-sent, so a page that is simply absent from a run is
 indistinguishable from one that is unchanged and therefore not re-sent. Acting
 on that absence would silently retire live pages, so catch-up has no
 "this page was deleted" signal at all. A [source listing](#source-listings)
-records what a complete run saw. Recording one retires nothing.
+records what a complete run saw. Recording one retires nothing. A page that
+left its source is flagged by the [presence check](#deletion-detection) of
+`db gc scan`.
 
-Deletion surfaces only through a **full-sweep orphan scan**, which is sound
+A section dropped from a page that is still there surfaces through a
+**full-sweep orphan scan**, which is sound
 precisely because a full sweep touches every live page in one run. The scan
 groups nodes by their canonical-ID namespace (the two keying fields) and
 applies a per-namespace high-water mark on `last_ingested_at`: a node is an
@@ -758,6 +761,36 @@ Pruning the candidates is a loud, gated, destructive step:
 Operators drive this with `elastane db gc <name> scan` (scoped with `--layer`
 or `--all-layers`, previewed with `--dry-run`, forced past the cap with
 `--force`); `elastane db gc <name> revive` clears an orphan soft-mark.
+
+### Deletion detection
+
+The high-water mark cannot see a whole page that left its source, because the
+page is alone in its namespace. The same scan therefore runs a **presence
+check** over the [source listings](#source-listings) the layer holds. A page is
+flagged only when all of these hold:
+
+- A listing judged its path absent and left an absence record.
+- No protecting listing that covers its path lists it. Presence on any lineage
+  or nested scope wins, and at least one protecting listing must cover the path.
+- Every live chunk of the page was inserted before the start of the run that
+  made the latest absence record. A page written while that listing was being
+  taken is spared.
+- No full protecting set covers its path.
+
+The check works on whole pages. It groups chunks by page key, and a page whose
+chunks disagree about their source, or that has a chunk with no source
+coordinates, is left alone. It skips chunks that sync copied in, and reads no
+listing state but its own layer's.
+
+The check has its own cap, per source and counted in pages: the larger of 3 and
+10% of the source's live pages. The layer cap above gates only the high-water
+mark. A source past its cap is refused, and `--force-source` names it. A
+refusal never stops the run: the scan goes on to the next source and layer, and
+the command exits non-zero at the end. Every limit and every ambiguity ends in a
+page left live, and none in a live page flagged.
+
+Absence records stay when GC marks a page. A revived page is flagged again by
+the next scan until a listing lists it again.
 
 The scan reads `ingest:doc:` nodes only. A page that an agent wrote
 (`wiki:page:`) is never an orphan, because the page tools retire what a new

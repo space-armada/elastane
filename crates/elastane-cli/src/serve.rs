@@ -71,10 +71,10 @@ use elastane_protocol::{
     PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
     PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
     PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
-    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
-    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    PageUndecidableDto, PathEdgeDto, PresenceCandidateDto, PresenceRefusalDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -3942,28 +3942,68 @@ async fn admin_extraction_set(
     }))
 }
 
-/// Scans `layer_id` for orphan candidates and, unless `dry_run` is set,
-/// applies the soft-mark via `apply_orphan_marks`. The mass-mark threshold
-/// gate suppresses marking when more than the layer's threshold fraction
-/// (10% by default) of live nodes would be retired in one pass; `force =
-/// true` overrides the gate. When suppressed, the response carries the
-/// full candidate list so the caller can inspect the heuristic inputs and
-/// re-issue the request with `force: true`.
+/// Adapts `gc::scan_and_mark`, the gate policy `db gc scan` shares, to the wire.
+///
+/// The scan and the mark run under one manager lock. Pages that their source's listings judged deleted are scanned
+/// only when the request sets `presence`. A client that does not could not show their refusals, so none is marked.
+/// Those pages are marked even when the layer cap holds the high-water candidates back, and the response carries the
+/// refusals. `applied` is true when any mark was made.
 async fn admin_gc_scan(
     State(state): State<AppState>,
     Json(req): Json<AdminGcScanRequest>,
 ) -> ApiResult<AdminGcScanResponse> {
+    if !req.force_sources.is_empty() && !req.presence {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`force_sources` overrides the presence check's cap, so it needs `presence: true`".to_owned(),
+        ));
+    }
     let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
+    let outcome = elastane_engine::gc::scan_and_mark(
+        &stack,
+        manager.registry(),
+        req.layer_id.as_str(),
+        &elastane_engine::gc::ScanRequest {
+            dry_run: req.dry_run,
+            force: req.force,
+            presence: req.presence,
+            force_sources: &req.force_sources,
+        },
+    )
+    .map_err(map_error)?
+    .ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             format!("layer `{}` not found", req.layer_id.as_str()),
         )
     })?;
+    let scan = outcome.scan;
 
-    let scan = elastane_engine::gc::scan_layer_orphans(layer, &elastane_engine::gc::OrphanScanConfig::default())
-        .map_err(map_error)?;
+    let layer_id_text = scan.layer_id.as_str().to_owned();
+    let presence_candidates: Vec<PresenceCandidateDto> = scan
+        .presence_candidates
+        .iter()
+        .map(|c| PresenceCandidateDto {
+            canonical_id: c.canonical_id.clone(),
+            source: c.source.clone(),
+            path: c.path.clone(),
+            judged_run_started_at_ms: c.judged_run_started_at_ms,
+        })
+        .collect();
+    let presence_refusals: Vec<PresenceRefusalDto> = scan
+        .presence_refusals
+        .iter()
+        .map(|r| PresenceRefusalDto {
+            source: r.source.clone(),
+            kind: r.kind().to_owned(),
+            message: r.message(&layer_id_text),
+            paths: r.paths.clone(),
+            live_pages: r.live_pages,
+            cap: r.cap,
+            force_source: r.forceable().then(|| r.source.clone()),
+        })
+        .collect();
 
     let candidates: Vec<OrphanCandidateDto> = scan
         .candidates
@@ -3977,15 +4017,7 @@ async fn admin_gc_scan(
         })
         .collect();
 
-    let gated = scan.would_exceed_threshold && !req.force;
-    let should_apply = !req.dry_run && !gated;
-
-    let (marked, already_retired) = if should_apply {
-        let mark = elastane_engine::gc::apply_orphan_marks(&stack, &scan).map_err(map_error)?;
-        (mark.marked, mark.already_retired)
-    } else {
-        (0, 0)
-    };
+    let (marked, already_retired, should_apply) = (outcome.mark.marked, outcome.mark.already_retired, outcome.applied);
 
     Ok(Json(AdminGcScanResponse {
         layer_id: scan.layer_id,
@@ -3998,6 +4030,9 @@ async fn admin_gc_scan(
         already_retired,
         dry_run: req.dry_run,
         applied: should_apply,
+        presence_candidates,
+        presence_page_count: scan.presence_page_count,
+        presence_refusals,
     }))
 }
 

@@ -2,10 +2,12 @@
 //!
 //! Two complementary cases:
 //!
-//! * Whole-file delete — removing a file and re-ingesting leaves the old node
-//!   alone in its per-file namespace, so the orphan high-water mark does not
-//!   auto-flag it. Retirement is an operator-controlled prune, by design (a
-//!   missing file is indistinguishable from "unchanged, not re-sent").
+//! * Whole-file delete of an unnamed source — removing a file and re-ingesting
+//!   leaves the old node alone in its per-file namespace, so the orphan
+//!   high-water mark does not flag it. A plain directory names no source, so
+//!   its run records no listing and nothing can judge the file deleted. A
+//!   named source (a git repo with a remote, or a corpus) does record one, and
+//!   GC flags its deleted files; see journey #33.
 //! * Section removal — deleting a section from a still-present file leaves the
 //!   removed anchor's node behind the file's high-water mark, so `db gc … scan`
 //!   flags it and an operator-run prune (`--force`) retires it, after which a
@@ -47,7 +49,7 @@ fn gc_scan_dry_run(project: &Project) -> String {
 }
 
 #[test]
-fn whole_file_delete_is_not_auto_flagged() {
+fn whole_file_delete_of_an_unnamed_source_is_not_flagged() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());
 
@@ -79,8 +81,8 @@ fn whole_file_delete_is_not_auto_flagged() {
         "re-ingest after delete must not error; got {second}",
     );
 
-    // The deleted file's node persists (alone in its namespace) and is not
-    // auto-flagged: deletion is surfaced only by an operator prune.
+    // The deleted file's node persists (alone in its namespace). The run named
+    // no source, so no listing judged the file deleted.
     let scan_second = gc_scan_dry_run(&project);
     assert!(
         scan_second.contains("2 ingested-doc nodes scanned"),
@@ -88,7 +90,7 @@ fn whole_file_delete_is_not_auto_flagged() {
     );
     assert!(
         scan_second.contains("0 orphan candidates"),
-        "a whole-file delete is not auto-flagged; got:\n{scan_second}",
+        "a whole-file delete of an unnamed source is not flagged; got:\n{scan_second}",
     );
 }
 

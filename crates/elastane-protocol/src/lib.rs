@@ -3618,10 +3618,16 @@ pub struct OrphanCandidateDto {
 }
 
 /// Request to scan one layer for orphan candidates and, unless `dry_run` is
-/// set, apply the soft-mark to each. When the scan would mark more than the
-/// layer's threshold of live nodes, `force = false` makes the server skip
-/// marking and return the candidate list with `applied: false`; `force =
-/// true` overrides the gate.
+/// set, apply the soft-mark to each.
+///
+/// Two gates apply. When the high-water scan would mark more than the layer's
+/// threshold of live nodes, `force = false` makes the server skip those marks
+/// and report `would_exceed_threshold`; `force = true` overrides the gate.
+/// Pages that their source's listings judged deleted (the presence check) run
+/// only when `presence` is true, since a client that cannot read
+/// `presence_refusals` must not have pages marked that it never sees. They are
+/// marked even when the layer gate refuses, and each source has its own cap.
+/// `applied` is true when any mark was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminGcScanRequest {
@@ -3630,12 +3636,53 @@ pub struct AdminGcScanRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub force: bool,
+    /// Run the presence check, and report its candidates and refusals in the response. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence: bool,
+    /// Sources whose per-source cap is overridden, each by its printed form: `@repo/github.com/org/web`,
+    /// `@corpus/wiki`, or `confluence:ENG`. `force` covers the layer cap only. It needs `presence`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_sources: Vec<String>,
+}
+
+/// One chunk of a page that the presence check flags, because its source's listings judged the page absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceCandidateDto {
+    pub canonical_id: String,
+    /// The source's printed form.
+    pub source: String,
+    /// The page's path within its source.
+    pub path: String,
+    /// The start of the run that made the latest absence record.
+    pub judged_run_started_at_ms: i64,
+}
+
+/// Pages of one source that the presence check found and did not flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceRefusalDto {
+    /// The source's printed form.
+    pub source: String,
+    /// `over_cap`, `full_set` or `unreadable`.
+    pub kind: String,
+    /// The refusal as one sentence, naming the remedy.
+    pub message: String,
+    /// The source-relative paths of the withheld pages.
+    pub paths: Vec<String>,
+    pub live_pages: u64,
+    pub cap: u64,
+    /// The exact `force_sources` entry that overrides this refusal. `None` when no override exists.
+    #[serde(default)]
+    pub force_source: Option<String>,
 }
 
 /// Result of one orphan-scan invocation. Always carries the full candidate
 /// list and threshold inputs so a caller can reason about the gate without a
 /// second round-trip; `marked` / `already_retired` are zero unless the
 /// server actually applied the soft-mark (`applied == true`).
+///
+/// The `presence_*` fields are the presence check's. An older server omits
+/// them, and a request without `presence` leaves them empty. Either way they
+/// read as empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminGcScanResponse {
     pub layer_id: LayerId,
@@ -3648,6 +3695,15 @@ pub struct AdminGcScanResponse {
     pub already_retired: u64,
     pub dry_run: bool,
     pub applied: bool,
+    /// Chunks of pages judged absent that the scan flags. The layer cap does not gate them.
+    #[serde(default)]
+    pub presence_candidates: Vec<PresenceCandidateDto>,
+    /// Distinct pages in `presence_candidates`.
+    #[serde(default)]
+    pub presence_page_count: u64,
+    /// Pages withheld, by source and reason. Any entry means a CLI exits non-zero.
+    #[serde(default)]
+    pub presence_refusals: Vec<PresenceRefusalDto>,
 }
 
 /// Request to take a hot backup round (full or incremental). The slug is

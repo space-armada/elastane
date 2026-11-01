@@ -7,7 +7,10 @@
 //!   mass-mark threshold gate (10% of live nodes by default), and calls
 //!   `gc::apply_orphan_marks` unless `--dry-run`. Per-marked-node
 //!   structured stderr lines carry the firing heuristic so post-hoc
-//!   audit has two sources (timeline + log).
+//!   audit has two sources (timeline + log). The same scan flags pages
+//!   that their source's listings judged absent, gated per source by
+//!   `--force-source`. No refusal aborts the run. The command exits
+//!   non-zero at the end, naming each one.
 //! - `revive` — clears the soft-mark on one or more canonical IDs via
 //!   `gc::revive_orphan`, which records a `ChangeAction::Update`
 //!   timeline entry under the reserved revive actor.
@@ -17,7 +20,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Subcommand;
 use tracing::{info, warn};
 
-use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult};
+use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanResult};
 use elastane_engine::lineage::{
     self, GC_LINEAGE_ACTOR, GC_LINEAGE_REVERT_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig,
     LineageScanResult, METHOD_NO_MATCH, SkippedOrphan,
@@ -41,9 +44,14 @@ pub(crate) enum GcAction {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
 
-        /// Override the mass-mark threshold gate.
+        /// Override the mass-mark threshold gate. It covers the layer cap only.
         #[arg(long, default_value_t = false)]
         force: bool,
+
+        /// Override the per-source cap on deleted pages for one source, by the form a refusal prints:
+        /// `@repo/github.com/org/web`, `@corpus/wiki` or `confluence:ENG`. Repeat it for more sources.
+        #[arg(long = "force-source", value_name = "SOURCE")]
+        force_source: Vec<String>,
     },
 
     /// Clear the orphan soft-mark on one or more canonical IDs.
@@ -133,14 +141,31 @@ pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
             all_layers,
             dry_run,
             force,
-        } => cmd_gc_scan(name, layer.as_deref(), all_layers, dry_run, force),
+            force_source,
+        } => {
+            let db_dir = instance::resolve_local_db_dir(name);
+            scan_db(
+                name,
+                &db_dir,
+                &ScanOptions {
+                    layer_filter: layer.as_deref(),
+                    all_layers,
+                    dry_run,
+                    force,
+                    force_sources: &force_source,
+                },
+            )
+        }
         GcAction::Revive { layer, canonical_id } => cmd_gc_revive(name, &layer, &canonical_id),
         GcAction::Lineage {
             layer,
             all_layers,
             dry_run,
             force,
-        } => cmd_gc_lineage(name, layer.as_deref(), all_layers, dry_run, force),
+        } => {
+            let db_dir = instance::resolve_local_db_dir(name);
+            lineage_db(name, &db_dir, layer.as_deref(), all_layers, dry_run, force)
+        }
         GcAction::LineageRevert {
             layer,
             from_canonical_id,
@@ -216,9 +241,31 @@ fn cmd_gc_listings(name: &str, action: ListingsAction) -> CliResult<()> {
     }
 }
 
-fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run: bool, force: bool) -> CliResult<()> {
-    let db_dir = instance::resolve_local_db_dir(name);
-    let manager = transport::open_existing(&db_dir)?;
+/// What one `db gc scan` run was asked to do.
+struct ScanOptions<'a> {
+    layer_filter: Option<&'a str>,
+    all_layers: bool,
+    dry_run: bool,
+    /// Overrides the layer cap only.
+    force: bool,
+    /// Overrides the per-source cap of each source named, by its printed form.
+    force_sources: &'a [String],
+}
+
+/// Scans the database in `db_dir`, layer by layer, and marks what it finds unless the run is a dry run.
+///
+/// No refusal aborts the run. A refused layer cap or source is reported and the run goes on. The run then fails,
+/// naming each refusal, so a script sees that something was withheld. A dry run reports what a real run would refuse
+/// and does not fail, as a dry run never failed on the layer cap.
+fn scan_db(name: &str, db_dir: &std::path::Path, opts: &ScanOptions<'_>) -> CliResult<()> {
+    let ScanOptions {
+        layer_filter,
+        all_layers,
+        dry_run,
+        force,
+        force_sources,
+    } = *opts;
+    let manager = transport::open_existing(db_dir)?;
     let stack = manager.build_layer_stack()?;
 
     let targets: Vec<String> = if let Some(id) = layer_filter {
@@ -233,24 +280,28 @@ fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run
         manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
     };
 
-    let config = OrphanScanConfig::default();
     let mut total_marked: u64 = 0;
     let mut total_already_retired: u64 = 0;
     let mut layers_processed: u64 = 0;
+    let mut refusals: Vec<String> = Vec::new();
 
+    let request = gc::ScanRequest {
+        dry_run,
+        force,
+        // The local command shows every refusal, so it always runs the presence check.
+        presence: true,
+        force_sources,
+    };
     for layer_id in &targets {
-        let layer = match stack.get_layer(layer_id.as_str()) {
-            Some(l) => l,
-            None => {
-                warn!(layer_id = %layer_id, "skipped: layer not accessible");
-                continue;
-            }
+        let Some(outcome) = gc::scan_and_mark(&stack, manager.registry(), layer_id, &request)? else {
+            warn!(layer_id = %layer_id, "skipped: layer not accessible");
+            continue;
         };
-
-        let scan = gc::scan_layer_orphans(layer, &config)?;
+        let scan = &outcome.scan;
         layers_processed += 1;
 
-        if scan.candidates.is_empty() {
+        let has_presence = !scan.presence_candidates.is_empty();
+        if scan.candidates.is_empty() && !has_presence && scan.presence_refusals.is_empty() {
             println!(
                 "Layer {layer_id}: 0 orphan candidates ({} live, {} ingested-doc nodes scanned)",
                 scan.total_live_nodes, scan.ingest_doc_node_count
@@ -258,51 +309,72 @@ fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run
             continue;
         }
 
-        println!(
-            "Layer {layer_id}: {} orphan candidate(s) over {} live node(s) (cap = {}, would-exceed = {})",
-            scan.candidates.len(),
-            scan.total_live_nodes,
-            scan.threshold_count_cap,
-            scan.would_exceed_threshold,
-        );
+        if !scan.candidates.is_empty() {
+            println!(
+                "Layer {layer_id}: {} orphan candidate(s) over {} live node(s) (cap = {}, would-exceed = {})",
+                scan.candidates.len(),
+                scan.total_live_nodes,
+                scan.threshold_count_cap,
+                scan.would_exceed_threshold,
+            );
+        }
+        if has_presence {
+            println!(
+                "Layer {layer_id}: {} deleted page(s) judged absent by their source listings ({} chunk(s))",
+                scan.presence_page_count,
+                scan.presence_candidates.len(),
+            );
+        }
+        for refusal in &scan.presence_refusals {
+            let message = refusal.message(layer_id);
+            println!("{}: {message}", if dry_run { "would refuse" } else { "refused" });
+            if !dry_run {
+                refusals.push(message);
+            }
+        }
 
         if dry_run {
-            print_candidate_table(&scan);
+            print_candidate_table(scan);
+            print_presence_table(scan);
             continue;
         }
 
-        if scan.would_exceed_threshold && !force {
-            print_candidate_table(&scan);
-            return Err(CliError::Validation {
-                reason: format!(
-                    "layer `{layer_id}` would soft-mark {} of {} live node(s) (cap = {}); pass --force to override",
-                    scan.candidates.len(),
-                    scan.total_live_nodes,
-                    scan.threshold_count_cap,
-                ),
-            });
-        }
-
-        if scan.would_exceed_threshold {
+        // The layer cap gated the high-water candidates only. Presence candidates passed their own per-source cap.
+        if outcome.layer_cap_refused {
+            print_candidate_table(scan);
+            refusals.push(format!(
+                "layer `{layer_id}` would soft-mark {} of {} live node(s) (cap = {}); pass --force to override",
+                scan.candidates.len(),
+                scan.total_live_nodes,
+                scan.threshold_count_cap,
+            ));
+        } else if scan.would_exceed_threshold {
             warn!(
                 layer_id = %layer_id,
                 candidates = scan.candidates.len(),
                 threshold_count_cap = scan.threshold_count_cap,
                 "mass-mark threshold exceeded; overridden by --force",
             );
+            for c in &scan.candidates {
+                log_mark_line(layer_id, c);
+            }
+        } else {
+            for c in &scan.candidates {
+                log_mark_line(layer_id, c);
+            }
+        }
+        for c in &scan.presence_candidates {
+            log_presence_mark_line(layer_id, c);
         }
 
-        for c in &scan.candidates {
-            log_mark_line(layer_id, c);
+        if has_presence || (!outcome.layer_cap_refused && !scan.candidates.is_empty()) {
+            total_marked += outcome.mark.marked;
+            total_already_retired += outcome.mark.already_retired;
+            println!(
+                "Layer {layer_id}: marked {} node(s), {} already retired",
+                outcome.mark.marked, outcome.mark.already_retired,
+            );
         }
-
-        let mark = gc::apply_orphan_marks(&stack, &scan)?;
-        total_marked += mark.marked;
-        total_already_retired += mark.already_retired;
-        println!(
-            "Layer {layer_id}: marked {} node(s), {} already retired",
-            mark.marked, mark.already_retired,
-        );
     }
 
     if dry_run {
@@ -312,7 +384,22 @@ fn cmd_gc_scan(name: &str, layer_filter: Option<&str>, all_layers: bool, dry_run
             "\nGC complete across {layers_processed} layer(s): marked {total_marked}, already retired {total_already_retired}.",
         );
     }
-    Ok(())
+    refusal_result(&refusals)
+}
+
+/// The error that ends a run which refused something, naming each refusal. `Ok` when nothing was refused.
+fn refusal_result(refusals: &[String]) -> CliResult<()> {
+    if refusals.is_empty() {
+        return Ok(());
+    }
+    let listed: Vec<String> = refusals.iter().map(|r| format!("  - {r}")).collect();
+    Err(CliError::Validation {
+        reason: format!(
+            "{} refusal(s); the rest of the run completed:\n{}",
+            refusals.len(),
+            listed.join("\n")
+        ),
+    })
 }
 
 fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliResult<()> {
@@ -352,15 +439,17 @@ fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliRes
     Ok(())
 }
 
-fn cmd_gc_lineage(
+/// Runs the lineage pass over the database in `db_dir`. As with the scan, a refused layer cap refuses only its layer.
+/// The run goes on and then fails, naming each refusal.
+fn lineage_db(
     name: &str,
+    db_dir: &std::path::Path,
     layer_filter: Option<&str>,
     all_layers: bool,
     dry_run: bool,
     force: bool,
 ) -> CliResult<()> {
-    let db_dir = instance::resolve_local_db_dir(name);
-    let manager = transport::open_existing(&db_dir)?;
+    let manager = transport::open_existing(db_dir)?;
     let stack = manager.build_layer_stack()?;
 
     let targets: Vec<String> = if let Some(id) = layer_filter {
@@ -380,6 +469,7 @@ fn cmd_gc_lineage(
     let mut total_already_linked: u64 = 0;
     let mut total_no_match: u64 = 0;
     let mut layers_processed: u64 = 0;
+    let mut refusals: Vec<String> = Vec::new();
 
     for layer_id in &targets {
         let layer = match stack.get_layer(layer_id.as_str()) {
@@ -409,12 +499,17 @@ fn cmd_gc_lineage(
 
         if scan.would_exceed_threshold && !force {
             print_lineage_candidate_summary(&scan);
-            return Err(CliError::Validation {
-                reason: format!(
-                    "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
-                    scan.successor_count, scan.threshold_count_cap,
-                ),
-            });
+            let message = format!(
+                "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
+                scan.successor_count, scan.threshold_count_cap,
+            );
+            // A dry run reports the refusal and exits clean, as the scan's dry run does.
+            if dry_run {
+                println!("would refuse: {message}");
+            } else {
+                refusals.push(message);
+            }
+            continue;
         }
 
         if !dry_run && scan.would_exceed_threshold {
@@ -464,7 +559,7 @@ fn cmd_gc_lineage(
             "\nLineage complete across {layers_processed} layer(s): emitted {total_edges}, already linked {total_already_linked}, no-match {total_no_match}.",
         );
     }
-    Ok(())
+    refusal_result(&refusals)
 }
 
 fn cmd_gc_lineage_revert(
@@ -527,6 +622,28 @@ fn print_candidate_table(scan: &OrphanScanResult) {
             c.namespace_high_water_mark_ms,
         );
     }
+}
+
+fn print_presence_table(scan: &OrphanScanResult) {
+    if scan.presence_candidates.is_empty() {
+        return;
+    }
+    eprintln!("  presence candidate canonical_id                                  source / path");
+    for c in &scan.presence_candidates {
+        eprintln!("  {:60}  {} / {}", c.canonical_id, c.source, c.path);
+    }
+}
+
+fn log_presence_mark_line(layer_id: &str, c: &gc::PresenceCandidate) {
+    info!(
+        layer_id = %layer_id,
+        canonical_id = %c.canonical_id,
+        source = %c.source,
+        path = %c.path,
+        judged_run_started_at_ms = c.judged_run_started_at_ms,
+        actor = GC_ORPHAN_SCAN_ACTOR,
+        "gc-mark-presence",
+    );
 }
 
 fn log_mark_line(layer_id: &str, c: &OrphanCandidate) {
@@ -637,9 +754,8 @@ mod tests {
         layer.insert_node("Memory", props).unwrap();
     }
 
-    /// Drives the CLI command directly against a temp DB without going
-    /// through the global `instance::resolve_local_db_dir` resolver. Mirrors
-    /// the body of `cmd_gc_scan` but takes `db_dir` explicitly.
+    /// Drives the real scan against a temp DB without going through the global `instance::resolve_local_db_dir`
+    /// resolver.
     fn run_scan(
         db_dir: &Path,
         layer_filter: Option<&str>,
@@ -647,39 +763,28 @@ mod tests {
         dry_run: bool,
         force: bool,
     ) -> CliResult<()> {
-        let manager = crate::transport::open_existing(db_dir)?;
-        let stack = manager.build_layer_stack()?;
+        run_scan_forcing(db_dir, layer_filter, all_layers, dry_run, force, &[])
+    }
 
-        let targets: Vec<String> = if let Some(id) = layer_filter {
-            vec![id.to_string()]
-        } else {
-            assert!(all_layers);
-            manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
-        };
-
-        let config = OrphanScanConfig::default();
-        for layer_id in &targets {
-            let layer = stack
-                .get_layer(layer_id.as_str())
-                .expect("test layer must be accessible");
-            let scan = gc::scan_layer_orphans(layer, &config)?;
-
-            if dry_run {
-                continue;
-            }
-            if scan.would_exceed_threshold && !force {
-                return Err(CliError::Validation {
-                    reason: format!(
-                        "layer `{layer_id}` would soft-mark {} of {} live node(s) (cap = {}); pass --force to override",
-                        scan.candidates.len(),
-                        scan.total_live_nodes,
-                        scan.threshold_count_cap,
-                    ),
-                });
-            }
-            gc::apply_orphan_marks(&stack, &scan)?;
-        }
-        Ok(())
+    fn run_scan_forcing(
+        db_dir: &Path,
+        layer_filter: Option<&str>,
+        all_layers: bool,
+        dry_run: bool,
+        force: bool,
+        force_sources: &[String],
+    ) -> CliResult<()> {
+        scan_db(
+            "test",
+            db_dir,
+            &ScanOptions {
+                layer_filter,
+                all_layers,
+                dry_run,
+                force,
+                force_sources,
+            },
+        )
     }
 
     fn read_retired_at(layer: &dyn Layer, canonical_id: &str) -> Option<i64> {
@@ -834,6 +939,222 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // refusals and the presence check
+    // -----------------------------------------------------------------------
+
+    fn add_layer(dir: &Path, layer_id: &str) {
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let id = LayerId::new(layer_id).unwrap();
+        // A second layer in the same tier would overlap the first, so it goes in the other tier.
+        manager
+            .create_layer(&id, layer_id, &TierName::new("shared").unwrap(), None, &BTreeMap::new())
+            .unwrap();
+    }
+
+    fn insert_stale_pair(dir: &Path, layer_id: &str, count: usize) {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer(layer_id).unwrap();
+        for i in 0..count {
+            insert_doc_node(l, &format!("ingest:doc:docs:f{i}.md:setup"), 1);
+            insert_doc_node(l, &format!("ingest:doc:docs:f{i}.md:setup#fresh"), 2);
+        }
+    }
+
+    fn is_live(dir: &Path, layer_id: &str, canonical_id: &str) -> bool {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        read_retired_at(stack.get_layer(layer_id).unwrap(), canonical_id).is_none()
+    }
+
+    #[test]
+    fn a_refused_layer_does_not_stop_the_other_layers_and_the_run_fails_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        add_layer(dir.path(), "bob");
+        insert_stale_pair(dir.path(), "alice", 11);
+        insert_stale_pair(dir.path(), "bob", 1);
+
+        let err = run_scan(dir.path(), None, true, false, false).unwrap_err();
+
+        let CliError::Validation { reason } = err else {
+            panic!("expected a validation error");
+        };
+        assert!(
+            reason.contains("layer `alice`") && reason.contains("--force"),
+            "{reason}"
+        );
+        assert!(!reason.contains("layer `bob`"), "{reason}");
+        assert!(
+            !is_live(dir.path(), "bob", "ingest:doc:docs:f0.md:setup"),
+            "bob was still scanned"
+        );
+        assert!(
+            is_live(dir.path(), "alice", "ingest:doc:docs:f0.md:setup"),
+            "alice was refused"
+        );
+    }
+
+    #[test]
+    fn a_dry_run_reports_a_refusal_without_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        insert_stale_pair(dir.path(), "alice", 11);
+
+        run_scan(dir.path(), Some("alice"), false, true, false).unwrap();
+    }
+
+    #[test]
+    fn a_lineage_layer_cap_refusal_does_not_stop_the_other_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        add_layer(dir.path(), "bob");
+        // Alice has 101 orphan/successor pairs, over the default edge cap. Bob has one pair.
+        for (layer_id, count) in [("alice", 101usize), ("bob", 1)] {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer(layer_id).unwrap();
+            for i in 0..count {
+                insert_doc_node_full(l, &format!("ingest:doc:docs:f{i}.md:setup/old"), "x", Some(100));
+                insert_doc_node_full(l, &format!("ingest:doc:docs:f{i}.md:setup/new"), "y", None);
+            }
+        }
+
+        let err = run_lineage(dir.path(), None, true, false, false).unwrap_err();
+
+        let CliError::Validation { reason } = err else {
+            panic!("expected a validation error");
+        };
+        assert!(reason.contains("layer `alice`"), "{reason}");
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        assert_eq!(
+            count_supersedes_edges(stack.get_layer("bob").unwrap(), "ingest:doc:docs:f0.md:setup/new"),
+            1,
+            "bob was still processed"
+        );
+    }
+
+    #[test]
+    fn a_lineage_dry_run_over_the_layer_cap_reports_it_and_exits_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            for i in 0..101 {
+                insert_doc_node_full(l, &format!("ingest:doc:docs:f{i}.md:setup/old"), "x", Some(100));
+                insert_doc_node_full(l, &format!("ingest:doc:docs:f{i}.md:setup/new"), "y", None);
+            }
+        }
+
+        run_lineage(dir.path(), Some("alice"), false, true, false).unwrap();
+        run_lineage(dir.path(), Some("alice"), false, false, false).unwrap_err();
+    }
+
+    const WIKI: &str = "@corpus/wiki";
+
+    fn wiki_chunk(layer: &dyn Layer, path: &str) -> String {
+        let canonical_id = format!("ingest:doc:{WIKI}:{path}:intro");
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.as_str().into()));
+        props.insert("last_ingested_at".to_owned(), Value::Int64(50));
+        props.insert("_coord_source".to_owned(), Value::String(WIKI.into()));
+        props.insert("_coord_path".to_owned(), Value::String(path.into()));
+        layer.insert_node_at("Memory", props, Some(50)).unwrap();
+        canonical_id
+    }
+
+    /// Stores `pages` as live chunks and two listings of the wiki corpus, the second keeping only `kept`.
+    fn wiki_history(dir: &Path, layer_id: &str, pages: &[&str], kept: &[&str]) {
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let l = stack.get_layer(layer_id).unwrap();
+        for page in pages {
+            wiki_chunk(l, page);
+        }
+        let registry = manager.registry().unwrap();
+        let layer = LayerId::new(layer_id).unwrap();
+        for (run, listed, started) in [("r1", pages, 100), ("r2", kept, 200)] {
+            registry.start_pending_run(&layer, run, "p", started).unwrap();
+            let rows: Vec<elastane_core::ListingEntryRow> = listed
+                .iter()
+                .map(|path| elastane_core::ListingEntryRow {
+                    path: (*path).to_string(),
+                    tracked: None,
+                })
+                .collect();
+            registry.store_listing_page(&layer, run, "p", 0, &rows).unwrap();
+            registry
+                .complete_listing(
+                    &layer,
+                    elastane_core::ListingHead {
+                        run_uuid: run.to_string(),
+                        principal: "p".to_string(),
+                        kind: "doc".to_string(),
+                        source: WIKI.to_string(),
+                        scope: String::new(),
+                        revision: None,
+                        base_url: None,
+                        pages: 1,
+                        entries: rows.len() as u64,
+                        started_at_ms: 0,
+                        completed_at_ms: 0,
+                        extra: serde_json::Map::new(),
+                    },
+                    started + 1,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn scan_flags_only_the_page_its_source_listing_dropped_and_revive_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        wiki_history(dir.path(), "alice", &["a.md", "b.md"], &["b.md"]);
+        let gone = format!("ingest:doc:{WIKI}:a.md:intro");
+        let kept = format!("ingest:doc:{WIKI}:b.md:intro");
+
+        run_scan(dir.path(), Some("alice"), false, true, false).unwrap();
+        assert!(is_live(dir.path(), "alice", &gone), "a dry run marks nothing");
+
+        run_scan(dir.path(), Some("alice"), false, false, false).unwrap();
+        assert!(!is_live(dir.path(), "alice", &gone));
+        assert!(is_live(dir.path(), "alice", &kept));
+
+        {
+            let manager = crate::transport::open_existing(dir.path()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            assert!(gc::revive_orphan(&stack, "alice", &gone).unwrap());
+        }
+        assert!(is_live(dir.path(), "alice", &gone));
+    }
+
+    #[test]
+    fn a_source_past_its_cap_fails_the_run_naming_the_force_source_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        wiki_history(dir.path(), "alice", &["a.md", "b.md", "c.md", "d.md"], &["z.md"]);
+        let first = format!("ingest:doc:{WIKI}:a.md:intro");
+
+        let err = run_scan(dir.path(), Some("alice"), false, false, true).unwrap_err();
+
+        let CliError::Validation { reason } = err else {
+            panic!("expected a validation error");
+        };
+        assert!(reason.contains(&format!("--force-source '{WIKI}'")), "{reason}");
+        assert!(
+            is_live(dir.path(), "alice", &first),
+            "bare --force covers the layer cap only"
+        );
+
+        run_scan_forcing(dir.path(), Some("alice"), false, false, false, &[WIKI.to_string()]).unwrap();
+        assert!(!is_live(dir.path(), "alice", &first));
+    }
+
+    // -----------------------------------------------------------------------
     // db gc lineage CLI tests
     // -----------------------------------------------------------------------
 
@@ -847,9 +1168,7 @@ mod tests {
         layer.insert_node("Memory", props).unwrap();
     }
 
-    /// Drives `cmd_gc_lineage` directly against a temp DB without going
-    /// through `instance::resolve_local_db_dir`. Mirrors the body of
-    /// `cmd_gc_lineage` but takes `db_dir` explicitly.
+    /// Drives the real lineage pass against a temp DB without going through `instance::resolve_local_db_dir`.
     fn run_lineage(
         db_dir: &Path,
         layer_filter: Option<&str>,
@@ -857,44 +1176,7 @@ mod tests {
         dry_run: bool,
         force: bool,
     ) -> CliResult<()> {
-        let manager = crate::transport::open_existing(db_dir)?;
-        let stack = manager.build_layer_stack()?;
-
-        let targets: Vec<String> = if let Some(id) = layer_filter {
-            vec![id.to_string()]
-        } else {
-            assert!(all_layers);
-            manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
-        };
-
-        let config = LineageScanConfig::default();
-        for layer_id in &targets {
-            let layer = stack
-                .get_layer(layer_id.as_str())
-                .expect("test layer must be accessible");
-            let scan = lineage::scan_layer_lineage(layer, &config)?;
-            if dry_run {
-                continue;
-            }
-            if scan.would_exceed_threshold && !force {
-                return Err(CliError::Validation {
-                    reason: format!(
-                        "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
-                        scan.successor_count, scan.threshold_count_cap,
-                    ),
-                });
-            }
-            lineage::apply_lineage_edges(
-                &stack,
-                &scan,
-                GC_LINEAGE_ACTOR,
-                &LineageApplyConfig {
-                    now_ms: 0,
-                    dry_run: false,
-                },
-            )?;
-        }
-        Ok(())
+        lineage_db("test", db_dir, layer_filter, all_layers, dry_run, force)
     }
 
     fn count_supersedes_edges(layer: &dyn Layer, from_canonical_id: &str) -> usize {
@@ -1100,6 +1382,8 @@ mod tests {
             layer_id: LayerId::new("alice").unwrap(),
             dry_run: true,
             force: false,
+            presence: false,
+            force_sources: Vec::new(),
         };
         let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, 200, "body={body}");
@@ -1131,6 +1415,8 @@ mod tests {
             layer_id: LayerId::new("alice").unwrap(),
             dry_run: false,
             force: false,
+            presence: false,
+            force_sources: Vec::new(),
         };
         let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, 200, "body={body}");
@@ -1162,6 +1448,8 @@ mod tests {
             layer_id: LayerId::new("alice").unwrap(),
             dry_run: false,
             force: false,
+            presence: false,
+            force_sources: Vec::new(),
         };
         let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, 200, "body={body}");
@@ -1176,12 +1464,143 @@ mod tests {
             layer_id: LayerId::new("alice").unwrap(),
             dry_run: false,
             force: true,
+            presence: false,
+            force_sources: Vec::new(),
         };
         let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, 200, "body={body}");
         let resp: AdminGcScanResponse = serde_json::from_str(&body).unwrap();
         assert!(resp.applied);
         assert_eq!(resp.marked, 11);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_scan_flags_judged_pages_and_refuses_a_source_past_its_cap_until_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        wiki_history(dir.path(), "alice", &["a.md", "b.md", "c.md", "d.md"], &["z.md"]);
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let mut req = AdminGcScanRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: false,
+            force: true,
+            presence: true,
+            force_sources: Vec::new(),
+        };
+        let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcScanResponse = serde_json::from_str(&body).unwrap();
+        assert!(
+            resp.presence_candidates.is_empty(),
+            "bare force covers the layer cap only"
+        );
+        assert_eq!(resp.presence_refusals.len(), 1);
+        let refusal = &resp.presence_refusals[0];
+        assert_eq!((refusal.kind.as_str(), refusal.source.as_str()), ("over_cap", WIKI));
+        assert_eq!(refusal.force_source.as_deref(), Some(WIKI));
+        assert_eq!(refusal.paths.len(), 4);
+        assert_eq!(resp.marked, 0);
+
+        req.force = false;
+        req.force_sources = vec![WIKI.to_string()];
+        let (status, body) = post_admin(&server.base_url, &bearer, &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcScanResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.applied);
+        assert_eq!(resp.presence_page_count, 4);
+        assert_eq!(resp.marked, 4);
+        assert!(resp.presence_refusals.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_scan_without_the_presence_opt_in_runs_no_presence_check() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        wiki_history(dir.path(), "alice", &["a.md", "b.md"], &["b.md"]);
+        let gone = format!("ingest:doc:{WIKI}:a.md:intro");
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        // An older client sends none of the new fields. It must see, and mark, only what it always did.
+        let (status, body) = post_admin_to(
+            &server.base_url,
+            &bearer,
+            "/admin/gc/scan",
+            &serde_json::json!({"layer_id": "alice", "dry_run": false, "force": false}),
+        )
+        .await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcScanResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.presence_candidates.is_empty() && resp.presence_refusals.is_empty());
+        assert_eq!(
+            (resp.applied, resp.marked),
+            (true, 0),
+            "nothing marked outside the opt-in"
+        );
+        drop(server);
+        assert!(
+            is_live(dir.path(), "alice", &gone),
+            "a page the client never saw was not marked"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_scan_with_the_presence_opt_in_marks_the_judged_page() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        wiki_history(dir.path(), "alice", &["a.md", "b.md"], &["b.md"]);
+        let gone = format!("ingest:doc:{WIKI}:a.md:intro");
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let (status, body) = post_admin_to(
+            &server.base_url,
+            &bearer,
+            "/admin/gc/scan",
+            &serde_json::json!({"layer_id": "alice", "presence": true}),
+        )
+        .await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcScanResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!((resp.presence_page_count, resp.marked), (1, 1));
+        drop(server);
+        assert!(!is_live(dir.path(), "alice", &gone));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_scan_refuses_force_sources_without_the_presence_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let (status, body) = post_admin_to(
+            &server.base_url,
+            &bearer,
+            "/admin/gc/scan",
+            &serde_json::json!({"layer_id": "alice", "force_sources": [WIKI]}),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "body={body}");
+        assert!(body.contains("presence"), "{body}");
+    }
+
+    #[test]
+    fn a_request_that_opts_out_sends_none_of_the_new_fields() {
+        let req = AdminGcScanRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: false,
+            force: false,
+            presence: false,
+            force_sources: Vec::new(),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(
+            json.get("force_sources").is_none() && json.get("presence").is_none(),
+            "an older server that denies unknown fields still takes it: {json}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1196,6 +1615,8 @@ mod tests {
             layer_id: LayerId::new("missing").unwrap(),
             dry_run: true,
             force: false,
+            presence: false,
+            force_sources: Vec::new(),
         };
         let (status, _body) = post_admin(&server.base_url, &bearer, &req).await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
