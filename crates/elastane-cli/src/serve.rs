@@ -4242,8 +4242,14 @@ async fn admin_gc_listings_list(
     Ok(Json(response))
 }
 
-/// Drops one source listing. A bounded single-record write: one head and its pages, under the manager lock for the
-/// time of that one delete. It is class 1 for the same reason a per-page retire is.
+/// Drops one source listing, for a remote operator holding the admin token. The local form is the direct-DB
+/// `db gc listings drop`, and both call one function.
+///
+/// The write passes both tests that keep a mutation local-only. It deletes one head and its pages under the manager
+/// lock for the time of that delete, so the hold is bounded. It is one record's worth of work, so it needs no
+/// multi-step consistency. A bounded write like that may be served over HTTP, here on the admin token's surface and
+/// not on the data plane. A drop only lifts protection. It retires nothing, since a page is flagged by a scan, and the
+/// scan has its own dry run, cap and revive.
 async fn admin_gc_listings_drop(
     State(state): State<AppState>,
     Json(req): Json<elastane_protocol::AdminGcListingsDropRequest>,

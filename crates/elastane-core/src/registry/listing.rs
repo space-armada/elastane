@@ -28,6 +28,10 @@ use crate::{Error, LayerId, Result};
 /// How long a pending run is kept, in milliseconds. A run that has not finished by then is taken to have died.
 pub const PENDING_RUN_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Most entries one listing may hold. Completion compares a listing with the retained ones of its source, so the cap
+/// bounds the work the stamp does under the manager lock. A pending run stores no more than this across its pages.
+pub const MAX_LISTING_ENTRIES: u64 = 200_000;
+
 /// Most pending runs one layer keeps. A start past it drops the oldest, which is the likeliest to be dead. The cap
 /// bounds what the list in a start request reads, and so how long a start holds the manager lock.
 pub(super) const MAX_PENDING_RUNS: usize = 256;
@@ -286,11 +290,38 @@ impl LayerRegistry {
         page: u32,
         entries: &[ListingEntryRow],
     ) -> Result<()> {
+        self.store_listing_page_within(layer_id, run_uuid, principal, page, entries, MAX_LISTING_ENTRIES)
+    }
+
+    /// [`LayerRegistry::store_listing_page`] with the run's entry limit as a parameter, so a test need not store a
+    /// whole listing to reach it.
+    pub(super) fn store_listing_page_within(
+        &self,
+        layer_id: &LayerId,
+        run_uuid: &str,
+        principal: &str,
+        page: u32,
+        entries: &[ListingEntryRow],
+        max_entries: u64,
+    ) -> Result<()> {
         let pending = self
             .pending_run(layer_id, run_uuid)?
             .ok_or_else(|| invalid(format!("run `{run_uuid}` is not pending. Start the run first")))?;
         if pending.principal != principal {
             return Err(invalid(format!("run `{run_uuid}` was started by another principal")));
+        }
+        // A pending run holds at most one listing's worth of entries. The completion checks the total too, but only
+        // once the last page arrives, so the bound has to hold while the pages are being stored.
+        let held: u64 = self
+            .load_page_counts(layer_id, run_uuid)?
+            .into_iter()
+            .filter(|(stored, _)| *stored != page)
+            .map(|(_, count)| count)
+            .sum();
+        if held.saturating_add(entries.len() as u64) > max_entries {
+            return Err(invalid(format!(
+                "run `{run_uuid}` would hold more than the {max_entries} entries a listing may have"
+            )));
         }
         let entries_json = serde_json::to_string(entries).expect("listing entries serialize");
         let mut params = HashMap::new();

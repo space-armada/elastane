@@ -255,6 +255,22 @@ fn a_chunk_stamped_exactly_at_the_run_start_is_spared() {
 }
 
 #[test]
+fn a_page_sent_again_unchanged_after_the_judging_run_started_is_spared() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = corpus_with_one_deletion(dir.path());
+    {
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+        // An unchanged re-send keeps `inserted_at` and moves only `last_ingested_at`.
+        layer
+            .execute_query("MATCH (n:Memory) WHERE n._coord_path = 'a.md' SET n.last_ingested_at = 250")
+            .unwrap();
+    }
+
+    assert!(scan(&manager, &[]).presence_candidates.is_empty());
+}
+
+#[test]
 fn a_chunk_without_coordinates_keeps_its_page_live() {
     let dir = tempfile::tempdir().unwrap();
     let manager = corpus_with_one_deletion(dir.path());

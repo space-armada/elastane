@@ -121,6 +121,31 @@ fn a_deleted_file_is_flagged_alone_and_revive_restores_it() {
 }
 
 #[test]
+fn a_file_restored_by_a_run_that_records_no_listing_is_not_flagged() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = web_repo(tmp.path(), &["a", "b"]);
+    let docs = repo.join("docs");
+    ingest(&project, &docs, true);
+    let restored = page_ids(&project, "b");
+
+    // The deletion is judged by a run that records a listing.
+    delete_and_commit(&repo, "b");
+    ingest(&project, &docs, false);
+
+    // The file comes back byte-identical. The run that sees it is detached with no `--branch`, so it records no
+    // listing and cannot clear the judgment. The page's content is unchanged.
+    git(&repo, &["revert", "--no-edit", "HEAD"]);
+    git(&repo, &["checkout", "-q", "--detach"]);
+    ingest(&project, &docs, false);
+
+    let dry = gc(&project, &["--dry-run"]).success();
+    assert!(!out(&dry).contains("deleted page(s)"), "{}", out(&dry));
+    gc(&project, &[]).success();
+    assert_eq!(page_ids(&project, "b"), restored, "the restored page stays live");
+}
+
+#[test]
 fn a_worktree_that_still_lists_the_file_protects_it() {
     let tmp = tempdir();
     let project = Project::bootstrap(tmp.path());

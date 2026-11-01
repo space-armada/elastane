@@ -7,9 +7,10 @@
 //! mirroring the doc-ingest skip-unchanged model. State lives under
 //! `$XDG_CACHE_HOME/elastane/state/{instance-key}/wiki-{connector}-{collection}.json`,
 //! reusing the remote-ingestion state location/helper, so it is re-derivable:
-//! losing it falls back to a full re-list that is idempotent under the
-//! deterministic page-ID identity — a cost trade against a rate-limited source
-//! API, never a correctness one.
+//! losing it makes the next run fetch every page again. That is idempotent under
+//! the deterministic page-ID identity — a cost trade against a rate-limited
+//! source API, never a correctness one. Every run lists the whole source, wiped
+//! cache or not, so a lost cache costs bodies and not the listing.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -74,8 +75,8 @@ fn sanitize_component(raw: &str, fallback: &str) -> String {
 }
 
 /// Load connector state from disk, permissively: a missing or malformed file
-/// yields the default (empty) state, so a cache wipe degrades to a full re-list
-/// rather than an error.
+/// yields the default (empty) state, so a cache wipe degrades to a full re-fetch
+/// of every page body rather than an error.
 pub(crate) fn load_connector_state(path: &Path) -> ConnectorState {
     std::fs::read_to_string(path)
         .ok()
@@ -162,7 +163,7 @@ mod tests {
     #[test]
     fn load_state_without_last_sync_defaults_to_none() {
         // A state file written before `last_sync` existed must still load, with
-        // the new field defaulting to `None` (a full re-list, no narrowing).
+        // the new field defaulting to `None`. Nothing reads it any more.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wiki-confluence-eng.json");
         std::fs::write(&path, r#"{"pages":{"1":"rev-100"}}"#).unwrap();

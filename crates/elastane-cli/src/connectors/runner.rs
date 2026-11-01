@@ -1169,7 +1169,7 @@ mod tests {
         let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
         assert_eq!(fetched_ids(&planned), ["2"]);
 
-        // A wiped cache falls back to a full re-list with no correctness loss.
+        // A wiped cache falls back to fetching every page again, with no correctness loss.
         std::fs::remove_file(&path).unwrap();
         let prev = load_connector_state(&path);
         let (planned, _next) = plan_fetches(&bumped, SyncMode::CatchUp, &prev);
@@ -1239,7 +1239,7 @@ mod tests {
     #[test]
     fn reconcile_skipped_drops_a_never_seen_page() {
         // A page first seen this run that is immediately inaccessible has no prior
-        // marker to keep, so its advanced marker is dropped (re-listed next run).
+        // marker to keep, so its advanced marker is dropped (fetched again next run).
         let summaries = vec![summary("9", Some("r9"))];
         let (_planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &ConnectorState::default());
         assert_eq!(next.pages.get("9").map(String::as_str), Some("r9"));
@@ -1659,7 +1659,7 @@ mod tests {
         drop(second);
 
         // Exactly one Memory node per page survives both runs — the deterministic
-        // page-ID identity is what makes the re-list idempotent.
+        // page-ID identity is what makes a repeated run idempotent.
         let manager = crate::transport::open_existing(tmp.path()).unwrap();
         let stack = manager.build_layer_stack().unwrap();
         let layer = stack.get_layer(layer_id.as_str()).unwrap();

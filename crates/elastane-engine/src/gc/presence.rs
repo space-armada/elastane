@@ -8,7 +8,8 @@
 //!
 //! - It has an absence record for its source and path.
 //! - At least one protecting listing of its source covers its path, and none of the covering ones lists it.
-//! - Every live chunk of the page was inserted before the start of the run that made the latest absence record.
+//! - Every live chunk of the page was inserted, and last written, before the start of the run that made the latest
+//!   absence record.
 //! - No full protecting set covers its path.
 //!
 //! Every check that cannot be answered fails toward a missed deletion. A page whose chunks disagree about their
@@ -210,6 +211,8 @@ pub struct PresenceOutcome {
 struct Row {
     canonical_id: String,
     inserted_at: Option<i64>,
+    /// The last time an ingest wrote this chunk, which an unchanged re-send also moves.
+    last_ingested_at: Option<i64>,
     source: Option<String>,
     path: Option<String>,
     base_url: Option<String>,
@@ -220,7 +223,8 @@ struct Row {
 fn read_rows(layer: &dyn Layer) -> Result<Vec<Row>> {
     let result = layer.execute_query(
         "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n._provenance_sync_source_instance IS NULL \
-         RETURN n.canonical_id, n.inserted_at, n._coord_source, n._coord_path, n._coord_base_url",
+         RETURN n.canonical_id, n.inserted_at, n._coord_source, n._coord_path, n._coord_base_url, \
+                n.last_ingested_at",
     )?;
     let text = |value: Option<&Value>| match value {
         Some(Value::String(s)) => Some(s.to_string()),
@@ -240,6 +244,10 @@ fn read_rows(layer: &dyn Layer) -> Result<Vec<Row>> {
             source: text(row.get(2)),
             path: text(row.get(3)),
             base_url: text(row.get(4)),
+            last_ingested_at: match row.get(5) {
+                Some(Value::Int64(n)) => Some(*n),
+                _ => None,
+            },
         });
     }
     Ok(rows)
@@ -372,13 +380,12 @@ pub fn presence_check(layer: &dyn Layer, inputs: &PresenceInputs) -> Result<Pres
             slot.1.push(path.to_string());
             continue;
         }
-        // The write fence: a page with a chunk written at or after the judging run's start may have been re-added
-        // since. A chunk with no stamp predates every run.
-        if page
-            .chunks
-            .iter()
-            .any(|c| c.inserted_at.is_some_and(|at| at >= started))
-        {
+        // The write fence: a page with a chunk inserted, or sent again unchanged, at or after the judging run's start
+        // may have been re-added since. A run that records no listing cannot clear the judgment, and an unchanged
+        // re-send moves only `last_ingested_at`. A chunk with no stamp predates every run.
+        if page.chunks.iter().any(|c| {
+            c.inserted_at.is_some_and(|at| at >= started) || c.last_ingested_at.is_some_and(|at| at >= started)
+        }) {
             continue;
         }
         flagged.entry(source).or_default().push((page, path, started));

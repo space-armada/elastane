@@ -65,7 +65,7 @@ pub use registry::{
     EmbeddingConfig, EmbeddingConfigEntry, EntryState, ExtractionConfig, FullScope, GitInputs, GitLineage,
     GrantCapability, GranteeKind, HistoryAnswer, HistoryQuery, IdentityMapping, IngestTip, LayerGrant, LayerRegistry,
     ListingEntryRow, ListingHead, MAX_HISTORY_GIT, MAX_HISTORY_LINEAR, MAX_INGEST_TIPS, MAX_KNOWN_MISSING,
-    MAX_PROTECTING_PER_SCOPE, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    MAX_LISTING_ENTRIES, MAX_PROTECTING_PER_SCOPE, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
     OidcPrincipalTypeRuleRecord, PENDING_RUN_TTL_MS, PendingRun, RenameCandidate, RetainedListing, RoutingRuleAdded,
     allowlist_scope_applies, compile_in_scope_allowlist, is_full_commit_sha, path_under, protects, scope_covers,
 };

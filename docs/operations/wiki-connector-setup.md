@@ -297,10 +297,9 @@ The file maps each source page id to its last-seen revision marker. It is
 written only after a successful ingest, so a failed run never corrupts it.
 
 The state is a **disposable optimization**, not a source of truth. If it is
-deleted or the cache is swept, the next run falls back to a full re-list and
-re-fetch. That is correct — deterministic IDs make the re-sync idempotent — but
-it is not free against a rate-limited wiki API, so a cache wipe trades API
-traffic, not correctness.
+deleted or the cache is swept, the next run fetches every page again. That is correct — deterministic IDs make
+the re-sync idempotent — but it is not free against a rate-limited wiki API, so
+a cache wipe trades API traffic, not correctness.
 
 ## Source listings
 
@@ -469,9 +468,10 @@ inaccessible page never aborts a whole-space sync.
   batch call. Under the default `reject` policy a hit fails that item and the
   rest of the batch proceeds; triage with
   [secret-scanning.md](secret-scanning.md).
-- **Cache wipe is a full re-list.** Losing the catch-up state forces a full
-  re-fetch against the source API — correct but slower, and it counts against
-  rate limits.
+- **Cache wipe is a full re-fetch.** Every run lists the whole source, so a lost
+  catch-up state costs only the page bodies. The next run fetches each page
+  again from the source API — correct but slower, and it counts against rate
+  limits.
 - **Source restrictions are recorded, not enforced.** The connector captures
   source access metadata but does not mirror per-page ACLs into Elastane.
   Choose the run's target tier/layer deliberately when ingesting restricted

@@ -747,6 +747,7 @@ impl LayerRegistry {
             !(base_url == &head.base_url && path_under(&head.scope, path) && present.contains(path))
         });
         let mut dropped = 0usize;
+        let mut newly_judged: BTreeSet<String> = BTreeSet::new();
         for record in judged {
             let key = (record.base_url, record.scope, record.path);
             // A source holds a bounded number of records. A judgment past the bound is dropped, which misses a
@@ -755,8 +756,19 @@ impl LayerRegistry {
                 dropped += 1;
                 continue;
             }
-            let slot = keyed.entry(key).or_insert(record.started_at_ms);
+            let path = key.2.clone();
+            let slot = keyed.entry(key.clone()).or_insert(record.started_at_ms);
             *slot = (*slot).max(record.started_at_ms);
+            if original.get(&key) != Some(&*slot) {
+                newly_judged.insert(path);
+            }
+        }
+        // A judged file that comes back byte-identical through a run that records no listing cannot clear its record,
+        // and a catch-up that still holds its skip entry would not even send it. Dropping the entry makes the next
+        // run send the file again, which refreshes `last_ingested_at`, and that is what the write fence reads. A
+        // connector keeps its state on the client, which rebuilds it from every listing.
+        if head.base_url.is_none() {
+            self.delete_doc_skips_at_paths(layer_id, &head.source, &newly_judged)?;
         }
         if keyed == original {
             return Ok(dropped);

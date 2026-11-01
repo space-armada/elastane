@@ -33,15 +33,16 @@ pub(crate) const MAX_PAGE_ENTRIES: usize = 2000;
 /// Most bytes the entries of one listing page may take once serialized as JSON. A client splits by this as well as by
 /// count, since a path may be 2048 bytes.
 pub(crate) const MAX_PAGE_BYTES: usize = 512 * 1024;
-/// Most pages one listing may have.
+/// Most pages one listing may have. The entry cap bounds what they hold: a page of the longest paths takes about 250
+/// entries, so a full listing needs under 1000 pages. The registry refuses a page that would take a pending run past
+/// the entry cap, so these two never allow more than one listing's worth.
 pub(crate) const MAX_PAGES: u32 = 2000;
 /// Longest entry path, in bytes. A doc ID caps the whole ID at 2048.
 const MAX_PATH_BYTES: usize = 2048;
 /// Longest source, scope, revision or base URL, in bytes.
 const MAX_FIELD_BYTES: usize = 2048;
-/// Most entries one listing may hold. Completion compares a listing with the retained ones of its source, so the cap
-/// bounds the work the stamp does under the manager lock.
-pub(crate) const MAX_LISTING_ENTRIES: u64 = 200_000;
+// Most entries one listing may hold, which the registry also enforces as the pages are stored.
+pub(crate) use elastane_core::MAX_LISTING_ENTRIES;
 /// Most retained revisions a git listing may report as ancestors.
 const MAX_GIT_REVISIONS: usize = 1024;
 /// Most scopes a git listing may close out.

@@ -609,8 +609,10 @@ enum WikiConnector {
         #[arg(long)]
         bulk: bool,
 
-        /// Fetch only pages new or changed since the last run, using XDG sync
-        /// state. A wiped cache falls back to a full re-list.
+        /// Fetch only pages new or changed since the last run. Every run lists
+        /// the whole namespace, sends that listing to the server so it can spot
+        /// deleted pages, and compares each page's revision marker with the XDG
+        /// sync state. A wiped cache means every page is fetched.
         #[arg(
             long,
             conflicts_with = "bulk",
@@ -4527,14 +4529,16 @@ struct MediawikiRun {
     json: bool,
 }
 
-/// Run the MediaWiki connector: list pages, decide which to fetch (bulk re-list
-/// or incremental catch-up against XDG sync state), fetch and persist them
+/// Run the MediaWiki connector: list every page, send that listing to the
+/// server, decide which pages to fetch (all of them for bulk, or the new and
+/// changed ones for catch-up against XDG sync state), fetch and persist them
 /// through the shared ingestion service, then record the refreshed sync state.
 ///
 /// Sync state lives under the per-instance XDG cache directory and is written
-/// only after a successful ingest, so a connector failure never corrupts it; a
-/// wiped cache falls back to a full re-list that the deterministic page-ID
-/// identity keeps idempotent.
+/// only after a successful ingest, so a connector failure never corrupts it. A
+/// wiped cache makes the next run fetch every page again, which the
+/// deterministic page-ID identity keeps idempotent. The listing is whole either
+/// way.
 #[cfg(feature = "connector-mediawiki")]
 fn cmd_ingest_wiki_mediawiki(run: MediawikiRun) -> CliResult<()> {
     use crate::connectors::Connector;

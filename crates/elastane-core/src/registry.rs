@@ -19,7 +19,7 @@ use crate::{
 mod listing;
 mod listing_history;
 
-pub use listing::{ListingEntryRow, ListingHead, PENDING_RUN_TTL_MS, PendingRun};
+pub use listing::{ListingEntryRow, ListingHead, MAX_LISTING_ENTRIES, PENDING_RUN_TTL_MS, PendingRun};
 pub use listing_history::{
     AbsenceRecord, CompletionInputs, EntryState, FullScope, GitInputs, GitLineage, HistoryAnswer, HistoryQuery,
     MAX_HISTORY_GIT, MAX_HISTORY_LINEAR, MAX_PROTECTING_PER_SCOPE, RenameCandidate, RetainedListing, path_under,
@@ -2279,6 +2279,51 @@ impl LayerRegistry {
             params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
             params.insert("p1".to_owned(), Value::String(key.into()));
             params.insert("p2".to_owned(), Value::String(relative_path.as_str().into()));
+            session.execute_with_params(
+                "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
+                params,
+            )?;
+            deleted += 1;
+        }
+        Ok(deleted)
+    }
+
+    /// Removes the skip entries that could stand for a file at one of `relative_paths`, and returns how many were there.
+    ///
+    /// A doc source's entries sit under its own key, or under a connector-style key for a page-ID file, which the
+    /// caller cannot name. So this drops an entry under `source`, and an entry under any key that is not a path-form key
+    /// (`@repo/…`, `@corpus/…`). It may drop an entry of an unrelated legacy-form source that has the same path. That
+    /// costs one re-send of the file and nothing else. The layer's entries are read once. The caller has already
+    /// authorized the write.
+    pub fn delete_doc_skips_at_paths(
+        &self,
+        layer_id: &LayerId,
+        source: &str,
+        relative_paths: &std::collections::BTreeSet<String>,
+    ) -> Result<usize> {
+        if relative_paths.is_empty() {
+            return Ok(0);
+        }
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+        let result = self.db.session().execute_with_params(
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0) RETURN n.key, n.relpath",
+            params,
+        )?;
+        let session = self.db.session();
+        let mut deleted = 0usize;
+        for row in result.rows() {
+            let (Some(key), Some(relative_path)) = (value_as_str(&row[0]), value_as_str(&row[1])) else {
+                continue;
+            };
+            let path_form = key.starts_with("@repo/") || key.starts_with("@corpus/");
+            if !relative_paths.contains(relative_path) || (path_form && key != source) {
+                continue;
+            }
+            let mut params = HashMap::new();
+            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
+            params.insert("p1".to_owned(), Value::String(key.into()));
+            params.insert("p2".to_owned(), Value::String(relative_path.into()));
             session.execute_with_params(
                 "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
                 params,
@@ -5203,6 +5248,76 @@ mod tests {
                 .unwrap()
                 .contains("2 judgment(s) were not recorded")
         );
+    }
+
+    #[test]
+    fn judging_a_path_absent_drops_its_skip_entry_so_a_restore_is_sent_again() {
+        let (reg, layer) = registry_with_layer("alice");
+        let skip = |key: &str, path: &str| DocSkipRecord {
+            key: key.to_string(),
+            relative_path: path.to_string(),
+            entry: DocSkipEntry {
+                hash: "h".to_string(),
+                form: None,
+                coordinate_version: Some(1),
+            },
+        };
+        reg.store_doc_skip(
+            &layer,
+            &[
+                skip("@repo/x", "a.md"),
+                skip("@repo/x", "b.md"),
+                skip("wiki", "b.md"),
+                skip("@repo/other", "b.md"),
+            ],
+        )
+        .unwrap();
+        git_listing(&reg, &layer, "c1", "", "c1", &[], &[], &["a.md", "b.md"], 10, None);
+        assert_eq!(
+            reg.load_doc_skip(&layer, "@repo/x").unwrap().len(),
+            2,
+            "a listing alone drops none"
+        );
+
+        git_listing(&reg, &layer, "c2", "", "c2", &["c1"], &[], &["a.md"], 20, None);
+
+        let held = reg.load_doc_skip(&layer, "@repo/x").unwrap();
+        assert_eq!(
+            held.keys().collect::<Vec<_>>(),
+            ["a.md"],
+            "the judged path lost its entry"
+        );
+        assert!(
+            reg.load_doc_skip(&layer, "wiki").unwrap().is_empty(),
+            "a page-ID key cannot be told apart"
+        );
+        assert_eq!(
+            reg.load_doc_skip(&layer, "@repo/other").unwrap().len(),
+            1,
+            "another path-form source keeps its entry"
+        );
+    }
+
+    #[test]
+    fn a_pending_run_cannot_store_more_entries_than_one_listing_may_hold() {
+        let (reg, layer) = registry_with_layer("alice");
+        reg.start_pending_run(&layer, "run", "alice", 10).unwrap();
+        let rows = |n: usize| {
+            (0..n)
+                .map(|i| listing_row(&format!("{i}.md"), Some(true)))
+                .collect::<Vec<_>>()
+        };
+        reg.store_listing_page_within(&layer, "run", "alice", 0, &rows(3), 5)
+            .unwrap();
+        reg.store_listing_page_within(&layer, "run", "alice", 1, &rows(2), 5)
+            .unwrap();
+        let over = reg
+            .store_listing_page_within(&layer, "run", "alice", 2, &rows(1), 5)
+            .unwrap_err();
+        assert!(over.to_string().contains("more than the 5 entries"), "{over}");
+        // A page sent again replaces itself, so it counts once.
+        reg.store_listing_page_within(&layer, "run", "alice", 1, &rows(2), 5)
+            .unwrap();
     }
 
     #[test]
