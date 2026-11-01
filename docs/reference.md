@@ -673,6 +673,44 @@ move the spill directory aside and reopen. Count the live `Memory` nodes that
 hold no embedding. If there are none, delete the moved directory. Otherwise run
 `db reembed`.
 
+### elastane db gc listings
+
+List or drop the source listings that a layer holds. A listing records what a
+complete ingest run saw of its source (see
+[architecture/ingestion.md](architecture/ingestion.md#source-listings)). A
+listing that is protecting shields every page it lists from deletion detection.
+These commands open the database directly, like the rest of `db gc`.
+
+```
+elastane db gc [NAME] listings list --layer ID
+elastane db gc [NAME] listings drop --layer ID RUN_UUID
+```
+
+| Argument | Description |
+|----------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | The layer that holds the listings |
+| `RUN_UUID` | For `drop`: the run ID that `list` shows for the listing |
+
+`list` prints one line per listing: its run ID, source, scope, commit, lineage
+(the remote and branch of a git listing) and state. The state is `protecting`,
+`pinned` (the default branch's entry, which no merge or retention releases) or
+`released` (kept only as history). Under it, `list` names every scope whose
+protecting set is over its limit. Deletion detection flags nothing in such a
+scope until a listing is dropped. A listing whose completion stopped judging
+paths because it reached a work limit shows `judgment skipped` and the reason.
+It still protects what it lists, and the paths it did not judge are not
+detected as deleted.
+
+`drop` removes one listing and the protection it gave. Use it for a branch that
+was abandoned or force-pushed, and for a merged branch when the repo's
+`.elastane.toml` sets no `default_branch`. It drops one record and nothing else.
+The judgments that earlier listings made stay, and any other protecting listing
+that lists a path still shields it.
+
+A remote operator reaches the same two actions through the admin endpoints
+`/admin/gc/listings/list` and `/admin/gc/listings/drop`.
+
 ### elastane db crossref
 
 Seed deterministic cross-reference (`REFERENCES`) edges from ingested document

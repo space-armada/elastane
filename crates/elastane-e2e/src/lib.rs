@@ -364,6 +364,23 @@ pub fn listing_state(db_dir: &Path, layer_id: &str) -> ListingState {
     }
 }
 
+/// The paths a layer's listings judged absent for one source, as `(scope, path)` sorted.
+///
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn absence_paths(db_dir: &Path, layer_id: &str, source: &str) -> Vec<(String, String)> {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let registry = manager.registry().expect("database has a registry");
+    let layer = elastane_core::LayerId::new(layer_id).expect("a layer id");
+    let mut records: Vec<(String, String)> = registry
+        .absence_records(&layer, source)
+        .expect("read the absence records")
+        .into_iter()
+        .map(|record| (record.scope, record.path))
+        .collect();
+    records.sort();
+    records
+}
+
 /// One property of a live node, as plain JSON, or `None` when the node lacks it.
 ///
 /// A list becomes an array, a map an object and a null a JSON null, so a test compares the stored shape with `json!`.
@@ -427,6 +444,12 @@ pub fn commit_file(repo: &Path, name: &str, contents: &str, message: &str) {
 
     run_git(repo, ["add", name]);
     run_git_with_identity(repo, ["commit", "--quiet", "-m", message]);
+}
+
+/// Runs any git command in `repo` with the fixture author and committer identity, and fails the test when git does.
+/// Use it for what [`commit_file`] does not cover: removing and moving files, branches, merges and worktrees.
+pub fn git(repo: &Path, args: &[&str]) {
+    run_git_with_identity(repo, args.iter().copied());
 }
 
 fn run_git<I, S>(repo: &Path, args: I)

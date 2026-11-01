@@ -96,10 +96,38 @@ pub(crate) enum GcAction {
         /// `<from_canonical_id>` is dropped.
         to_canonical_id: Option<String>,
     },
+
+    /// List or drop the source listings that shield pages from deletion detection.
+    Listings {
+        #[command(subcommand)]
+        action: ListingsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ListingsAction {
+    /// List a layer's source listings and the scopes whose protecting set is full.
+    List {
+        /// Layer holding the listings.
+        #[arg(long)]
+        layer: String,
+    },
+
+    /// Drop one listing, which releases the protection it gave. Use it for an abandoned or force-pushed branch, and for
+    /// a merged branch when no `default_branch` is configured. `list` shows the run ID to drop.
+    Drop {
+        /// Layer holding the listing.
+        #[arg(long)]
+        layer: String,
+
+        /// The listing's run ID, as `list` shows it.
+        run_uuid: String,
+    },
 }
 
 pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
     match action {
+        GcAction::Listings { action } => cmd_gc_listings(name, action),
         GcAction::Scan {
             layer,
             all_layers,
@@ -118,6 +146,73 @@ pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
             from_canonical_id,
             to_canonical_id,
         } => cmd_gc_lineage_revert(name, &layer, &from_canonical_id, to_canonical_id.as_deref()),
+    }
+}
+
+/// Runs a `db gc listings` action against the local database.
+///
+/// Both actions are direct-DB class-3 commands beside the rest of `db gc`. The drop is a bounded single-record write, so
+/// the same function also serves the `/admin/gc/listings/drop` endpoint for a remote operator.
+fn cmd_gc_listings(name: &str, action: ListingsAction) -> CliResult<()> {
+    let db_dir = instance::resolve_local_db_dir(name);
+    let manager = transport::open_existing(&db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Validation {
+        reason: format!("database `{name}` has no registry"),
+    })?;
+    let to_cli = |e: crate::memory_ingest::IngestError| CliError::Validation { reason: e.to_string() };
+    match action {
+        ListingsAction::List { layer } => {
+            let layer_id = elastane_core::LayerId::new(&layer).map_err(|e| CliError::Validation {
+                reason: format!("invalid layer ID `{layer}`: {e}"),
+            })?;
+            let response = crate::ingest_listing::admin_list(registry, &layer_id).map_err(to_cli)?;
+            if response.listings.is_empty() {
+                println!("Layer {layer}: no source listings");
+                return Ok(());
+            }
+            println!("Layer {layer}: {} source listing(s)", response.listings.len());
+            for listing in &response.listings {
+                let state = match (listing.protecting, listing.pinned) {
+                    (true, true) => "pinned",
+                    (true, false) => "protecting",
+                    (false, _) => "released",
+                };
+                let lineage = listing
+                    .lineage
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |l| format!("{}#{}", l.remote, l.branch));
+                let revision = listing.revision.as_deref().map_or("-", |r| &r[..r.len().min(10)]);
+                println!(
+                    "  {}  {}  scope={:?}  rev={}  lineage={}  {}  entries={}",
+                    listing.run_uuid, listing.source, listing.scope, revision, lineage, state, listing.entries
+                );
+                if let Some(skipped) = &listing.judgment_skipped {
+                    println!("    judgment skipped: {skipped}");
+                }
+            }
+            for full in &response.full_scopes {
+                println!(
+                    "  FULL: {} scope {:?} holds more protecting listings than the limit, so GC flags nothing in it. \
+                     Drop one with `db gc listings drop --layer {layer} <run>`",
+                    full.source, full.scope
+                );
+            }
+            Ok(())
+        }
+        ListingsAction::Drop { layer, run_uuid } => {
+            let layer_id = elastane_core::LayerId::new(&layer).map_err(|e| CliError::Validation {
+                reason: format!("invalid layer ID `{layer}`: {e}"),
+            })?;
+            let response = crate::ingest_listing::admin_drop(registry, &layer_id, &run_uuid).map_err(to_cli)?;
+            match response.dropped {
+                Some(dropped) => println!(
+                    "Layer {layer}: dropped the listing {} of {} (scope {:?}). It no longer shields the pages it listed",
+                    dropped.run_uuid, dropped.source, dropped.scope
+                ),
+                None => println!("Layer {layer}: no listing {run_uuid}"),
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1371,6 +1466,110 @@ mod tests {
         let stack = manager.build_layer_stack().unwrap();
         let l = stack.get_layer("alice").unwrap();
         assert_eq!(count_supersedes_edges(l, successor), 0);
+    }
+
+    async fn post_admin_to<T: serde::Serialize>(
+        base_url: &str,
+        bearer: &str,
+        path: &str,
+        body: &T,
+    ) -> (reqwest::StatusCode, String) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base_url}{path}"))
+            .bearer_auth(bearer)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        (status, resp.text().await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_listings_list_and_drop_one_listing() {
+        use elastane_core::{ListingEntryRow, ListingHead};
+        use elastane_protocol::{
+            AdminGcListingsDropRequest, AdminGcListingsDropResponse, AdminGcListingsListRequest,
+            AdminGcListingsListResponse,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let layer = LayerId::new("alice").unwrap();
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let registry = manager.registry().unwrap();
+            registry.start_pending_run(&layer, "r1", "p", 1).unwrap();
+            registry
+                .store_listing_page(
+                    &layer,
+                    "r1",
+                    "p",
+                    0,
+                    &[ListingEntryRow {
+                        path: "a.md".to_string(),
+                        tracked: None,
+                    }],
+                )
+                .unwrap();
+            let head = ListingHead {
+                run_uuid: "r1".to_string(),
+                principal: "p".to_string(),
+                kind: "doc".to_string(),
+                source: "@corpus/wiki".to_string(),
+                scope: String::new(),
+                revision: None,
+                base_url: None,
+                pages: 1,
+                entries: 1,
+                started_at_ms: 0,
+                completed_at_ms: 0,
+                extra: serde_json::Map::new(),
+            };
+            registry.complete_listing(&layer, head, 2).unwrap();
+        }
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), |_| {});
+
+        let (status, body) = post_admin_to(
+            &server.base_url,
+            &bearer,
+            "/admin/gc/listings/list",
+            &AdminGcListingsListRequest {
+                layer_id: layer.clone(),
+            },
+        )
+        .await;
+        assert_eq!(status, 200, "body={body}");
+        let listed: AdminGcListingsListResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed.listings.len(), 1);
+        assert_eq!(listed.listings[0].source, "@corpus/wiki");
+        assert!(listed.listings[0].protecting && !listed.listings[0].pinned);
+
+        let drop_request = AdminGcListingsDropRequest {
+            layer_id: layer.clone(),
+            run_uuid: "r1".to_string(),
+        };
+        let (status, body) = post_admin_to(&server.base_url, &bearer, "/admin/gc/listings/drop", &drop_request).await;
+        assert_eq!(status, 200, "body={body}");
+        let dropped: AdminGcListingsDropResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(dropped.dropped.map(|d| d.run_uuid), Some("r1".to_string()));
+
+        let (status, body) = post_admin_to(&server.base_url, &bearer, "/admin/gc/listings/drop", &drop_request).await;
+        assert_eq!(status, 200, "body={body}");
+        let again: AdminGcListingsDropResponse = serde_json::from_str(&body).unwrap();
+        assert!(again.dropped.is_none(), "a second drop finds nothing");
+        drop(server);
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        assert!(
+            manager
+                .registry()
+                .unwrap()
+                .list_listing_heads(&layer)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

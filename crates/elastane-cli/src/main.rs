@@ -15,6 +15,7 @@ mod enrich_docs_cmd;
 mod extraction_cmd;
 mod fingerprint_cmd;
 mod gc_cmd;
+mod git_lineage;
 mod git_tree;
 mod graph_cmd;
 mod graph_expansion_cmd;

@@ -17,8 +17,14 @@ use crate::{
 };
 
 mod listing;
+mod listing_history;
 
 pub use listing::{ListingEntryRow, ListingHead, PENDING_RUN_TTL_MS, PendingRun};
+pub use listing_history::{
+    AbsenceRecord, CompletionInputs, EntryState, FullScope, GitInputs, GitLineage, HistoryAnswer, HistoryQuery,
+    MAX_HISTORY_GIT, MAX_HISTORY_LINEAR, MAX_PROTECTING_PER_SCOPE, RenameCandidate, RetainedListing, path_under,
+    protects, scope_covers,
+};
 
 /// An explicit identity-to-selector override stored in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,7 +380,14 @@ pub struct RoutingRuleAdded {
 
 /// The labels of the records a layer registration owns for ingestion. Deleting the registration deletes them all, and
 /// sync, which never reads the registry, copies none.
-const INGEST_STATE_LABELS: [&str; 5] = ["_IngestTip", "_DocSkip", "_PendingRun", "_ListingPage", "_Listing"];
+const INGEST_STATE_LABELS: [&str; 6] = [
+    "_IngestTip",
+    "_DocSkip",
+    "_PendingRun",
+    "_ListingPage",
+    "_Listing",
+    "_AbsencePage",
+];
 
 /// Most ingested tips kept per (layer registration, repo identity). The oldest are evicted first.
 pub const MAX_INGEST_TIPS: usize = 128;
@@ -4821,27 +4834,434 @@ mod tests {
         assert_eq!(reg.list_listing_heads(&layer).unwrap().len(), 1);
     }
 
+    fn finish_listing(
+        reg: &LayerRegistry,
+        layer: &LayerId,
+        run: &str,
+        scope: &str,
+        paths: &[(&str, Option<bool>)],
+        at: i64,
+    ) {
+        reg.start_pending_run(layer, run, "alice", at).unwrap();
+        let rows: Vec<ListingEntryRow> = paths
+            .iter()
+            .map(|(path, tracked)| listing_row(path, *tracked))
+            .collect();
+        reg.store_listing_page(layer, run, "alice", 0, &rows).unwrap();
+        reg.complete_listing(
+            layer,
+            listing_head(run, "alice", "@corpus/x", scope, 1, rows.len() as u64),
+            at + 1,
+        )
+        .unwrap();
+    }
+
+    fn protecting_runs(reg: &LayerRegistry, layer: &LayerId) -> Vec<String> {
+        reg.list_listing_heads(layer)
+            .unwrap()
+            .into_iter()
+            .filter(|head| head.state().protecting)
+            .map(|head| head.run_uuid)
+            .collect()
+    }
+
     #[test]
-    fn a_listing_replaces_the_earlier_one_of_its_source_and_scope_only() {
+    fn a_newer_corpus_listing_releases_the_older_one_of_its_scope_and_keeps_it_as_history() {
         let (reg, layer) = registry_with_layer("alice");
-        for (run, scope, path) in [("r1", "docs", "a.md"), ("r2", "other", "b.md"), ("r3", "docs", "c.md")] {
-            reg.start_pending_run(&layer, run, "alice", 1).unwrap();
-            reg.store_listing_page(&layer, run, "alice", 0, &[listing_row(path, None)])
-                .unwrap();
-            reg.complete_listing(&layer, listing_head(run, "alice", "@repo/x", scope, 1, 1), 2)
-                .unwrap();
-        }
+        finish_listing(&reg, &layer, "r1", "docs", &[("docs/a.md", None)], 10);
+        finish_listing(&reg, &layer, "r2", "other", &[("other/b.md", None)], 20);
+        finish_listing(&reg, &layer, "r3", "docs", &[("docs/c.md", None)], 30);
+        assert_eq!(protecting_runs(&reg, &layer), ["r2", "r3"]);
+        assert_eq!(reg.list_listing_heads(&layer).unwrap().len(), 3, "r1 stays as history");
+
+        // Only one released listing is kept per scope, so the next one in `docs` evicts r1.
+        finish_listing(&reg, &layer, "r4", "docs", &[("docs/c.md", None)], 40);
         let runs: Vec<String> = reg
             .list_listing_heads(&layer)
             .unwrap()
             .into_iter()
             .map(|head| head.run_uuid)
             .collect();
-        assert_eq!(runs, ["r2", "r3"]);
+        assert_eq!(runs, ["r2", "r3", "r4"]);
         assert!(
             reg.load_listing_entries(&layer, "r1").unwrap().is_empty(),
-            "the replaced listing's pages go with it"
+            "the pruned listing's pages go with it"
         );
+    }
+
+    #[test]
+    fn a_corpus_listing_judges_the_paths_the_one_before_it_had_and_a_later_listing_clears_them() {
+        let (reg, layer) = registry_with_layer("alice");
+        finish_listing(&reg, &layer, "r1", "", &[("a.md", None), ("b.md", None)], 10);
+        finish_listing(&reg, &layer, "r2", "", &[("a.md", None)], 20);
+        let records = reg.absence_records(&layer, "@corpus/x").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!((records[0].path.as_str(), records[0].scope.as_str()), ("b.md", ""));
+        assert_eq!(records[0].started_at_ms, 20, "the judging run's start");
+
+        // A later listing that lists the path clears the record.
+        finish_listing(&reg, &layer, "r3", "", &[("a.md", None), ("b.md", None)], 30);
+        assert!(reg.absence_records(&layer, "@corpus/x").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_nested_corpus_listing_judges_only_under_its_scope_and_overrides_the_broader_entry_there() {
+        let (reg, layer) = registry_with_layer("alice");
+        finish_listing(
+            &reg,
+            &layer,
+            "top",
+            "",
+            &[("sub/a.md", None), ("sub/b.md", None), ("c.md", None)],
+            10,
+        );
+        finish_listing(&reg, &layer, "sub", "sub", &[("sub/a.md", None)], 20);
+        let records = reg.absence_records(&layer, "@corpus/x").unwrap();
+        let paths: Vec<&str> = records.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, ["sub/b.md"], "c.md is outside the nested scope");
+        let top = reg.listing_head(&layer, "top").unwrap().unwrap();
+        assert_eq!(top.state().overridden_under, ["sub"]);
+        assert!(protects(&top, "c.md"));
+        assert!(!protects(&top, "sub/b.md"), "the nested listing overrides it there");
+    }
+
+    #[test]
+    fn a_toplevel_corpus_listing_releases_a_nested_entry() {
+        let (reg, layer) = registry_with_layer("alice");
+        finish_listing(&reg, &layer, "sub", "sub", &[("sub/a.md", None)], 10);
+        finish_listing(&reg, &layer, "top", "", &[("sub/a.md", None)], 20);
+        assert_eq!(protecting_runs(&reg, &layer), ["top"]);
+    }
+
+    #[test]
+    fn dropping_a_listing_removes_it_and_a_second_drop_finds_nothing() {
+        let (reg, layer) = registry_with_layer("alice");
+        finish_listing(&reg, &layer, "r1", "", &[("a.md", None)], 10);
+        assert!(reg.drop_listing(&layer, "r1").unwrap().is_some());
+        assert!(reg.list_listing_heads(&layer).unwrap().is_empty());
+        assert!(reg.load_listing_entries(&layer, "r1").unwrap().is_empty());
+        assert!(reg.drop_listing(&layer, "r1").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_scope_over_its_protecting_limit_is_reported_full_until_an_entry_is_dropped() {
+        let (reg, layer) = registry_with_layer("alice");
+        let git = |n: usize| CompletionInputs {
+            git: Some(GitInputs {
+                lineage: GitLineage {
+                    remote: "r".to_string(),
+                    branch: format!("b{n}"),
+                },
+                ancestors: Vec::new(),
+                closeouts: Vec::new(),
+            }),
+            default_branch: None,
+        };
+        for n in 0..=MAX_PROTECTING_PER_SCOPE {
+            let run = format!("run-{n}");
+            reg.start_pending_run(&layer, &run, "alice", 10 + n as i64).unwrap();
+            reg.store_listing_page(&layer, &run, "alice", 0, &[listing_row("a.md", Some(true))])
+                .unwrap();
+            let mut head = listing_head(&run, "alice", "@repo/x", "", 1, 1);
+            head.revision = Some(format!("{n:040}"));
+            reg.complete_listing_with(&layer, head, 100 + n as i64, &git(n))
+                .unwrap();
+            let full = reg.full_listing_scopes(&layer).unwrap();
+            assert_eq!(full.is_empty(), n < MAX_PROTECTING_PER_SCOPE, "after entry {n}");
+        }
+        assert_eq!(
+            protecting_runs(&reg, &layer).len(),
+            MAX_PROTECTING_PER_SCOPE + 1,
+            "none was evicted"
+        );
+        reg.drop_listing(&layer, "run-0").unwrap();
+        assert!(reg.full_listing_scopes(&layer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_git_listing_that_descends_judges_a_deleted_tracked_path_and_one_that_does_not_judges_nothing() {
+        let (reg, layer) = registry_with_layer("alice");
+        let main = GitLineage {
+            remote: "r".to_string(),
+            branch: "main".to_string(),
+        };
+        let complete = |run: &str, revision: &str, ancestors: &[&str], paths: &[(&str, Option<bool>)], at: i64| {
+            reg.start_pending_run(&layer, run, "alice", at).unwrap();
+            let rows: Vec<ListingEntryRow> = paths.iter().map(|(p, t)| listing_row(p, *t)).collect();
+            reg.store_listing_page(&layer, run, "alice", 0, &rows).unwrap();
+            let mut head = listing_head(run, "alice", "@repo/x", "", 1, rows.len() as u64);
+            head.revision = Some(revision.to_string());
+            reg.complete_listing_with(
+                &layer,
+                head,
+                at + 1,
+                &CompletionInputs {
+                    git: Some(GitInputs {
+                        lineage: main.clone(),
+                        ancestors: ancestors.iter().map(|a| (*a).to_string()).collect(),
+                        closeouts: Vec::new(),
+                    }),
+                    default_branch: Some("main".to_string()),
+                },
+            )
+            .unwrap();
+        };
+        complete(
+            "c1",
+            "c1",
+            &[],
+            &[("a.md", Some(true)), ("b.md", Some(true)), ("n.md", Some(false))],
+            10,
+        );
+        // A rerun of an unrelated history lists less, and judges nothing.
+        complete("other", "zz", &[], &[("a.md", Some(true))], 20);
+        assert!(reg.absence_records(&layer, "@repo/x").unwrap().is_empty());
+        // A descendant lists less: b.md was tracked in the ancestor and is gone. n.md was never tracked.
+        complete("c2", "c2", &["c1"], &[("a.md", Some(true))], 30);
+        let paths: Vec<String> = reg
+            .absence_records(&layer, "@repo/x")
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(paths, ["b.md"]);
+        // c1 is released by c2 and kept as history. The unrelated entry still protects.
+        assert_eq!(protecting_runs(&reg, &layer), ["other", "c2"]);
+    }
+
+    /// Completes a git listing of `@repo/x` on `main`. Pass smaller budgets to test the limits.
+    #[allow(clippy::too_many_arguments)]
+    fn git_listing(
+        reg: &LayerRegistry,
+        layer: &LayerId,
+        run: &str,
+        scope: &str,
+        revision: &str,
+        ancestors: &[&str],
+        closeouts: &[&str],
+        paths: &[&str],
+        at: i64,
+        budgets: Option<listing_history::Budgets>,
+    ) -> ListingHead {
+        reg.start_pending_run(layer, run, "alice", at).unwrap();
+        let rows: Vec<ListingEntryRow> = paths.iter().map(|p| listing_row(p, Some(true))).collect();
+        reg.store_listing_page(layer, run, "alice", 0, &rows).unwrap();
+        let mut head = listing_head(run, "alice", "@repo/x", scope, 1, rows.len() as u64);
+        head.revision = Some(revision.to_string());
+        let inputs = CompletionInputs {
+            git: Some(GitInputs {
+                lineage: GitLineage {
+                    remote: "r".to_string(),
+                    branch: "main".to_string(),
+                },
+                ancestors: ancestors.iter().map(|a| (*a).to_string()).collect(),
+                closeouts: closeouts.iter().map(|c| (*c).to_string()).collect(),
+            }),
+            default_branch: Some("main".to_string()),
+        };
+        match budgets {
+            Some(budgets) => reg.complete_listing_budgeted(layer, head, at + 1, &inputs, budgets),
+            None => reg.complete_listing_with(layer, head, at + 1, &inputs),
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn a_run_at_an_entrys_own_commit_with_a_file_missing_does_not_take_its_protection() {
+        let (reg, layer) = registry_with_layer("alice");
+        // Machine 1 has a clean checkout of c1.
+        git_listing(&reg, &layer, "clean", "", "c1", &[], &[], &["a.md", "p.md"], 10, None);
+        // Machine 2 is at c1 too, with p.md deleted and not committed. It judges p.md absent, but it is no successor.
+        git_listing(&reg, &layer, "dirty", "", "c1", &["c1"], &[], &["a.md"], 20, None);
+        assert_eq!(protecting_runs(&reg, &layer), ["clean", "dirty"]);
+        let clean = reg.listing_head(&layer, "clean").unwrap().unwrap();
+        assert!(protects(&clean, "p.md"), "machine 1's checkout still has p.md");
+        assert_eq!(reg.absence_records(&layer, "@repo/x").unwrap().len(), 1);
+
+        // The same dirty state again replaces the earlier dirty listing, so entries do not pile up.
+        git_listing(&reg, &layer, "dirty2", "", "c1", &["c1"], &[], &["a.md"], 30, None);
+        assert_eq!(protecting_runs(&reg, &layer), ["clean", "dirty2"]);
+
+        // A listing that lists everything both listed takes over from both.
+        git_listing(
+            &reg,
+            &layer,
+            "full",
+            "",
+            "c1",
+            &["c1"],
+            &[],
+            &["a.md", "p.md", "n.md"],
+            40,
+            None,
+        );
+        assert_eq!(protecting_runs(&reg, &layer), ["full"]);
+        assert!(
+            reg.absence_records(&layer, "@repo/x").unwrap().is_empty(),
+            "listing p.md clears its record"
+        );
+    }
+
+    #[test]
+    fn a_closeout_scope_that_overlaps_the_listings_own_is_ignored_by_the_server() {
+        let (reg, layer) = registry_with_layer("alice");
+        git_listing(
+            &reg,
+            &layer,
+            "top",
+            "",
+            "c1",
+            &[],
+            &[],
+            &["docs/a.md", "docs/api/x.md"],
+            10,
+            None,
+        );
+        git_listing(
+            &reg,
+            &layer,
+            "docs",
+            "docs",
+            "c2",
+            &["c1"],
+            &["docs/api", "docs"],
+            &["docs/a.md", "docs/api/x.md"],
+            20,
+            None,
+        );
+        assert!(
+            reg.absence_records(&layer, "@repo/x").unwrap().is_empty(),
+            "a close-out of docs/api would have judged the present docs/api/x.md absent"
+        );
+    }
+
+    #[test]
+    fn a_comparison_over_budget_judges_nothing_and_the_head_says_so_and_the_entries_keep_protecting() {
+        let (reg, layer) = registry_with_layer("alice");
+        git_listing(
+            &reg,
+            &layer,
+            "c1",
+            "",
+            "c1",
+            &[],
+            &[],
+            &["a.md", "b.md", "c.md"],
+            10,
+            None,
+        );
+        let small = listing_history::Budgets {
+            compare_rows: 1,
+            absence_records: 100,
+        };
+        let head = git_listing(&reg, &layer, "c2", "", "c2", &["c1"], &[], &["a.md"], 20, Some(small));
+        assert!(reg.absence_records(&layer, "@repo/x").unwrap().is_empty());
+        assert!(head.state().judgment_skipped.unwrap().contains("over the budget"));
+
+        // At the same commit an unread entry counts as not covered, so it keeps protecting.
+        git_listing(&reg, &layer, "c3", "", "c3", &["c2"], &[], &["a.md", "b.md"], 30, None);
+        let head = git_listing(
+            &reg,
+            &layer,
+            "c3b",
+            "",
+            "c3",
+            &["c3"],
+            &[],
+            &["a.md", "b.md"],
+            40,
+            Some(small),
+        );
+        assert!(head.state().judgment_skipped.is_some());
+        assert_eq!(protecting_runs(&reg, &layer), ["c3", "c3b"]);
+    }
+
+    #[test]
+    fn judgments_past_the_absence_record_limit_are_dropped_and_the_head_says_so() {
+        let (reg, layer) = registry_with_layer("alice");
+        git_listing(
+            &reg,
+            &layer,
+            "c1",
+            "",
+            "c1",
+            &[],
+            &[],
+            &["a.md", "b.md", "c.md"],
+            10,
+            None,
+        );
+        let tight = listing_history::Budgets {
+            compare_rows: 1_000,
+            absence_records: 1,
+        };
+        let head = git_listing(&reg, &layer, "c2", "", "c2", &["c1"], &[], &[], 20, Some(tight));
+        assert_eq!(reg.absence_records(&layer, "@repo/x").unwrap().len(), 1);
+        assert!(
+            head.state()
+                .judgment_skipped
+                .unwrap()
+                .contains("2 judgment(s) were not recorded")
+        );
+    }
+
+    #[test]
+    fn listing_history_reports_overlapping_and_same_lineage_entries_and_the_rename_candidates_of_a_new_source() {
+        let (reg, layer) = registry_with_layer("alice");
+        let main = GitLineage {
+            remote: "r".to_string(),
+            branch: "main".to_string(),
+        };
+        let take = |run: &str, source: &str, scope: &str, revision: &str, at: i64| {
+            reg.start_pending_run(&layer, run, "alice", at).unwrap();
+            reg.store_listing_page(&layer, run, "alice", 0, &[listing_row("a.md", Some(true))])
+                .unwrap();
+            let mut head = listing_head(run, "alice", source, scope, 1, 1);
+            head.revision = Some(revision.to_string());
+            reg.complete_listing_with(
+                &layer,
+                head,
+                at + 1,
+                &CompletionInputs {
+                    git: Some(GitInputs {
+                        lineage: main.clone(),
+                        ancestors: Vec::new(),
+                        closeouts: Vec::new(),
+                    }),
+                    default_branch: None,
+                },
+            )
+            .unwrap();
+        };
+        take("a", "@repo/old", "", "c1", 10);
+        take("b", "@repo/new", "docs", "c2", 20);
+        take("c", "@repo/new", "src", "c3", 30);
+        let query = |scope: &str| HistoryQuery {
+            source: "@repo/new".to_string(),
+            scope: scope.to_string(),
+            lineage: main.clone(),
+        };
+        let answer = reg.listing_history(&layer, &query("docs")).unwrap();
+        let revisions: Vec<&str> = answer.retained.iter().map(|r| r.revision.as_str()).collect();
+        assert_eq!(revisions, ["c3", "c2"], "the same lineage reports every scope");
+        assert!(answer.rename_candidates.is_empty(), "the source has listings already");
+
+        let first = reg
+            .listing_history(
+                &layer,
+                &HistoryQuery {
+                    source: "@repo/fresh".to_string(),
+                    scope: String::new(),
+                    lineage: main.clone(),
+                },
+            )
+            .unwrap();
+        let candidates: Vec<(&str, &str)> = first
+            .rename_candidates
+            .iter()
+            .map(|c| (c.source.as_str(), c.revision.as_str()))
+            .collect();
+        assert_eq!(candidates, [("@repo/new", "c3"), ("@repo/old", "c1")]);
     }
 
     #[test]

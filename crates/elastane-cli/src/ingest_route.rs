@@ -472,6 +472,10 @@ pub(crate) struct RemoteRoute {
     /// Whether the server takes the run-start and run-completion requests of a source listing. A server that predates
     /// them, and a response that does not say, read as `false`. The run then records no listing and warns once.
     pub source_listings: bool,
+    /// Whether the server keeps listing history: lineages, the protecting set and absence records. A server that
+    /// predates it, and a response that does not say, read as `false`. A git run then records no listing, since the
+    /// server could not place it.
+    pub listing_history: bool,
 }
 
 impl RemoteRoute {
@@ -487,12 +491,18 @@ impl RemoteRoute {
             retires_identity_forms: false,
             source_coordinates: false,
             source_listings: false,
+            listing_history: false,
         }
     }
 
     /// Whether the run can send a listing: the server resolved the route and says it takes one.
     pub(crate) fn takes_listings(&self) -> bool {
         self.source_listings && self.routing.is_some()
+    }
+
+    /// Whether the run can send a git listing: the server also keeps the history that places it.
+    pub(crate) fn takes_git_listings(&self) -> bool {
+        self.takes_listings() && self.listing_history
     }
 
     /// Whether the server holds this run's catch-up records. Only a server that resolved the route does.
@@ -550,6 +560,7 @@ pub(crate) async fn resolve_remote(
                 retires_identity_forms: response.retires_identity_forms,
                 source_coordinates: response.source_coordinates,
                 source_listings: response.source_listings,
+                listing_history: response.listing_history,
             })
         }
         Err(failure) if failure.status == Some(404) => {

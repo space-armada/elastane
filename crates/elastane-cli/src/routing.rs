@@ -269,6 +269,8 @@ impl ResolvedRoute {
             source_coordinates: true,
             // Every server that resolves a route also takes the run-start and run-completion requests of a listing.
             source_listings: true,
+            // Every server that resolves a route also keeps listing history: lineages, the protecting set and absence.
+            listing_history: true,
             // The route knows the target. The records belong to the caller that asked for them.
             catch_up: None,
         }

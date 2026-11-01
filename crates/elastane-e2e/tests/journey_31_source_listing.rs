@@ -99,13 +99,20 @@ fn a_run_records_its_listing_and_a_run_that_changed_nothing_records_one_without_
     assert_eq!(ingestion_run_count(project.db_dir(), "e2e"), 1);
     let first_run = head.run_uuid.clone();
 
-    // Nothing changed. The listing is sent again, replaces the first, and no run node is made.
+    // Nothing changed. The listing is sent again and supersedes the first, which stays as history. No run node is made.
     let again = docs_json(&project, &docs, &instance, &["--catch-up"]);
     assert_eq!(again["processed"], 0, "{again}");
     assert_eq!(again["listing"]["recorded"], true, "{again}");
     let state = listing_state(project.db_dir(), "e2e");
-    assert_eq!(state.heads.len(), 1, "the later listing replaces the earlier one");
-    assert_ne!(state.heads[0].run_uuid, first_run);
+    let protecting: Vec<&str> = state
+        .heads
+        .iter()
+        .filter(|head| head.state().protecting)
+        .map(|head| head.run_uuid.as_str())
+        .collect();
+    assert_eq!(protecting.len(), 1, "the later listing supersedes the earlier one");
+    assert_ne!(protecting[0], first_run);
+    assert_eq!(state.heads.len(), 2, "the superseded listing is kept as history");
     assert_eq!(state.pending, []);
     assert_eq!(
         ingestion_run_count(project.db_dir(), "e2e"),
@@ -251,11 +258,15 @@ fn a_server_takes_the_listing_in_its_own_request_and_a_dry_run_sends_none() {
     let state = listing_state(project.db_dir(), "e2e");
     assert_eq!(
         state.heads.len(),
-        1,
-        "the second run replaced the first, and the dry run added none"
+        2,
+        "the second run superseded the first, which stays as history, and the dry run added none"
     );
     assert_eq!(state.pending, [], "no run is left pending");
-    let head = &state.heads[0];
+    let head = state
+        .heads
+        .iter()
+        .find(|head| head.state().protecting)
+        .expect("one protecting listing");
     assert_eq!((head.source.as_str(), head.scope.as_str()), (REPO, "docs"));
     assert_eq!(
         entries(&project, &head.run_uuid),

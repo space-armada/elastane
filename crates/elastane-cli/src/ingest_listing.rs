@@ -11,11 +11,16 @@
 
 use std::path::Path;
 
-use elastane_core::{LayerId, LayerRegistry, ListingEntryRow, ListingHead};
+use elastane_core::{
+    CompletionInputs, GitInputs, GitLineage, HistoryAnswer, HistoryQuery, LayerId, LayerRegistry, ListingEntryRow,
+    ListingHead, is_full_commit_sha,
+};
 use elastane_engine::EnsuredLayer;
 use elastane_protocol::{
-    ListingCompleteRequest, ListingCompleteResponse, ListingCompletion, ListingEntry, ListingRunStartRequest,
-    ListingSourceKind,
+    AdminFullScopeDto, AdminGcListingsDropResponse, AdminGcListingsListResponse, AdminListingDto, GitLineageDto,
+    ListingCompleteRequest, ListingCompleteResponse, ListingCompletion, ListingEntry, ListingGitFacts,
+    ListingHistoryDto, ListingHistoryQuery, ListingRunStartRequest, ListingRunStartResponse, ListingSourceKind,
+    RenameCandidateDto, RetainedListingDto,
 };
 
 use crate::ingest_route::{RemoteRoute, RunKind};
@@ -34,6 +39,13 @@ pub(crate) const MAX_PAGES: u32 = 2000;
 const MAX_PATH_BYTES: usize = 2048;
 /// Longest source, scope, revision or base URL, in bytes.
 const MAX_FIELD_BYTES: usize = 2048;
+/// Most entries one listing may hold. Completion compares a listing with the retained ones of its source, so the cap
+/// bounds the work the stamp does under the manager lock.
+pub(crate) const MAX_LISTING_ENTRIES: u64 = 200_000;
+/// Most retained revisions a git listing may report as ancestors.
+const MAX_GIT_REVISIONS: usize = 1024;
+/// Most scopes a git listing may close out.
+const MAX_CLOSEOUTS: usize = 256;
 // A page at both caps must fit the body limit, with room for the request's other fields.
 const _: () = assert!(MAX_PAGE_BYTES + 256 * 1024 <= crate::ingest_state::JSON_BODY_LIMIT);
 
@@ -48,18 +60,167 @@ pub(crate) fn check_run_uuid(run_uuid: &str) -> Result<(), IngestError> {
         .map_err(|e| invalid(format!("run_uuid is not a valid UUID: {e}")))
 }
 
-/// Stamps the start of a run in a layer. The server's clock decides the time. Returns it.
+/// What a run-start answers: the time, and the history the run asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Started {
+    pub started_at_ms: i64,
+    pub history: Option<HistoryAnswer>,
+}
+
+/// Stamps the start of a run in a layer. The server's clock decides the time. A git run also asks for the history that
+/// bears on its listing.
 pub(crate) fn start(
     registry: &LayerRegistry,
     layer_id: &LayerId,
     run_uuid: &str,
     principal: &str,
     now_ms: i64,
-) -> Result<i64, IngestError> {
+    query: Option<&ListingHistoryQuery>,
+) -> Result<Started, IngestError> {
     check_run_uuid(run_uuid)?;
-    Ok(registry
-        .start_pending_run(layer_id, run_uuid, principal, now_ms)?
-        .started_at_ms)
+    if let Some(query) = query {
+        check_history_query(query)?;
+    }
+    let started = registry.start_pending_run(layer_id, run_uuid, principal, now_ms)?;
+    let history = match query {
+        Some(query) => Some(registry.listing_history(
+            layer_id,
+            &HistoryQuery {
+                source: query.source.clone(),
+                scope: query.scope.clone(),
+                lineage: lineage_of(&query.lineage),
+            },
+        )?),
+        None => None,
+    };
+    Ok(Started {
+        started_at_ms: started.started_at_ms,
+        history,
+    })
+}
+
+/// The operator's view of one stored listing.
+pub(crate) fn admin_listing_dto(head: &ListingHead) -> AdminListingDto {
+    let state = head.state();
+    AdminListingDto {
+        run_uuid: head.run_uuid.clone(),
+        source: head.source.clone(),
+        scope: head.scope.clone(),
+        revision: head.revision.clone(),
+        base_url: head.base_url.clone(),
+        lineage: state.lineage.as_ref().map(lineage_dto),
+        protecting: state.protecting,
+        pinned: state.protecting && state.is_default,
+        entries: head.entries,
+        completed_at_ms: head.completed_at_ms,
+        judgment_skipped: state.judgment_skipped,
+    }
+}
+
+/// Lists the listings of a layer and the scopes whose protecting set is full. The listing behind `db gc listings list`
+/// and the admin endpoint.
+pub(crate) fn admin_list(
+    registry: &LayerRegistry,
+    layer_id: &LayerId,
+) -> Result<AdminGcListingsListResponse, IngestError> {
+    let listings = registry
+        .list_listing_heads(layer_id)?
+        .iter()
+        .map(admin_listing_dto)
+        .collect();
+    let full_scopes = registry
+        .full_listing_scopes(layer_id)?
+        .into_iter()
+        .map(|full| AdminFullScopeDto {
+            source: full.source,
+            scope: full.scope,
+        })
+        .collect();
+    Ok(AdminGcListingsListResponse {
+        layer_id: layer_id.clone(),
+        listings,
+        full_scopes,
+    })
+}
+
+/// Drops one listing of a layer. The listing behind `db gc listings drop` and the admin endpoint.
+///
+/// It is a bounded single-record write: one head and its pages. The listing's absence records stay, since they say
+/// what an earlier run saw, and a protecting entry that lists a path still shields it.
+pub(crate) fn admin_drop(
+    registry: &LayerRegistry,
+    layer_id: &LayerId,
+    run_uuid: &str,
+) -> Result<AdminGcListingsDropResponse, IngestError> {
+    let dropped = registry.drop_listing(layer_id, run_uuid)?;
+    Ok(AdminGcListingsDropResponse {
+        layer_id: layer_id.clone(),
+        dropped: dropped.as_ref().map(admin_listing_dto),
+    })
+}
+
+fn lineage_of(dto: &GitLineageDto) -> GitLineage {
+    GitLineage {
+        remote: dto.remote.clone(),
+        branch: dto.branch.clone(),
+    }
+}
+
+fn lineage_dto(lineage: &GitLineage) -> GitLineageDto {
+    GitLineageDto {
+        remote: lineage.remote.clone(),
+        branch: lineage.branch.clone(),
+    }
+}
+
+/// The wire form of a history answer.
+pub(crate) fn history_dto(answer: HistoryAnswer) -> ListingHistoryDto {
+    ListingHistoryDto {
+        retained: answer
+            .retained
+            .into_iter()
+            .map(|listing| RetainedListingDto {
+                scope: listing.scope,
+                revision: listing.revision,
+                lineage: listing.lineage.as_ref().map(lineage_dto),
+            })
+            .collect(),
+        rename_candidates: answer
+            .rename_candidates
+            .into_iter()
+            .map(|candidate| RenameCandidateDto {
+                source: candidate.source,
+                revision: candidate.revision,
+            })
+            .collect(),
+    }
+}
+
+fn check_scope(scope: &str) -> Result<(), IngestError> {
+    if scope.len() > MAX_FIELD_BYTES || scope.starts_with('/') || scope.ends_with('/') {
+        return Err(invalid(format!(
+            "listing scope `{scope}` must have no leading or trailing slash, and be under {MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn check_lineage(lineage: &GitLineageDto) -> Result<(), IngestError> {
+    if lineage.branch.is_empty() || lineage.branch.len() > MAX_FIELD_BYTES || lineage.remote.len() > MAX_FIELD_BYTES {
+        return Err(invalid(format!(
+            "a lineage names a branch, and its branch and remote are under {MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a history query that names a source or a lineage that cannot be one.
+fn check_history_query(query: &ListingHistoryQuery) -> Result<(), IngestError> {
+    if !query.source.starts_with("@repo/") || query.source.contains(':') || query.source.len() > MAX_FIELD_BYTES {
+        return Err(invalid(format!("`{}` is not a git source", query.source)));
+    }
+    check_scope(&query.scope)?;
+    check_lineage(&query.lineage)
 }
 
 /// Refuses a completion that names a source in the legacy form, or one that is malformed.
@@ -122,7 +283,59 @@ fn check_completion(completion: &ListingCompletion) -> Result<(), IngestError> {
             completion.scope
         )));
     }
+    // A revision reaches a client's `git` argv as a retained revision of a later run, so it must be a commit SHA.
+    if let Some(revision) = &completion.revision
+        && !is_full_commit_sha(revision)
+    {
+        return Err(invalid(
+            "a listing's revision must be a full commit SHA in lowercase hex",
+        ));
+    }
+    if completion.total_entries > MAX_LISTING_ENTRIES {
+        return Err(invalid(format!(
+            "a listing has at most {MAX_LISTING_ENTRIES} entries, and this one names {}",
+            completion.total_entries
+        )));
+    }
+    if let Some(git) = &completion.git {
+        if completion.kind != ListingSourceKind::Doc || !completion.source.starts_with("@repo/") {
+            return Err(invalid("only a listing of a git repo carries git facts"));
+        }
+        if completion.revision.is_none() {
+            return Err(invalid("a git listing names the revision it was taken at"));
+        }
+        check_lineage(&git.lineage)?;
+        if git.ancestors.len() > MAX_GIT_REVISIONS || !git.ancestors.iter().all(|r| is_full_commit_sha(r)) {
+            return Err(invalid(format!(
+                "a git listing reports at most {MAX_GIT_REVISIONS} ancestors, each a full commit SHA"
+            )));
+        }
+        if git.closeouts.len() > MAX_CLOSEOUTS {
+            return Err(invalid(format!(
+                "a git listing closes out at most {MAX_CLOSEOUTS} scopes"
+            )));
+        }
+        for scope in &git.closeouts {
+            check_scope(scope)?;
+        }
+    }
     Ok(())
+}
+
+/// Whether a completion is of a git repo, which the server can place only with the run's lineage.
+fn is_repo_listing(completion: &ListingCompletion) -> bool {
+    completion.kind == ListingSourceKind::Doc && completion.source.starts_with("@repo/")
+}
+
+fn completion_inputs(completion: &ListingCompletion, default_branch: Option<&str>) -> CompletionInputs {
+    CompletionInputs {
+        git: completion.git.as_ref().map(|git| GitInputs {
+            lineage: lineage_of(&git.lineage),
+            ancestors: git.ancestors.clone(),
+            closeouts: git.closeouts.clone(),
+        }),
+        default_branch: default_branch.map(str::to_string),
+    }
 }
 
 /// Refuses a listing page over the caps, before anything is stored.
@@ -166,6 +379,7 @@ pub(crate) fn accept_page(
     page: u32,
     entries: &[ListingEntry],
     completion: Option<&ListingCompletion>,
+    default_branch: Option<&str>,
     now_ms: i64,
 ) -> Result<bool, IngestError> {
     check_run_uuid(run_uuid)?;
@@ -203,6 +417,17 @@ pub(crate) fn accept_page(
         return Ok(true);
     }
 
+    // A git listing with no lineage comes from a client that predates listing history. The server cannot place it in
+    // the protecting set, and a listing held with no lineage would protect forever. It is dropped, and the run is
+    // stamped complete so the client finishes. The cost is a missed deletion, never a retire.
+    if let Some(completion) = completion
+        && is_repo_listing(completion)
+        && completion.git.is_none()
+    {
+        registry.discard_pending_listing(layer_id, run_uuid, principal)?;
+        return Ok(true);
+    }
+
     let rows: Vec<ListingEntryRow> = entries
         .iter()
         .map(|entry| ListingEntryRow {
@@ -233,7 +458,7 @@ pub(crate) fn accept_page(
         completed_at_ms: 0,
         extra: serde_json::Map::new(),
     };
-    registry.complete_listing(layer_id, head, now_ms)?;
+    registry.complete_listing_with(layer_id, head, now_ms, &completion_inputs(completion, default_branch))?;
     Ok(true)
 }
 
@@ -248,6 +473,11 @@ pub(crate) struct ListingPayload {
     pub revision: Option<String>,
     pub base_url: Option<String>,
     pub entries: Vec<ListingEntry>,
+    /// What a git run reports with its listing: its lineage and the history it tested locally.
+    pub git: Option<ListingGitFacts>,
+    /// The run's default branch. A local run hands it to the registry. A remote run's server reads it from the routing
+    /// input instead.
+    pub default_branch: Option<String>,
 }
 
 /// One page of a payload, ready to send.
@@ -305,6 +535,7 @@ impl ListingPayload {
             total_entries,
             revision: self.revision.clone(),
             base_url: self.base_url.clone(),
+            git: self.git.clone(),
         };
         let last = chunks.len() - 1;
         Ok(chunks
@@ -324,14 +555,15 @@ impl ListingPayload {
 // ---------------------------------------------------------------------------
 
 /// Stamps the start of a remote run. It runs after the pre-flight advertises support and before the run walks its
-/// source.
+/// source. A git run names its listing in `history` and gets back the history that bears on it.
 pub(crate) async fn start_remote(
     kind: RunKind,
     transport: &Transport,
     session_id: Option<&str>,
     route: &RemoteRoute,
     run_uuid: &str,
-) -> CliResult<()> {
+    history: Option<ListingHistoryQuery>,
+) -> CliResult<Option<ListingHistoryDto>> {
     let routing = route
         .routing
         .clone()
@@ -339,11 +571,15 @@ pub(crate) async fn start_remote(
     let request = ListingRunStartRequest {
         run_uuid: run_uuid.to_string(),
         routing,
+        history,
     };
-    post_json(transport, "/ingest/run-start", &request, session_id)
+    let bytes = post_json(transport, "/ingest/run-start", &request, session_id)
         .await
         .map_err(|reason| CliError::Server { reason })?;
-    Ok(())
+    let response: ListingRunStartResponse = serde_json::from_slice(&bytes).map_err(|e| CliError::Server {
+        reason: format!("failed to parse /ingest/run-start response: {e}"),
+    })?;
+    Ok(response.history)
 }
 
 /// Sends a remote run's listing page by page. The last page stamps the run complete.
@@ -402,7 +638,8 @@ pub(crate) fn start_local(
     routed_layer: Option<&LayerId>,
     run_uuid: &str,
     json: bool,
-) -> CliResult<()> {
+    history: Option<ListingHistoryQuery>,
+) -> CliResult<Option<ListingHistoryDto>> {
     let mut manager = transport::open_existing(db_dir)?;
     let layer_id = match routed_layer {
         Some(layer_id) => layer_id.clone(),
@@ -423,8 +660,16 @@ pub(crate) fn start_local(
     let registry = manager
         .registry()
         .ok_or_else(|| kind.error("registry unavailable after opening database"))?;
-    start(registry, &layer_id, run_uuid, &local_principal(), now_ms()).map_err(|e| kind.error(e.to_string()))?;
-    Ok(())
+    let started = start(
+        registry,
+        &layer_id,
+        run_uuid,
+        &local_principal(),
+        now_ms(),
+        history.as_ref(),
+    )
+    .map_err(|e| kind.error(e.to_string()))?;
+    Ok(started.history.map(history_dto))
 }
 
 /// Records a local run's listing in a layer's registration, in the same pages a server would take.
@@ -446,6 +691,7 @@ pub(crate) fn complete_in_registry(
             plan.page,
             &plan.entries,
             plan.completion.as_ref(),
+            payload.default_branch.as_deref(),
             now_ms(),
         )
         .map_err(|e| kind.error(e.to_string()))?;
@@ -484,7 +730,7 @@ pub(crate) fn complete_local(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlannedListing {
     /// Send this listing. The paths are the files the run could not read, which the listing counts as present.
-    Send(ListingPayload, Vec<String>),
+    Send(Box<ListingPayload>, Vec<String>),
     /// Send none, for this reason.
     Skip(String),
 }
@@ -590,6 +836,8 @@ mod tests {
             revision: Some("a".repeat(40)),
             base_url: None,
             entries,
+            git: None,
+            default_branch: None,
         }
     }
 
@@ -654,6 +902,7 @@ mod tests {
             total_entries: 0,
             revision: None,
             base_url: None,
+            git: None,
         };
         assert!(check_completion(&doc("@repo/github.com/o/r")).is_ok());
         assert!(check_completion(&doc("@corpus/wiki")).is_ok());
@@ -671,6 +920,158 @@ mod tests {
         assert!(check_completion(&connector("mediawiki:")).is_ok());
         assert!(check_completion(&connector("@repo/x")).is_err());
         assert!(check_completion(&connector("docs")).is_err());
+    }
+
+    fn registry_with_layer() -> (LayerRegistry, LayerId) {
+        use std::collections::BTreeMap;
+
+        use elastane_core::{TierConfigMap, TierHierarchy, TierName};
+
+        let registry = LayerRegistry::in_memory().unwrap();
+        let tier = TierName::new("user").unwrap();
+        registry
+            .store_hierarchy(&TierHierarchy::new(vec![tier.clone()]).unwrap(), &TierConfigMap::new())
+            .unwrap();
+        let layer = LayerId::new("alice").unwrap();
+        registry
+            .register_layer(&layer, "alice", &tier, None, &BTreeMap::new())
+            .unwrap();
+        (registry, layer)
+    }
+
+    fn repo_completion(git: Option<ListingGitFacts>) -> ListingCompletion {
+        ListingCompletion {
+            kind: ListingSourceKind::Doc,
+            source: "@repo/github.com/o/r".to_string(),
+            scope: String::new(),
+            total_pages: 1,
+            total_entries: 1,
+            revision: Some("a".repeat(40)),
+            base_url: None,
+            git,
+        }
+    }
+
+    fn facts() -> ListingGitFacts {
+        ListingGitFacts {
+            lineage: GitLineageDto {
+                remote: "github.com/o/r".to_string(),
+                branch: "main".to_string(),
+            },
+            ancestors: Vec::new(),
+            closeouts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_repo_listing_with_no_lineage_is_stamped_complete_and_recorded_nowhere() {
+        let (registry, layer) = registry_with_layer();
+        start(
+            &registry,
+            &layer,
+            "11111111-1111-4111-8111-111111111111",
+            "alice",
+            5,
+            None,
+        )
+        .unwrap();
+        let entries = [entry("a.md", Some(true))];
+        let complete = accept_page(
+            &registry,
+            &layer,
+            "alice",
+            "11111111-1111-4111-8111-111111111111",
+            0,
+            &entries,
+            Some(&repo_completion(None)),
+            None,
+            9,
+        )
+        .unwrap();
+        assert!(complete, "the client finishes");
+        assert!(
+            registry.list_listing_heads(&layer).unwrap().is_empty(),
+            "nothing is recorded"
+        );
+        assert!(
+            registry.list_pending_runs(&layer).unwrap().is_empty(),
+            "the pending record goes"
+        );
+    }
+
+    #[test]
+    fn a_repo_listing_with_a_lineage_is_recorded_under_it_and_a_default_branch_pins_it() {
+        let (registry, layer) = registry_with_layer();
+        let run = "22222222-2222-4222-8222-222222222222";
+        start(&registry, &layer, run, "alice", 5, None).unwrap();
+        accept_page(
+            &registry,
+            &layer,
+            "alice",
+            run,
+            0,
+            &[entry("a.md", Some(true))],
+            Some(&repo_completion(Some(facts()))),
+            Some("main"),
+            9,
+        )
+        .unwrap();
+        let heads = registry.list_listing_heads(&layer).unwrap();
+        let state = heads[0].state();
+        assert_eq!(state.lineage.as_ref().map(|l| l.branch.as_str()), Some("main"));
+        assert!(state.is_default && state.protecting);
+        let listed = admin_list(&registry, &layer).unwrap();
+        assert!(listed.listings[0].pinned);
+        assert!(listed.full_scopes.is_empty());
+    }
+
+    #[test]
+    fn git_facts_are_refused_on_a_corpus_a_listing_with_no_revision_and_an_unbounded_set() {
+        let mut corpus = repo_completion(Some(facts()));
+        corpus.source = "@corpus/wiki".to_string();
+        assert!(check_completion(&corpus).is_err());
+
+        let mut no_revision = repo_completion(Some(facts()));
+        no_revision.revision = None;
+        assert!(check_completion(&no_revision).is_err());
+
+        let mut many = facts();
+        many.ancestors = (0..=MAX_GIT_REVISIONS).map(|n| format!("{n:040}")).collect();
+        assert!(check_completion(&repo_completion(Some(many))).is_err());
+
+        let mut closing = facts();
+        closing.closeouts = vec!["docs/".to_string()];
+        assert!(check_completion(&repo_completion(Some(closing))).is_err());
+
+        let mut huge = repo_completion(Some(facts()));
+        huge.total_entries = MAX_LISTING_ENTRIES + 1;
+        assert!(check_completion(&huge).is_err());
+
+        // A revision is a commit SHA, since a later run puts it in a `git` argument list.
+        let mut option = facts();
+        option.ancestors = vec!["--upload-pack=x".to_string()];
+        assert!(check_completion(&repo_completion(Some(option))).is_err());
+        let mut odd_revision = repo_completion(Some(facts()));
+        odd_revision.revision = Some("main".to_string());
+        assert!(check_completion(&odd_revision).is_err());
+
+        assert!(check_completion(&repo_completion(Some(facts()))).is_ok());
+    }
+
+    #[test]
+    fn a_history_query_for_something_other_than_a_git_source_is_refused() {
+        let query = |source: &str, scope: &str| ListingHistoryQuery {
+            source: source.to_string(),
+            scope: scope.to_string(),
+            lineage: GitLineageDto {
+                remote: String::new(),
+                branch: "main".to_string(),
+            },
+        };
+        assert!(check_history_query(&query("@repo/x", "docs")).is_ok());
+        assert!(check_history_query(&query("@corpus/x", "")).is_err());
+        assert!(check_history_query(&query("docs", "")).is_err());
+        assert!(check_history_query(&query("@repo/x", "docs/")).is_err());
     }
 
     #[test]

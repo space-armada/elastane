@@ -1453,6 +1453,13 @@ pub struct RouteResolveResponse {
     /// ingests as before, records no listing, and warns once that deletion detection is off for that server.
     #[serde(default)]
     pub source_listings: bool,
+    /// Whether the server keeps listing history: the lineage of a git listing, the protecting set, and the absence
+    /// records a listing makes.
+    ///
+    /// A client sends a git listing, and the history fields of the run-start and run-completion requests, only when this
+    /// is true. A response without the field reads as `false`, so a client records no git listing for that server.
+    #[serde(default)]
+    pub listing_history: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1602,6 +1609,60 @@ pub struct ListingRunStartRequest {
     pub run_uuid: String,
     /// The routing input the run's batches carry. The server resolves it again, as for a batch.
     pub routing: RoutingInput,
+    /// What the run is about to list, so the answer can carry the history the run needs. Set only by a git run, and only
+    /// against a server whose route answer says it keeps listing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<ListingHistoryQuery>,
+}
+
+/// The lineage of a git listing: the remote that HEAD's branch tracks, and the branch.
+///
+/// The remote is the normalized URL, so a fork's `main` stays apart from upstream's. A checkout with no remote has an
+/// empty one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitLineageDto {
+    pub remote: String,
+    pub branch: String,
+}
+
+/// The listing a git run is about to take, so the server can say which earlier listings bear on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingHistoryQuery {
+    /// The source: `@repo/{identity}`.
+    pub source: String,
+    /// The source-relative directory the run walks, with no trailing slash. Empty for the source's root.
+    pub scope: String,
+    pub lineage: GitLineageDto,
+}
+
+/// One earlier listing the server still holds, as far as a client needs to know to test its ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedListingDto {
+    pub scope: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<GitLineageDto>,
+}
+
+/// The last listed revision of another git identity in the layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameCandidateDto {
+    pub source: String,
+    pub revision: String,
+}
+
+/// The listing history that bears on a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingHistoryDto {
+    /// The retained listings of the query's scope and of every scope that encloses it or lies under it, and the retained
+    /// listings of the query's lineage in any scope.
+    #[serde(default)]
+    pub retained: Vec<RetainedListingDto>,
+    /// On the first run of the source in the layer: the last listed revision of each other git source in the layer.
+    #[serde(default)]
+    pub rename_candidates: Vec<RenameCandidateDto>,
 }
 
 /// The server's answer to a run-start request.
@@ -1609,6 +1670,9 @@ pub struct ListingRunStartRequest {
 pub struct ListingRunStartResponse {
     /// The server time of the stamp, in milliseconds since the Unix epoch.
     pub started_at_ms: i64,
+    /// The history the request asked for. Absent when it asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<ListingHistoryDto>,
 }
 
 /// What kind of source a listing speaks for.
@@ -1652,6 +1716,26 @@ pub struct ListingCompletion {
     /// The normalized base URL a connector listing speaks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// What a git listing adds: its lineage, and the history the client tested locally. Set only on a `@repo/` listing,
+    /// and only against a server whose route answer says it keeps listing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<ListingGitFacts>,
+}
+
+/// The facts a git run reports with its listing.
+///
+/// Ancestry is the client's word. The server trusts the set, as it trusts the tip a run reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingGitFacts {
+    pub lineage: GitLineageDto,
+    /// The retained revisions the client found equal to or an ancestor of the listing's revision, and present locally.
+    #[serde(default)]
+    pub ancestors: Vec<String>,
+    /// Scopes the run closes out: each has an entry for this lineage, its root is absent from the revision's tree, and
+    /// the entry's revision is an ancestor. Each gets an empty listing at the revision.
+    #[serde(default)]
+    pub closeouts: Vec<String>,
 }
 
 /// One page of a run's listing. Entries have set semantics, and a page sent again replaces itself.
@@ -3764,6 +3848,67 @@ pub struct DroppedLineageEdgeDto {
     pub to_canonical_id: String,
 }
 
+/// Lists the source listings a layer holds, so an operator can find one to drop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcListingsListRequest {
+    pub layer_id: LayerId,
+}
+
+/// One source listing a layer holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminListingDto {
+    pub run_uuid: String,
+    pub source: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<GitLineageDto>,
+    /// Whether the listing protects the pages it lists. A released one is kept only as history.
+    pub protecting: bool,
+    /// Whether the listing is the default branch's, which no merge or eviction releases.
+    pub pinned: bool,
+    pub entries: u64,
+    pub completed_at_ms: i64,
+    /// Why the listing's completion judged fewer paths than the rules name, when a budget cut it short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_skipped: Option<String>,
+}
+
+/// A scope whose protecting set is over its limit. GC flags nothing in it until a listing is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminFullScopeDto {
+    pub source: String,
+    pub scope: String,
+}
+
+/// The listings of a layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminGcListingsListResponse {
+    pub layer_id: LayerId,
+    pub listings: Vec<AdminListingDto>,
+    #[serde(default)]
+    pub full_scopes: Vec<AdminFullScopeDto>,
+}
+
+/// Drops one source listing, which releases the protection it gave. A bounded single-record write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcListingsDropRequest {
+    pub layer_id: LayerId,
+    pub run_uuid: String,
+}
+
+/// Result of a listing drop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminGcListingsDropResponse {
+    pub layer_id: LayerId,
+    pub dropped: Option<AdminListingDto>,
+}
+
 /// Result of a lineage-revert invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminGcLineageRevertResponse {
@@ -4256,6 +4401,60 @@ mod tests {
                 .unwrap()
                 .source_listings
         );
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_keeps_listing_history_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" },
+            "source_listings": true
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(absent.source_listings && !absent.listing_history);
+        let mut with = base;
+        with["listing_history"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .listing_history
+        );
+    }
+
+    #[test]
+    fn history_fields_are_omitted_when_absent_and_refused_when_unknown() {
+        let routing = serde_json::json!({
+            "source": { "kind": "not-a-git-source" },
+            "target_layer_id": "alice"
+        });
+        // An older client sends no history query, and an older server answers with none.
+        let plain: ListingRunStartRequest =
+            serde_json::from_value(serde_json::json!({ "run_uuid": "u", "routing": routing })).unwrap();
+        assert!(plain.history.is_none());
+        assert!(serde_json::to_value(&plain).unwrap().get("history").is_none());
+        let answer: ListingRunStartResponse =
+            serde_json::from_value(serde_json::json!({ "started_at_ms": 5 })).unwrap();
+        assert!(answer.history.is_none());
+
+        let query = serde_json::json!({
+            "run_uuid": "u", "routing": routing,
+            "history": { "source": "@repo/x", "scope": "", "lineage": { "remote": "r", "branch": "main" } }
+        });
+        assert!(
+            serde_json::from_value::<ListingRunStartRequest>(query)
+                .unwrap()
+                .history
+                .is_some()
+        );
+
+        let facts = serde_json::json!({ "lineage": { "remote": "r", "branch": "main" }, "extra": 1 });
+        assert!(serde_json::from_value::<ListingGitFacts>(facts).is_err());
+        let bare = serde_json::json!({ "lineage": { "remote": "r", "branch": "main" } });
+        let parsed: ListingGitFacts = serde_json::from_value(bare).unwrap();
+        assert!(parsed.ancestors.is_empty() && parsed.closeouts.is_empty());
+
+        // Answers accept fields a newer server adds.
+        let newer = serde_json::json!({ "retained": [], "rename_candidates": [], "added_later": 1 });
+        assert!(serde_json::from_value::<ListingHistoryDto>(newer).is_ok());
     }
 
     #[test]

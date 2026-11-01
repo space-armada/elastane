@@ -14,13 +14,14 @@ use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_core::{LayerId, mint_doc_page_key};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta, ListingEntry,
-    ListingSourceKind, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse,
-    MigratedFile, SourceCoordinates, UpsertOutcome,
+    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, GitLineageDto, IngestionRunMeta,
+    ListingEntry, ListingHistoryDto, ListingHistoryQuery, ListingSourceKind, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, SourceCoordinates, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
+use crate::git_lineage;
 use crate::git_tree::{self, UncommittedFile};
 use crate::ingest_listing::{self, ListingPayload, ListingReport, PlannedListing};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
@@ -1774,10 +1775,31 @@ pub(crate) fn run(
             // A run over a named source with a fixed root records a listing of what it walks. The pending-run record is
             // stamped before the walk, so a file written after this moment is newer than the listing. A dry run
             // records nothing.
-            let unlisted = if dry_run { None } else { unlisted_reason(&keying) };
-            let wants_listing = !dry_run && unlisted.is_none();
+            let mut unlisted = if dry_run { None } else { unlisted_reason(&keying) };
+            let mut wants_listing = !dry_run && unlisted.is_none();
+            let mut git_run: Option<GitRun> = None;
             if wants_listing {
-                ingest_listing::start_local(RunKind::Docs, &db_dir, routed_layer, &run_uuid, json)?;
+                match prepare_git(&keying, &setup, &directory)? {
+                    GitPrep::Skip(reason) => {
+                        warn_no_git_listing(&reason);
+                        unlisted = Some(ListingReport::skipped(reason).announced());
+                        wants_listing = false;
+                    }
+                    GitPrep::NotGit => {
+                        ingest_listing::start_local(RunKind::Docs, &db_dir, routed_layer, &run_uuid, json, None)?;
+                    }
+                    GitPrep::Lineage { query, lineage } => {
+                        let history = ingest_listing::start_local(
+                            RunKind::Docs,
+                            &db_dir,
+                            routed_layer,
+                            &run_uuid,
+                            json,
+                            Some(query),
+                        )?;
+                        git_run = Some(GitRun::begin(lineage, history, &keying, &setup)?);
+                    }
+                }
             }
 
             // A resolved local route keeps its skip entries in the local registry.
@@ -1808,7 +1830,8 @@ pub(crate) fn run(
                     // A run that changed nothing still says what it saw. That is the usual deletion case.
                     let listing_report = match (wants_listing, doc_walk_of(&empty)) {
                         (true, Some(walk)) => {
-                            let planned = doc_listing(&keying, &setup, &directory, head.as_ref(), walk)?;
+                            let planned =
+                                doc_listing(&keying, &setup, &directory, head.as_ref(), walk, git_run.as_ref())?;
                             if let PlannedListing::Send(payload, _) = &planned {
                                 ingest_listing::complete_local(
                                     RunKind::Docs,
@@ -1866,7 +1889,14 @@ pub(crate) fn run(
                 return Ok(());
             }
             let planned = if wants_listing {
-                Some(doc_listing(&keying, &setup, &directory, head.as_ref(), &ready.walk)?)
+                Some(doc_listing(
+                    &keying,
+                    &setup,
+                    &directory,
+                    head.as_ref(),
+                    &ready.walk,
+                    git_run.as_ref(),
+                )?)
             } else {
                 None
             };
@@ -1932,19 +1962,46 @@ pub(crate) fn run(
                 // records nothing. Against a server that cannot, the run ingests as before and says so once.
                 let mut unlisted = if dry_run { None } else { unlisted_reason(&keying) };
                 let mut wants_listing = !dry_run && unlisted.is_none();
-                if wants_listing && !route.takes_listings() {
+                let takes = if keying.form == DocIdForm::Repo {
+                    route.takes_git_listings()
+                } else {
+                    route.takes_listings()
+                };
+                if wants_listing && !takes {
                     ingest_listing::warn_server_without_listings();
                     unlisted = Some(ListingReport::skipped("the server does not take source listings").announced());
                     wants_listing = false;
                 }
+                let mut git_run: Option<GitRun> = None;
                 if wants_listing {
-                    runtime.block_on(ingest_listing::start_remote(
-                        RunKind::Docs,
-                        &transport,
-                        session_id.as_deref(),
-                        &route,
-                        &ingestion_run.run_uuid,
-                    ))?;
+                    match prepare_git(&keying, &setup, &directory)? {
+                        GitPrep::Skip(reason) => {
+                            warn_no_git_listing(&reason);
+                            unlisted = Some(ListingReport::skipped(reason).announced());
+                            wants_listing = false;
+                        }
+                        GitPrep::NotGit => {
+                            runtime.block_on(ingest_listing::start_remote(
+                                RunKind::Docs,
+                                &transport,
+                                session_id.as_deref(),
+                                &route,
+                                &ingestion_run.run_uuid,
+                                None,
+                            ))?;
+                        }
+                        GitPrep::Lineage { query, lineage } => {
+                            let history = runtime.block_on(ingest_listing::start_remote(
+                                RunKind::Docs,
+                                &transport,
+                                session_id.as_deref(),
+                                &route,
+                                &ingestion_run.run_uuid,
+                                Some(query),
+                            ))?;
+                            git_run = Some(GitRun::begin(lineage, history, &keying, &setup)?);
+                        }
+                    }
                 }
 
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
@@ -1983,7 +2040,8 @@ pub(crate) fn run(
                         // A run that changed nothing still says what it saw. That is the usual deletion case.
                         let listing_report = match (wants_listing, doc_walk_of(&empty)) {
                             (true, Some(walk)) => {
-                                let planned = doc_listing(&keying, &setup, &directory, head.as_ref(), walk)?;
+                                let planned =
+                                    doc_listing(&keying, &setup, &directory, head.as_ref(), walk, git_run.as_ref())?;
                                 if let PlannedListing::Send(payload, _) = &planned {
                                     runtime.block_on(ingest_listing::complete_remote(
                                         RunKind::Docs,
@@ -2027,7 +2085,14 @@ pub(crate) fn run(
                     return report_dry_run(&ready, extras, json);
                 }
                 let planned = if wants_listing {
-                    Some(doc_listing(&keying, &setup, &directory, head.as_ref(), &ready.walk)?)
+                    Some(doc_listing(
+                        &keying,
+                        &setup,
+                        &directory,
+                        head.as_ref(),
+                        &ready.walk,
+                        git_run.as_ref(),
+                    )?)
                 } else {
                     None
                 };
@@ -2295,6 +2360,7 @@ fn doc_listing(
     directory: &Path,
     head: Option<&HeadDocs>,
     walk: &DeletionWalk,
+    git: Option<&GitRun>,
 ) -> CliResult<PlannedListing> {
     if let Some(first) = walk.errors.first() {
         return Ok(PlannedListing::Skip(format!(
@@ -2333,8 +2399,19 @@ fn doc_listing(
         }
         None => (None, None),
     };
+    // A git repo's listing reports its lineage and the history it tested against this checkout.
+    let git_facts = match (git, setup.toplevel.as_deref(), revision.as_deref()) {
+        (Some(git), Some(toplevel), Some(revision)) => Some(git_lineage::facts_for(
+            toplevel,
+            revision,
+            &scope,
+            &git.lineage,
+            &git.history,
+        )?),
+        _ => None,
+    };
     let relative = |path: &Path| keying.relative_path(path).display().to_string().replace('\\', "/");
-    let entries = walk
+    let mut entries: Vec<ListingEntry> = walk
         .files
         .iter()
         .map(|path| {
@@ -2345,15 +2422,34 @@ fn doc_listing(
             }
         })
         .collect();
+    // A working-tree walk cannot see a tracked file that a sparse checkout, or a skip-worktree bit, keeps out of the
+    // tree. That file is present in the checkout's commit, so it is listed as present and tracked. Only a file git
+    // removed from the index or the tree counts as deleted.
+    if head.is_none()
+        && keying.form == DocIdForm::Repo
+        && let Some(toplevel) = setup.toplevel.as_deref()
+    {
+        let walked: HashSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+        for path in git_tree::skip_worktree_markdown(toplevel, &scope)? {
+            if elastane_core::path_under(&scope, &path) && !walked.contains(&path) {
+                entries.push(ListingEntry {
+                    tracked: tracked.as_ref().map(|set| set.contains(&path)),
+                    path,
+                });
+            }
+        }
+    }
     Ok(PlannedListing::Send(
-        ListingPayload {
+        Box::new(ListingPayload {
             kind: ListingSourceKind::Doc,
             source: keying.first_segment.clone(),
             scope,
             revision,
             base_url: None,
             entries,
-        },
+            git: git_facts,
+            default_branch: setup.default_branch.clone(),
+        }),
         walk.unreadable.iter().map(|path| relative(path)).collect(),
     ))
 }
@@ -2382,6 +2478,91 @@ fn unlisted_reason(keying: &DocKeying) -> Option<ListingReport> {
                 report
             })
         }
+    }
+}
+
+/// What a run knows about git before it starts its listing.
+enum GitPrep {
+    /// The source is not a git repo, so its listing follows one timeline.
+    NotGit,
+    /// A git repo run that records no listing, for this reason.
+    Skip(String),
+    /// A git repo run: what to ask the server for, and the lineage it belongs to.
+    Lineage {
+        query: ListingHistoryQuery,
+        lineage: GitLineageDto,
+    },
+}
+
+/// The lineage of a git repo run and the history the server returned for it.
+struct GitRun {
+    lineage: GitLineageDto,
+    history: ListingHistoryDto,
+}
+
+/// Decides, before the run starts its listing, whether it is a git repo run and which lineage it belongs to.
+///
+/// A shallow clone and a detached HEAD with no `--branch` record no listing. A checkout with no commit has no revision
+/// to list.
+fn prepare_git(keying: &DocKeying, setup: &RunSetup, directory: &Path) -> CliResult<GitPrep> {
+    let Some(toplevel) = setup.toplevel.as_deref().filter(|_| keying.form == DocIdForm::Repo) else {
+        return Ok(GitPrep::NotGit);
+    };
+    let Some(scope) = listing_scope(keying, directory) else {
+        return Ok(GitPrep::Skip(format!(
+            "`{}` is not inside the source root `{}`",
+            directory.display(),
+            keying.path_root.display()
+        )));
+    };
+    if git_tree::resolve_head_commit(toplevel)?.is_none() {
+        return Ok(GitPrep::Skip("the repository has no commit yet".to_string()));
+    }
+    // A `--no-checkout` clone has an empty index, so every tracked file is missing from the working tree. Nothing in the
+    // tree can tell a deletion from a file that was never checked out.
+    if git_tree::index_is_empty(toplevel)? {
+        return Ok(GitPrep::Skip(
+            "nothing is checked out here (the index is empty, as after `git clone --no-checkout`), so the working tree \
+             cannot show which tracked files were deleted"
+                .to_string(),
+        ));
+    }
+    Ok(match git_lineage::plan_lineage(toplevel, &setup.source)? {
+        Ok(lineage) => GitPrep::Lineage {
+            query: ListingHistoryQuery {
+                source: keying.first_segment.clone(),
+                scope,
+                lineage: lineage.clone(),
+            },
+            lineage,
+        },
+        Err(reason) => GitPrep::Skip(reason),
+    })
+}
+
+/// Tells the user, on stderr, that a git run records no listing, and why.
+fn warn_no_git_listing(reason: &str) {
+    eprintln!("warning: deletion detection is off for this run, because {reason}");
+}
+
+impl GitRun {
+    /// Joins the lineage to the history the server answered with, and tells the user when this is the first run of the
+    /// source in the layer and its history was ingested before under another identity.
+    fn begin(
+        lineage: GitLineageDto,
+        history: Option<ListingHistoryDto>,
+        keying: &DocKeying,
+        setup: &RunSetup,
+    ) -> CliResult<Self> {
+        let history = history.unwrap_or_default();
+        if let Some(toplevel) = setup.toplevel.as_deref()
+            && !history.rename_candidates.is_empty()
+            && let Some(revision) = git_tree::resolve_head_commit(toplevel)?
+        {
+            let earlier = git_lineage::earlier_identities(toplevel, &revision, &history);
+            git_lineage::announce_earlier_identities(&keying.first_segment, &earlier);
+        }
+        Ok(Self { lineage, history })
     }
 }
 
@@ -4204,7 +4385,7 @@ mod tests {
             unreadable: scan.unreadable,
             errors: Vec::new(),
         };
-        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk).unwrap();
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk, None).unwrap();
         let PlannedListing::Send(payload, unreadable) = planned else {
             panic!("a clean walk sends a listing");
         };
@@ -4229,7 +4410,7 @@ mod tests {
             unreadable: Vec::new(),
             errors: vec!["sub: permission denied".to_string()],
         };
-        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk).unwrap();
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk, None).unwrap();
         let PlannedListing::Skip(reason) = planned else {
             panic!("a walk with an error is incomplete");
         };

@@ -11,14 +11,17 @@
 //! - `_Listing`: the head of a finished listing, keyed by run. It names the source, the scope and the number of pages.
 //!   It is written when the last page arrives, and the pages it names are the ones already stored under the run.
 //!
-//! A new listing replaces the earlier one of the same source and scope. The head also carries the revision and a
-//! free-form `extra` map, so a later reader of lineage can add fields without a new label.
+//! - `_AbsencePage`: the paths that listings judged absent, kept per source and apart from the listings.
+//!
+//! The head carries the revision and an `extra` map that holds its place in the protecting set. The rules that decide
+//! which listings protect pages, and which paths a listing judges absent, are in `listing_history`.
 
 use std::collections::HashMap;
 
 use grafeo::Value;
 use serde::{Deserialize, Serialize};
 
+use super::listing_history::CompletionInputs;
 use super::{LayerRegistry, value_as_str};
 use crate::{Error, LayerId, Result};
 
@@ -33,8 +36,8 @@ pub(super) const MAX_PENDING_RUNS: usize = 256;
 /// work under the manager lock.
 const MAX_SWEEP_PER_START: usize = 64;
 
-/// The labels of the records in this module, so deleting a registration can clear them all.
-pub(super) const LISTING_LABELS: [&str; 3] = ["_PendingRun", "_ListingPage", "_Listing"];
+/// The labels of the records in this module and in `listing_history`, so deleting a registration can clear them all.
+pub(super) const LISTING_LABELS: [&str; 4] = ["_PendingRun", "_ListingPage", "_Listing", "_AbsencePage"];
 
 /// A run that has started and not finished.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,18 +78,8 @@ pub struct ListingHead {
     pub started_at_ms: i64,
     /// The server time the run was stamped complete.
     pub completed_at_ms: i64,
-    /// Fields a later reader adds, as a JSON object. Empty for now.
+    /// The head's place in the protecting set, as a JSON object. See [`super::listing_history::EntryState`].
     pub extra: serde_json::Map<String, serde_json::Value>,
-}
-
-impl ListingHead {
-    /// Whether `other` speaks for the same source, scope and base URL, so one replaces the other.
-    fn same_subject(&self, other: &Self) -> bool {
-        self.kind == other.kind
-            && self.source == other.source
-            && self.scope == other.scope
-            && self.base_url == other.base_url
-    }
 }
 
 fn invalid(reason: impl Into<String>) -> Error {
@@ -259,7 +252,7 @@ impl LayerRegistry {
         Ok(())
     }
 
-    fn delete_pending_run(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
+    pub(super) fn delete_pending_run(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), string_param(layer_id.as_str()));
         params.insert("p1".to_owned(), string_param(run_uuid));
@@ -270,7 +263,7 @@ impl LayerRegistry {
         Ok(())
     }
 
-    fn delete_listing_pages(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
+    pub(super) fn delete_listing_pages(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), string_param(layer_id.as_str()));
         params.insert("p1".to_owned(), string_param(run_uuid));
@@ -374,6 +367,11 @@ impl LayerRegistry {
         };
         let counts = self.load_page_counts(layer_id, run_uuid)?;
         check_whole(&head.run_uuid, head.pages, head.entries, &counts)?;
+        self.read_listing_pages(layer_id, run_uuid)
+    }
+
+    /// Reads every stored entry of a run's pages, in page order, without checking that the listing is whole.
+    pub(super) fn read_listing_pages(&self, layer_id: &LayerId, run_uuid: &str) -> Result<Vec<ListingEntryRow>> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), string_param(layer_id.as_str()));
         params.insert("p1".to_owned(), string_param(run_uuid));
@@ -418,25 +416,40 @@ impl LayerRegistry {
             .collect())
     }
 
-    /// Stamps a pending run complete: writes the head of its listing, turns the pending record into it, and replaces
-    /// the earlier listing of the same source and scope.
-    ///
-    /// The stored pages must be exactly pages `0..head.pages` and hold `head.entries` entries. The call fills in the
-    /// run's principal and start from the pending record, and the completion time from `now_ms`. A run that already
-    /// has a head under the same principal is complete, and the call changes nothing but a pending record left behind.
-    /// The caller has already authorized the write.
-    pub fn complete_listing(&self, layer_id: &LayerId, mut head: ListingHead, now_ms: i64) -> Result<ListingHead> {
-        self.require_registered(layer_id)?;
-        if let Some(existing) = self.listing_head(layer_id, &head.run_uuid)? {
-            if existing.principal != head.principal {
-                return Err(invalid(format!(
-                    "run `{}` was started by another principal",
-                    head.run_uuid
-                )));
-            }
-            self.delete_pending_run(layer_id, &head.run_uuid)?;
-            return Ok(existing);
+    /// Stamps a pending run complete as a corpus or connector listing. See
+    /// [`LayerRegistry::complete_listing_with`], which a git listing calls with its lineage.
+    pub fn complete_listing(&self, layer_id: &LayerId, head: ListingHead, now_ms: i64) -> Result<ListingHead> {
+        self.complete_listing_with(layer_id, head, now_ms, &CompletionInputs::default())
+    }
+
+    /// The listing of a run that has finished already, when the call is a retry of the stamp. Another principal naming
+    /// the run is refused. A pending record left behind goes.
+    pub(super) fn finished_listing_for_retry(
+        &self,
+        layer_id: &LayerId,
+        head: &ListingHead,
+    ) -> Result<Option<ListingHead>> {
+        let Some(existing) = self.listing_head(layer_id, &head.run_uuid)? else {
+            return Ok(None);
+        };
+        if existing.principal != head.principal {
+            return Err(invalid(format!(
+                "run `{}` was started by another principal",
+                head.run_uuid
+            )));
         }
+        self.delete_pending_run(layer_id, &head.run_uuid)?;
+        Ok(Some(existing))
+    }
+
+    /// Checks that a run is pending under the head's principal and that its stored pages are whole, then fills in the
+    /// head's start from the pending record and its completion time.
+    pub(super) fn check_pending_for_completion(
+        &self,
+        layer_id: &LayerId,
+        head: &mut ListingHead,
+        now_ms: i64,
+    ) -> Result<()> {
         let pending = self
             .pending_run(layer_id, &head.run_uuid)?
             .ok_or_else(|| invalid(format!("run `{}` is not pending. Start the run first", head.run_uuid)))?;
@@ -450,13 +463,47 @@ impl LayerRegistry {
         check_whole(&head.run_uuid, head.pages, head.entries, &counts)?;
         head.started_at_ms = pending.started_at_ms;
         head.completed_at_ms = now_ms;
+        Ok(())
+    }
 
-        let earlier: Vec<ListingHead> = self
-            .list_listing_heads(layer_id)?
-            .into_iter()
-            .filter(|other| head.same_subject(other))
-            .collect();
+    /// Overwrites the free-form fields of a finished listing's head.
+    pub(super) fn set_listing_extra(
+        &self,
+        layer_id: &LayerId,
+        run_uuid: &str,
+        extra: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        let mut params = HashMap::new();
+        params.insert("p0".to_owned(), string_param(layer_id.as_str()));
+        params.insert("p1".to_owned(), string_param(run_uuid));
+        params.insert(
+            "p2".to_owned(),
+            string_param(&serde_json::to_string(extra).expect("a JSON object serializes")),
+        );
+        self.db.session().execute_with_params(
+            "MATCH (n:_Listing WHERE n.layer_id = $p0 AND n.run_uuid = $p1) SET n.extra_json = $p2",
+            params,
+        )?;
+        Ok(())
+    }
 
+    /// Discards a pending run and the pages it stored, without recording a listing. Used for a run whose listing the
+    /// server cannot place. Another principal's run is refused.
+    pub fn discard_pending_listing(&self, layer_id: &LayerId, run_uuid: &str, principal: &str) -> Result<()> {
+        if let Some(pending) = self.pending_run(layer_id, run_uuid)? {
+            if pending.principal != principal {
+                return Err(invalid(format!("run `{run_uuid}` was started by another principal")));
+            }
+            if self.listing_head(layer_id, run_uuid)?.is_none() {
+                self.delete_listing_pages(layer_id, run_uuid)?;
+            }
+            self.delete_pending_run(layer_id, run_uuid)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the head of a finished listing.
+    pub(super) fn insert_listing_head(&self, layer_id: &LayerId, head: &ListingHead) -> Result<()> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), string_param(layer_id.as_str()));
         params.insert("p1".to_owned(), string_param(&head.run_uuid));
@@ -484,17 +531,11 @@ impl LayerRegistry {
         }
         insert.push_str("})");
         self.db.session().execute_with_params(&insert, params)?;
-
-        // The new head is written before anything goes, so a failure in between loses no listing.
-        for other in &earlier {
-            self.delete_listing(layer_id, &other.run_uuid)?;
-        }
-        self.delete_pending_run(layer_id, &head.run_uuid)?;
-        Ok(head)
+        Ok(())
     }
 
     /// Deletes a finished listing and its pages.
-    fn delete_listing(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
+    pub(super) fn delete_listing(&self, layer_id: &LayerId, run_uuid: &str) -> Result<()> {
         self.delete_listing_pages(layer_id, run_uuid)?;
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), string_param(layer_id.as_str()));

@@ -2565,6 +2565,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
         .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+        .route("/admin/gc/listings/list", post(admin_gc_listings_list))
+        .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
         .route("/admin/backup/full", post(admin_backup_full))
         .route("/admin/backup/incremental", post(admin_backup_incremental))
         .route("/admin/backup/chain", post(admin_backup_chain))
@@ -4184,6 +4186,34 @@ async fn admin_gc_lineage_embedding(
         dry_run: req.dry_run,
         applied: should_apply,
     }))
+}
+
+/// Lists the source listings a layer holds and the scopes whose protecting set is full.
+async fn admin_gc_listings_list(
+    State(state): State<AppState>,
+    Json(req): Json<elastane_protocol::AdminGcListingsListRequest>,
+) -> ApiResult<elastane_protocol::AdminGcListingsListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let response = crate::ingest_listing::admin_list(registry, &req.layer_id).map_err(map_ingest_error)?;
+    Ok(Json(response))
+}
+
+/// Drops one source listing. A bounded single-record write: one head and its pages, under the manager lock for the
+/// time of that one delete. It is class 1 for the same reason a per-page retire is.
+async fn admin_gc_listings_drop(
+    State(state): State<AppState>,
+    Json(req): Json<elastane_protocol::AdminGcListingsDropRequest>,
+) -> ApiResult<elastane_protocol::AdminGcListingsDropResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let response =
+        crate::ingest_listing::admin_drop(registry, &req.layer_id, &req.run_uuid).map_err(map_ingest_error)?;
+    Ok(Json(response))
 }
 
 async fn admin_gc_lineage_revert(
@@ -8612,10 +8642,19 @@ async fn ingest_run_start(
     let registry = manager
         .registry()
         .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
-    let started_at_ms =
-        crate::ingest_listing::start(registry, &layer_id, &request.run_uuid, &principal, now_epoch_ms())
-            .map_err(map_ingest_error)?;
-    Ok(Json(elastane_protocol::ListingRunStartResponse { started_at_ms }))
+    let started = crate::ingest_listing::start(
+        registry,
+        &layer_id,
+        &request.run_uuid,
+        &principal,
+        now_epoch_ms(),
+        request.history.as_ref(),
+    )
+    .map_err(map_ingest_error)?;
+    Ok(Json(elastane_protocol::ListingRunStartResponse {
+        started_at_ms: started.started_at_ms,
+        history: started.history.map(crate::ingest_listing::history_dto),
+    }))
 }
 
 /// Takes one page of an ingest run's source listing. The page that carries the completion stamps the run.
@@ -8641,6 +8680,7 @@ async fn ingest_run_complete(
         request.page,
         &request.entries,
         request.completion.as_ref(),
+        request.routing.default_branch.as_deref(),
         now_epoch_ms(),
     )
     .map_err(map_ingest_error)?;
@@ -11291,6 +11331,8 @@ mod tests {
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
             .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+            .route("/admin/gc/listings/list", post(admin_gc_listings_list))
+            .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
             .route("/admin/backup/full", post(admin_backup_full))
             .route("/admin/backup/incremental", post(admin_backup_incremental))
             .route("/admin/backup/chain", post(admin_backup_chain))
@@ -25236,6 +25278,7 @@ mod tests {
             "total_pages": pages,
             "total_entries": entries,
             "revision": "a".repeat(40),
+            "git": { "lineage": { "remote": "github.com/o/r", "branch": "main" } },
         })
     }
 

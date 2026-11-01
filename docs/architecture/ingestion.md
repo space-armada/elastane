@@ -649,8 +649,80 @@ has no `continue` and does have `batchcomplete`. Confluence ends one only when
 the response has no `_links.next`, and a `next` link without a cursor is an error.
 
 The listing belongs to the layer's registration, with the catch-up state. It is
-never a graph node, sync never copies it, and deleting the layer deletes it. A
-new listing replaces the earlier one of the same source and scope.
+never a graph node, sync never copies it, and deleting the layer deletes it.
+
+### Listing history
+
+A source keeps several listings, not the latest one alone. A listing either
+*protects* the pages it lists, or is kept only as *history*. A page that any
+protecting listing covering its path lists as present is never a candidate for
+deletion detection.
+
+For a git repo, a listing belongs to a **lineage**: the normalized URL of the
+remote that `HEAD`'s branch tracks (`origin` when it tracks none), and the
+branch. The branch comes from `HEAD` or from `--branch`.
+
+- A shallow clone records no listing, and nor does a detached `HEAD` without
+  `--branch`. The run warns and names `git fetch --unshallow` or `--branch`. So
+  does a checkout with no commit.
+- A new listing releases an entry of its own lineage only when its commit
+  descends from that entry's commit. A listing that does not descend becomes a
+  second entry. Run order never decides. A run at the entry's own commit takes
+  over only when it lists every file the entry listed. A second checkout of one
+  commit with a file deleted and not committed is not a successor, so the clean
+  checkout's entry keeps protecting the page.
+- A listing on the default branch (`[ingest].default_branch` in
+  `.elastane.toml`) also releases an entry of another branch of the same remote
+  that it descends from. That is a merge. A branch-off never releases the
+  default branch's entry, and nothing but a descendant of that lineage releases
+  it.
+- A newer listing overrides an older entry under its own scope. A `docs` listing
+  that descends from a toplevel entry overrides it under `docs` only. A toplevel
+  listing that descends from a `docs` entry releases it.
+- A scope keeps at most 16 protecting entries. A listing past that is still
+  recorded, and deletion detection flags nothing in the scope until
+  `db gc listings drop` removes one. Nothing evicts a protecting entry.
+- A released listing stays as history, up to eight per scope for git, so later
+  runs can see which files an earlier commit tracked.
+
+At run start the target returns the retained listings that bear on the run. The
+client tests each one with `git merge-base --is-ancestor` and sends the ones that
+are equal to or ancestors of `HEAD`. A commit the checkout lacks counts as not an
+ancestor.
+
+A listing judges a path **absent** only when the path is missing from the
+listing, and an ancestor listing recorded it as tracked by git. So the path
+existed in the run's own history and is gone. A file that only another branch
+has was never in an ancestor, so it is never judged. That covers diverged
+worktrees on one database, unpushed commits on an old base, and a rerun of an old
+commit. An untracked file is never judged either. A file that git tracks but a
+sparse checkout (or a skip-worktree bit) keeps out of the working tree is listed
+as present. A checkout with an empty index, as after `git clone --no-checkout`,
+records no listing.
+
+Judgments are kept per scope and path, apart from the listings, with the start
+time of the run that made them. A later listing that lists the path clears the
+record.
+
+When a scope's directory leaves `HEAD`'s tree, as when `docs` is renamed to
+`documentation`, the run closes it out. A scope that has an entry for the
+lineage, whose entry is an ancestor, gets an empty listing at `HEAD`, and the
+same rule judges its paths.
+
+A corpus or a connector source has one timeline per scope. The latest listing is
+the protecting entry, and it judges the paths the listing before it had and it
+lacks. A newer nested scope overrides an older entry under its scope.
+
+On the first run of a git source in a layer, the run checks whether its history
+was ingested before under another source. When `HEAD` descends from the last
+listed commit of another source, the run prints a note. The note says nothing
+was retired, that source's pages stay live, and that if it was renamed they
+still need retiring. A fork prints the same note, since it shares its
+upstream's history. The run retires nothing.
+
+There is no source-wide retire yet. Today a page's chunks are removed one at a
+time with `memory delete`, which takes one canonical ID (and `--layer` for a
+shared layer).
 
 ## Stale and deleted source pages
 

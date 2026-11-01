@@ -427,6 +427,7 @@ impl ConnectorRun {
                         route.as_ref().and_then(|route| route.routed_layer.as_ref()),
                         &ingestion_run.run_uuid,
                         json,
+                        None,
                     )?;
                     ListingState::On
                 } else {
@@ -530,6 +531,7 @@ impl ConnectorRun {
             session_id.as_deref(),
             route,
             &self.ingestion_run.run_uuid,
+            None,
         ))?;
         Ok(ListingState::On)
     }
@@ -683,6 +685,8 @@ fn listing_payload(
         revision: None,
         base_url: coordinates.base_url,
         entries: page_ids.map(|path| ListingEntry { path, tracked: None }).collect(),
+        git: None,
+        default_branch: None,
     }
 }
 

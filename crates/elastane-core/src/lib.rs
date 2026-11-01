@@ -61,11 +61,13 @@ pub use policy::{
     filter_layers_by_read_scope, resolve_effective_policy,
 };
 pub use registry::{
-    AllowlistRecord, AllowlistScope, AttributeMapping, DocSkipEntry, DocSkipRecord, EmbeddingConfig,
-    EmbeddingConfigEntry, ExtractionConfig, GrantCapability, GranteeKind, IdentityMapping, IngestTip, LayerGrant,
-    LayerRegistry, ListingEntryRow, ListingHead, MAX_INGEST_TIPS, MAX_KNOWN_MISSING, OidcAttributeClaimRecord,
-    OidcIssuerRecord, OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, PENDING_RUN_TTL_MS, PendingRun,
-    RoutingRuleAdded, allowlist_scope_applies, compile_in_scope_allowlist, is_full_commit_sha,
+    AbsenceRecord, AllowlistRecord, AllowlistScope, AttributeMapping, CompletionInputs, DocSkipEntry, DocSkipRecord,
+    EmbeddingConfig, EmbeddingConfigEntry, EntryState, ExtractionConfig, FullScope, GitInputs, GitLineage,
+    GrantCapability, GranteeKind, HistoryAnswer, HistoryQuery, IdentityMapping, IngestTip, LayerGrant, LayerRegistry,
+    ListingEntryRow, ListingHead, MAX_HISTORY_GIT, MAX_HISTORY_LINEAR, MAX_INGEST_TIPS, MAX_KNOWN_MISSING,
+    MAX_PROTECTING_PER_SCOPE, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    OidcPrincipalTypeRuleRecord, PENDING_RUN_TTL_MS, PendingRun, RenameCandidate, RetainedListing, RoutingRuleAdded,
+    allowlist_scope_applies, compile_in_scope_allowlist, is_full_commit_sha, path_under, protects, scope_covers,
 };
 pub use routing::{
     ROUTING_EXCLUDED_SELECTOR_KEYS, RoutePattern, RoutingRule, SHARED_LAYER_ID_PREFIX,
