@@ -748,6 +748,7 @@ impl LayerRegistry {
         });
         let mut dropped = 0usize;
         let mut newly_judged: BTreeSet<String> = BTreeSet::new();
+        let mut rejudged: BTreeSet<String> = BTreeSet::new();
         for record in judged {
             let key = (record.base_url, record.scope, record.path);
             // A source holds a bounded number of records. A judgment past the bound is dropped, which misses a
@@ -759,16 +760,27 @@ impl LayerRegistry {
             let path = key.2.clone();
             let slot = keyed.entry(key.clone()).or_insert(record.started_at_ms);
             *slot = (*slot).max(record.started_at_ms);
-            if original.get(&key) != Some(&*slot) {
-                newly_judged.insert(path);
+            match original.get(&key) {
+                None => {
+                    newly_judged.insert(path);
+                }
+                Some(start) if start != &*slot => {
+                    rejudged.insert(path);
+                }
+                Some(_) => {}
             }
         }
         // A judged file that comes back byte-identical through a run that records no listing cannot clear its record,
         // and a catch-up that still holds its skip entry would not even send it. Dropping the entry makes the next
         // run send the file again, which refreshes `last_ingested_at`, and that is what the write fence reads. A
-        // connector keeps its state on the client, which rebuilds it from every listing.
+        // connector keeps its state on the client, which rebuilds it from every listing. A new record drops every entry
+        // that could stand for the file. A record judged again drops only the source's own entries, those under its
+        // key and those of a page-ID file whose recorded form names it. The file may have been restored and sent
+        // since the first judgment, through a run that recorded no listing, and so earned its entries again. An
+        // unrelated source's entry at the same path stays.
         if head.base_url.is_none() {
-            self.delete_doc_skips_at_paths(layer_id, &head.source, &newly_judged)?;
+            self.delete_doc_skips_at_paths(layer_id, &head.source, &newly_judged, true)?;
+            self.delete_doc_skips_at_paths(layer_id, &head.source, &rejudged, false)?;
         }
         if keyed == original {
             return Ok(dropped);

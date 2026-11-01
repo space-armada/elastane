@@ -2288,18 +2288,27 @@ impl LayerRegistry {
         Ok(deleted)
     }
 
-    /// Removes the skip entries that could stand for a file at one of `relative_paths`, and returns how many were there.
+    /// Removes the skip entries that could stand for a file at one of `relative_paths`, and returns how many it removed.
     ///
     /// A doc source's entries sit under its own key, or under a connector-style key for a page-ID file, which the
-    /// caller cannot name. So this drops an entry under `source`, and an entry under any key that is not a path-form key
-    /// (`@repo/…`, `@corpus/…`). It may drop an entry of an unrelated legacy-form source that has the same path. That
-    /// costs one re-send of the file and nothing else. The layer's entries are read once. The caller has already
-    /// authorized the write.
+    /// caller cannot name. So with `any_legacy_key` this drops an entry under `source`, and an entry under any key that
+    /// is not a path-form key (`@repo/…`, `@corpus/…`). It may drop an entry of an unrelated legacy-form source that
+    /// has the same path. That costs one re-send of the file and nothing else.
+    ///
+    /// Without `any_legacy_key`, only the source's own entries go: those under `source`, and those of a page-ID file
+    /// whose recorded alias form is `source`. That is how a path judged again finds its page-ID file without touching
+    /// an unrelated source. An entry written before forms were recorded has no form and is not found this way.
+    ///
+    /// The registry has no property index, so this reads the layer's skip entries once and filters them in memory.
+    /// It then deletes the matches through `delete_doc_skips`, once for each key found. The work is bounded by the
+    /// layer's skip set, plus one more scan for each key and each entry removed. It returns at once for an empty set.
+    /// The caller has already authorized the write.
     pub fn delete_doc_skips_at_paths(
         &self,
         layer_id: &LayerId,
         source: &str,
         relative_paths: &std::collections::BTreeSet<String>,
+        any_legacy_key: bool,
     ) -> Result<usize> {
         if relative_paths.is_empty() {
             return Ok(0);
@@ -2307,28 +2316,29 @@ impl LayerRegistry {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
         let result = self.db.session().execute_with_params(
-            "MATCH (n:_DocSkip WHERE n.layer_id = $p0) RETURN n.key, n.relpath",
+            "MATCH (n:_DocSkip WHERE n.layer_id = $p0) RETURN n.key, n.relpath, n.form",
             params,
         )?;
-        let session = self.db.session();
-        let mut deleted = 0usize;
+        let mut matches: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for row in result.rows() {
             let (Some(key), Some(relative_path)) = (value_as_str(&row[0]), value_as_str(&row[1])) else {
                 continue;
             };
-            let path_form = key.starts_with("@repo/") || key.starts_with("@corpus/");
-            if !relative_paths.contains(relative_path) || (path_form && key != source) {
+            if !relative_paths.contains(relative_path) {
                 continue;
             }
-            let mut params = HashMap::new();
-            params.insert("p0".to_owned(), Value::String(layer_id.as_str().into()));
-            params.insert("p1".to_owned(), Value::String(key.into()));
-            params.insert("p2".to_owned(), Value::String(relative_path.into()));
-            session.execute_with_params(
-                "MATCH (n:_DocSkip WHERE n.layer_id = $p0 AND n.key = $p1 AND n.relpath = $p2) DELETE n",
-                params,
-            )?;
-            deleted += 1;
+            let path_form = key.starts_with("@repo/") || key.starts_with("@corpus/");
+            let ours = key == source || value_as_str(&row[2]) == Some(source);
+            if ours || (any_legacy_key && !path_form) {
+                matches
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(relative_path.to_owned());
+            }
+        }
+        let mut deleted = 0usize;
+        for (key, paths) in &matches {
+            deleted += self.delete_doc_skips(layer_id, key, paths)?;
         }
         Ok(deleted)
     }
@@ -5295,6 +5305,89 @@ mod tests {
             reg.load_doc_skip(&layer, "@repo/other").unwrap().len(),
             1,
             "another path-form source keeps its entry"
+        );
+    }
+
+    #[test]
+    fn judging_a_path_absent_again_leaves_an_unrelated_legacy_entry_alone() {
+        let (reg, layer) = registry_with_layer("alice");
+        let skip = |key: &str, path: &str| DocSkipRecord {
+            key: key.to_string(),
+            relative_path: path.to_string(),
+            entry: DocSkipEntry {
+                hash: "h".to_string(),
+                form: None,
+                coordinate_version: Some(1),
+            },
+        };
+        git_listing(&reg, &layer, "c1", "", "c1", &[], &[], &["a.md", "b.md"], 10, None);
+        git_listing(&reg, &layer, "c2", "", "c2", &["c1"], &[], &["a.md"], 20, None);
+        assert_eq!(reg.absence_records(&layer, "@repo/x").unwrap().len(), 1);
+
+        reg.store_doc_skip(&layer, &[skip("wiki", "b.md"), skip("@repo/x", "b.md")])
+            .unwrap();
+        git_listing(&reg, &layer, "c3", "", "c3", &["c1"], &[], &["a.md"], 30, None);
+
+        let records = reg.absence_records(&layer, "@repo/x").unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].started_at_ms, 30, "the later judgment took the start");
+        assert_eq!(
+            reg.load_doc_skip(&layer, "wiki").unwrap().len(),
+            1,
+            "an unrelated legacy-form entry at the same path survives a re-judgment"
+        );
+        assert!(
+            reg.load_doc_skip(&layer, "@repo/x").unwrap().is_empty(),
+            "the source's own entry goes"
+        );
+    }
+
+    #[test]
+    fn a_path_restored_twice_without_a_listing_has_its_own_entries_dropped_by_the_second_judgment() {
+        let (reg, layer) = registry_with_layer("alice");
+        let skip = |key: &str, path: &str, form: Option<&str>| DocSkipRecord {
+            key: key.to_string(),
+            relative_path: path.to_string(),
+            entry: DocSkipEntry {
+                hash: "h".to_string(),
+                form: form.map(str::to_string),
+                coordinate_version: Some(1),
+            },
+        };
+        git_listing(&reg, &layer, "c1", "", "c1", &[], &[], &["a.md", "b.md"], 10, None);
+        git_listing(&reg, &layer, "c2", "", "c2", &["c1"], &[], &["a.md"], 20, None);
+
+        // The first restore runs without a listing and is sent, so the file earns its entries again. The file is
+        // then deleted and judged a second time, which re-dates the record.
+        reg.store_doc_skip(
+            &layer,
+            &[
+                skip("@repo/x", "b.md", None),
+                skip("wiki", "b.md", Some("@repo/x")),
+                skip("legacy", "b.md", None),
+                skip("other", "b.md", Some("@repo/other")),
+            ],
+        )
+        .unwrap();
+        git_listing(&reg, &layer, "c3", "", "c3", &["c1"], &[], &["a.md"], 30, None);
+
+        assert!(
+            reg.load_doc_skip(&layer, "@repo/x").unwrap().is_empty(),
+            "the source's own entry went"
+        );
+        assert!(
+            reg.load_doc_skip(&layer, "wiki").unwrap().is_empty(),
+            "a page-ID file whose recorded form names the source went"
+        );
+        assert_eq!(
+            reg.load_doc_skip(&layer, "legacy").unwrap().len(),
+            1,
+            "an unrelated legacy-form entry survives"
+        );
+        assert_eq!(
+            reg.load_doc_skip(&layer, "other").unwrap().len(),
+            1,
+            "a page-ID file of another source survives"
         );
     }
 
