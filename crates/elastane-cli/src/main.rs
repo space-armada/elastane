@@ -2885,6 +2885,51 @@ fn db_migrate_metadata_at(db_dir: &Path, dry_run: bool) -> CliResult<()> {
     Ok(())
 }
 
+/// The embedding setup of a local database: the recorded config and a provider built from it.
+pub(crate) struct LocalEmbedding {
+    pub(crate) config_id: i64,
+    pub(crate) config: elastane_core::EmbeddingConfig,
+    pub(crate) provider: std::sync::Arc<dyn elastane_inference::EmbeddingProvider>,
+}
+
+/// Builds the embedding provider of a local database, for the commands that embed on their own (`db reembed` and
+/// `db gc lineage-embedding`).
+///
+/// Fails loudly, naming `db embedding`, when no config is set. The config id names the vector space, so embedding
+/// through an artifact that no longer matches the recorded digest would write a false record. The check runs on a dry
+/// run too, which builds the same provider. It is a no-op without a digest.
+pub(crate) fn open_local_embedding(
+    registry: &elastane_core::LayerRegistry,
+    runtime: &tokio::runtime::Runtime,
+) -> CliResult<LocalEmbedding> {
+    let config_id = registry
+        .current_embedding_config_id()?
+        .ok_or_else(|| CliError::Validation {
+            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
+        })?;
+
+    let config = registry.load_embedding_config()?.ok_or_else(|| CliError::Validation {
+        reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
+    })?;
+
+    runtime
+        .block_on(serve::verify_embedding_artifact(registry))
+        .map_err(|reason| CliError::Validation { reason })?;
+
+    let provider = runtime
+        .block_on(serve::build_embedding_provider(registry))
+        .map_err(|reason| CliError::Validation { reason })?
+        .ok_or_else(|| CliError::Validation {
+            reason: "embedding provider unavailable".to_string(),
+        })?;
+
+    Ok(LocalEmbedding {
+        config_id,
+        config,
+        provider,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_db_reembed(
     name: &str,
@@ -2903,31 +2948,12 @@ fn cmd_db_reembed(
         reason: "registry unavailable after opening DatabaseManager".to_string(),
     })?;
 
-    let target_config_id = registry
-        .current_embedding_config_id()?
-        .ok_or_else(|| CliError::Validation {
-            reason: "no embedding config set for this database; run `db embedding` first".to_string(),
-        })?;
-
-    let current_config = registry.load_embedding_config()?.ok_or_else(|| CliError::Validation {
-        reason: "embedding config missing despite a config ID; database is inconsistent".to_string(),
-    })?;
-
     let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
-
-    // The config id names the vector space, so embedding through an artifact that no longer matches
-    // the recorded digest would write a false record. Runs on a dry run too, which builds the same
-    // provider. No-op without a digest.
-    runtime
-        .block_on(serve::verify_embedding_artifact(registry))
-        .map_err(|reason| CliError::Validation { reason })?;
-
-    let provider = runtime
-        .block_on(serve::build_embedding_provider(registry))
-        .map_err(|reason| CliError::Validation { reason })?
-        .ok_or_else(|| CliError::Validation {
-            reason: "embedding provider unavailable".to_string(),
-        })?;
+    let LocalEmbedding {
+        config_id: target_config_id,
+        config: current_config,
+        provider,
+    } = open_local_embedding(registry, &runtime)?;
 
     let stack = manager.build_layer_stack()?;
 

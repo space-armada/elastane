@@ -762,6 +762,13 @@ Operators drive this with `elastane db gc <name> scan` (scoped with `--layer`
 or `--all-layers`, previewed with `--dry-run`, forced past the cap with
 `--force`); `elastane db gc <name> revive` clears an orphan soft-mark.
 
+Two further passes link a retired page to its replacement with a `SUPERSEDES`
+edge. `db gc lineage` matches within a namespace. `db gc lineage-embedding`
+matches across namespaces by embedding similarity, which covers a moved file.
+Both open the database directly. The embedding pass needs the database's
+embedding config, and the admin endpoint for it writes its edges under the
+server's database lock.
+
 ### Deletion detection
 
 The high-water mark cannot see a whole page that left its source, because the

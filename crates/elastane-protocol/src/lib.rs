@@ -3879,6 +3879,12 @@ pub struct AdminGcLineageEmbeddingResponse {
     pub orphans_already_linked: u64,
     #[serde(default)]
     pub skipped_already_linked: Vec<SkippedLineageDto>,
+    /// Candidates whose orphan or successor changed state between the scan and the apply. No edge was written for
+    /// them. An older server sends neither field, which reads as none.
+    #[serde(default)]
+    pub orphans_stale: u64,
+    #[serde(default)]
+    pub skipped_stale: Vec<SkippedLineageDto>,
     pub dry_run: bool,
     pub applied: bool,
 }

@@ -4125,6 +4125,11 @@ async fn admin_gc_lineage(
     }))
 }
 
+/// Runs the embedding lineage pass over one layer.
+///
+/// The scan awaits the provider, so it runs without the manager lock. The edges are written under the lock, after the
+/// stack is rebuilt, and each candidate is checked again there. `db gc lineage-embedding` shares the gate and the
+/// apply through `apply_embedding_scan`.
 #[tracing::instrument(level = "info", skip_all, name = "admin_gc_lineage_embedding", fields(layer_id = %req.layer_id.as_str(), feature = "lineage-gc"))]
 async fn admin_gc_lineage_embedding(
     State(state): State<AppState>,
@@ -4170,42 +4175,41 @@ async fn admin_gc_lineage_embedding(
         })
         .collect();
 
-    let gated = scan.would_exceed_threshold && !req.force;
-    let should_apply = !req.dry_run && !gated;
-    let should_walk = should_apply || req.dry_run;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64;
+    // The edges are written under the manager lock, so they cannot interleave with live ingest. The scan above ran
+    // without it, since a std guard cannot span the provider's await. The apply checks each candidate again against
+    // the stack it builds here, and skips any whose state changed in between.
+    let outcome = {
+        let manager = lock_manager(&state)?;
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        elastane_engine::lineage_embedding::apply_embedding_scan(&stack, &scan, req.force, req.dry_run, now_ms)
+            .map_err(map_error)?
+    };
 
-    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked) = if should_walk {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_millis() as i64;
-        let result = elastane_engine::lineage_embedding::apply_embedding_lineage_edges(
-            &stack,
-            &scan,
-            elastane_engine::lineage_embedding::GC_LINEAGE_EMBEDDING_ACTOR,
-            &elastane_engine::lineage_embedding::LineageEmbeddingApplyConfig {
-                now_ms,
-                dry_run: !should_apply,
-            },
-        )
-        .map_err(map_error)?;
-        let skipped: Vec<SkippedLineageDto> = result
-            .skipped_already_linked
+    let to_skipped_dtos = |skipped: Vec<elastane_engine::lineage::SkippedOrphan>| -> Vec<SkippedLineageDto> {
+        skipped
             .into_iter()
             .map(|s| SkippedLineageDto {
                 successor_canonical_id: s.successor_canonical_id,
                 orphan_canonical_id: s.orphan_canonical_id,
             })
-            .collect();
-        (
-            result.edges_emitted,
-            result.orphans_no_match,
-            result.orphans_already_linked,
-            skipped,
-        )
-    } else {
-        (0, 0, 0, Vec::new())
+            .collect()
     };
+    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked, orphans_stale, skipped_stale) =
+        match outcome.result {
+            Some(result) => (
+                result.edges_emitted,
+                result.orphans_no_match,
+                result.orphans_already_linked,
+                to_skipped_dtos(result.skipped_already_linked),
+                result.orphans_stale,
+                to_skipped_dtos(result.skipped_stale),
+            ),
+            None => (0, 0, 0, Vec::new(), 0, Vec::new()),
+        };
 
     Ok(Json(AdminGcLineageEmbeddingResponse {
         layer_id: scan.layer_id,
@@ -4218,8 +4222,10 @@ async fn admin_gc_lineage_embedding(
         orphans_no_match,
         orphans_already_linked,
         skipped_already_linked,
+        orphans_stale,
+        skipped_stale,
         dry_run: req.dry_run,
-        applied: should_apply,
+        applied: outcome.applied,
     }))
 }
 
@@ -9802,7 +9808,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
 /// fixture.
 #[cfg(test)]
 pub(crate) mod test_support {
-    pub(crate) use super::tests::spawn_server_with_setup;
+    pub(crate) use super::tests::{spawn_server_with_embedding_provider, spawn_server_with_setup};
 }
 
 #[cfg(test)]
@@ -11387,7 +11393,15 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, None, None, setup)
+        spawn_server_with_setup_inner(db_dir, true, None, None, None, setup)
+    }
+
+    /// Builds the test server with an injected embedding provider, so tests can drive the endpoints that embed.
+    pub(crate) fn spawn_server_with_embedding_provider(
+        db_dir: PathBuf,
+        provider: Arc<dyn EmbeddingProvider>,
+    ) -> TestServer {
+        spawn_server_with_setup_inner(db_dir, true, None, None, Some(provider), |_| {})
     }
 
     /// Builds a secure (`insecure: false`) test server that reads the bearer
@@ -11397,7 +11411,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, None, Some(Arc::from(bearer_header)), setup)
+        spawn_server_with_setup_inner(db_dir, false, None, Some(Arc::from(bearer_header)), None, setup)
     }
 
     /// Builds the test server with `insecure: false`, matching the production
@@ -11408,7 +11422,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, None, None, setup)
+        spawn_server_with_setup_inner(db_dir, false, None, None, None, setup)
     }
 
     /// Builds the test server with an injected extraction provider, so tests
@@ -11416,7 +11430,7 @@ mod tests {
     /// post-extraction code path without a live OpenAI provider. Mirrors
     /// `spawn_server` semantics (insecure: true, no setup).
     pub(crate) fn spawn_server_with_extraction(db_dir: PathBuf, provider: Arc<dyn ExtractionProvider>) -> TestServer {
-        spawn_server_with_setup_inner(db_dir, true, Some(provider), None, |_| {})
+        spawn_server_with_setup_inner(db_dir, true, Some(provider), None, None, |_| {})
     }
 
     /// Builds the test server with both an injected extraction provider and a
@@ -11431,7 +11445,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, provider, None, setup)
+        spawn_server_with_setup_inner(db_dir, true, provider, None, None, setup)
     }
 
     fn spawn_server_with_setup_inner<F>(
@@ -11439,6 +11453,7 @@ mod tests {
         insecure: bool,
         extraction_provider: Option<Arc<dyn ExtractionProvider>>,
         bearer_header: Option<Arc<str>>,
+        embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
         setup: F,
     ) -> TestServer
     where
@@ -11490,7 +11505,7 @@ mod tests {
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
-                    embedding_provider: None,
+                    embedding_provider,
                     extraction_provider: Arc::new(RwLock::new(extraction_provider)),
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),

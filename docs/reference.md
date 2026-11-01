@@ -164,6 +164,7 @@ the data it operates on:
 | `db migrate-metadata` | Local-only |
 | `db revert-fingerprints` | Local-only |
 | `db reembed` | Local-only |
+| `db gc lineage-embedding` | Local-only (the admin endpoint serves a remote operator) |
 | `db materialize` | Local-only |
 | `token create` | Local-or-remote |
 | `token list` | Local-or-remote |
@@ -735,6 +736,49 @@ are no longer needed brings the source back under the limit.
 `db gc lineage` follows the same rules for its layer cap: a refused layer does
 not stop the others, the command exits non-zero at the end, and a dry run
 reports the refusal and exits zero.
+
+### elastane db gc lineage-embedding
+
+Link a moved page to the page it replaced, across namespaces. `db gc lineage`
+links a retired chunk to a live one in the same namespace. A file move or a
+directory rename changes the namespace, so that pass finds no match. This pass
+embeds the body of each orphan the first pass left unmatched, searches the
+layer's live vectors for its nearest neighbour, and writes a `SUPERSEDES` edge
+when the match is both above the similarity threshold and strictly better than
+the runner-up.
+
+```
+elastane db gc [NAME] lineage-embedding (--layer ID | --all-layers) [--dry-run] [--force] [--similarity-threshold SCORE]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Process every registered layer in sequence |
+| `--dry-run` | List the edges a real run would write, and what it would refuse. Nothing is written |
+| `--force` | Override the edge cap: more than 100 edges in one layer |
+| `--similarity-threshold` | Minimum cosine similarity for an edge. The default is 0.85 |
+
+The command opens the database directly, holds its process lock for the whole
+run, and takes no `--instance`. It builds its embedding provider the way
+`db reembed` does, so the database needs an embedding config. Without one the
+command fails before it reads a layer, and names `db embedding`. A database that
+never embeds has nothing for this pass to compare, so a local-mode ingest alone
+gives it no input.
+
+A layer past the edge cap is refused. The refusal never stops the run: the
+other layers are processed, and the command exits non-zero at the end, naming
+each refusal. A dry run prints `would refuse` and exits zero, as `db gc lineage`
+does.
+
+`POST /admin/gc/lineage-embedding` runs the same pass for a remote operator. It
+returns 503 when the server has no embedding provider. The server scans without
+its database lock, because the scan waits on the provider. It writes the edges
+under the lock, so they cannot interleave with live ingest. Each candidate is
+checked again there. One whose orphan was revived or whose successor was retired
+since the scan writes no edge. The response counts these as `orphans_stale` and
+lists them in `skipped_stale`.
 
 ### elastane db gc listings
 

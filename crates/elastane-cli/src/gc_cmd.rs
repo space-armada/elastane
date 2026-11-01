@@ -14,17 +14,25 @@
 //! - `revive` — clears the soft-mark on one or more canonical IDs via
 //!   `gc::revive_orphan`, which records a `ChangeAction::Update`
 //!   timeline entry under the reserved revive actor.
+//! - `lineage` and `lineage-embedding` — emit `SUPERSEDES` edges from live
+//!   successors to soft-marked orphans. The embedding pass builds its
+//!   provider as `db reembed` does and fails without an embedding config.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Subcommand;
 use tracing::{info, warn};
 
+use elastane_engine::DatabaseManager;
 use elastane_engine::gc::{self, GC_ORPHAN_SCAN_ACTOR, OrphanCandidate, OrphanScanResult};
 use elastane_engine::lineage::{
     self, GC_LINEAGE_ACTOR, GC_LINEAGE_REVERT_ACTOR, HeuristicCandidate, LineageApplyConfig, LineageScanConfig,
     LineageScanResult, METHOD_NO_MATCH, SkippedOrphan,
 };
+use elastane_engine::lineage_embedding::{
+    self, EmbeddingCandidate, GC_LINEAGE_EMBEDDING_ACTOR, LineageEmbeddingConfig, LineageEmbeddingScanResult,
+};
+use elastane_inference::EmbeddingProvider;
 
 use crate::{CliError, CliResult, instance, transport};
 
@@ -83,6 +91,30 @@ pub(crate) enum GcAction {
         /// Override the mass-edge threshold gate.
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+
+    /// Detect and emit `SUPERSEDES` lineage edges across namespaces, from live successors to soft-marked predecessors
+    /// that the same-namespace pass could not match, by embedding similarity. Needs the database's embedding config.
+    LineageEmbedding {
+        /// Process a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Process every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// List candidates without inserting edges.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+
+        /// Override the mass-edge threshold gate.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+
+        /// Minimum cosine similarity for an edge. Defaults to the engine's, which errs high on purpose.
+        #[arg(long, value_name = "SCORE")]
+        similarity_threshold: Option<f64>,
     },
 
     /// Drop `SUPERSEDES` lineage edges from a source node. When
@@ -165,6 +197,30 @@ pub(crate) fn run_gc(name: &str, action: GcAction) -> CliResult<()> {
         } => {
             let db_dir = instance::resolve_local_db_dir(name);
             lineage_db(name, &db_dir, layer.as_deref(), all_layers, dry_run, force)
+        }
+        GcAction::LineageEmbedding {
+            layer,
+            all_layers,
+            dry_run,
+            force,
+            similarity_threshold,
+        } => {
+            let db_dir = instance::resolve_local_db_dir(name);
+            let mut config = LineageEmbeddingConfig::default();
+            if let Some(threshold) = similarity_threshold {
+                config.similarity_threshold = threshold;
+            }
+            lineage_embedding_db(
+                name,
+                &db_dir,
+                &LineageEmbeddingOptions {
+                    layer_filter: layer.as_deref(),
+                    all_layers,
+                    dry_run,
+                    force,
+                    config,
+                },
+            )
         }
         GcAction::LineageRevert {
             layer,
@@ -452,17 +508,7 @@ fn lineage_db(
     let manager = transport::open_existing(db_dir)?;
     let stack = manager.build_layer_stack()?;
 
-    let targets: Vec<String> = if let Some(id) = layer_filter {
-        if !manager.layer_ids().contains(&id) {
-            return Err(CliError::Validation {
-                reason: format!("layer `{id}` not found in database `{name}`"),
-            });
-        }
-        vec![id.to_string()]
-    } else {
-        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
-        manager.layer_ids().iter().map(|s| (*s).to_string()).collect()
-    };
+    let targets = target_layers(name, &manager, layer_filter, all_layers)?;
 
     let config = LineageScanConfig::default();
     let mut total_edges: u64 = 0;
@@ -560,6 +606,211 @@ fn lineage_db(
         );
     }
     refusal_result(&refusals)
+}
+
+/// The layers a lineage command was asked to process: the one named, or all of them.
+fn target_layers(
+    name: &str,
+    manager: &DatabaseManager,
+    layer_filter: Option<&str>,
+    all_layers: bool,
+) -> CliResult<Vec<String>> {
+    if let Some(id) = layer_filter {
+        if !manager.layer_ids().contains(&id) {
+            return Err(CliError::Validation {
+                reason: format!("layer `{id}` not found in database `{name}`"),
+            });
+        }
+        Ok(vec![id.to_string()])
+    } else {
+        debug_assert!(all_layers, "clap should require one of --layer or --all-layers");
+        Ok(manager.layer_ids().iter().map(|s| (*s).to_string()).collect())
+    }
+}
+
+/// What one `db gc lineage-embedding` run was asked to do.
+struct LineageEmbeddingOptions<'a> {
+    layer_filter: Option<&'a str>,
+    all_layers: bool,
+    dry_run: bool,
+    force: bool,
+    config: LineageEmbeddingConfig,
+}
+
+/// Runs the embedding lineage pass over the database in `db_dir`.
+///
+/// A direct-DB command: it holds the directory's process lock for the whole run and takes no `--instance`. It builds
+/// its provider as `db reembed` does, and fails before any layer is read when the database has no embedding config.
+fn lineage_embedding_db(name: &str, db_dir: &std::path::Path, opts: &LineageEmbeddingOptions<'_>) -> CliResult<()> {
+    let manager = transport::open_existing(db_dir)?;
+    let registry = manager.registry().ok_or_else(|| CliError::Server {
+        reason: "registry unavailable after opening DatabaseManager".to_string(),
+    })?;
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| CliError::Server { reason: e.to_string() })?;
+    let embedding = crate::open_local_embedding(registry, &runtime)?;
+    lineage_embedding_with(name, &manager, &runtime, embedding.provider.as_ref(), opts)
+}
+
+/// The pass itself, over an open database and a provider. Split from [`lineage_embedding_db`] so a test can supply
+/// the provider.
+///
+/// As with the other lineage commands, no refusal aborts an `--all-layers` run. A layer whose edge cap refuses is
+/// collected, the run goes on, and it then fails naming each. A dry run prints `would refuse` and exits zero.
+fn lineage_embedding_with(
+    name: &str,
+    manager: &DatabaseManager,
+    runtime: &tokio::runtime::Runtime,
+    provider: &dyn EmbeddingProvider,
+    opts: &LineageEmbeddingOptions<'_>,
+) -> CliResult<()> {
+    let LineageEmbeddingOptions {
+        layer_filter,
+        all_layers,
+        dry_run,
+        force,
+        ref config,
+    } = *opts;
+    let stack = manager.build_layer_stack()?;
+    let targets = target_layers(name, manager, layer_filter, all_layers)?;
+
+    let mut total_edges: u64 = 0;
+    let mut total_already_linked: u64 = 0;
+    let mut total_no_match: u64 = 0;
+    let mut total_stale: u64 = 0;
+    let mut layers_processed: u64 = 0;
+    let mut refusals: Vec<String> = Vec::new();
+
+    for layer_id in &targets {
+        let Some(layer) = stack.get_layer(layer_id.as_str()) else {
+            warn!(layer_id = %layer_id, "skipped: layer not accessible");
+            continue;
+        };
+
+        let scan = runtime.block_on(lineage_embedding::scan_layer_lineage_embedding(layer, provider, config))?;
+        layers_processed += 1;
+
+        if scan.candidates.is_empty() {
+            println!("Layer {layer_id}: 0 embedding lineage candidates (no orphans left by the same-namespace pass)");
+            continue;
+        }
+
+        println!(
+            "Layer {layer_id}: {} orphan(s) considered, {} with a successor at similarity >= {}, cap = {}, would-exceed = {}",
+            scan.no_match_orphans_considered,
+            scan.successor_count,
+            scan.similarity_threshold,
+            scan.threshold_count_cap,
+            scan.would_exceed_threshold,
+        );
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock before UNIX epoch")
+            .as_millis() as i64;
+        let outcome = lineage_embedding::apply_embedding_scan(&stack, &scan, force, dry_run, now_ms)?;
+
+        if outcome.gated {
+            print_lineage_embedding_candidate_summary(&scan);
+            let message = format!(
+                "layer `{layer_id}` would emit {} SUPERSEDES edge(s) (cap = {}); pass --force to override",
+                scan.successor_count, scan.threshold_count_cap,
+            );
+            // A dry run reports the refusal and exits clean, as the other lineage commands do.
+            if dry_run {
+                println!("would refuse: {message}");
+            } else {
+                refusals.push(message);
+            }
+            continue;
+        }
+
+        if !dry_run && scan.would_exceed_threshold {
+            warn!(
+                layer_id = %layer_id,
+                successor_count = scan.successor_count,
+                threshold_count_cap = scan.threshold_count_cap,
+                "mass-edge threshold exceeded; overridden by --force",
+            );
+        }
+        if dry_run {
+            print_lineage_embedding_candidate_summary(&scan);
+        } else {
+            for c in &scan.candidates {
+                log_lineage_embedding_line(layer_id, c);
+            }
+        }
+
+        let result = outcome.result.expect("an ungated pass walks its candidates");
+        for skipped in &result.skipped_already_linked {
+            log_lineage_skip_line(layer_id, skipped);
+        }
+        for skipped in &result.skipped_stale {
+            warn!(
+                layer_id = %layer_id,
+                from_canonical_id = %skipped.successor_canonical_id,
+                to_canonical_id = %skipped.orphan_canonical_id,
+                edge = "SUPERSEDES",
+                result = "stale",
+                "gc-lineage-embedding",
+            );
+        }
+
+        total_edges += result.edges_emitted;
+        total_already_linked += result.orphans_already_linked;
+        total_no_match += result.orphans_no_match;
+        total_stale += result.orphans_stale;
+        println!(
+            "Layer {layer_id}: {verb} {} edge(s), {} already linked, {} no-match, {} changed since the scan",
+            result.edges_emitted,
+            result.orphans_already_linked,
+            result.orphans_no_match,
+            result.orphans_stale,
+            verb = if dry_run { "would emit" } else { "emitted" },
+        );
+    }
+
+    if dry_run {
+        println!("\nDry run complete across {layers_processed} layer(s). No edges were inserted.");
+    } else {
+        println!(
+            "\nEmbedding lineage complete across {layers_processed} layer(s): emitted {total_edges}, already linked {total_already_linked}, no-match {total_no_match}, changed since the scan {total_stale}.",
+        );
+    }
+    refusal_result(&refusals)
+}
+
+fn print_lineage_embedding_candidate_summary(scan: &LineageEmbeddingScanResult) {
+    eprintln!(
+        "  orphan_canonical_id                                           successor_canonical_id                                         similarity  runner_up",
+    );
+    for c in &scan.candidates {
+        let successor = c.successor_canonical_id.as_deref().unwrap_or("(none)");
+        let score = |s: Option<f64>| s.map(|s| format!("{s:.3}")).unwrap_or_else(|| "-".to_owned());
+        eprintln!(
+            "  {:60}  {:60}  {:>10}  {:>9}",
+            c.orphan_canonical_id,
+            successor,
+            score(c.similarity_score),
+            score(c.runner_up_score),
+        );
+    }
+}
+
+fn log_lineage_embedding_line(layer_id: &str, c: &EmbeddingCandidate) {
+    let Some(successor) = c.successor_canonical_id.as_deref() else {
+        return;
+    };
+    info!(
+        layer_id = %layer_id,
+        from_canonical_id = %successor,
+        to_canonical_id = %c.orphan_canonical_id,
+        edge = "SUPERSEDES",
+        method = elastane_engine::lineage::METHOD_EMBEDDING,
+        similarity_score = ?c.similarity_score,
+        runner_up_score = ?c.runner_up_score,
+        actor = GC_LINEAGE_EMBEDDING_ACTOR,
+        "gc-lineage-embedding",
+    );
 }
 
 fn cmd_gc_lineage_revert(
@@ -1330,6 +1581,234 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // db gc lineage-embedding CLI tests
+    // -----------------------------------------------------------------------
+
+    /// Answers each body with the vector a test declared for it.
+    struct FixedProvider {
+        vectors: HashMap<String, Vec<f32>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EmbeddingProvider for FixedProvider {
+        async fn embed(
+            &self,
+            texts: &[&str],
+            _kind: elastane_inference::EmbedKind,
+            _progress: Option<&elastane_inference::ProgressCallback>,
+        ) -> elastane_inference::Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    self.vectors
+                        .get(*t)
+                        .cloned()
+                        .unwrap_or_else(|| panic!("no vector for `{t}`"))
+                })
+                .collect())
+        }
+
+        fn model_id(&self) -> &str {
+            "fixed-test-model"
+        }
+
+        fn dimensions(&self) -> usize {
+            2
+        }
+    }
+
+    fn insert_embedded(layer: &dyn Layer, canonical_id: &str, body: &str, vector: &[f32], retired_at_ms: Option<i64>) {
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+        props.insert("body".to_owned(), Value::String(body.into()));
+        props.insert("embedding".to_owned(), Value::from(vector));
+        if let Some(ms) = retired_at_ms {
+            props.insert("retired_at".to_owned(), Value::Int64(ms));
+        }
+        layer.insert_node("Memory", props).unwrap();
+    }
+
+    fn orphan_id(i: usize) -> String {
+        format!("ingest:doc:docs:old{i}.md:section")
+    }
+
+    fn successor_id(i: usize) -> String {
+        format!("ingest:doc:docs:new{i}.md:section")
+    }
+
+    /// Seeds `pairs` cross-namespace pairs into a layer: a retired orphan and a live successor that embed alike.
+    /// The pairs point in different directions, so each orphan has one decisive match. Returns the provider's vectors.
+    fn seed_embedding_pairs(
+        stack: &elastane_engine::LayerStack,
+        layer_id: &str,
+        pairs: usize,
+    ) -> HashMap<String, Vec<f32>> {
+        let layer = stack.get_layer(layer_id).unwrap();
+        layer
+            .create_vector_index("Memory", "embedding", Some(2), Some("cosine"))
+            .unwrap();
+        let mut vectors = HashMap::new();
+        for i in 0..pairs {
+            let angle = (i as f32 + 1.0) * std::f32::consts::FRAC_PI_2 / (pairs as f32 + 1.0);
+            let orphan_vec = vec![angle.cos(), angle.sin()];
+            let successor_vec = vec![angle.cos() * 1.0, angle.sin() * 1.0 + 0.001];
+            let body = format!("{layer_id}-body-{i}");
+            insert_embedded(layer, &orphan_id(i), &body, &orphan_vec, Some(100));
+            insert_embedded(layer, &successor_id(i), "unused", &successor_vec, None);
+            vectors.insert(body, orphan_vec);
+        }
+        layer.rebuild_vector_index("Memory", "embedding").unwrap();
+        vectors
+    }
+
+    fn embedding_opts(
+        layer_filter: Option<&str>,
+        all_layers: bool,
+        dry_run: bool,
+        force: bool,
+        edge_cap: u64,
+    ) -> LineageEmbeddingOptions<'_> {
+        LineageEmbeddingOptions {
+            layer_filter,
+            all_layers,
+            dry_run,
+            force,
+            config: LineageEmbeddingConfig {
+                edge_threshold_count: edge_cap,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn run_embedding(
+        manager: &DatabaseManager,
+        provider: &FixedProvider,
+        opts: &LineageEmbeddingOptions<'_>,
+    ) -> CliResult<()> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        lineage_embedding_with("test", manager, &runtime, provider, opts)
+    }
+
+    #[test]
+    fn lineage_embedding_fails_loudly_without_an_embedding_config() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let err = lineage_embedding_db(
+            "test",
+            dir.path(),
+            &embedding_opts(Some("alice"), false, false, false, 100),
+        )
+        .unwrap_err();
+
+        let CliError::Validation { reason } = err else {
+            panic!("expected a validation error, got {err:?}");
+        };
+        assert!(reason.contains("db embedding"), "{reason}");
+    }
+
+    #[test]
+    fn lineage_embedding_dry_run_writes_no_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let manager = crate::transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let provider = FixedProvider {
+            vectors: seed_embedding_pairs(&stack, "alice", 1),
+        };
+
+        run_embedding(
+            &manager,
+            &provider,
+            &embedding_opts(Some("alice"), false, true, false, 100),
+        )
+        .unwrap();
+
+        let layer = stack.get_layer("alice").unwrap();
+        assert_eq!(count_supersedes_edges(layer, &successor_id(0)), 0);
+    }
+
+    #[test]
+    fn lineage_embedding_apply_writes_supersedes_and_a_rerun_adds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let manager = crate::transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let provider = FixedProvider {
+            vectors: seed_embedding_pairs(&stack, "alice", 2),
+        };
+
+        run_embedding(
+            &manager,
+            &provider,
+            &embedding_opts(Some("alice"), false, false, false, 100),
+        )
+        .unwrap();
+        run_embedding(
+            &manager,
+            &provider,
+            &embedding_opts(Some("alice"), false, false, false, 100),
+        )
+        .unwrap();
+
+        let layer = stack.get_layer("alice").unwrap();
+        for i in 0..2 {
+            assert_eq!(count_supersedes_edges(layer, &successor_id(i)), 1, "pair {i}");
+        }
+    }
+
+    #[test]
+    fn lineage_embedding_all_layers_continues_past_a_refused_layer_and_fails_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        add_layer(dir.path(), "bob");
+        let manager = crate::transport::open_existing(dir.path()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        // Alice has two pairs against a cap of one. Bob has one pair.
+        let mut vectors = seed_embedding_pairs(&stack, "alice", 2);
+        vectors.extend(seed_embedding_pairs(&stack, "bob", 1));
+        let provider = FixedProvider { vectors };
+
+        let err = run_embedding(&manager, &provider, &embedding_opts(None, true, false, false, 1)).unwrap_err();
+
+        let CliError::Validation { reason } = err else {
+            panic!("expected a validation error");
+        };
+        assert!(
+            reason.contains("layer `alice`") && reason.contains("--force"),
+            "{reason}"
+        );
+        assert!(!reason.contains("layer `bob`"), "{reason}");
+        assert_eq!(
+            count_supersedes_edges(stack.get_layer("alice").unwrap(), &successor_id(0)),
+            0
+        );
+        assert_eq!(
+            count_supersedes_edges(stack.get_layer("bob").unwrap(), &successor_id(0)),
+            1,
+            "bob was still processed"
+        );
+
+        // A dry run reports the same refusal and exits clean. Force applies it.
+        run_embedding(
+            &manager,
+            &provider,
+            &embedding_opts(Some("alice"), false, true, false, 1),
+        )
+        .unwrap();
+        run_embedding(
+            &manager,
+            &provider,
+            &embedding_opts(Some("alice"), false, false, true, 1),
+        )
+        .unwrap();
+        assert_eq!(
+            count_supersedes_edges(stack.get_layer("alice").unwrap(), &successor_id(0)),
+            1
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // /admin/gc/scan endpoint tests
     // -----------------------------------------------------------------------
 
@@ -2033,5 +2512,41 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
         // Ensure response type compiles even though the body is plain text.
         let _ = std::any::TypeId::of::<AdminGcLineageEmbeddingResponse>();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admin_lineage_embedding_writes_the_edge_and_reports_nothing_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+        let vectors = {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            seed_embedding_pairs(&stack, "alice", 1)
+        };
+        let bearer = seed_admin_token_in(dir.path(), "admin@test");
+        let server = serve::test_support::spawn_server_with_embedding_provider(
+            dir.path().to_path_buf(),
+            std::sync::Arc::new(FixedProvider { vectors }),
+        );
+
+        let req = AdminGcLineageEmbeddingRequest {
+            layer_id: LayerId::new("alice").unwrap(),
+            dry_run: false,
+            force: false,
+            similarity_threshold: None,
+        };
+        let (status, body) = post_admin_to(&server.base_url, &bearer, "/admin/gc/lineage-embedding", &req).await;
+        assert_eq!(status, 200, "body={body}");
+        let resp: AdminGcLineageEmbeddingResponse = serde_json::from_str(&body).unwrap();
+        assert!(resp.applied);
+        assert_eq!((resp.edges_emitted, resp.orphans_stale), (1, 0), "{body}");
+        drop(server);
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        assert_eq!(
+            count_supersedes_edges(stack.get_layer("alice").unwrap(), &successor_id(0)),
+            1
+        );
     }
 }
