@@ -118,19 +118,21 @@ elastane ingest-wiki confluence --stale-report --json
 
 It is a **report-only** mode, mutually exclusive with `--bulk` and `--catch-up`:
 it fetches no page bodies, ingests nothing, and writes no sync state. It loads the
-cursor unconditionally (bypassing the catch-up window, which cannot tell "outside
-the window" from "gone from the source"), lists the source fresh, and reports the
-pages the cursor remembers that the fresh listing no longer does.
+cursor unconditionally, lists the source fresh, and reports the pages the cursor
+remembers that the fresh listing no longer does.
 
 The report lists **source page IDs, not titles** — the cursor only tracks
 `source_page_id -> revision marker`, and re-fetching a vanished page to name it
 would defeat the point. Text output names the count and the IDs; `--json` emits
 `{ "stale_report": true, "cached_pages": N, "stale_pages": [...] }`.
 
-A stale report only *identifies* dropped pages; it never retires anything.
-Retiring the orphaned chunks of a page confirmed gone is the deliberate,
-capped orphan-prune step (`db gc … scan`), described in
-[architecture/ingestion.md](../architecture/ingestion.md#stale-and-deleted-source-pages).
+A stale report only *identifies* dropped pages; it never retires anything, and
+it reads the client's cache, not the server. The authoritative path is the
+source listing that every connector run records in the target layer. A later
+`db gc … scan` flags the pages that listing lost, behind a dry run and a
+per-source cap (see
+[architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection)).
+A Confluence page that the token can no longer see counts as lost.
 
 ## Reviewing possible duplicates
 

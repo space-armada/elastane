@@ -329,6 +329,18 @@ check can tell a page deleted at the source from one that did not change.
 The listing is recorded in the target layer's registration. It is not a graph
 node, and syncing the layer does not copy it.
 
+A listing retires nothing. `elastane db gc <name> scan` flags the pages that
+earlier listings had and the latest one lacks. Read `--dry-run` first. The scan
+caps each source at the larger of 3 pages and 10% of its live pages. A source
+past its cap is refused whole, and `--force-source confluence:ENG` (the source
+form the refusal prints) lifts it for that source. Narrowing the token's access
+can hide many pages at once, so a refusal after such a change is expected.
+`db gc revive` clears a flag, and the next scan flags the page again while the
+listing still omits it. A remote operator uses `POST /admin/gc/scan` with
+`presence: true`, and `force_sources` without it returns 400. The request
+fields are in [reference.md](../reference.md#elastane-db-gc-scan). See
+[architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
+
 ## Out-of-tree connectors: `--from-json`
 
 To ingest from a source Elastane has no in-tree connector for, emit the

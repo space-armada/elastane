@@ -664,9 +664,9 @@ enum WikiConnector {
         #[arg(long)]
         bulk: bool,
 
-        /// Fetch only pages changed since the last run, using the CQL
-        /// `lastmodified` window over XDG sync state. A wiped cache falls back to
-        /// a full re-list.
+        /// Fetch only pages new or changed since the last run. Every run lists
+        /// the whole space and compares each page's revision marker with the XDG
+        /// sync state. A wiped cache means every page is fetched.
         #[arg(
             long,
             conflicts_with = "bulk",

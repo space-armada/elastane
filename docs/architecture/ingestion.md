@@ -379,6 +379,17 @@ as metadata and never key the canonical ID.
 
 The alias set is fixed in code; there is no per-corpus override table yet.
 
+### Avoiding move churn
+
+A page that has no frontmatter page ID is keyed by its path. Moving or renaming
+the file mints a new ID, so the old page stays live until
+[deletion detection](#deletion-detection) flags it. A moved page also loses its
+link to the old page unless a lineage pass finds it.
+
+A frontmatter page ID avoids this. The ID form keys on the page ID and not on
+the path, so a moved file keeps its identity, and its chunks update in place.
+Add a stable `id` to pages that you expect to move or rename.
+
 ### Resolving `source_system`
 
 The ID form's canonical ID is `ingest:doc:{source_system}:{source_page_id}:...`,
@@ -793,8 +804,9 @@ The check has its own cap, per source and counted in pages: the larger of 3 and
 10% of the source's live pages. The layer cap above gates only the high-water
 mark. A source past its cap is refused, and `--force-source` names it. A
 refusal never stops the run: the scan goes on to the next source and layer, and
-the command exits non-zero at the end. Every limit and every ambiguity ends in a
-page left live, and none in a live page flagged.
+a real run exits non-zero at the end. A dry run prints the refusals it would
+make and exits zero. Every limit and every ambiguity ends in a page left live,
+and none in a live page flagged.
 
 Absence records stay when GC marks a page. A revived page is flagged again by
 the next scan until a listing lists it again.
@@ -805,6 +817,53 @@ version drops in the same call. Enrichment skips those sections as well, so no
 fact is extracted from an agent-written page. `revive` refuses a `wiki:page:` ID:
 reviving one section builds a version of the page that never existed, so a page
 is restored as a whole with the `page_restore` tool.
+
+#### Using deletion detection
+
+- **Name the source.** Detection needs a named source. For a git checkout that
+  is the `origin` remote or `--repo-name`. For a directory outside git it is a
+  corpus name, set as `source_system` in the directory's own `.elastane.toml`.
+  A corpus named only by `--source-system`, or by two `.elastane.toml` files,
+  has no fixed root and records no listing. A source in the legacy form (the
+  directory basename) records no listing, and its run summary says so.
+- **Keep the checkout deep.** A shallow clone records no listing. `git fetch
+  --unshallow` fixes that, or a full-depth CI checkout (`fetch-depth: 0`). A
+  detached `HEAD` records none without `--branch`. A checkout with no commit,
+  or with an empty index as after `git clone --no-checkout`, records none.
+  A sparse checkout is fine: the files git tracks but the checkout leaves out
+  count as present.
+- **Release old branches.** A listing from another branch keeps protecting
+  the pages it lists. Set `default_branch` in `.elastane.toml` so that a
+  default-branch run releases the branches it merged. A run reads only the one
+  `.elastane.toml` nearest the ingested directory, so a nested file must repeat
+  it. For an abandoned or force-pushed branch, run `db gc listings list` to
+  find the listing's run ID, then `db gc listings drop` with it. A full
+  protecting set stops all flagging in its scope until one is dropped.
+- **Dry run first.** `db gc scan --dry-run` lists the pages a real run would
+  flag and the sources it would refuse. It exits zero even when it would
+  refuse. A source whose flagged pages exceed its cap is refused as a whole.
+  After reading the dry run, `--force-source` lifts the refusal for that
+  source. Bare `--force` does not.
+- **Undo with revive.** `db gc revive` clears a flag. The next scan flags the
+  page again while the source's listings still omit it.
+- **Connector sources.** A Confluence page that the token can no longer see is
+  absent from the listing, and so it is flagged. The connector cannot tell lost
+  access from a deletion, and a restricted page that stayed searchable would
+  leak. When access returns, the next run lists the page again and fetches it
+  back. A page that is listed but cannot be fetched still counts as present.
+- **Remote operators.** `POST /admin/gc/scan` runs the check only when the
+  request sets `presence: true`. A client that does not set it flags the
+  high-water candidates only. `force_sources` without `presence: true` returns
+  400. See [`db gc scan`](../reference.md#elastane-db-gc-scan) for the request
+  and response fields.
+
+A renamed source is not retired. If a repo gets a new `origin` or `--repo-name`,
+or a corpus gets a new name, the first run under the new name keys every page
+afresh. The old source's pages stay live until the operator retires them. A git
+run prints a note when its history was ingested before under another identity.
+A fork prints it too. A renamed corpus prints nothing. There is no
+source-wide retire yet. Today `memory delete` removes one chunk by canonical ID,
+with `--layer` for a shared layer.
 
 ## Hooks and cron
 

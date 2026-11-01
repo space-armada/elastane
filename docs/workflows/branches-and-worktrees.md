@@ -125,7 +125,30 @@ and the content hash of each doc file it holds. See
   first run. The new target has no tips, so that run walks the full
   history.
 - A shallow clone whose walk reaches the shallow boundary fails. Use a
-  full-depth checkout (`fetch-depth: 0`) or `git fetch --unshallow`.
+  full-depth checkout (`fetch-depth: 0`) or `git fetch --unshallow`. A
+  `--bulk` or `--catch-up` doc run on a shallow clone also records no
+  source listing, so it detects no deleted pages. A detached `HEAD` without
+  `--branch` records none either.
+
+### Deleted pages across branches and worktrees
+
+Doc runs also record which files they saw, and `db gc scan` flags the pages
+whose files were deleted. See
+[architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
+Branches and worktrees that share a database affect it in two ways.
+
+- A page that any checkout still lists is protected. Deleting a file in one
+  worktree does not retire the page while another worktree or branch still
+  lists it.
+- A checkout judges only files that were in its own history. Diverged
+  worktrees never judge each other's files, so a file that exists only on the
+  other side is left alone.
+
+A merged branch keeps protecting its pages until a default-branch run releases
+it. Set `default_branch` in `.elastane.toml` for that. A run reads only the one
+file nearest the ingested directory, so a nested file must repeat it. For an
+abandoned branch, run `elastane db gc <name> listings list` to find the
+listing's run ID, then `listings drop` with it.
 
 ## Hooks
 

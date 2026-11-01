@@ -338,8 +338,13 @@ output has a `listing` object that says whether it was recorded, and why not whe
 dry run, a source in the legacy form (pass `--repo-name` or name the corpus), a walk that found
 no markdown files, and a walk that hit an error record none. A file the run could not read is
 listed as present and named in `listing.unreadable`. Against a server that does not take
-listings the run ingests as before and warns once. See
-[architecture/ingestion.md](architecture/ingestion.md#source-listings).
+listings the run ingests as before and warns once. A shallow clone, a detached `HEAD` without
+`--branch`, and a checkout with no commit record none either, and the run names the fix:
+`git fetch --unshallow` or `--branch`. A listing retires nothing. `db gc scan` flags the pages
+whose files left the repo's history. A renamed source keeps its old pages live until the operator
+retires them. To avoid move churn, give pages a frontmatter page id. See
+[architecture/ingestion.md](architecture/ingestion.md#source-listings) and
+[Using deletion detection](architecture/ingestion.md#using-deletion-detection).
 
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
