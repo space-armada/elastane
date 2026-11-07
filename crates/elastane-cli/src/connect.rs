@@ -225,7 +225,7 @@ fn memory_extract_tool_definition() -> serde_json::Value {
 fn memory_update_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_update",
-        "description": "Update an existing memory. Update merges: it changes only what you pass. Content is optional. Without it, the stored content and its embedding stay as they are. Metadata keys you pass are set, other keys are kept, and `remove_metadata` drops keys. A request that changes nothing is refused. It writes your writable layer's copy when that layer holds the ID, else the only visible copy. When several other layers hold the ID, name one with `layer`. Metadata cannot be changed on IDs starting with `ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:`. A `wiki:page:` ID is refused outright: rewrite a wiki page with page_put. To replace a memory and drop the keys you do not restate, use memory_add_batch with the same `canonical_id`.",
+        "description": "Update an existing memory. Update merges: it changes only what you pass. Content is optional. Without it, the stored content and its embedding stay as they are. Metadata keys you pass are set, other keys are kept, and `remove_metadata` drops keys. A request that changes nothing is refused. It writes your writable layer's copy when that layer holds the ID, else the only visible copy. When several other layers hold the ID, name one with `layer`. Metadata cannot be changed on IDs starting with `ingest:`, `fact:`, `entity:`, `ref:`, `wiki:page:` or `page:`. An ID starting with `ingest:`, `wiki:page:` or `page:` is refused outright, since a pipeline owns it: ingestion writes `ingest:` nodes and an operator retires them with `elastane retire`, and a wiki page is rewritten with page_put. To replace a memory and drop the keys you do not restate, use memory_add_batch with the same `canonical_id`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -264,7 +264,7 @@ fn memory_update_tool_definition() -> serde_json::Value {
 fn memory_delete_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_delete",
-        "description": "Delete a single memory by its ID. It deletes your writable layer's copy. If your writable layer does not hold the ID, the delete is refused and names the layers that do. Pass `layer` to delete a copy elsewhere. A `wiki:page:` ID is refused: remove a wiki page with page_delete.",
+        "description": "Delete a single memory by its ID. It deletes your writable layer's copy. If your writable layer does not hold the ID, the delete is refused and names the layers that do. Pass `layer` to delete a copy elsewhere. An ID starting with `ingest:`, `wiki:page:` or `page:` is refused, since a pipeline owns it: remove a wiki page with page_delete, and ask an operator to retire ingested content with `elastane retire`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -285,7 +285,7 @@ fn memory_delete_tool_definition() -> serde_json::Value {
 fn memory_delete_all_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_delete_all",
-        "description": "Delete all memories. Scoped to your personal layer by default. Wiki pages written with page_put are left alone, and the reply counts them. Remove a page with page_delete.",
+        "description": "Delete all memories. Scoped to your personal layer by default. Nodes under `ingest:`, `wiki:page:` and `page:` are left alone, and the reply counts them by prefix and names the path that removes them: page_delete for a wiki page, and an operator's `elastane retire` for ingested content.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -612,7 +612,7 @@ fn memory_stats_tool_definition() -> serde_json::Value {
 fn memory_summarize_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_summarize",
-        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions. Wiki pages written with page_put are neither read nor replaced, and the reply counts them.",
+        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions. Nodes under `ingest:`, `wiki:page:` and `page:` are neither read nor replaced, and the reply counts them by prefix.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1268,6 +1268,7 @@ async fn handle_memory_delete_all(
     let delete_all_request = MemoryDeleteAllRequest {
         actor: "agent".to_string(),
         layer_id,
+        dry_run: false,
     };
 
     let response_bytes = post_json(transport, "/memory/delete-all", &delete_all_request, session_id)
@@ -2359,19 +2360,20 @@ async fn handle_memory_summarize(
     }))
 }
 
-/// The sentence that tells a caller a layer-wide call left page nodes alone. It is empty when none were left.
+/// The sentences that tell a caller a layer-wide call left ingested and page nodes alone. Each prefix names the path
+/// that owns its removal. It is empty when none were left.
 fn excluded_note(excluded_by_prefix: &std::collections::BTreeMap<String, usize>) -> String {
     if excluded_by_prefix.is_empty() {
         return String::new();
     }
     let parts: Vec<String> = excluded_by_prefix
         .iter()
-        .map(|(prefix, count)| format!("{count} under `{prefix}`"))
+        .map(|(prefix, count)| {
+            let remedy = elastane_core::memory_tool_refusal(prefix).map_or("", |r| r.remedy);
+            format!("{count} under `{prefix}`. {remedy}")
+        })
         .collect();
-    format!(
-        ". Left alone because a page owns them: {}. Rewrite a page with `page_put`, or remove it with `page_delete`",
-        parts.join(", ")
-    )
+    format!(". Left alone because a pipeline owns them: {}", parts.join(". "))
 }
 
 async fn handle_elastane_internalize(
@@ -2704,6 +2706,9 @@ Use the following tools to manage memories:\n\n\
 3. **Add**: Use `memory_add` to store new memories. Set `infer: true` to extract structured facts.\n\
 4. **Update**: Use `memory_update` to modify an existing memory by its ID.\n\
 5. **Delete**: Use `memory_delete` to remove a single memory, or `memory_delete_all` to clear all.\n\
+   Memories under `ingest:`, `wiki:page:` and `page:` belong to ingestion and the page tools. \
+`memory_update` and `memory_delete` refuse them, and `memory_delete_all` and `memory_summarize` leave them alone. \
+Use `page_put` and `page_delete` for wiki pages. An operator retires ingested content with `elastane retire`.\n\
 6. **Stats**: Use `memory_stats` to see memory counts per layer.\n\
 7. **History**: Use `memory_history` to view the change log for a specific memory.\n\n\
 Start by searching or listing to understand what's already stored, then add, update, or delete as needed.";
@@ -4270,6 +4275,27 @@ mod tests {
         let note = excluded_note(&std::collections::BTreeMap::from([("wiki:page:".to_owned(), 3)]));
         assert!(note.contains("3 under `wiki:page:`"), "{note}");
         assert!(note.contains("page_delete"), "{note}");
+    }
+
+    #[test]
+    fn a_layer_wide_reply_names_the_owning_path_of_each_prefix_it_left_alone() {
+        let note = excluded_note(&std::collections::BTreeMap::from([
+            ("ingest:doc:".to_owned(), 2),
+            ("ingest:commit:".to_owned(), 1),
+            ("page:".to_owned(), 4),
+            ("wiki:page:".to_owned(), 3),
+        ]));
+
+        assert!(note.contains("2 under `ingest:doc:`"), "{note}");
+        assert!(note.contains("elastane retire page"), "{note}");
+        assert!(note.contains("1 under `ingest:commit:`"), "{note}");
+        assert!(note.contains("elastane retire ids"), "{note}");
+        assert!(note.contains("4 under `page:`"), "{note}");
+        assert!(note.contains("nothing writes"), "{note}");
+        assert!(
+            note.contains("3 under `wiki:page:`") && note.contains("page_put"),
+            "{note}"
+        );
     }
 
     #[test]

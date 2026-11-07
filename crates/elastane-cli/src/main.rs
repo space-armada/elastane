@@ -45,6 +45,7 @@ mod otlp;
 #[cfg(test)]
 mod page_bench;
 mod page_cmd;
+mod page_decrees_cmd;
 mod page_links;
 mod page_metrics;
 mod page_service;
@@ -53,6 +54,8 @@ mod policy_cmd;
 mod project_config;
 mod repo_identity;
 mod restore_cmd;
+mod retire_cmd;
+mod retire_service;
 mod route_cmd;
 mod routing;
 mod secret_allowlist_cmd;
@@ -559,6 +562,12 @@ enum Command {
         action: page_cmd::PageAction,
     },
 
+    /// Retire ingested content that the memory tools refuse to delete: a page, single nodes, or a whole source.
+    Retire {
+        #[command(subcommand)]
+        action: retire_cmd::RetireAction,
+    },
+
     /// Structural graph queries (neighbors, path, orphans).
     Graph {
         #[command(subcommand)]
@@ -1025,6 +1034,29 @@ enum DbAction {
 
         #[command(subcommand)]
         action: MaterializeAction,
+    },
+
+    /// List decrees left on ingested and wiki page sections, with the command that clears each one.
+    ///
+    /// Local only: it opens the database directly. It deletes nothing. A hidden binding decree comes first, since it
+    /// still refuses lower-layer upserts of its section.
+    PageDecrees {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Report a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Report every registered layer.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
+
+        /// Emit structured JSON instead of the default text output.
+        /// The JSON shape is unstable and may change between releases.
+        #[arg(long)]
+        json: bool,
     },
 
     /// Garbage-collect orphaned ingestion nodes.
@@ -1888,6 +1920,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 // (it can reach a remote server), so the `name` slug does not apply.
                 MaterializeAction::Config { action } => materialize_config_cmd::run_materialize_config(action),
             },
+            DbAction::PageDecrees {
+                name,
+                layer,
+                all_layers,
+                json,
+            } => page_decrees_cmd::cmd_db_page_decrees(&name, layer.as_deref(), all_layers, json),
             DbAction::Gc { name, action } => gc_cmd::run_gc(&name, action),
             DbAction::Crossref {
                 name,
@@ -2011,6 +2049,7 @@ fn run(cli: Cli) -> CliResult<()> {
         Command::Idp { action } => idp_cmd::run_idp(action),
         Command::Memory { action } => memory_cmd::run_memory(action),
         Command::Page { action } => page_cmd::run_page(action),
+        Command::Retire { action } => retire_cmd::run_retire(action),
         Command::Graph { action } => graph_cmd::run_graph(action),
         Command::IngestRuns { action } => ingest_run_cmd::run_ingest_runs(action),
         Command::SecretAllowlist { action } => secret_allowlist_cmd::run_secret_allowlist(action),
@@ -6900,6 +6939,91 @@ new_parent_layer_id = "shared"
             }
             other => panic!("expected db materialize page-copies, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn clap_parses_db_page_decrees() {
+        let cli = Cli::parse_from(["elastane", "db", "page-decrees", "my-db", "--layer", "shared", "--json"]);
+        match cli.command {
+            Command::Db {
+                action:
+                    DbAction::PageDecrees {
+                        name,
+                        layer,
+                        all_layers,
+                        json,
+                    },
+            } => {
+                assert_eq!(name, "my-db");
+                assert_eq!(layer.as_deref(), Some("shared"));
+                assert!(!all_layers);
+                assert!(json);
+            }
+            other => panic!("expected db page-decrees, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["elastane", "db", "page-decrees"]).is_err());
+    }
+
+    #[test]
+    fn clap_parses_retire_page_ids_and_source() {
+        let cli = Cli::parse_from([
+            "elastane",
+            "retire",
+            "page",
+            "--layer",
+            "shared",
+            "--confirm",
+            "ingest:doc:docs:guide.md",
+        ]);
+        match cli.command {
+            Command::Retire {
+                action:
+                    retire_cmd::RetireAction::Page {
+                        layer,
+                        confirm,
+                        page_key,
+                        ..
+                    },
+            } => {
+                assert_eq!(layer, "shared");
+                assert!(confirm);
+                assert_eq!(page_key, "ingest:doc:docs:guide.md");
+            }
+            other => panic!("expected retire page, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from(["elastane", "retire", "ids", "--layer", "shared", "ingest:a", "ingest:b"]);
+        match cli.command {
+            Command::Retire {
+                action: retire_cmd::RetireAction::Ids { confirm, ids, .. },
+            } => {
+                assert!(!confirm, "a retire previews unless --confirm is passed");
+                assert_eq!(ids, ["ingest:a", "ingest:b"]);
+            }
+            other => panic!("expected retire ids, got {other:?}"),
+        }
+
+        let cli = Cli::parse_from([
+            "elastane",
+            "retire",
+            "source",
+            "--layer",
+            "shared",
+            "--force",
+            "@repo/github.com/org/web",
+        ]);
+        match cli.command {
+            Command::Retire {
+                action: retire_cmd::RetireAction::Source { force, source, .. },
+            } => {
+                assert!(force);
+                assert_eq!(source, "@repo/github.com/org/web");
+            }
+            other => panic!("expected retire source, got {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["elastane", "retire", "page", "ingest:doc:a:b"]).is_err());
+        assert!(Cli::try_parse_from(["elastane", "retire", "ids", "--layer", "shared"]).is_err());
     }
 
     #[test]

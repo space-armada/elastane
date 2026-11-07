@@ -1011,6 +1011,16 @@ pub(crate) fn page_holding(ctx: &PageContext<'_>, page_key: &str) -> Result<Page
     })
 }
 
+/// The IDs of every live chunk of `page_key` in `layer`, sorted. A retire acts on exactly this set.
+///
+/// It reads through the ID range of the key, so a chunk is found by the same parse a page read uses.
+pub(crate) fn live_chunk_ids(layer: &dyn Layer, page_key: &str) -> Result<Vec<String>, String> {
+    let (scan, _) = scan_page_range(layer, page_key)?;
+    let mut ids: Vec<String> = scan.pages.into_values().flatten().map(|row| row.canonical_id).collect();
+    ids.sort();
+    Ok(ids)
+}
+
 /// Reads the live chunks of one page in one layer, through the ID range of its key.
 ///
 /// The second value says a chunk holds a malformed decree, so the version of the page cannot be decided.
@@ -1105,6 +1115,180 @@ fn hidden_decrees(versions: &[Version<'_>], chosen: usize) -> Vec<HiddenDecree> 
         hidden.extend(found);
     }
     hidden
+}
+
+// ---------------------------------------------------------------------------
+// Legacy decrees
+// ---------------------------------------------------------------------------
+
+/// How a decree on a page-owned section relates to the version of its page that a read chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DecreeVisibility {
+    /// The section sits in the chosen version.
+    Shown,
+    /// The section sits in a version that the choice hides. A binding decree there still refuses lower-layer upserts.
+    Hidden,
+    /// The page has a malformed decree, so no version can be chosen.
+    Undecidable,
+    /// The ID is page-owned but forms no page, so no version holds it.
+    NoPage,
+}
+
+/// A live decree on a page-owned section. No writer creates one now, so every one is a leftover to clear.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct LegacyPageDecree {
+    pub layer: String,
+    pub canonical_id: String,
+    /// `advisory` or `binding`, or `malformed` when the stored strength cannot be read.
+    pub strength: String,
+    pub page_key: Option<String>,
+    pub visibility: DecreeVisibility,
+    /// Why the page is undecidable. Present only for [`DecreeVisibility::Undecidable`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl LegacyPageDecree {
+    /// What clears the decree. A malformed strength has no section to name, so the reason says which node to repair.
+    pub(crate) fn remedy(&self) -> String {
+        if self.strength == "malformed" {
+            return "repair the stored `_decree_strength` of the node named in the reason".to_owned();
+        }
+        format!(
+            "elastane memory clear-decree '{}' --layer {}",
+            self.canonical_id, self.layer
+        )
+    }
+
+    fn rank(&self) -> u8 {
+        match (self.visibility, self.strength.as_str()) {
+            (DecreeVisibility::Hidden, "binding") => 0,
+            (DecreeVisibility::Hidden, _) => 1,
+            (DecreeVisibility::Undecidable, _) => 2,
+            (_, "binding") => 3,
+            _ => 4,
+        }
+    }
+}
+
+/// Lists the live decrees on page-owned sections in `report_layers`.
+///
+/// Whether a decree is hidden depends on the choice among every layer, so the choice always reads the whole stack and
+/// only the rows are narrowed to `report_layers`. The choice is the page service's own, the one a read and a search
+/// make. Binding decrees in hidden versions come first, since they still refuse lower-layer upserts of their section.
+///
+/// A page-owned ID that forms no page has no version. Its decree is listed as such.
+pub(crate) fn legacy_page_decrees(
+    stack: &LayerStack,
+    report_layers: &[String],
+) -> Result<Vec<LegacyPageDecree>, String> {
+    let ordered = stack.layer_ids();
+    let scan = scan_layers(stack, &ordered, ScanDepth::Choice)?;
+
+    let mut found = Vec::new();
+    for key in scan.page_keys() {
+        let versions = scan.versions(key);
+        let shown = |layer: &str, row: &ChunkRow, strength: DecreeStrength| LegacyPageDecree {
+            layer: layer.to_owned(),
+            canonical_id: row.canonical_id.clone(),
+            strength: strength.as_str().to_owned(),
+            page_key: Some(key.to_owned()),
+            visibility: DecreeVisibility::Shown,
+            reason: None,
+        };
+
+        if let Some(why) = scan.undecidable(key) {
+            for version in &versions {
+                for row in version.rows {
+                    if let Some(strength) = row.decree {
+                        found.push(LegacyPageDecree {
+                            visibility: DecreeVisibility::Undecidable,
+                            reason: Some(why.to_owned()),
+                            ..shown(version.layer, row, strength)
+                        });
+                    }
+                }
+            }
+            if let Some(first) = versions.first() {
+                found.push(LegacyPageDecree {
+                    layer: first.layer.to_owned(),
+                    canonical_id: key.to_owned(),
+                    strength: "malformed".to_owned(),
+                    page_key: Some(key.to_owned()),
+                    visibility: DecreeVisibility::Undecidable,
+                    reason: Some(why.to_owned()),
+                });
+            }
+            continue;
+        }
+
+        let Some((chosen, _)) = choose(&versions, None) else {
+            continue;
+        };
+        for hidden in hidden_decrees(&versions, chosen) {
+            found.push(LegacyPageDecree {
+                layer: hidden.layer,
+                canonical_id: hidden.canonical_id,
+                strength: hidden.strength.as_str().to_owned(),
+                page_key: Some(key.to_owned()),
+                visibility: DecreeVisibility::Hidden,
+                reason: None,
+            });
+        }
+        for row in versions[chosen].rows {
+            if let Some(strength) = row.decree {
+                found.push(shown(versions[chosen].layer, row, strength));
+            }
+        }
+    }
+
+    for layer_id in &ordered {
+        let layer = stack
+            .get_layer(layer_id)
+            .ok_or_else(|| format!("layer not found: {layer_id}"))?;
+        let result = layer
+            .execute_query(
+                "MATCH (n:Memory) WHERE n.retired_at IS NULL AND n._decree_strength IS NOT NULL \
+                 RETURN n.canonical_id, n._decree_strength",
+            )
+            .map_err(|e| format!("layer `{layer_id}` could not be scanned: {e}"))?;
+        for row in result.rows() {
+            let (Some(Value::String(id)), Some(Value::String(strength))) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            if !elastane_core::is_page_owned_id(id) || parse_section_id(id).is_some() {
+                continue;
+            }
+            let properties = HashMap::from([("_decree_strength".to_owned(), Value::String(strength.clone()))]);
+            let (strength, reason) = match decree_strength_from(&properties) {
+                Ok(Some(parsed)) => (parsed.as_str().to_owned(), None),
+                _ => (
+                    "malformed".to_owned(),
+                    Some(format!(
+                        "`{id}` stores a `_decree_strength` that is neither advisory nor binding"
+                    )),
+                ),
+            };
+            found.push(LegacyPageDecree {
+                layer: layer_id.clone(),
+                canonical_id: id.to_string(),
+                strength,
+                page_key: None,
+                visibility: DecreeVisibility::NoPage,
+                reason,
+            });
+        }
+    }
+
+    found.retain(|d| report_layers.iter().any(|l| l == &d.layer));
+    found.sort_by(|a, b| {
+        a.rank()
+            .cmp(&b.rank())
+            .then_with(|| a.layer.cmp(&b.layer))
+            .then_with(|| a.canonical_id.cmp(&b.canonical_id))
+    });
+    Ok(found)
 }
 
 // ---------------------------------------------------------------------------
@@ -2208,6 +2392,150 @@ mod tests {
             }]
         );
         assert_eq!(view.holders.len(), 3);
+    }
+
+    #[test]
+    fn the_decree_report_lists_hidden_binding_decrees_first_and_agrees_with_the_page_read() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "Shared one.", 5);
+        put(
+            &stack,
+            "team",
+            &format!("{PAGE}:one"),
+            "Team one.",
+            &[("_decree_strength", s("advisory"))],
+        );
+        put(
+            &stack,
+            "alice",
+            &format!("{PAGE}:two"),
+            "Alice two.",
+            &[("_decree_strength", s("binding"))],
+        );
+        put(
+            &stack,
+            "shared",
+            "page:x",
+            "Node.",
+            &[("_decree_strength", s("binding"))],
+        );
+        put(
+            &stack,
+            "shared",
+            "ingest:doc:only-one-segment",
+            "Orphan id.",
+            &[("_decree_strength", s("advisory"))],
+        );
+        put(
+            &stack,
+            "shared",
+            "notes:plain",
+            "Plain.",
+            &[("_decree_strength", s("binding"))],
+        );
+        let everywhere = vec!["alice".to_owned(), "shared".to_owned(), "team".to_owned()];
+
+        let report = legacy_page_decrees(&stack, &everywhere).unwrap();
+
+        let rows: Vec<(&str, &str, &str, DecreeVisibility)> = report
+            .iter()
+            .map(|d| {
+                (
+                    d.layer.as_str(),
+                    d.canonical_id.as_str(),
+                    d.strength.as_str(),
+                    d.visibility,
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "alice",
+                    "ingest:doc:docs:guide.md:two",
+                    "binding",
+                    DecreeVisibility::Hidden
+                ),
+                ("shared", "page:x", "binding", DecreeVisibility::NoPage),
+                (
+                    "shared",
+                    "ingest:doc:only-one-segment",
+                    "advisory",
+                    DecreeVisibility::NoPage
+                ),
+                (
+                    "team",
+                    "ingest:doc:docs:guide.md:one",
+                    "advisory",
+                    DecreeVisibility::Shown
+                ),
+            ]
+        );
+        assert_eq!(report[0].page_key.as_deref(), Some(PAGE));
+        assert_eq!(
+            report[0].remedy(),
+            "elastane memory clear-decree 'ingest:doc:docs:guide.md:two' --layer alice"
+        );
+
+        // The report hides the same decree the page read hides.
+        let view = get(&stack, PAGE, None, None).unwrap();
+        assert_eq!(view.chosen_layer, "team");
+        assert_eq!(view.hidden_decrees[0].canonical_id, report[0].canonical_id);
+
+        // Narrowing the report to one layer keeps the choice made across all of them.
+        let team_only = legacy_page_decrees(&stack, &["team".to_owned()]).unwrap();
+        assert_eq!(team_only.len(), 1);
+        assert_eq!(team_only[0].visibility, DecreeVisibility::Shown);
+        let alice_only = legacy_page_decrees(&stack, &["alice".to_owned()]).unwrap();
+        assert_eq!(alice_only[0].visibility, DecreeVisibility::Hidden);
+
+        assert!(legacy_page_decrees(&stack, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_decree_report_names_a_page_whose_version_cannot_be_decided() {
+        let stack = stack();
+        put(
+            &stack,
+            "shared",
+            &format!("{PAGE}:one"),
+            "One.",
+            &[("_decree_strength", s("mandatory"))],
+        );
+
+        let report = legacy_page_decrees(&stack, &["shared".to_owned()]).unwrap();
+
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].visibility, DecreeVisibility::Undecidable);
+        assert_eq!(report[0].strength, "malformed");
+        assert!(
+            report[0].reason.as_deref().unwrap().contains("bad decree"),
+            "{:?}",
+            report[0].reason
+        );
+    }
+
+    #[test]
+    fn live_chunk_ids_cover_one_page_and_skip_retired_chunks() {
+        let stack = stack();
+        put_md(&stack, "shared", &format!("{PAGE}:one"), 0, 0, "One.", 5);
+        put_md(&stack, "shared", &format!("{PAGE}:two#a1b2c3d4"), 1, 0, "Two.", 5);
+        put_md(
+            &stack,
+            "shared",
+            "ingest:doc:docs:guide.md.bak:one",
+            0,
+            0,
+            "Neighbor.",
+            5,
+        );
+        put_md(&stack, "shared", &format!("{PAGE}:gone"), 2, 0, "Gone.", 5);
+        stack.remove_node("shared", &format!("{PAGE}:gone"), "tester").unwrap();
+
+        let ids = live_chunk_ids(stack.get_layer("shared").unwrap(), PAGE).unwrap();
+
+        assert_eq!(ids, vec![format!("{PAGE}:one"), format!("{PAGE}:two#a1b2c3d4")]);
     }
 
     #[test]

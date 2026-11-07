@@ -674,6 +674,17 @@ copy by one rule: a given `layer` wins, else your writable layer's copy, else, f
 update only, the only visible holder. They then apply the same grant check. Delete
 and clear-decree never fall back to another holder.
 
+A grant does not reach ingested content. `memory update` and `memory delete`
+refuse every ID that starts with `ingest:`, `wiki:page:` or `page:`, whatever the
+caller's grants. An operator removes ingested content with `elastane retire`. Its
+remote form is `POST /admin/retire`, behind `admin_auth_middleware`, so it needs
+an admin token and no layer grant. That endpoint is a destructive write on the
+token's surface. Two bounds keep it acceptable: one call acts on one page or on a
+list of IDs and marks at most 1000 nodes, and it only soft-marks, so
+`db gc revive` on the database's host undoes it. It has no source target, since
+a whole source is bulk work that runs on the database's host. Its audit actor is
+`retire:` followed by the verified token identity.
+
 ### Audit
 
 Every authority-layer edit is recorded in the timeline. The actor is always

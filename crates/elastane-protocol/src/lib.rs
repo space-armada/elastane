@@ -1046,18 +1046,43 @@ pub struct MemoryDeleteAllRequest {
     pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer_id: Option<LayerId>,
+    /// Report what the call would delete, and delete nothing.
+    ///
+    /// It is sent only when true. A server that predates it refuses the unknown field, so a preview against one fails
+    /// instead of deleting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryDeleteAllResponse {
     pub deleted_count: usize,
-    /// Nodes the call left alone because a page owns them, per ID prefix. Absent when none were left.
+    /// Nodes the call left alone because a pipeline owns them, per ID namespace. Absent when none were left.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub excluded_by_prefix: BTreeMap<String, usize>,
+    /// Whether the call was a preview. A preview deletes nothing, so `deleted_count` is `0`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    /// The layer a preview read, which is the layer the apply would delete from. Absent outside a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_id: Option<LayerId>,
+    /// What a preview would delete. It is never cut. `0` outside a preview.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub would_delete_count: usize,
+    /// The IDs a preview would delete, cut at a fixed bound. Empty outside a preview.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub would_delete_ids: Vec<String>,
+    /// Whether `would_delete_ids` is shorter than `would_delete_count`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub would_delete_truncated: bool,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 impl MemoryDeleteAllResponse {
-    /// Total nodes left alone because a page owns them.
+    /// Total nodes left alone because a pipeline owns them.
     pub fn excluded_count(&self) -> usize {
         self.excluded_by_prefix.values().sum()
     }
@@ -1943,13 +1968,13 @@ pub struct MemorySummarizeResponse {
     pub original_count: usize,
     pub summarized_count: usize,
     pub layer_id: LayerId,
-    /// Nodes the call left alone because a page owns them, per ID prefix. Absent when none were left.
+    /// Nodes the call left alone because a pipeline owns them, per ID namespace. Absent when none were left.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub excluded_by_prefix: BTreeMap<String, usize>,
 }
 
 impl MemorySummarizeResponse {
-    /// Total nodes left alone because a page owns them.
+    /// Total nodes left alone because a pipeline owns them.
     pub fn excluded_count(&self) -> usize {
         self.excluded_by_prefix.values().sum()
     }
@@ -3643,6 +3668,46 @@ pub struct AdminGcScanRequest {
     /// `@corpus/wiki`, or `confluence:ENG`. `force` covers the layer cap only. It needs `presence`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub force_sources: Vec<String>,
+}
+
+/// What an admin retire acts on. A whole source is not a target here: it is bulk, so it runs on the database's host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdminRetireTarget {
+    /// Every live section of one ingested page, by page key.
+    Page { page_key: String },
+    /// Single ingested nodes, by canonical ID.
+    Ids { ids: Vec<String> },
+}
+
+/// Retires ingested nodes in one layer, on behalf of the verified admin identity.
+///
+/// A retire soft-marks. `db gc revive`, run on the database's host, undoes it. The call previews unless `confirm` is
+/// set, and a missing field never deletes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminRetireRequest {
+    pub layer_id: LayerId,
+    pub target: AdminRetireTarget,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRetireResponse {
+    pub layer_id: LayerId,
+    /// Whether the nodes were retired. `false` for a preview.
+    pub applied: bool,
+    /// The live nodes the target names, by canonical ID.
+    pub matched_ids: Vec<String>,
+    /// Nodes retired by this call. `0` for a preview.
+    pub retired_count: usize,
+    /// Nodes that had no live copy left at the write. `0` for a preview.
+    pub already_retired_count: usize,
+    /// The audit actor the retire recorded, such as `retire:alice@corp.com`.
+    pub actor: String,
+    /// How to undo the retire.
+    pub undo: String,
 }
 
 /// One chunk of a page that the presence check flags, because its source's listings judged the page absent.

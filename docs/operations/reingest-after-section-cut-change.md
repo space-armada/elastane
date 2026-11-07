@@ -61,6 +61,9 @@ candidates. The same scan also flags whole pages whose files left the source. A 
 
 No migration tool is needed. The ingest path leaves no node that the scan cannot find, and lineage can link them.
 
+To retire one stray sub-chunk without a scan, use `elastane retire ids --layer ID --confirm ID`. `memory delete` refuses
+`ingest:` IDs. A retire is undone with `db gc revive`, as a scan's flag is.
+
 ## Pages written by an agent
 
 Pages that an agent wrote already used this cut. They are not affected.

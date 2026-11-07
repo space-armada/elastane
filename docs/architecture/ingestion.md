@@ -728,12 +728,15 @@ On the first run of a git source in a layer, the run checks whether its history
 was ingested before under another source. When `HEAD` descends from the last
 listed commit of another source, the run prints a note. The note says nothing
 was retired, that source's pages stay live, and that if it was renamed they
-still need retiring. A fork prints the same note, since it shares its
-upstream's history. The run retires nothing.
+can be retired with `elastane retire source`. A fork prints the same note,
+since it shares its upstream's history. The run retires nothing.
 
-There is no source-wide retire yet. Today a page's chunks are removed one at a
-time with `memory delete`, which takes one canonical ID (and `--layer` for a
-shared layer).
+An operator removes ingested content with `elastane retire`. The memory tools
+refuse every `ingest:` ID, so `memory delete` no longer does it. `retire page`
+removes every live section of one page. `retire ids` removes single nodes, such
+as an `ingest:commit:` node. `retire source` removes every chunk of one source in
+a layer, found by the source coordinates each chunk carries. See
+[`retire`](../reference.md#elastane-retire) for the caps and the undo.
 
 ## Stale and deleted source pages
 
@@ -861,9 +864,13 @@ A renamed source is not retired. If a repo gets a new `origin` or `--repo-name`,
 or a corpus gets a new name, the first run under the new name keys every page
 afresh. The old source's pages stay live until the operator retires them. A git
 run prints a note when its history was ingested before under another identity.
-A fork prints it too. A renamed corpus prints nothing. There is no
-source-wide retire yet. Today `memory delete` removes one chunk by canonical ID,
-with `--layer` for a shared layer.
+A fork prints it too. A renamed corpus prints nothing. Retire the old source
+with `elastane retire source --layer ID SOURCE`, on the database's host. It
+previews first, and `db gc revive` undoes it. A chunk written before source
+coordinates existed carries none, so a source retire skips it and reports the
+count. A commit node (`ingest:commit:`) is never matched by a source retire,
+because commit ingest records no source coordinates. Retire those nodes by ID
+with `retire ids`.
 
 ## Hooks and cron
 

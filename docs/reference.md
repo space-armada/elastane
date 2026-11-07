@@ -504,8 +504,9 @@ A node that is part of a page (an ID that starts with `ingest:doc:`, `wiki:page:
 or `page:`) and holds a binding decree is not synced. A decree on one page section
 would win its whole page and refuse every lower write to it. The run leaves the
 target's copy as it is and names each skipped node in its report, with the
-remedy: clear the decree at the source with `memory_clear_decree`. A later
-incremental sync then picks the node up. A node whose decree strength cannot be
+remedy: clear the decree at the source with `elastane memory clear-decree`. The
+[`db page-decrees`](#elastane-db-page-decrees) report lists every such decree. A
+later incremental sync then picks the node up. A node whose decree strength cannot be
 read is skipped the same way, and listed apart, with the remedy of fixing or
 clearing the decree at the source. An advisory decree on such a node is stripped
 on the way in, by a local sync and by a remote server alike, and the copy is
@@ -930,6 +931,36 @@ needed, and facts already materialized are untouched. See
 | `--auto` | `on` or `off`; `set` only |
 | `--format` | `text` (default) or `json`; `get` only |
 | `--instance` / `--db-dir` | Target a running server or a local database directory |
+
+### elastane db page-decrees
+
+List the decrees that sit on page-owned sections: IDs that start with
+`ingest:doc:`, `wiki:page:` or `page:`. No tool creates one now, so each is a
+leftover to clear. It is local-only: it opens the database directly, like
+`db materialize page-copies`. It deletes nothing.
+
+```
+elastane db page-decrees [NAME] (--layer ID | --all-layers) [--json]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Report a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Report every registered layer |
+| `--json` | Print an array with one object per decree: `layer`, `canonical_id`, `strength`, `page_key`, `visibility`, `remedy`, and `reason` when the page is undecidable |
+
+A decree on one section wins its whole page. When two layers each hold a page
+version with a decree, the more authoritative layer's version wins, and the other
+version is hidden. Each row says whether its decree is `shown` in the version a
+read chooses, `hidden` in one it does not, `undecidable` when the page has a
+decree whose strength cannot be read, or `no-page` when the ID forms no page. The
+choice is the one `page_get` and search make, taken across every layer even when
+`--layer` narrows the report.
+
+Hidden binding decrees come first. A binding decree in a hidden version still
+refuses a lower-layer upsert of its section, so those are the ones to clear. Each
+row ends with its remedy, `elastane memory clear-decree ID --layer ID`.
 
 ### elastane token create
 
@@ -1692,9 +1723,16 @@ elastane memory update ID [CONTENT] [--layer ID] [--type TYPE] [--actor NAME] \
 A request that changes nothing is a 400, and writes no version and no timeline
 entry. An empty `--metadata-json '{}'` counts as absent. Metadata keys, and
 `--remove-metadata` keys, go through the same server-written key check as an
-add. They are refused on an ID that starts with a reserved prefix (`ingest:`,
-`fact:`, `entity:`, `ref:`, `wiki:page:`, `page:`), because the pipeline that
-owns those nodes writes their metadata.
+add. They are refused on an ID that starts with a reserved prefix (`fact:`,
+`entity:`, `ref:`), because the pipeline that owns those nodes writes their
+metadata. Content and decree changes on those IDs stay allowed.
+
+An ID that starts with `ingest:`, `wiki:page:` or `page:` is refused whatever the
+update changes, with a 400. Ingestion, the page tools and the page path own those
+nodes, and a change made here would be undone by the next run or would leave a
+page that no write produced. The error names the owning path. Retire ingested
+content with [`retire`](#elastane-retire). Rewrite a wiki page with `page_put`.
+`memory clear-decree` stays allowed on all of them.
 
 An update scans its content and the final metadata for secrets, as an add does.
 When content is omitted, the stored body keeps its recorded hits only while the
@@ -1737,6 +1775,11 @@ elastane memory clear-decree ID [--layer ID] [--actor NAME]
 |------|-------------|
 | `--layer` | The layer whose copy to clear. Without it, the target is your writable layer's copy. If your writable layer does not hold the ID, the command is refused with a 409 that names the holders |
 
+Clearing stays allowed on every ID, including ingested and page IDs that
+`memory update` and `memory delete` refuse. A decree already on a page section
+needs this command to go. It is not an MCP tool, so an agent asks an operator to
+run it. [`db page-decrees`](#elastane-db-page-decrees) lists the decrees to clear.
+
 #### memory certify
 
 Mark a memory as reviewed and validated. Stamps or replaces the certification
@@ -1769,7 +1812,9 @@ elastane memory revoke-certification ID --layer ID
 
 #### memory delete
 
-Delete a single memory.
+Delete a single memory. An ID that starts with `ingest:`, `wiki:page:` or `page:`
+is refused with a 400 that names the path that owns its removal: [`retire`](#elastane-retire)
+for ingested content, and `page_delete` for a wiki page.
 
 ```
 elastane memory delete ID [--layer ID] [--actor NAME]
@@ -1781,18 +1826,24 @@ elastane memory delete ID [--layer ID] [--actor NAME]
 
 #### memory delete-all
 
-Delete all memories in scope. The dry-run mode (without `--confirm`) reports
-what would be deleted.
+Delete all memories in scope. Without `--confirm` the command previews: the
+server reports what the delete would remove, from the same layer and with the
+same exclusions as the delete itself.
 
 ```
 elastane memory delete-all [--layer ID] [--actor NAME] [--confirm]
 ```
 
-Sections of wiki pages written with `page_put` (IDs that start with `wiki:page:`)
-are left alone, and the dry-run does not list them. The reply counts them per
-prefix, as `excluded_by_prefix`. Remove a page with `page_delete`. Other page
-sections, such as `ingest:doc:`, are still deleted until the page model covers
-them.
+The delete acts on one layer: `--layer`, else your writable layer. The preview
+lists that layer only. It shows the first 1000 IDs and the full count, and says
+when the list is cut. An older server refuses the preview request instead of
+deleting.
+
+Nodes that a pipeline owns are left alone: IDs that start with `ingest:`
+(documents and commits), `wiki:page:` or `page:`. The preview does not list them.
+Both the preview and the delete count them per namespace, as `excluded_by_prefix`,
+and name the path that removes each kind. Retire ingested content with
+[`retire`](#elastane-retire). Remove a wiki page with `page_delete`.
 
 #### memory internalize
 
@@ -1825,8 +1876,8 @@ target layer and writes a derived summary memory.
 elastane memory summarize [--layer ID]
 ```
 
-Sections of wiki pages written with `page_put` are neither summarized nor
-retired. The reply counts them per prefix, as `excluded_by_prefix`.
+Nodes under `ingest:`, `wiki:page:` and `page:` are neither summarized nor
+retired. The reply counts them per namespace, as `excluded_by_prefix`.
 
 #### memory export
 
@@ -1894,6 +1945,65 @@ list, whose links are unknown until a full re-ingest.
 A target that no layer holds live still answers with the links that name its key.
 See [`page_backlinks`](architecture/mcp-tools.md#page_backlinks) for the statuses,
 the walk over renamed pages, and the cost of the scan.
+
+### elastane retire
+
+Remove ingested content that the memory tools refuse to delete. `memory update`
+and `memory delete` refuse every ID that starts with `ingest:`, so a page that
+was deleted or moved at its source, or a source ingested by mistake, is removed
+here. A retire soft-marks, as `db gc scan` does, so `db gc revive` undoes it. It
+previews unless `--confirm` is passed.
+
+```
+elastane retire page --layer ID [--confirm] PAGE_KEY
+elastane retire ids --layer ID [--confirm] ID...
+elastane retire source --layer ID [--confirm] [--force] SOURCE
+```
+
+Common flags:
+
+| Flag | Description |
+|------|-------------|
+| `--layer ID` | The layer that holds the content (required) |
+| `--confirm` | Retire for real. Without it the command lists what it would retire and changes nothing |
+| `--project PATH` | Instance resolution: project directory |
+| `--instance URI` | Instance resolution: explicit instance URI |
+| `--db-dir PATH` | A local database directory, instead of an instance |
+
+| Target | What it retires |
+|--------|-----------------|
+| `page PAGE_KEY` | Every live section of one ingested page, such as `ingest:doc:docs:guide.md`. A section ID is refused, and the error names its page key |
+| `ids ID...` | Single nodes under `ingest:`, such as a section or an `ingest:commit:` node. Every ID must have a live copy in the layer, or nothing is retired |
+| `source SOURCE` | Every ingested chunk of one source in the layer, in the printed form `db gc scan --force-source` takes, such as `@repo/github.com/org/web`. Local only |
+
+A `page` or `ids` retire runs against a local database or a remote instance. A
+local instance opens the database directly. A remote instance calls
+`POST /admin/retire` with an admin token. That endpoint marks at most 1000 nodes
+per call, and refuses a larger target with the count. It is a destructive write
+on the token's surface, bounded by the call size and by the soft mark. It has no
+source target. `source` is bulk work, so it runs on the database's host and
+refuses a remote instance.
+
+A `source` retire is held to the layer cap that `db gc scan` uses. It refuses to
+retire more than 10% of the layer's live nodes, rounded up, unless `--force` is
+passed. A chunk with no source coordinates cannot be attributed to a source. It
+is not retired. Commit nodes (`ingest:commit:`) are never matched, because commit
+ingest records no source coordinates. The command reports how many of each there
+are. Retire both by ID with `retire ids`.
+
+Wiki pages are not retired here. Remove one with `page_delete` and bring it back
+with `page_restore`. `db gc revive` refuses wiki pages, so a retire there would
+have no undo. A `page:` ID has nothing to retire, since nothing writes one.
+
+The audit actor is `retire:` and the verified operator identity, such as
+`retire:alice@corp.com`. A retire is never recorded under a `system:gc:` actor, so
+a deliberate removal stays apart from the drift GC flags. Every node of one call
+gets one retire time. Undo a retire on the database's host with
+`elastane db gc revive --layer ID ID...`. No remote undo exists.
+
+A retire removes nodes the next ingest of the same source writes again. To keep a
+page gone, remove it at the source first. See
+[architecture/ingestion.md](architecture/ingestion.md#deletion-detection).
 
 ### elastane graph
 

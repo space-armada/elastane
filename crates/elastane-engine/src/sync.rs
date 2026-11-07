@@ -175,13 +175,13 @@ pub fn page_decree_refusal(subgraph: &Subgraph) -> Option<PageDecreeRefusal> {
 
 /// What an operator does about a skipped page-owned node whose decree cannot be read.
 pub const PAGE_DECREE_MALFORMED_REMEDY: &str =
-    "fix the `_decree_strength` at the source, or clear the decree with `memory_clear_decree`";
+    "fix the `_decree_strength` at the source, or clear the decree with `elastane memory clear-decree`";
 
 /// What an operator does about a skipped page-owned node with a binding decree.
 ///
 /// A decree on a page section wins the whole page and refuses every lower write to it. Clearing the decree at the
 /// source is itself a change, so a later incremental sync picks the node up.
-pub const PAGE_DECREE_SKIP_REMEDY: &str = "clear the decree at the source with `memory_clear_decree`, and see the legacy-decree report for every page section that holds one";
+pub const PAGE_DECREE_SKIP_REMEDY: &str = "clear the decree at the source with `elastane memory clear-decree`, and list every page section that holds one with `elastane db page-decrees`";
 
 struct SyncCandidate {
     subgraph: Subgraph,

@@ -515,19 +515,25 @@ holder and names any copy that a read prefers over the one written.
 | `remove_metadata` | no | Keys to remove, written as in `metadata` (without the `meta.` prefix). A key may not also appear in `metadata` |
 | `layer` | no | The layer whose copy to update |
 
-Metadata cannot be changed on an ID that starts with `ingest:`, `fact:`,
-`entity:`, `ref:`, `wiki:page:` or `page:`.
+Metadata cannot be changed on an ID that starts with `fact:`, `entity:` or
+`ref:`. Their content and decree can change.
 
-An update of a `wiki:page:` ID is refused outright, whatever it changes. A page
-is a set of sections that change together, so one section changed alone leaves
-a page that no write produced. Rewrite the page with [`page_put`](#page_put).
-`memory_clear_decree` still works on such an ID.
+An update of an ID that starts with `ingest:`, `wiki:page:` or `page:` is refused
+outright, whatever it changes. A pipeline owns those nodes: ingestion writes
+`ingest:` nodes, the page tools write `wiki:page:` nodes, and nothing writes
+`page:` nodes yet. A change made here would be undone by the next run. A page is
+also a set of sections that change together, so one section changed alone leaves
+a page that no write produced. The error names the path that owns the change.
+Rewrite a wiki page with [`page_put`](#page_put). An operator retires ingested
+content with `elastane retire`. `memory_clear_decree` is not an MCP tool, but
+`elastane memory clear-decree` still works on such an ID.
 
 #### `memory_delete`
 
-Delete a single memory. Same write-authorization rules as `memory_update`. A
-`wiki:page:` ID is refused, for the same reason. Remove a page with
-[`page_delete`](#page_delete).
+Delete a single memory. Same write-authorization rules as `memory_update`. An ID
+that starts with `ingest:`, `wiki:page:` or `page:` is refused, for the same
+reason. Remove a wiki page with [`page_delete`](#page_delete). An operator retires
+ingested content with `elastane retire`.
 
 Delete targets your writable layer's copy. If that layer does not hold the ID,
 the delete is refused and names the layers that do. It never falls back to
@@ -544,9 +550,12 @@ copy. Pass `layer` to delete a copy elsewhere.
 Delete every memory in scope. Defaults to the user's writable layer; an
 explicit `layer` override is checked the same way as a single delete.
 
-Sections of wiki pages written with `page_put` (IDs that start with `wiki:page:`)
-are left alone. The reply counts them per prefix, so a caller sees what stayed.
-Remove a page with `page_delete`.
+Nodes under `ingest:`, `wiki:page:` and `page:` are left alone, since a pipeline
+owns them. The reply counts them per namespace (`ingest:doc:`, `ingest:commit:`,
+`wiki:page:`, `page:`), so a caller sees what stayed, and names the path that
+removes each kind: `page_delete` for a wiki page, and an operator's
+`elastane retire` for ingested content. The CLI previews the call with a
+server-side dry run, which the MCP tool does not expose.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -556,8 +565,8 @@ Remove a page with `page_delete`.
 
 LLM-driven compaction of a single layer. Reads every memory in the target
 layer, extracts key facts, and replaces the originals with summarized
-versions. Sections of wiki pages written with `page_put` are neither read nor
-replaced, and the reply counts them per prefix.
+versions. Nodes under `ingest:`, `wiki:page:` and `page:` are neither read nor
+replaced, and the reply counts them per namespace.
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|

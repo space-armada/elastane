@@ -258,7 +258,10 @@ used `--branch` or `--target-tier` shows it in `elastane ingest-runs`.
   and the request must set `presence: true`. `force_sources` without it
   returns 400. The fields are in
   [reference.md](../reference.md#elastane-db-gc-scan). A renamed repo or corpus keeps
-  its old pages live until the operator retires them. See
+  its old pages live until the operator retires them with
+  `elastane retire source --layer ID SOURCE` on the database's host. A remote
+  operator retires a page at a time with `elastane retire page`, which calls
+  `POST /admin/retire` with the admin token. See
   [architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
 - **`secret detected: …` errors.** The server runs the secret scanner
   before the pre-embed batch call; under the default `reject` policy,

@@ -302,7 +302,8 @@ pub(crate) enum MemoryAction {
         instance: Option<String>,
     },
 
-    /// Update an existing memory. Metadata keys merge: only the keys named change.
+    /// Update an existing memory. Metadata keys merge: only the keys named change. An ingested or page ID
+    /// (`ingest:`, `wiki:page:`, `page:`) is refused: ingestion and the page tools own those nodes.
     Update {
         /// Canonical ID of the memory to update.
         id: String,
@@ -429,7 +430,8 @@ pub(crate) enum MemoryAction {
         instance: Option<String>,
     },
 
-    /// Delete a single memory by canonical ID.
+    /// Delete a single memory by canonical ID. An ingested or page ID (`ingest:`, `wiki:page:`, `page:`) is
+    /// refused. Retire ingested content with `elastane retire`.
     Delete {
         /// Canonical ID of the memory to delete.
         id: String,
@@ -455,7 +457,8 @@ pub(crate) enum MemoryAction {
         instance: Option<String>,
     },
 
-    /// Delete all memories in scope. Requires --confirm to execute.
+    /// Delete all memories in scope. Requires --confirm to execute. Without it, the server previews the delete.
+    /// Ingested and page nodes (`ingest:`, `wiki:page:`, `page:`) are left alone and counted.
     DeleteAll {
         /// Actor performing the delete (defaults to system username).
         #[arg(long)]
@@ -543,7 +546,8 @@ pub(crate) enum MemoryAction {
         instance: Option<String>,
     },
 
-    /// Trigger LLM-driven summarization/compaction of memories.
+    /// Trigger LLM-driven summarization/compaction of memories. Ingested and page nodes (`ingest:`,
+    /// `wiki:page:`, `page:`) are neither read nor replaced.
     Summarize {
         /// Target layer for summarization.
         #[arg(long)]
@@ -1556,10 +1560,11 @@ async fn cmd_delete(
     Ok(())
 }
 
-/// Says how many nodes a layer-wide call left alone because a page owns them.
+/// Says how many nodes a layer-wide call left alone because a pipeline owns them, and what removes each kind.
 fn print_excluded(excluded_by_prefix: &std::collections::BTreeMap<String, usize>) {
     for (prefix, count) in excluded_by_prefix {
-        println!("Left alone:       {count} under {prefix} (remove a page with `page_delete`)");
+        let remedy = elastane_core::memory_tool_refusal(prefix).map_or("", |r| r.remedy);
+        println!("Left alone:       {count} under {prefix}. {remedy}");
     }
 }
 
@@ -1574,65 +1579,51 @@ async fn cmd_delete_all(
     let layer_id = parse_layer(layer, "--layer")?;
 
     if !confirm {
-        // Dry-run: show what would be deleted via memory list.
-        let request = MemoryListRequest {
-            layer_id: layer_id.clone(),
-            limit: Some(1000),
-            after: None,
-            after_layer: None,
-            filter: None,
+        // The server previews with the same layer and the same exclusions as the apply, so the two agree. It never
+        // attributes a preview, so a missing actor does not stop one.
+        let request = MemoryDeleteAllRequest {
+            actor: actor.unwrap_or_else(|| "preview".to_owned()),
+            layer_id,
+            dry_run: true,
         };
-        let bytes = post_json(transport, "/memory/list", &request, session_id)
+        let bytes = post_json(transport, "/memory/delete-all", &request, session_id)
             .await
             .map_err(|msg| CliError::Server { reason: msg })?;
-        let mut response: MemoryListResponse = parse_response(&bytes)?;
-        // The delete leaves wiki page sections alone, so the preview must not list them.
-        let listed = response.memories.len();
-        response
-            .memories
-            .retain(|m| !m.canonical_id.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX));
-        let left_alone = listed - response.memories.len();
+        let response: MemoryDeleteAllResponse = parse_response(&bytes)?;
 
         match output {
             OutputFormat::Json => print_json(&response),
             OutputFormat::Jsonl => {
-                for m in &response.memories {
-                    print_json_line(m);
+                for id in &response.would_delete_ids {
+                    print_json_line(id);
                 }
             }
             OutputFormat::Table => {
-                let headers = &["ID", "LAYER", "TYPE", "CONTENT"];
-                let rows: Vec<Vec<String>> = response
-                    .memories
-                    .iter()
-                    .map(|m| {
-                        vec![
-                            m.canonical_id.clone(),
-                            m.source_layer.as_str().to_owned(),
-                            m.memory_type.as_deref().unwrap_or("-").to_owned(),
-                            truncate(&m.content, 60),
-                        ]
-                    })
-                    .collect();
-                print_table(headers, &rows);
+                let rows: Vec<Vec<String>> = response.would_delete_ids.iter().map(|id| vec![id.clone()]).collect();
+                print_table(&["ID"], &rows);
+                let layer = response.layer_id.as_ref().map_or("-", |l| l.as_str());
                 eprintln!(
-                    "\nWould delete {} of {} total. Pass --confirm to delete.",
-                    response.memories.len(),
-                    response.total_count,
+                    "\nWould delete {} from layer {layer}. Pass --confirm to delete.",
+                    response.would_delete_count,
                 );
-                if left_alone > 0 {
+                if response.would_delete_truncated {
                     eprintln!(
-                        "{left_alone} wiki page sections are not listed. Memory delete-all leaves them alone. \
-                        Remove a page with `page_delete`."
+                        "The list shows the first {} IDs. The count is complete.",
+                        response.would_delete_ids.len()
                     );
                 }
+                print_excluded(&response.excluded_by_prefix);
             }
         }
         return Ok(());
     }
 
     let actor = resolve_actor(actor)?;
-    let request = MemoryDeleteAllRequest { actor, layer_id };
+    let request = MemoryDeleteAllRequest {
+        actor,
+        layer_id,
+        dry_run: false,
+    };
     let bytes = post_json(transport, "/memory/delete-all", &request, session_id)
         .await
         .map_err(|msg| CliError::Server { reason: msg })?;

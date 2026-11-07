@@ -254,9 +254,9 @@ Your agent now has the following MCP tools available:
 - `memory_add` — store a new memory in the writable layer
 - `memory_add_batch` — bulk add multiple memories in one call
 - `memory_extract` — retrieve a single memory by ID
-- `memory_update` — change the content, metadata keys or type of an existing memory
-- `memory_delete` — delete a single memory by ID
-- `memory_delete_all` — delete all memories in scope (requires explicit confirm)
+- `memory_update` — change the content, metadata keys or type of an existing memory. It refuses ingested and page IDs (`ingest:`, `wiki:page:`, `page:`)
+- `memory_delete` — delete a single memory by ID. It refuses the same IDs. An operator retires ingested content with `elastane retire`
+- `memory_delete_all` — delete all memories in scope, except the ingested and page nodes it counts and leaves alone
 - `memory_list` — paginated list of memories
 - `page_list` — list pages, from ingested documents and from agents
 - `page_get` — read a whole page, or one section, from a single layer

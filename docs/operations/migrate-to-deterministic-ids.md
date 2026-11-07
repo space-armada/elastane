@@ -186,13 +186,20 @@ argument; `xargs -n1` invokes it once per line. Pass `--layer`. Without it,
 delete targets your own writable layer and refuses when that layer does not hold
 the ID.
 
+The legacy IDs are bare UUIDs, which `memory delete` accepts. It refuses an ID
+that starts with `ingest:`, because ingestion owns those nodes. If a line in the
+file starts with `ingest:`, it belongs in `/tmp/new-ids.txt`. Retire such a node
+with `elastane retire ids --layer "$LAYER" --confirm ID...` instead.
+
 ### Wholesale
 
 Use this only when `LAYER` is dedicated to ingest content (the new-ID
 file from step 3 plus the legacy file together account for every memory
-in the layer). It is faster but destroys any non-ingest content in the
-layer. Sections of wiki pages written with `page_put` are the exception: the
-call leaves them alone and counts them in its reply.
+in the layer). It is faster but destroys every other memory in the layer,
+including notes from `/memory/add`. Nodes that a pipeline owns are the
+exception: IDs that start with `ingest:`, `wiki:page:` or `page:`. The call
+leaves them alone and counts them in its reply. It deletes the legacy nodes and
+no new-format node.
 
 Dry-run:
 
@@ -200,7 +207,8 @@ Dry-run:
 elastane memory delete-all --layer "$LAYER"
 ```
 
-(without `--confirm`, this prints what would be deleted)
+(without `--confirm`, the server lists what would be deleted from that layer,
+and counts what it would leave alone)
 
 Apply:
 

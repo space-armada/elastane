@@ -66,6 +66,18 @@ authority (while keeping the knowledge) with `elastane memory clear-decree`. The
 full decree lifecycle, resolution behavior, and audit trail are in
 [architecture/access-control.md](../architecture/access-control.md).
 
+Decrees belong on memories you write, not on ingested documents or pages. `memory
+update` refuses an ingested or page ID, so a decree cannot be added to one now. A
+decree that an ingested section already carries stays, and `elastane memory
+clear-decree` removes it. `elastane db page-decrees` lists them.
+
+Ingested content leaves the central database through `elastane retire`, not
+through `memory delete`, which refuses `ingest:` IDs. A page whose source file
+was deleted is flagged by `elastane db gc scan`. A page ingested by mistake is
+retired with `elastane retire page`, and a whole source with `elastane retire
+source`. The first runs against a remote instance with an admin token. The
+second runs on the database's host.
+
 ## 3. Push local knowledge up (local → central)
 
 A developer's local user layer accumulates project knowledge over time. Sync

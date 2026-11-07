@@ -148,8 +148,9 @@ pub(crate) fn announce_earlier_identities(source: &str, earlier: &[String]) {
     for old in earlier {
         eprintln!(
             "note: this history was ingested before as `{old}`, and `{source}` is new in this layer. Nothing was \
-             retired, and the pages of `{old}` stay live. If that source was renamed, its old pages still need \
-             retiring"
+             retired, and the pages of `{old}` stay live. If that source was renamed, retire its old pages with \
+             `elastane retire source --layer <layer> '{old}'` on the database's host. A source retire never matches \
+             commit nodes (`ingest:commit:`). Retire those with `elastane retire ids`"
         );
     }
 }

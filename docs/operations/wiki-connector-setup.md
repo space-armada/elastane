@@ -340,6 +340,11 @@ listing still omits it. A remote operator uses `POST /admin/gc/scan` with
 fields are in [reference.md](../reference.md#elastane-db-gc-scan). See
 [architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
 
+A page that the scan will not flag, such as one ingested from the wrong space, is
+retired by hand. `memory delete` refuses `ingest:` IDs. Use `elastane retire page`
+for one page, or `elastane retire source` for the whole source on the database's
+host. See [reference.md](../reference.md#elastane-retire).
+
 ## Out-of-tree connectors: `--from-json`
 
 To ingest from a source Elastane has no in-tree connector for, emit the

@@ -41,19 +41,21 @@ fn reserved_prefix_list() -> String {
         .join(", ")
 }
 
-/// Refuses a change to a section of an agent-written page through a memory tool.
+/// Refuses a change to a node that a pipeline owns, through a memory tool.
 ///
-/// A page is a set of sections that change together. One section changed on its own leaves a page that no write
-/// produced, and the next `page_put` rewrites it from a text that never held that section. The page tools are the only
-/// writers. `memory_clear_decree` is not a memory change in this sense, and does not call this.
-pub(crate) fn refuse_wiki_page_section(canonical_id: &str, tool: &str) -> Result<(), IngestError> {
-    if canonical_id.starts_with(elastane_core::WIKI_PAGE_ID_PREFIX) {
-        return Err(IngestError::Invalid(format!(
-            "`{canonical_id}` is a section of a wiki page, and `{tool}` does not change wiki pages. \
-            Rewrite the page with `page_put`, or remove it with `page_delete`"
-        )));
+/// Ingest, the page tools and the page-unit path each write their nodes themselves. A memory tool that changed one
+/// would be undone by the pipeline's next run. For a page it would also leave a text that no write produced, because
+/// a page is a set of sections that change together. The error names the path that owns removal.
+///
+/// `memory_clear_decree` is not a memory change in this sense, and does not call this.
+pub(crate) fn refuse_pipeline_owned_id(canonical_id: &str, tool: &str) -> Result<(), IngestError> {
+    match elastane_core::memory_tool_refusal(canonical_id) {
+        Some(refusal) => Err(IngestError::Invalid(format!(
+            "`{canonical_id}` is {}, and `{tool}` does not change it. {}",
+            refusal.owner, refusal.remedy
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Refuses a `write_revision` newer than this build speaks.
@@ -472,13 +474,13 @@ pub(crate) struct UpdatePlan {
 
 /// Validates the shape of an update request, before any lookup or scan.
 ///
-/// It refuses a revision this server does not know, a wiki page section, a request that changes nothing, a
-/// server-written key in `metadata` or `remove_metadata`, a key named in both, and metadata changes
-/// on an ID with a reserved prefix. An empty `metadata` map or `remove_metadata` list counts as
-/// absent.
+/// It refuses a revision this server does not know, an ID that a pipeline owns (`ingest:`, `wiki:page:` and
+/// `page:`), a request that changes nothing, a server-written key in `metadata` or `remove_metadata`, a key named in
+/// both, and metadata changes on an ID with any other reserved prefix. An empty `metadata` map or
+/// `remove_metadata` list counts as absent.
 pub(crate) fn plan_update(request: &MemoryUpdateRequest) -> Result<UpdatePlan, IngestError> {
     check_write_revision(Some(request.write_revision))?;
-    refuse_wiki_page_section(&request.canonical_id, "memory_update")?;
+    refuse_pipeline_owned_id(&request.canonical_id, "memory_update")?;
 
     let set_keys: HashMap<String, serde_json::Value> = request.metadata.clone().unwrap_or_default();
     let remove_keys: Vec<String> = request.remove_metadata.clone().unwrap_or_default();
@@ -1739,10 +1741,10 @@ mod tests {
 
     #[test]
     fn update_refuses_metadata_changes_on_reserved_ids_but_not_content() {
-        // A wiki page section is refused whatever the update changes. The next test covers it.
+        // A pipeline-owned ID is refused whatever the update changes. The next tests cover it.
         for prefix in RESERVED_CANONICAL_ID_PREFIXES
             .iter()
-            .filter(|p| **p != elastane_core::WIKI_PAGE_ID_PREFIX)
+            .filter(|p| !elastane_core::is_memory_tool_refused_id(p))
         {
             let id = format!("{prefix}x");
             let mut request = update_request(&id);
@@ -1776,13 +1778,45 @@ mod tests {
                 "{err}"
             );
         }
-        // Only the wiki namespace is refused here. Ingested sections keep the narrower rule.
-        let mut request = update_request("ingest:doc:docs:g.md:s");
-        request.content = Some("edit".to_owned());
-        plan_update(&request).unwrap();
-        assert!(refuse_wiki_page_section("wiki:page:x:y", "memory_delete").is_err());
-        assert!(refuse_wiki_page_section("wiki:other", "memory_delete").is_ok());
-        assert!(refuse_wiki_page_section("notes:wiki:page:x", "memory_delete").is_ok());
+        assert!(refuse_pipeline_owned_id("wiki:page:x:y", "memory_delete").is_err());
+        assert!(refuse_pipeline_owned_id("wiki:other", "memory_delete").is_ok());
+        assert!(refuse_pipeline_owned_id("notes:wiki:page:x", "memory_delete").is_ok());
+    }
+
+    #[test]
+    fn update_refuses_every_change_to_an_ingested_or_page_node_and_names_the_owning_path() {
+        for (id, owning_path) in [
+            ("ingest:doc:docs:g.md:s", "elastane retire page"),
+            ("ingest:doc:docs:g.md:s#a1b2c3d4", "elastane retire ids"),
+            ("ingest:commit:repo:abc123", "elastane retire ids"),
+            ("page:x", "nothing writes"),
+        ] {
+            for change in [
+                |r: &mut MemoryUpdateRequest| r.content = Some("edit".to_owned()),
+                |r: &mut MemoryUpdateRequest| r.memory_type = Some("episodic".to_owned()),
+                |r: &mut MemoryUpdateRequest| r.decree_strength = Some("binding".to_owned()),
+                |r: &mut MemoryUpdateRequest| r.metadata = Some([("k".to_owned(), serde_json::json!(1))].into()),
+                |r: &mut MemoryUpdateRequest| r.remove_metadata = Some(vec!["k".to_owned()]),
+            ] {
+                let mut request = update_request(id);
+                change(&mut request);
+                let err = update_err(&request);
+                assert!(
+                    err.contains(id) && err.contains("memory_update") && err.contains(owning_path),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_still_changes_facts_entities_and_refs() {
+        for id in ["fact:layer:abc", "entity:abc", "ref:abc"] {
+            let mut request = update_request(id);
+            request.content = Some("edit".to_owned());
+            request.decree_strength = Some("advisory".to_owned());
+            plan_update(&request).unwrap();
+        }
     }
 
     #[test]
@@ -1790,8 +1824,8 @@ mod tests {
         let mut existing = existing_node();
         existing.insert("body_offset".into(), s("12"));
 
-        // The offset points into the replaced text, so it goes, even on a reserved ID.
-        let mut request = update_request("ingest:doc:docs:g.md:s");
+        // The offset points into the replaced text, so it goes.
+        let mut request = update_request("notes:a");
         request.content = Some("replacement".to_owned());
         let merged = merge_caller_metadata(&existing, &plan_update(&request).unwrap());
         assert!(!merged.contains_key("body_offset"));

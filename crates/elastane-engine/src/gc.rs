@@ -196,10 +196,6 @@ pub struct OrphanMarkResult {
 /// or emit per-node logging — the threshold gate, dry-run, and structured
 /// stderr output are operator-UX concerns layered on top by callers.
 pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result<OrphanMarkResult> {
-    let layer_id_str = scan.layer_id.as_str();
-    let mut marked: u64 = 0;
-    let mut already_retired: u64 = 0;
-
     // A presence candidate lists every chunk of its page, so one the high-water pass also flags is marked once.
     let high_water: std::collections::HashSet<&str> = scan.candidates.iter().map(|c| c.canonical_id.as_str()).collect();
     let ids = scan.candidates.iter().map(|c| c.canonical_id.as_str()).chain(
@@ -208,20 +204,45 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
             .map(|c| c.canonical_id.as_str())
             .filter(|id| !high_water.contains(id)),
     );
+    retire_nodes(stack, &scan.layer_id, ids, GC_ORPHAN_SCAN_ACTOR, None)
+}
+
+/// Soft-marks `ids` in `layer_id` under `actor`, stamping every `retired_at` with one `write_time`.
+///
+/// This is the marking step of a deliberate retire. It is the same primitive GC marks with, so the nodes it retires are
+/// revived by `db gc revive`, and each retire keeps to the per-copy rule: only the live copy of an ID is stamped. The
+/// caller picks the actor, which keeps a deliberate retire apart from GC's ingestion-drift marks in the timeline. A
+/// timeline records that actor only when `stack` has one attached.
+///
+/// An ID with no live copy is counted in `already_retired` and records nothing.
+pub fn retire_nodes<'a>(
+    stack: &LayerStack,
+    layer_id: &LayerId,
+    ids: impl IntoIterator<Item = &'a str>,
+    actor: &str,
+    write_time: Option<i64>,
+) -> Result<OrphanMarkResult> {
+    let mut marked: u64 = 0;
+    let mut already_retired: u64 = 0;
     for canonical_id in ids {
-        let removed = stack.remove_node(layer_id_str, canonical_id, GC_ORPHAN_SCAN_ACTOR)?;
-        if removed {
+        if stack.remove_node_at(layer_id.as_str(), canonical_id, actor, write_time)? {
             marked += 1;
         } else {
             already_retired += 1;
         }
     }
-
     Ok(OrphanMarkResult {
-        layer_id: scan.layer_id.clone(),
+        layer_id: layer_id.clone(),
         marked,
         already_retired,
     })
+}
+
+/// The most live nodes one pass may mark in a layer before the pass needs `--force`: `ceil(live × 10%)`.
+///
+/// GC's scan precomputes the same cap for its high-water candidates, and a source-wide retire gates on it as well.
+pub fn layer_mark_cap(total_live_nodes: u64) -> u64 {
+    compute_threshold_cap(total_live_nodes, OrphanScanConfig::default().threshold_fraction)
 }
 
 /// What one scan-and-mark pass was asked to do.
