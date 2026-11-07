@@ -1971,6 +1971,10 @@ pub struct MemorySummarizeResponse {
     /// Nodes the call left alone because a pipeline owns them, per ID namespace. Absent when none were left.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub excluded_by_prefix: BTreeMap<String, usize>,
+    /// Memories left live because they carry a decree, or a decree strength the server cannot read. They are neither
+    /// summarized nor retired. Absent when none were left.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub excluded_decreed: usize,
 }
 
 impl MemorySummarizeResponse {

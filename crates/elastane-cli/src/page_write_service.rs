@@ -728,12 +728,10 @@ impl PageCopy {
     }
 }
 
-/// Every copy of one page in one layer, and the layer's latest page write time.
+/// Every copy of one page in one layer.
 #[derive(Debug, Clone)]
 pub(crate) struct PageCopies {
     pub copies: Vec<PageCopy>,
-    /// The latest `inserted_at` or `retired_at` on any `wiki:page:` copy in the layer, of any page.
-    pub layer_last_write: Option<i64>,
 }
 
 impl PageCopies {
@@ -745,13 +743,16 @@ impl PageCopies {
     pub(crate) fn current_token(&self) -> String {
         version_token(self.live())
     }
+}
 
-    /// The write time of the next page write in the layer: the clock, or one past the layer's last write when the clock
-    /// is not past it. Write times are strictly increasing per layer, so a page version is the set live at one of them.
-    fn next_write_time(&self) -> i64 {
-        self.layer_last_write
-            .map_or_else(now_epoch_millis, |last| now_epoch_millis().max(last + 1))
-    }
+/// The write time of the next page write in the layer: the clock, or one past the layer's last write when the clock is
+/// not past it. Write times are strictly increasing per layer, so a page version is the set live at one of them.
+///
+/// The last write is the latest stamp on any node of the layer, not only on a page copy. A summarize stamps plain
+/// memories with its write time and keys its audit events by it. A page write at the same time would key its events the
+/// same way, and the timeline copy would skip them.
+fn next_write_time(layer: &dyn Layer) -> Result<i64, PageWriteError> {
+    layer.next_layer_write_time().map_err(storage)
 }
 
 /// Reads the copies of `page_key` in `layer`, retired ones included.
@@ -774,16 +775,14 @@ fn load_copies(layer: &dyn Layer, page_key: &str, with_payload: bool) -> Result<
         "hi".to_owned(),
         Value::String(format!("{}{}", &WIKI_PAGE_ID_PREFIX[..WIKI_PAGE_ID_PREFIX.len() - 1], ";").into()),
     );
-    let stamps = layer
+    let listed = layer
         .execute_query_with_params(
-            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi \
-             RETURN n.canonical_id, n.inserted_at, n.retired_at",
+            "MATCH (n:Memory) WHERE n.canonical_id >= $lo AND n.canonical_id < $hi RETURN n.canonical_id",
             params,
         )
         .map_err(storage)?;
-    let mut layer_last_write: Option<i64> = None;
     let mut ids: BTreeSet<String> = BTreeSet::new();
-    for row in stamps.rows() {
+    for row in listed.rows() {
         let Some(Value::String(id)) = row.first() else {
             continue;
         };
@@ -792,11 +791,6 @@ fn load_copies(layer: &dyn Layer, page_key: &str, with_payload: bool) -> Result<
         };
         if parsed.namespace != PageNamespace::WikiPage {
             continue;
-        }
-        for value in row.iter().skip(1) {
-            if let Value::Int64(at) = value {
-                layer_last_write = Some(layer_last_write.map_or(*at, |last| last.max(*at)));
-            }
         }
         if parsed.page_key == page_key {
             ids.insert(id.to_string());
@@ -820,10 +814,7 @@ fn load_copies(layer: &dyn Layer, page_key: &str, with_payload: bool) -> Result<
             }
         }
     }
-    Ok(PageCopies {
-        copies,
-        layer_last_write,
-    })
+    Ok(PageCopies { copies })
 }
 
 /// Reads one stored copy of a section from its properties.
@@ -1411,7 +1402,7 @@ fn commit_prepared_page(
         }
     }
 
-    let write_time = before.next_write_time();
+    let write_time = next_write_time(target_layer(target)?)?;
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
 
@@ -1685,10 +1676,7 @@ pub(crate) fn commit_page_delete(
     check_expected_version("deleting", &page_key, expected_version, false)?;
     let before = match target.stack.get_layer(target.layer_id) {
         Some(layer) => load_page_copies(layer, &page_key)?,
-        None => PageCopies {
-            copies: Vec::new(),
-            layer_last_write: None,
-        },
+        None => PageCopies { copies: Vec::new() },
     };
     let live: Vec<&PageCopy> = before.live().collect();
 
@@ -1728,7 +1716,7 @@ pub(crate) fn commit_page_delete(
     }
     check_instances_unambiguous(&page_key, &before.copies)?;
 
-    let write_time = before.next_write_time();
+    let write_time = next_write_time(target_layer(target)?)?;
     let mut retired = Vec::with_capacity(live.len());
     let layer_id = write_target.layer_id;
     let actor = write_target.actor;
@@ -2358,7 +2346,7 @@ pub(crate) fn commit_page_rename(
         })?);
     }
 
-    let write_time = old.next_write_time();
+    let write_time = next_write_time(target_layer(target)?)?;
     let now_ms = now_epoch_millis();
     let non_diffable = non_diffable_keys();
     let layer_id = write_target.layer_id;
@@ -3579,27 +3567,30 @@ mod tests {
         assert_eq!(stamped_now.iter().filter(|id| id.ends_with(":c")).count(), 1);
     }
 
-    #[test]
-    fn the_copy_scan_reads_wiki_page_ids_only() {
-        let stack = stack();
-        let layer = stack.get_layer(LAYER).unwrap();
+    #[tokio::test]
+    async fn the_copy_scan_reads_wiki_page_ids_only_and_the_write_time_follows_every_stamp() {
+        let mut stack = stack();
         let far = now_epoch_millis() + 9_000_000;
-        for (id, at) in [
-            ("wiki:page:q:a", 100),
-            ("wiki:page:q:b#abcd1234", 200),
-            ("wiki:other:z", far),
-            ("wiki:pagf:z", far),
-            ("wiki:page;z", far),
-            ("ingest:doc:d:f.md:a", far),
-        ] {
-            let mut props = HashMap::new();
-            props.insert("canonical_id".to_owned(), Value::String(id.into()));
-            props.insert("body".to_owned(), Value::String("x".into()));
-            layer.insert_node_at("Memory", props, Some(at)).unwrap();
+        {
+            let layer = stack.get_layer(LAYER).unwrap();
+            for (id, at) in [
+                ("wiki:page:q:a", 100),
+                ("wiki:page:q:b#abcd1234", 200),
+                ("wiki:other:z", far),
+                ("wiki:pagf:z", far),
+                ("wiki:page;z", far),
+                ("ingest:doc:d:f.md:a", far),
+            ] {
+                let mut props = HashMap::new();
+                props.insert("canonical_id".to_owned(), Value::String(id.into()));
+                props.insert("body".to_owned(), Value::String("x".into()));
+                layer.insert_node_at("Memory", props, Some(at)).unwrap();
+            }
+            let copies = load_page_copies(layer, "wiki:page:q").unwrap();
+            assert_eq!(copies.copies.len(), 2);
         }
-        let copies = load_page_copies(layer, "wiki:page:q").unwrap();
-        assert_eq!(copies.copies.len(), 2);
-        assert_eq!(copies.layer_last_write, Some(200));
+        let outcome = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.write_time, Some(far + 1));
     }
 
     #[tokio::test]
@@ -3629,6 +3620,24 @@ mod tests {
         let future = now_epoch_millis() + 3_600_000;
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String("wiki:page:other:a".into()));
+        props.insert("body".to_owned(), Value::String("x".into()));
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .insert_node_at("Memory", props, Some(future))
+            .unwrap();
+        let outcome = put(&mut stack, "p", SIMPLE, ABSENT_VERSION).await.unwrap();
+        assert_eq!(outcome.write_time, Some(future + 1));
+    }
+
+    /// A summarize stamps plain memories with its write time and keys its audit events by it. A page write at or
+    /// below that time would key its events the same way, and the timeline copy would skip them.
+    #[tokio::test]
+    async fn a_layer_stamped_by_a_non_page_write_still_gets_a_later_page_write_time() {
+        let mut stack = stack();
+        let future = now_epoch_millis() + 3_600_000;
+        let mut props = HashMap::new();
+        props.insert("canonical_id".to_owned(), Value::String("plain-note".into()));
         props.insert("body".to_owned(), Value::String("x".into()));
         stack
             .get_layer(LAYER)

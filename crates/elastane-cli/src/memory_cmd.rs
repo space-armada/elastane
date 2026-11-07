@@ -1834,6 +1834,13 @@ async fn cmd_summarize(
             println!("Original count:   {}", response.original_count);
             println!("Summarized count: {}", response.summarized_count);
             print_excluded(&response.excluded_by_prefix);
+            if response.excluded_decreed > 0 {
+                println!(
+                    "Left live:        {} with a decree, or a decree strength the server cannot read. \
+                     `memory clear-decree` makes a node summarizable.",
+                    response.excluded_decreed
+                );
+            }
         }
     }
     Ok(())

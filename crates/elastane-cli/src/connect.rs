@@ -612,7 +612,7 @@ fn memory_stats_tool_definition() -> serde_json::Value {
 fn memory_summarize_tool_definition() -> serde_json::Value {
     serde_json::json!({
         "name": "memory_summarize",
-        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions. Nodes under `ingest:`, `wiki:page:` and `page:` are neither read nor replaced, and the reply counts them by prefix.",
+        "description": "Consolidate memories within a single layer using LLM extraction. Reads all memories in the layer, extracts key facts, replaces originals with summarized versions. Nodes under `ingest:`, `wiki:page:` and `page:` are neither read nor replaced, and the reply counts them by prefix. Memories that carry a decree are left live and counted. The call is refused with a conflict when a memory changed while it ran, and then changes nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2351,6 +2351,7 @@ async fn handle_memory_summarize(
         response.layer_id.as_str()
     );
     text.push_str(&excluded_note(&response.excluded_by_prefix));
+    text.push_str(&decreed_note(response.excluded_decreed));
 
     Ok(serde_json::json!({
         "content": [{
@@ -2358,6 +2359,17 @@ async fn handle_memory_summarize(
             "text": text
         }]
     }))
+}
+
+/// The sentence that tells a caller summarize left decreed memories live. It is empty when none were left.
+fn decreed_note(excluded_decreed: usize) -> String {
+    if excluded_decreed == 0 {
+        return String::new();
+    }
+    format!(
+        ". Left live because they carry a decree, or a decree strength the server cannot read: {excluded_decreed}. \
+         `elastane memory clear-decree` makes a node summarizable"
+    )
 }
 
 /// The sentences that tell a caller a layer-wide call left ingested and page nodes alone. Each prefix names the path
@@ -4275,6 +4287,16 @@ mod tests {
         let note = excluded_note(&std::collections::BTreeMap::from([("wiki:page:".to_owned(), 3)]));
         assert!(note.contains("3 under `wiki:page:`"), "{note}");
         assert!(note.contains("page_delete"), "{note}");
+    }
+
+    #[test]
+    fn a_summarize_reply_counts_the_decreed_memories_and_names_the_way_to_summarize_them() {
+        assert_eq!(decreed_note(0), "");
+        let note = decreed_note(2);
+        assert!(note.contains("Left live"), "{note}");
+        assert!(note.contains(": 2."), "{note}");
+        assert!(note.contains("cannot read"), "{note}");
+        assert!(note.contains("elastane memory clear-decree"), "{note}");
     }
 
     #[test]

@@ -1886,6 +1886,25 @@ elastane memory summarize [--layer ID]
 Nodes under `ingest:`, `wiki:page:` and `page:` are neither summarized nor
 retired. The reply counts them per namespace, as `excluded_by_prefix`.
 
+A memory that carries a decree is neither summarized nor retired either. A
+decree whose strength the server cannot read is left alone too. The reply
+counts these as `excluded_decreed`. To make a decreed memory summarizable, run
+`elastane memory clear-decree` on it first.
+
+The extraction runs without the server's write lock. When a memory it read was
+edited or retired meanwhile, the call is refused with a 409 Conflict and
+changes nothing. Retry it. A memory added meanwhile is left live.
+
+The call changes nothing in two more cases. An extraction that returns no facts
+is refused. A fenced layer is refused with a 503 before the extraction runs,
+and the fence lifts when the server restarts. A call with fewer than two
+summarizable memories writes nothing, so a fence does not refuse it.
+
+The retirements and the summary commit as one transaction, so a crash leaves
+either the originals or the summary. Each timeline entry names the verified
+caller as its actor, and carries the grant that authorized the write, when one
+did.
+
 #### memory export
 
 Export a memory's subgraph (the memory plus linked nodes and edges) as JSON.

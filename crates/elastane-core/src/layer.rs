@@ -254,6 +254,37 @@ pub trait Layer: Send + Sync {
     /// copies of one ID never share a stamp.
     fn latest_write_time(&self, canonical_id: &str) -> Result<Option<i64>>;
 
+    /// Returns the latest `inserted_at` or `retired_at` stamp on any node in the layer, of any ID, live or retired.
+    ///
+    /// `None` when no node is stamped. It reads every node, so call it once per write and not per node.
+    fn latest_layer_write_time(&self) -> Result<Option<i64>> {
+        let stamps = self.execute_query("MATCH (n) RETURN max(n.inserted_at), max(n.retired_at)")?;
+        Ok(stamps
+            .rows()
+            .iter()
+            .flat_map(|row| row.iter())
+            .filter_map(|value| match value {
+                Value::Int64(at) => Some(*at),
+                _ => None,
+            })
+            .max())
+    }
+
+    /// Picks the write time of a transaction that stamps several IDs: the clock, or one past the layer's latest stamp
+    /// when the clock is not past it. It refuses an exhausted clock.
+    ///
+    /// The audit outbox keys each event by layer, write time and ordinal. Two transactions in one layer at one write
+    /// time would key a later event like an earlier one, and the copy to the timeline would skip it.
+    fn next_layer_write_time(&self) -> Result<i64> {
+        let now = now_epoch_millis();
+        match self.latest_layer_write_time()? {
+            Some(latest) => latest.checked_add(1).map(|next| now.max(next)).ok_or_else(|| {
+                crate::Error::InvalidCanonicalId(format!("cannot advance the layer's write time past {latest}"))
+            }),
+            None => Ok(now),
+        }
+    }
+
     /// Picks a write time strictly after this ID's stored copy spans, refusing an exhausted clock.
     fn next_write_time(&self, canonical_id: &str, requested: Option<i64>) -> Result<i64> {
         let wanted = requested.unwrap_or_else(now_epoch_millis);

@@ -568,6 +568,18 @@ layer, extracts key facts, and replaces the originals with summarized
 versions. Nodes under `ingest:`, `wiki:page:` and `page:` are neither read nor
 replaced, and the reply counts them per namespace.
 
+A memory that carries a decree, or a decree strength the server cannot read, is
+left live and counted in the reply. The text names `elastane memory
+clear-decree` as the way to make it summarizable. The extraction runs without
+the write lock. When a memory it read changed or was retired meanwhile, the
+call returns a 409 Conflict and changes nothing, so the caller retries. A
+memory added meanwhile stays live. An extraction that returns no facts is
+refused and changes nothing. A fenced layer is refused with a 503 before the
+extraction runs, unless fewer than two memories are summarizable, since that
+call writes nothing. The retirements and the summary commit in one layer
+transaction. The timeline actor is derived from your credentials, and
+a write authorized by a grant carries the grant.
+
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `layer_id` | no | Target layer (defaults to writable layer) |
