@@ -13,8 +13,8 @@
 use grafeo::Value;
 
 use elastane_core::{
-    COORDINATE_SOURCE_KEY, DOC_CANONICAL_ID_PREFIX, Layer, LayerId, PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX,
-    now_epoch_millis, parse_section_id,
+    COMMIT_CANONICAL_ID_PREFIX, COORDINATE_SOURCE_KEY, DOC_CANONICAL_ID_PREFIX, INGEST_ID_PREFIX, Layer, LayerId,
+    PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, now_epoch_millis, parse_section_id,
 };
 use elastane_engine::{LayerStack, gc};
 
@@ -240,7 +240,7 @@ fn select_ids(layer: &dyn Layer, layer_id: &LayerId, ids: &[String]) -> Result<V
             refused.push(wiki_page_refusal(id));
         } else if id.starts_with(PAGE_ID_PREFIX) {
             refused.push(page_node_refusal(id));
-        } else if !id.starts_with("ingest:") {
+        } else if !id.starts_with(INGEST_ID_PREFIX) {
             refused.push(format!(
                 "`{id}` is not an ingested ID. `elastane retire` acts on `ingest:` IDs. Remove other memories with \
                  `memory delete`"
@@ -294,10 +294,10 @@ fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<
         let Some(Value::String(id)) = row.first() else {
             continue;
         };
-        if !id.starts_with("ingest:") {
+        if !id.starts_with(INGEST_ID_PREFIX) {
             continue;
         }
-        if id.starts_with(COMMIT_ID_PREFIX) {
+        if id.starts_with(COMMIT_CANONICAL_ID_PREFIX) {
             commit_nodes += 1;
             continue;
         }
@@ -331,9 +331,6 @@ fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<
         commit_nodes,
     })
 }
-
-/// The prefix of commit nodes. A source retire leaves them alone: commit ingest records no source coordinates.
-const COMMIT_ID_PREFIX: &str = "ingest:commit:";
 
 /// Holds a source retire to GC's layer cap. A source that is most of a layer needs `force`.
 fn check_layer_cap(

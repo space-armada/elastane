@@ -521,7 +521,7 @@ Metadata cannot be changed on an ID that starts with `fact:`, `entity:` or
 An update of an ID that starts with `ingest:`, `wiki:page:` or `page:` is refused
 outright, whatever it changes. A pipeline owns those nodes: ingestion writes
 `ingest:` nodes, the page tools write `wiki:page:` nodes, and nothing writes
-`page:` nodes yet. A change made here would be undone by the next run. A page is
+`page:` nodes. A change made here would be undone by the next run. A page is
 also a set of sections that change together, so one section changed alone leaves
 a page that no write produced. The error names the path that owns the change.
 Rewrite a wiki page with [`page_put`](#page_put). An operator retires ingested

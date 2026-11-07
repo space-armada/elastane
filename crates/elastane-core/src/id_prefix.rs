@@ -8,7 +8,11 @@ use crate::page_key::{DOC_CANONICAL_ID_PREFIX, WIKI_PAGE_ID_PREFIX};
 /// Static prefix of page-unit IDs.
 pub const PAGE_ID_PREFIX: &str = "page:";
 
-const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
+/// Static prefix of ingested nodes.
+pub const INGEST_ID_PREFIX: &str = "ingest:";
+
+/// Static prefix of commit nodes. A source retire leaves them alone: commit ingest records no source coordinates.
+pub const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
 
 /// The ID prefixes a caller may not choose through the `canonical_id` field.
 ///
@@ -37,7 +41,7 @@ pub const PAGE_OWNED_ID_PREFIXES: &[&str] = &[DOC_CANONICAL_ID_PREFIX, WIKI_PAGE
 /// This set is named apart from the other two on purpose. It is wider than [`PAGE_OWNED_ID_PREFIXES`], since it holds
 /// every `ingest:` ID, `ingest:commit:` included. It is narrower than the reserved list, which also holds `fact:`,
 /// `entity:` and `ref:`. Those three stay open to update and delete, and are reserved only against caller-chosen IDs.
-pub const MEMORY_TOOL_REFUSED_ID_PREFIXES: &[&str] = &["ingest:", WIKI_PAGE_ID_PREFIX, PAGE_ID_PREFIX];
+pub const MEMORY_TOOL_REFUSED_ID_PREFIXES: &[&str] = &[INGEST_ID_PREFIX, WIKI_PAGE_ID_PREFIX, PAGE_ID_PREFIX];
 
 /// Why the memory tools refuse an ID, and what to do instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +86,7 @@ pub fn memory_tool_refusal(id: &str) -> Option<MemoryToolRefusal> {
     } else if id.starts_with(PAGE_ID_PREFIX) {
         Some(MemoryToolRefusal {
             owner: "a page node",
-            remedy: "The page path owns it, and nothing writes `page:` IDs yet, so there is nothing to change",
+            remedy: "The page path owns it, and nothing writes `page:` IDs, so there is nothing to change",
         })
     } else {
         None

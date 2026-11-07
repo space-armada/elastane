@@ -1839,6 +1839,13 @@ lists that layer only. It shows the first 1000 IDs and the full count, and says
 when the list is cut. An older server refuses the preview request instead of
 deleting.
 
+The preview's `--output json` prints the server's whole reply: the IDs, the full
+count, the layer, whether the list is cut, and `excluded_by_prefix`. `jsonl`
+prints one ID string per line. `table` prints a single `ID` column, and the count
+and exclusions go to stderr. The preview no longer prints the memory list that it
+printed before, so a script that read `memories[].canonical_id` from it must read
+the IDs from the new reply.
+
 Nodes that a pipeline owns are left alone: IDs that start with `ingest:`
 (documents and commits), `wiki:page:` or `page:`. The preview does not list them.
 Both the preview and the delete count them per namespace, as `excluded_by_prefix`,
