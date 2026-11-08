@@ -3003,7 +3003,7 @@ fn run_local(
 ) -> CliResult<()> {
     let LocalPersistResult {
         manager,
-        stack,
+        mut stack,
         runtime,
         layer_id,
         results,
@@ -3029,7 +3029,7 @@ fn run_local(
     } else {
         Some(
             crate::ingest_state::migrate_forms(
-                &stack,
+                &mut stack,
                 registry,
                 &layer_id,
                 &migration_request(listing, source_system),
@@ -3147,14 +3147,14 @@ fn migrate_local_standalone(
             ensured => ensured.layer_id().clone(),
         },
     };
-    let stack = manager
+    let mut stack = manager
         .build_layer_stack()
         .map_err(|e| fail(format!("failed to build layer stack: {e}")))?;
     let registry = manager
         .registry()
         .ok_or_else(|| fail("registry unavailable after opening database".to_string()))?;
     let request = migration_request(listing, source_system);
-    crate::ingest_state::migrate_forms(&stack, registry, &layer_id, &request, dry_run)
+    crate::ingest_state::migrate_forms(&mut stack, registry, &layer_id, &request, dry_run)
         .map(Some)
         .map_err(|e| fail(e.to_string()))
 }

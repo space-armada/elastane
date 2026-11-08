@@ -235,10 +235,10 @@ fn refusal_to_cli(error: RetireError) -> CliError {
 
 fn retire_local(db_dir: &Path, layer_id: &LayerId, target: RetireTarget<'_>, options: RetireOptions) -> CliResult<()> {
     let manager = open_existing(db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
     let actor = retire_service::retire_actor(&resolve_operator_identity(None).identity);
-    let report = retire_service::retire(&stack, layer_id, target, &actor, &options).map_err(refusal_to_cli)?;
+    let report = retire_service::retire(&mut stack, layer_id, target, &actor, &options).map_err(refusal_to_cli)?;
     print_report(&describe(&target), &report, &actor);
     Ok(())
 }

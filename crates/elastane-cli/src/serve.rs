@@ -4310,7 +4310,7 @@ async fn admin_retire(
         node_cap: Some(crate::retire_service::ADMIN_RETIRE_NODE_CAP),
         force: false,
     };
-    let report = crate::retire_service::retire(&stack, &req.layer_id, target, &actor, &options).map_err(|e| {
+    let report = crate::retire_service::retire(&mut stack, &req.layer_id, target, &actor, &options).map_err(|e| {
         use crate::retire_service::RetireError;
         let status = match &e {
             RetireError::Refused(_) | RetireError::OverCap(_) => StatusCode::BAD_REQUEST,
@@ -6617,7 +6617,9 @@ async fn memory_add(
         let group_id = uuid::Uuid::new_v4().to_string();
         let fact_texts: Vec<String> = result.facts.iter().map(|f| f.text.clone()).collect();
         let mut fact_canonical_ids: Vec<String> = Vec::with_capacity(result.facts.len());
+        let mut inserted_ids: Vec<String> = Vec::new();
 
+        let transaction = stack.begin_write(layer_id.as_str()).map_err(map_error)?;
         for (i, fact) in result.facts.iter().enumerate() {
             let canonical_id = fact_canonical_id(layer_id.as_str(), request.memory_type.as_deref(), &fact.text);
             fact_canonical_ids.push(canonical_id.clone());
@@ -6629,7 +6631,7 @@ async fn memory_add(
             // extraction_group). The id was already pushed to fact_canonical_ids,
             // so MENTIONS edges still link to it. The insert_node collision check
             // is the loud backstop.
-            let already_present = stack
+            let already_present = transaction
                 .get_layer(layer_id.as_str())
                 .ok_or_else(|| {
                     (
@@ -6665,21 +6667,28 @@ async fn memory_add(
                 None,
             );
 
-            stack
+            transaction
                 .insert_node(layer_id.as_str(), "Memory", properties, &actor)
                 .map_err(map_error)?;
-
-            trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor);
+            inserted_ids.push(canonical_id);
         }
 
         persist_entities_relations_and_mentions(
-            &stack,
+            &transaction,
             layer_id.as_str(),
             &result.entities,
             &result.relations,
             &fact_canonical_ids,
             &actor,
         )?;
+
+        transaction
+            .finish_then(|| {
+                for canonical_id in &inserted_ids {
+                    trigger_auto_materialize(&manager, timeline.clone(), &layer_id, canonical_id, &actor);
+                }
+            })
+            .map_err(map_error)?;
 
         Ok(Json(MemoryAddResponse {
             canonical_id: group_id,
@@ -6713,11 +6722,14 @@ async fn memory_add(
             None,
         );
 
-        stack
+        let transaction = stack.begin_write(layer_id.as_str()).map_err(map_error)?;
+        transaction
             .insert_node(layer_id.as_str(), "Memory", properties, &actor)
             .map_err(map_error)?;
 
-        trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor);
+        transaction
+            .finish_then(|| trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor))
+            .map_err(map_error)?;
 
         Ok(Json(MemoryAddResponse {
             canonical_id,
@@ -6934,10 +6946,12 @@ async fn memory_update(
         &existing,
     );
 
-    let (_returned_cid, outcome) = stack
+    let transaction = stack.begin_write(&owning_layer_id).map_err(map_error)?;
+    let (_returned_cid, outcome) = transaction
         .upsert_node(&owning_layer_id, "Memory", properties, &["embedding"], &actor)
         .map_err(map_error)?;
     crate::memory_write::check_update_outcome(outcome, &request.canonical_id).map_err(map_ingest_error)?;
+    transaction.finish().map_err(map_error)?;
 
     // A read prefers the more authoritative copies, so name the ones that shadow the copy just
     // written.
@@ -6990,9 +7004,11 @@ async fn memory_clear_decree(
     // The audit actor is always server-derived from the verified identity; the
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
-    let previous_strength = stack
+    let transaction = stack.begin_write(&owning_layer_id).map_err(map_error)?;
+    let previous_strength = transaction
         .clear_decree(&request.canonical_id, &owning_layer_id, &actor)
         .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
 
     let layer_id = LayerId::new(&owning_layer_id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("invalid layer id: {e}")))?;
@@ -7027,7 +7043,8 @@ async fn memory_certify(
 
     // The certifier identity is always server-derived from the verified identity.
     let certified_by = resolve_operator_identity(auth).identity;
-    let certification = stack
+    let transaction = stack.begin_write(&layer_id_str).map_err(map_error)?;
+    let certification = transaction
         .certify(
             &request.canonical_id,
             &layer_id_str,
@@ -7035,6 +7052,7 @@ async fn memory_certify(
             request.reference.as_deref(),
         )
         .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
 
     Ok(Json(CertifyResponse {
         canonical_id: request.canonical_id,
@@ -7063,9 +7081,11 @@ async fn memory_revoke_certification(
     stack.set_write_provenance(certify_provenance);
 
     let actor = resolve_operator_identity(auth).identity;
-    stack
+    let transaction = stack.begin_write(&layer_id_str).map_err(map_error)?;
+    transaction
         .revoke_certification(&request.canonical_id, &layer_id_str, &actor)
         .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
 
     Ok(Json(RevokeCertificationResponse {
         canonical_id: request.canonical_id,
@@ -7108,9 +7128,11 @@ async fn memory_delete(
     // The audit actor is always server-derived from the verified identity; the
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
-    let deleted = stack
+    let transaction = stack.begin_write(&owning_layer_id).map_err(map_error)?;
+    let deleted = transaction
         .remove_node(&owning_layer_id, &request.canonical_id, &actor)
         .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
 
     Ok(Json(MemoryDeleteResponse {
         deleted,
@@ -7167,7 +7189,7 @@ async fn memory_delete_all(
     stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
-    delete_all_in_layer(&stack, &target_layer_id, &actor, request.dry_run).map(Json)
+    delete_all_in_layer(&mut stack, &target_layer_id, &actor, request.dry_run).map(Json)
 }
 
 /// The most IDs a delete-all dry run lists. It is the bound on one `/memory/list` page, by construction.
@@ -7177,8 +7199,11 @@ const MEMORY_LIST_BOUND: usize = crate::memory_list::HARD_MAX;
 ///
 /// The preview and the apply both call [`partition_layer_memories`], so they cannot disagree about the set. The caller
 /// has already authorized the write and attached the timeline to `stack`.
+///
+/// The deletes commit in bounded transactions of [`elastane_engine::WRITE_CHUNK_SIZE`] memories, each with its audit
+/// entries. A failure rolls its transaction back and stops the call. Earlier transactions stay committed.
 fn delete_all_in_layer(
-    stack: &elastane_engine::LayerStack,
+    stack: &mut elastane_engine::LayerStack,
     layer_id: &str,
     actor: &str,
     dry_run: bool,
@@ -7210,14 +7235,14 @@ fn delete_all_in_layer(
     }
 
     let mut deleted_count = 0usize;
-    for memory in &eligible {
-        if stack
-            .remove_node(layer_id, &memory.canonical_id, actor)
-            .map_err(map_error)?
-        {
-            deleted_count += 1;
-        }
-    }
+    stack
+        .write_in_chunks(layer_id, &eligible, |transaction, write_time, memory| {
+            if transaction.remove_node_at(layer_id, &memory.canonical_id, actor, Some(write_time))? {
+                deleted_count += 1;
+            }
+            Ok(())
+        })
+        .map_err(map_error)?;
 
     Ok(MemoryDeleteAllResponse {
         deleted_count,
@@ -9127,7 +9152,7 @@ async fn memory_add_batch(
                 .registry()
                 .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
             Some(
-                crate::ingest_state::migrate_forms(&stack, registry, &default_layer_id, migration, dry_run)
+                crate::ingest_state::migrate_forms(&mut stack, registry, &default_layer_id, migration, dry_run)
                     .map_err(map_ingest_error)?,
             )
         }

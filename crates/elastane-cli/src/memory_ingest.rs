@@ -17,7 +17,7 @@ use std::sync::Arc;
 use elastane_core::{
     AllowlistRecord, COORDINATE_KEYS, INGESTION_STAMP_KEYS, LayerId, OperatorIdentity, OperatorIdentitySource,
 };
-use elastane_engine::{LayerStack, UpsertOutcome};
+use elastane_engine::{LayerStack, UpsertOutcome, WRITE_CHUNK_SIZE};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
 use elastane_protocol::{
     IngestionRunException, IngestionRunMeta, IngestionRunReport, MemoryAddRejection, MemoryAddRequest,
@@ -54,6 +54,12 @@ impl From<elastane_engine::Error> for IngestError {
 impl From<elastane_core::Error> for IngestError {
     fn from(error: elastane_core::Error) -> Self {
         IngestError::Engine(elastane_engine::Error::Core(error))
+    }
+}
+
+impl From<elastane_engine::PendingAudit> for IngestError {
+    fn from(pending: elastane_engine::PendingAudit) -> Self {
+        IngestError::Engine(pending.into())
     }
 }
 
@@ -380,6 +386,60 @@ fn item_properties(
     properties
 }
 
+/// What every item of a batch needs to build its property map.
+struct BatchInputs<'a> {
+    items: &'a [MemoryAddRequest],
+    outcomes: &'a [DocumentScanOutcome],
+    plans: &'a [BatchItemPlan],
+    metadata_hits: &'a [Vec<PersistedScanHit>],
+    embeddings_by_index: &'a HashMap<usize, Vec<f32>>,
+    policy: SecretScanPolicy,
+    embedding_config_id: Option<i64>,
+    now_ms: i64,
+}
+
+impl BatchInputs<'_> {
+    /// The property map item `i` writes to `layer_id`, read against `stack`.
+    ///
+    /// The live node the upsert replaces carries its server-written keys forward, so a re-ingest keeps a decree, a
+    /// certification and the node's origin provenance. A read fault must fail the batch, since treating it as no node
+    /// would drop the carried keys. A write passes its transaction's stack, so an earlier item of the same batch is
+    /// the node this one replaces.
+    fn properties(
+        &self,
+        stack: &LayerStack,
+        i: usize,
+        layer_id: &LayerId,
+    ) -> Result<HashMap<String, grafeo::Value>, IngestError> {
+        let layer = stack
+            .get_layer(layer_id.as_str())
+            .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+        let canonical_id = &self.plans[i].canonical_id;
+        let existing = if layer.node_by_canonical_id(canonical_id)?.is_some() {
+            Some(layer.export_subgraph(canonical_id)?.properties)
+        } else {
+            None
+        };
+
+        Ok(item_properties(
+            &self.items[i],
+            &self.outcomes[i],
+            &self.plans[i],
+            &self.metadata_hits[i],
+            self.policy,
+            self.embedding_config_id,
+            self.embeddings_by_index.get(&i).cloned(),
+            Some(self.now_ms),
+            existing.as_ref(),
+        ))
+    }
+}
+
+/// The layer an item writes: its own override or the batch's default.
+fn item_layer(item: &MemoryAddRequest, default_layer_id: &LayerId) -> LayerId {
+    item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone())
+}
+
 /// Step two (database lock held by caller, `stack` already built with its
 /// timeline): persist each prepared item.
 ///
@@ -389,6 +449,16 @@ fn item_properties(
 /// attached — ensure the layer-local `IngestionRun` node exists and link the
 /// Memory to it with a `PRODUCED_BY` edge. The caller owns layer resolution,
 /// write authorization, and the manager lock.
+///
+/// Items are grouped by layer. Each layer's group commits in turn, in transactions of at most
+/// [`WRITE_CHUNK_SIZE`] items, and the entries of a transaction go to its layer's outbox. The run node and the run
+/// report belong to the layer they describe. The layer's first transaction creates the node, and its last transaction
+/// writes the report.
+///
+/// A failure rolls its transaction back and stops the batch. Earlier transactions stay committed. A copy of the audit
+/// entries that fails after a commit stops the batch with [`elastane_engine::Error::AuditEntriesPending`].
+///
+/// The results are in item order, whatever the grouping.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn persist_batch(
     stack: &mut LayerStack,
@@ -403,10 +473,42 @@ pub(crate) fn persist_batch(
     policy: SecretScanPolicy,
     dry_run: bool,
     now_ms: i64,
-    // Invoked once per committed write (real run, not rejected) with the target
-    // layer, canonical id, and upsert outcome. Lets the caller fire follow-on
-    // work such as automatic consensus materialization without coupling this
-    // module to it. Not called for dry runs or rejected items.
+    // Invoked once per committed write (real run, not rejected) with the target layer, canonical id, and
+    // upsert outcome. Lets the caller fire follow-on work such as automatic consensus materialization
+    // without coupling this module to it. Not called for dry runs or rejected items. It runs after the
+    // item's transaction has committed.
+    on_committed_write: &mut dyn FnMut(&LayerId, &str, UpsertOutcome),
+) -> Result<Vec<MemoryAddResponse>, IngestError> {
+    persist_batch_in_chunks(
+        WRITE_CHUNK_SIZE,
+        stack,
+        prepared,
+        default_layer_id,
+        ingestion_run,
+        operator,
+        actor,
+        embedding_config_id,
+        policy,
+        dry_run,
+        now_ms,
+        on_committed_write,
+    )
+}
+
+/// As [`persist_batch`], with the chunk size given. A test passes a small one to cross chunk boundaries.
+#[allow(clippy::too_many_arguments)]
+fn persist_batch_in_chunks(
+    chunk_size: usize,
+    stack: &mut LayerStack,
+    prepared: PreparedBatch,
+    default_layer_id: &LayerId,
+    ingestion_run: Option<&IngestionRunMeta>,
+    operator: Option<&OperatorIdentity>,
+    actor: &str,
+    embedding_config_id: Option<i64>,
+    policy: SecretScanPolicy,
+    dry_run: bool,
+    now_ms: i64,
     on_committed_write: &mut dyn FnMut(&LayerId, &str, UpsertOutcome),
 ) -> Result<Vec<MemoryAddResponse>, IngestError> {
     let PreparedBatch {
@@ -419,39 +521,42 @@ pub(crate) fn persist_batch(
         carried,
     } = prepared;
 
-    let mut results = Vec::with_capacity(request_items.len());
-    // Tracks layers in which the IngestionRun node has already been considered
-    // (created or confirmed pre-existing) within this batch, so subsequent items
-    // targeting the same layer skip the existence lookup.
-    let mut runs_created: HashSet<LayerId> = HashSet::new();
-    // Per-layer outcome report accumulated across this batch's items, persisted
-    // onto each layer's IngestionRun node after the loop. Only built when a real
-    // write carries invocation provenance — a dry run writes nothing, and a batch
-    // with no `ingestion_run` block has no run node to report on.
+    let inputs = BatchInputs {
+        items: &request_items,
+        outcomes: &item_outcomes,
+        plans: &plans,
+        metadata_hits: &metadata_hits,
+        embeddings_by_index: &embeddings_by_index,
+        policy,
+        embedding_config_id,
+        now_ms,
+    };
+
+    let mut results: Vec<Option<MemoryAddResponse>> =
+        std::iter::repeat_with(|| None).take(request_items.len()).collect();
+
+    // Per-layer outcome report accumulated across this batch's items, persisted onto each layer's
+    // IngestionRun node. Only built when a real write carries invocation provenance — a dry run writes
+    // nothing, and a batch with no `ingestion_run` block has no run node to report on.
     let record_report = !dry_run && ingestion_run.is_some();
     let mut layer_reports: HashMap<LayerId, IngestionRunReport> = HashMap::new();
-    // A representative actor per layer, captured so the report can create the run
-    // node after the loop even for a layer whose every item was rejected (and so
-    // never reached the per-item lazy-create path below).
-    let mut layer_actors: HashMap<LayerId, String> = HashMap::new();
-    for (i, (((item, outcome), plan), item_metadata_hits)) in request_items
-        .into_iter()
-        .zip(item_outcomes)
-        .zip(plans)
-        .zip(metadata_hits)
-        .enumerate()
-    {
-        let layer_id = item.layer_id.clone().unwrap_or_else(|| default_layer_id.clone());
+
+    // The layers with something to write, in the order the batch first names them, and the items each one writes.
+    let mut layers: Vec<LayerId> = Vec::new();
+    let mut writes: HashMap<LayerId, Vec<usize>> = HashMap::new();
+
+    for i in 0..request_items.len() {
+        let layer_id = item_layer(&request_items[i], default_layer_id);
 
         // Reject path: don't persist the item, but record a per-item rejection
         // so the rest of the batch's partial-success contract holds. Matched
         // bytes never appear in the response — the `context` field is the elided
         // window with `[...]` in place of the matched span.
-        if let DocumentScanOutcome::Reject { details } = &outcome {
+        if let DocumentScanOutcome::Reject { details } = &item_outcomes[i] {
             if record_report {
-                layer_actors
-                    .entry(layer_id.clone())
-                    .or_insert_with(|| actor.to_string());
+                if !layers.contains(&layer_id) {
+                    layers.push(layer_id.clone());
+                }
                 layer_reports
                     .entry(layer_id.clone())
                     .or_default()
@@ -464,7 +569,7 @@ pub(crate) fn persist_batch(
                         remediation: Some(details.remediation.to_owned()),
                     });
             }
-            results.push(MemoryAddResponse {
+            results[i] = Some(MemoryAddResponse {
                 canonical_id: String::new(),
                 layer_id: layer_id.clone(),
                 extracted_facts: None,
@@ -481,16 +586,22 @@ pub(crate) fn persist_batch(
             continue;
         }
 
-        // The ID was decided once in `prepare_batch`. It is never read back from
-        // the properties.
-        let canonical_id = plan.canonical_id.clone();
+        if !dry_run {
+            if !layers.contains(&layer_id) {
+                layers.push(layer_id.clone());
+            }
+            writes.entry(layer_id).or_default().push(i);
+            continue;
+        }
 
         // Dry-run against a would-be-created layer: the layer has no contents
         // yet, so every item is a new insert. Predict without touching the stack
         // (the absent layer is not present in it).
-        if dry_run && stack.get_layer(layer_id.as_str()).is_none() {
-            results.push(MemoryAddResponse {
-                canonical_id,
+        if stack.get_layer(layer_id.as_str()).is_none() {
+            // The ID was decided once in `prepare_batch`. It is never read back from
+            // the properties.
+            results[i] = Some(MemoryAddResponse {
+                canonical_id: plans[i].canonical_id.clone(),
                 layer_id,
                 extracted_facts: None,
                 upsert_outcome: Some(UpsertOutcome::Created),
@@ -499,207 +610,252 @@ pub(crate) fn persist_batch(
             continue;
         }
 
-        let layer_ref = stack
-            .get_layer(layer_id.as_str())
-            .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-
-        // The live node this upsert replaces, if any. Its server-written keys
-        // carry forward, so a re-ingest keeps a decree, a certification and the
-        // node's origin provenance.
-        // A read fault must fail the batch. Treating it as "no node" would drop
-        // the carried keys.
-        let existing = if layer_ref.node_by_canonical_id(&canonical_id)?.is_some() {
-            Some(layer_ref.export_subgraph(&canonical_id)?.properties)
-        } else {
-            None
-        };
-        // The upsert diff skips the ingestion stamp and the vector. A change to
-        // `embedding_config_id` or the scan keys still counts as an update, on
-        // purpose.
-        let non_diffable = non_diffable_keys();
-        // The scan pair combines the body's hits and the metadata's hits. It is empty when there are none.
-        let properties = item_properties(
-            &item,
-            &outcome,
-            &plan,
-            &item_metadata_hits,
-            policy,
-            embedding_config_id,
-            embeddings_by_index.get(&i).cloned(),
-            Some(now_ms),
-            existing.as_ref(),
-        );
-
-        // This item was found unchanged, so it was not embedded. A node that changed since then would be written
-        // with no vector. Fail loudly and let the run be sent again.
-        if unchanged.contains(&i) && !dry_run {
-            let (_, now_outcome) = stack.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable)?;
-            if !matches!(now_outcome, UpsertOutcome::Unchanged) {
-                return Err(IngestError::Message(format!(
-                    "`{canonical_id}` changed after it was found unchanged and left unembedded. Run the ingest again"
-                )));
-            }
-        }
-
-        // This item was left unembedded because its vector was to be kept. A node that changed since then would be
-        // written with no vector. Fail loudly and let the run be sent again.
-        if carried.contains(&i) && !dry_run && !properties.contains_key("embedding") {
-            return Err(IngestError::Message(format!(
-                "`{canonical_id}` changed after it was found to keep its embedding and left unembedded. Run the ingest again"
-            )));
-        }
-
-        if dry_run {
-            let (returned_cid, outcome) =
-                stack.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable)?;
-
-            results.push(MemoryAddResponse {
-                canonical_id: returned_cid,
-                layer_id,
-                extracted_facts: None,
-                upsert_outcome: Some(outcome),
-                rejection: None,
-            });
-            continue;
-        }
-
+        let properties = inputs.properties(stack, i, &layer_id)?;
         let (returned_cid, outcome) =
-            stack.upsert_node(layer_id.as_str(), "Memory", properties, &non_diffable, actor)?;
+            stack.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable_keys())?;
 
-        // The primitive returns Unchanged without writing, so the bumped
-        // last_ingested_at value never reaches storage. Touch the property
-        // directly to satisfy the freshness contract.
-        if matches!(outcome, UpsertOutcome::Unchanged) {
-            let touch_layer = stack
-                .get_layer(layer_id.as_str())
-                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-            let mut params = HashMap::new();
-            params.insert("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()));
-            params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
-            // The coordinates are outside the content diff, so a chunk that only gained or changed them is `Unchanged`
-            // and is refreshed here. A coordinate the item does not name is left as it is.
-            let mut set = "SET n.last_ingested_at = $now".to_owned();
-            for (n, key) in COORDINATE_KEYS.iter().enumerate() {
-                if let Some(value) = plan.coordinates.get(*key) {
-                    params.insert(format!("c{n}"), value.clone());
-                    set.push_str(&format!(", n.{key} = $c{n}"));
-                }
-            }
-            let cid_params = HashMap::from([("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()))]);
-            touch_layer.execute_query_with_params(&format!("MATCH (n {{canonical_id: $cid}}) {set}"), params)?;
-            // An item that names coordinates names the whole set, as the changed path writes it. One it leaves out is
-            // dropped, so a node whose source changed form keeps no base URL of the old one.
-            if !plan.coordinates.is_empty() {
-                let dropped: Vec<String> = COORDINATE_KEYS
-                    .iter()
-                    .filter(|key| !plan.coordinates.contains_key(**key))
-                    .map(|key| format!("n.{key}"))
-                    .collect();
-                if !dropped.is_empty() {
-                    touch_layer.execute_query_with_params(
-                        &format!("MATCH (n {{canonical_id: $cid}}) REMOVE {}", dropped.join(", ")),
-                        cid_params,
-                    )?;
-                }
-            }
-        }
-
-        // Tally this item's upsert outcome into the layer's run report.
-        if record_report {
-            layer_actors
-                .entry(layer_id.clone())
-                .or_insert_with(|| actor.to_string());
-            let report = layer_reports.entry(layer_id.clone()).or_default();
-            match outcome {
-                UpsertOutcome::Created => report.created += 1,
-                UpsertOutcome::Updated => report.updated += 1,
-                UpsertOutcome::Unchanged => report.unchanged += 1,
-            }
-        }
-
-        // Attach invocation provenance: ensure the layer-local IngestionRun node
-        // exists and link the just-written Memory to it. The PRODUCED_BY edge is
-        // written for every item — including no-op upserts — because the
-        // question this models is "what did the run touch", not "what did it
-        // change".
-        if let (Some(meta), Some(op)) = (ingestion_run, operator) {
-            let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
-            if !runs_created.contains(&layer_id) {
-                let run_layer = stack
-                    .get_layer(layer_id.as_str())
-                    .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-                if run_layer.node_by_canonical_id(&run_cid)?.is_none() {
-                    let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
-                    stack.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
-                }
-                runs_created.insert(layer_id.clone());
-            }
-
-            // Bypass `stack.insert_edge` deliberately: it records a node-Update
-            // timeline entry on the source Memory for every edge, which would add
-            // one Update entry per item (including no-op upserts) just for edge
-            // attachment and undo the timeline-collapse. The provenance signal
-            // lives on the IngestionRun node and its outgoing structure; it
-            // should not pollute Memory-node history.
-            let edge_layer = stack
-                .get_layer(layer_id.as_str())
-                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-            edge_layer.insert_edge(&returned_cid, &run_cid, "PRODUCED_BY", HashMap::new())?;
-        }
-
-        on_committed_write(&layer_id, &returned_cid, outcome);
-
-        results.push(MemoryAddResponse {
+        results[i] = Some(MemoryAddResponse {
             canonical_id: returned_cid,
             layer_id,
             extracted_facts: None,
-            upsert_outcome: None,
+            upsert_outcome: Some(outcome),
             rejection: None,
         });
     }
 
-    // Persist the accumulated report onto each layer's IngestionRun node. The
-    // report accumulates across the multiple add-batch sub-batches of one run, so
-    // the existing report (written by an earlier sub-batch) is read back and this
-    // batch's tallies merged into it before the write. A layer whose every item
-    // was rejected never created its run node in the loop above; create it here so
-    // the rejection report has a home.
-    if let (Some(meta), Some(op)) = (ingestion_run, operator) {
-        for (layer_id, batch_report) in layer_reports {
-            let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
-            let run_layer = stack
-                .get_layer(layer_id.as_str())
-                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+    for layer_id in layers {
+        let write_items = writes.remove(&layer_id).unwrap_or_default();
+        let mut batch_report = record_report.then(|| layer_reports.remove(&layer_id).unwrap_or_default());
+        let run = ingestion_run.zip(operator);
 
-            if run_layer.node_by_canonical_id(&run_cid)?.is_none() {
-                let actor = layer_actors
-                    .get(&layer_id)
-                    .map(String::as_str)
-                    .unwrap_or(op.identity.as_str());
-                let run_props = build_ingestion_run_properties(meta, op, &layer_id, now_ms)?;
-                stack.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
+        // A layer whose every item was rejected has nothing to write but its report.
+        if write_items.is_empty() && (run.is_none() || batch_report.is_none()) {
+            continue;
+        }
+
+        if stack.get_layer(layer_id.as_str()).is_none() {
+            return Err(IngestError::Message(format!("layer missing from stack: {layer_id}")));
+        }
+
+        let chunks: Vec<&[usize]> = if write_items.is_empty() {
+            vec![&[]]
+        } else {
+            write_items.chunks(chunk_size).collect()
+        };
+        let last_chunk = chunks.len() - 1;
+        for (position, chunk) in chunks.into_iter().enumerate() {
+            let transaction = stack.begin_write(layer_id.as_str())?;
+            let mut committed: Vec<(String, UpsertOutcome)> = Vec::new();
+
+            for &i in chunk {
+                let canonical_id = &plans[i].canonical_id;
+                let properties = inputs.properties(&transaction, i, &layer_id)?;
+                // The upsert diff skips the ingestion stamp and the vector. A change to
+                // `embedding_config_id` or the scan keys still counts as an update, on
+                // purpose.
+                let non_diffable = non_diffable_keys();
+
+                // This item was found unchanged, so it was not embedded. A node that changed since then would be
+                // written with no vector. Fail loudly and let the run be sent again.
+                if unchanged.contains(&i) {
+                    let (_, now_outcome) =
+                        transaction.predict_upsert_outcome(layer_id.as_str(), &properties, &non_diffable)?;
+                    if !matches!(now_outcome, UpsertOutcome::Unchanged) {
+                        return Err(IngestError::Message(format!(
+                            "`{canonical_id}` changed after it was found unchanged and left unembedded. Run the ingest again"
+                        )));
+                    }
+                }
+
+                // This item was left unembedded because its vector was to be kept. A node that changed since then
+                // would be written with no vector. Fail loudly and let the run be sent again.
+                if carried.contains(&i) && !properties.contains_key("embedding") {
+                    return Err(IngestError::Message(format!(
+                        "`{canonical_id}` changed after it was found to keep its embedding and left unembedded. Run the ingest again"
+                    )));
+                }
+
+                let (returned_cid, outcome) =
+                    transaction.upsert_node(layer_id.as_str(), "Memory", properties, &non_diffable, actor)?;
+
+                if matches!(outcome, UpsertOutcome::Unchanged) {
+                    touch_unchanged(&transaction, &layer_id, &returned_cid, &plans[i], now_ms)?;
+                }
+
+                if let Some(report) = batch_report.as_mut() {
+                    match outcome {
+                        UpsertOutcome::Created => report.created += 1,
+                        UpsertOutcome::Updated => report.updated += 1,
+                        UpsertOutcome::Unchanged => report.unchanged += 1,
+                    }
+                }
+
+                results[i] = Some(MemoryAddResponse {
+                    canonical_id: returned_cid.clone(),
+                    layer_id: layer_id.clone(),
+                    extracted_facts: None,
+                    upsert_outcome: None,
+                    rejection: None,
+                });
+                committed.push((returned_cid, outcome));
             }
 
-            let run_layer = stack
-                .get_layer(layer_id.as_str())
-                .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-            let mut report = match run_layer.export_subgraph(&run_cid)?.properties.get("report") {
-                Some(grafeo::Value::String(existing)) => serde_json::from_str(existing)
+            // Attach invocation provenance: ensure the layer-local IngestionRun node exists and link each
+            // written Memory to it. The PRODUCED_BY edge is written for every item — including no-op
+            // upserts — because the question this models is "what did the run touch", not "what did it
+            // change".
+            //
+            // The report accumulates across the multiple add-batch sub-batches of one run, so the existing
+            // report (written by an earlier sub-batch) is read back and this batch's tallies are merged
+            // into it. A layer whose every item was rejected creates its run node here, so the rejection
+            // report has a home. The node is written after the items so that a node created in this
+            // transaction is created with its report. A report set on a node whose entry is still pending
+            // would draw a recovery entry at the copy.
+            if let Some((meta, op)) = run {
+                let report = if position == last_chunk {
+                    batch_report.take()
+                } else {
+                    None
+                };
+                write_run_node(&transaction, meta, op, &layer_id, report, actor, now_ms)?;
+
+                // Bypass `insert_edge` deliberately: it records a node-Update timeline entry on the source
+                // Memory for every edge, which would add one Update entry per item (including no-op
+                // upserts) just for edge attachment and undo the timeline-collapse. The provenance signal
+                // lives on the IngestionRun node and its outgoing structure; it should not pollute
+                // Memory-node history. The edges go through the transaction's layer session, so they commit
+                // with the items.
+                let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
+                let edge_layer = transaction
+                    .get_layer(layer_id.as_str())
+                    .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+                for (canonical_id, _) in &committed {
+                    edge_layer.insert_edge(canonical_id, &run_cid, "PRODUCED_BY", HashMap::new())?;
+                }
+            }
+
+            transaction.commit()?;
+            let synced = stack.sync_layer(layer_id.as_str());
+
+            // The data is committed whether or not the sync succeeded, so the follow-on work runs first.
+            for (canonical_id, outcome) in committed {
+                on_committed_write(&layer_id, &canonical_id, outcome);
+            }
+
+            synced?;
+            stack.drain_after_write(layer_id.as_str())?;
+        }
+    }
+
+    results
+        .into_iter()
+        .map(|result| result.ok_or_else(|| IngestError::Message("a batch item produced no result".to_owned())))
+        .collect()
+}
+
+/// Refreshes the stamps of an item whose upsert wrote nothing.
+///
+/// The upsert returns `Unchanged` without writing, so the bumped `last_ingested_at` never reaches storage. The touch
+/// goes through the transaction's layer session, so it commits with the rest of the item's chunk.
+fn touch_unchanged(
+    transaction: &LayerStack,
+    layer_id: &LayerId,
+    canonical_id: &str,
+    plan: &BatchItemPlan,
+    now_ms: i64,
+) -> Result<(), IngestError> {
+    let touch_layer = transaction
+        .get_layer(layer_id.as_str())
+        .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+    let mut params = HashMap::new();
+    params.insert("cid".to_owned(), grafeo::Value::String(canonical_id.to_owned().into()));
+    params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
+    // The coordinates are outside the content diff, so a chunk that only gained or changed them is `Unchanged`
+    // and is refreshed here. A coordinate the item does not name is left as it is.
+    let mut set = "SET n.last_ingested_at = $now".to_owned();
+    for (n, key) in COORDINATE_KEYS.iter().enumerate() {
+        if let Some(value) = plan.coordinates.get(*key) {
+            params.insert(format!("c{n}"), value.clone());
+            set.push_str(&format!(", n.{key} = $c{n}"));
+        }
+    }
+    let cid_params = HashMap::from([("cid".to_owned(), grafeo::Value::String(canonical_id.to_owned().into()))]);
+    touch_layer.execute_query_with_params(&format!("MATCH (n {{canonical_id: $cid}}) {set}"), params)?;
+    // An item that names coordinates names the whole set, as the changed path writes it. One it leaves out is
+    // dropped, so a node whose source changed form keeps no base URL of the old one.
+    if !plan.coordinates.is_empty() {
+        let dropped: Vec<String> = COORDINATE_KEYS
+            .iter()
+            .filter(|key| !plan.coordinates.contains_key(**key))
+            .map(|key| format!("n.{key}"))
+            .collect();
+        if !dropped.is_empty() {
+            touch_layer.execute_query_with_params(
+                &format!("MATCH (n {{canonical_id: $cid}}) REMOVE {}", dropped.join(", ")),
+                cid_params,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates the layer's `IngestionRun` node inside the transaction when the layer has none, and merges `batch_report`
+/// into the node's stored report.
+///
+/// A node created here is created with the merged report, so its entry's after-image is the node as the transaction
+/// leaves it. A node that already exists takes the report with a property write on the transaction's session. No entry
+/// of this transaction is pending for it then.
+fn write_run_node(
+    transaction: &LayerStack,
+    meta: &IngestionRunMeta,
+    operator: &OperatorIdentity,
+    layer_id: &LayerId,
+    batch_report: Option<IngestionRunReport>,
+    actor: &str,
+    now_ms: i64,
+) -> Result<(), IngestError> {
+    let run_cid = ingestion_run_canonical_id(&meta.run_uuid, layer_id);
+    let run_layer = transaction
+        .get_layer(layer_id.as_str())
+        .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
+    let exists = run_layer.node_by_canonical_id(&run_cid)?.is_some();
+
+    let merged = match batch_report {
+        Some(batch_report) => {
+            let stored = if exists {
+                run_layer.export_subgraph(&run_cid)?.properties.get("report").cloned()
+            } else {
+                None
+            };
+            let mut report = match stored {
+                Some(grafeo::Value::String(existing)) => serde_json::from_str(&existing)
                     .map_err(|e| IngestError::Message(format!("corrupt ingestion-run report on {run_cid}: {e}")))?,
                 _ => IngestionRunReport::default(),
             };
             report.merge(batch_report);
-
-            let report_json = serde_json::to_string(&report)
+            let json = serde_json::to_string(&report)
                 .map_err(|e| IngestError::Message(format!("failed to encode ingestion-run report: {e}")))?;
-            let mut params = HashMap::new();
-            params.insert("cid".to_owned(), grafeo::Value::String(run_cid.clone().into()));
-            params.insert("report".to_owned(), grafeo::Value::String(report_json.into()));
-            run_layer.execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.report = $report", params)?;
+            Some(json)
         }
+        None => None,
+    };
+
+    if !exists {
+        let mut run_props = build_ingestion_run_properties(meta, operator, layer_id, now_ms)?;
+        if let Some(json) = merged {
+            run_props.insert("report".to_owned(), grafeo::Value::String(json.into()));
+        }
+        transaction.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
+        return Ok(());
     }
 
-    Ok(results)
+    if let Some(json) = merged {
+        let mut params = HashMap::new();
+        params.insert("cid".to_owned(), grafeo::Value::String(run_cid.into()));
+        params.insert("report".to_owned(), grafeo::Value::String(json.into()));
+        run_layer.execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.report = $report", params)?;
+    }
+    Ok(())
 }
 
 /// Deterministic canonical_id for an `IngestionRun` node, scoped to one layer.
@@ -997,6 +1153,312 @@ mod tests {
                 "chunk {cid} should link to the ingestion run"
             );
         }
+    }
+
+    // ── audit entries commit with the batch ─────────────────────────
+
+    fn layer_named(name: &str) -> LayerId {
+        LayerId::new(name).unwrap()
+    }
+
+    /// An audited stack over two in-memory layers, `alice` and `bob`, with its own in-memory timeline.
+    fn two_layer_stack() -> LayerStack {
+        let mut stack = LayerStack::in_memory_audited();
+        for (name, priority) in [("alice", 1), ("bob", 2)] {
+            stack.add_layer(Box::new(elastane_layer::SeparateDbLayer::new_in_memory(
+                layer_named(name),
+                elastane_core::Priority::new(priority),
+            )));
+        }
+        stack
+    }
+
+    fn doc_item_in(canonical_id: &str, body: &str, layer: &str) -> MemoryAddRequest {
+        MemoryAddRequest {
+            layer_id: Some(layer_named(layer)),
+            ..doc_item(canonical_id, body)
+        }
+    }
+
+    fn persist_into(
+        stack: &mut LayerStack,
+        prepared: PreparedBatch,
+        on_committed_write: &mut dyn FnMut(&LayerId, &str, UpsertOutcome),
+    ) -> Result<Vec<MemoryAddResponse>, IngestError> {
+        let operator = local_operator();
+        persist_batch(
+            stack,
+            prepared,
+            &layer_named("alice"),
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            None,
+            SecretScanPolicy::default(),
+            false,
+            1_000_000,
+            on_committed_write,
+        )
+    }
+
+    fn outbox_row_count(stack: &LayerStack, layer: &str) -> u64 {
+        elastane_engine::pending_outbox_count(stack.get_layer(layer).unwrap()).unwrap()
+    }
+
+    /// Catches a batch that opens one transaction for all its items, which files the second layer's entries under the
+    /// first layer's outbox, and an item order that follows the grouping instead of the request. It cannot show the
+    /// outbox rows themselves, since the batch copies them before it returns. The outbox key names the layer a row
+    /// was filed under.
+    #[test]
+    fn a_batch_naming_two_layers_files_each_layers_entries_in_that_layers_outbox_and_keeps_item_order() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let (a1, b1, a2) = (
+            "ingest:doc:docs:a.md:one",
+            "ingest:doc:docs:b.md:one",
+            "ingest:doc:docs:a.md:two",
+        );
+        let prepared = prepare(
+            vec![
+                doc_item(a1, "a one"),
+                doc_item_in(b1, "b one", "bob"),
+                doc_item(a2, "a two"),
+            ],
+            &layer_named("alice"),
+        );
+
+        let results = persist_into(&mut stack, prepared, &mut |_, _, _| {}).unwrap();
+
+        let answered: Vec<_> = results
+            .iter()
+            .map(|r| (r.canonical_id.as_str(), r.layer_id.as_str()))
+            .collect();
+        assert_eq!(answered, [(a1, "alice"), (b1, "bob"), (a2, "alice")]);
+
+        for (cid, layer) in [(a1, "alice"), (b1, "bob"), (a2, "alice")] {
+            let entries = timeline.query_entity(cid).unwrap();
+            assert_eq!(entries.len(), 1, "{cid}: {entries:?}");
+            assert_eq!(entries[0].layer.as_str(), layer, "{cid}");
+            let key = entries[0]
+                .outbox_key
+                .as_deref()
+                .expect("an outbox entry carries its key");
+            assert!(key.starts_with(&format!("[\"{layer}\",")), "{cid}: {key}");
+        }
+        for layer in ["alice", "bob"] {
+            let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named(layer));
+            let entries = timeline.query_entity(&run_cid).unwrap();
+            assert_eq!(entries.len(), 1, "{run_cid}: {entries:?}");
+            assert_eq!(entries[0].layer.as_str(), layer, "the run node belongs to its layer");
+            assert_eq!(outbox_row_count(&stack, layer), 0);
+        }
+    }
+
+    /// Catches an item that fails mid-batch and leaves its earlier items' data or entries behind. A rollback must
+    /// remove both together.
+    #[test]
+    fn a_refused_item_rolls_back_the_transaction_with_its_data_and_entries() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let (first, second) = ("ingest:doc:docs:a.md:one", "ingest:doc:docs:a.md:two");
+        let mut prepared = prepare(
+            vec![doc_item(first, "one"), doc_item(second, "two")],
+            &layer_named("alice"),
+        );
+        // The second item claims it was found unchanged and left unembedded. It is new, so the write is refused.
+        prepared.unchanged.insert(1);
+
+        let error = persist_into(&mut stack, prepared, &mut |_, _, _| {}).unwrap_err();
+
+        assert!(
+            matches!(&error, IngestError::Message(message) if message.contains("changed after it was found unchanged")),
+            "{error}"
+        );
+        let alice = stack.get_layer("alice").unwrap();
+        assert!(alice.node_by_canonical_id(first).unwrap().is_none());
+        assert!(
+            alice
+                .node_by_canonical_id(&ingestion_run_canonical_id(RUN_UUID, &layer_named("alice")))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(outbox_row_count(&stack, "alice"), 0);
+        assert!(timeline.query_entity(first).unwrap().is_empty());
+    }
+
+    /// Catches a copy failure after the commit that is reported as a failed write, or that loses the entries. The data
+    /// is durable, so the error says so and the entries wait in the outbox. A later batch to the layer is refused
+    /// with nothing written.
+    #[test]
+    fn a_copy_failure_after_the_commit_reports_written_with_audit_entries_pending() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        timeline.db().fence("timeline unavailable");
+        let cid = "ingest:doc:docs:a.md:one";
+        let mut hooked = Vec::new();
+
+        let error = persist_into(
+            &mut stack,
+            prepare(vec![doc_item(cid, "one")], &layer_named("alice")),
+            &mut |layer, cid, _| hooked.push((layer.as_str().to_owned(), cid.to_owned())),
+        )
+        .unwrap_err();
+
+        let IngestError::Engine(engine) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            matches!(
+                engine,
+                elastane_engine::Error::AuditEntriesPending {
+                    before_write: false,
+                    ..
+                }
+            ),
+            "{engine:?}"
+        );
+        assert!(error.to_string().contains("durable"), "{error}");
+        assert!(
+            stack
+                .get_layer("alice")
+                .unwrap()
+                .node_by_canonical_id(cid)
+                .unwrap()
+                .is_some()
+        );
+        assert!(outbox_row_count(&stack, "alice") > 0);
+        assert_eq!(
+            hooked,
+            [("alice".to_owned(), cid.to_owned())],
+            "follow-on work still runs"
+        );
+
+        let refused = persist_into(
+            &mut stack,
+            prepare(vec![doc_item("ingest:doc:docs:a.md:two", "two")], &layer_named("alice")),
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                IngestError::Engine(elastane_engine::Error::AuditEntriesPending { before_write: true, .. })
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            stack
+                .get_layer("alice")
+                .unwrap()
+                .node_by_canonical_id("ingest:doc:docs:a.md:two")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fn persist_in_chunks_of(
+        chunk_size: usize,
+        stack: &mut LayerStack,
+        prepared: PreparedBatch,
+    ) -> Result<Vec<MemoryAddResponse>, IngestError> {
+        let operator = local_operator();
+        persist_batch_in_chunks(
+            chunk_size,
+            stack,
+            prepared,
+            &layer_named("alice"),
+            Some(&run_meta()),
+            Some(&operator),
+            &operator.identity,
+            None,
+            SecretScanPolicy::default(),
+            false,
+            1_000_000,
+            &mut |_, _, _| {},
+        )
+    }
+
+    fn five_items() -> Vec<(String, MemoryAddRequest)> {
+        (0..5)
+            .map(|n| {
+                let cid = format!("ingest:doc:docs:a.md:s{n}");
+                let item = doc_item(&cid, &format!("body {n}"));
+                (cid, item)
+            })
+            .collect()
+    }
+
+    fn stored_report(stack: &LayerStack) -> Option<String> {
+        let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named("alice"));
+        match stack
+            .get_layer("alice")
+            .unwrap()
+            .export_subgraph(&run_cid)
+            .unwrap()
+            .properties
+            .get("report")
+        {
+            Some(grafeo::Value::String(report)) => Some(report.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Catches a chunked batch that writes the report in a chunk before the last, or that draws a recovery entry for
+    /// the run node whose create and report sit in different transactions.
+    #[test]
+    fn a_batch_over_several_chunks_writes_the_report_in_the_last_one_and_draws_no_recovery_entry() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let items = five_items();
+        let prepared = prepare(
+            items.iter().map(|(_, item)| item.clone()).collect(),
+            &layer_named("alice"),
+        );
+
+        persist_in_chunks_of(2, &mut stack, prepared).unwrap();
+
+        for (cid, _) in &items {
+            assert_eq!(timeline.query_entity(cid).unwrap().len(), 1, "{cid}");
+        }
+        let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named("alice"));
+        let history = timeline.query_entity(&run_cid).unwrap();
+        assert_eq!(history.len(), 1, "{history:?}");
+        assert!(
+            !history[0].after.as_ref().unwrap().to_string().contains("report"),
+            "the first chunk creates the node before the report is known"
+        );
+        let report = stored_report(&stack).expect("the last chunk writes the report");
+        assert!(report.contains("\"created\":5"), "{report}");
+        assert_eq!(outbox_row_count(&stack, "alice"), 0);
+    }
+
+    /// Catches a failed chunk that takes earlier chunks down with it, or that leaves its own items behind. The failing
+    /// chunk is the last, so the report is never written.
+    #[test]
+    fn a_failed_chunk_rolls_back_and_earlier_chunks_stay_committed() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let items = five_items();
+        let mut prepared = prepare(
+            items.iter().map(|(_, item)| item.clone()).collect(),
+            &layer_named("alice"),
+        );
+        prepared.unchanged.insert(4);
+
+        let error = persist_in_chunks_of(2, &mut stack, prepared).unwrap_err();
+
+        assert!(
+            matches!(&error, IngestError::Message(message) if message.contains("changed after it was found unchanged")),
+            "{error}"
+        );
+        let alice = stack.get_layer("alice").unwrap();
+        for (n, (cid, _)) in items.iter().enumerate() {
+            let live = alice.node_by_canonical_id(cid).unwrap().is_some();
+            assert_eq!(live, n < 4, "{cid}");
+            assert_eq!(timeline.query_entity(cid).unwrap().len(), usize::from(n < 4), "{cid}");
+        }
+        assert!(stored_report(&stack).is_none(), "the report belongs to the last chunk");
+        assert_eq!(outbox_row_count(&stack, "alice"), 0);
     }
 
     // ── source coordinates ──────────────────────────────────────────

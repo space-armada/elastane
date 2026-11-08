@@ -248,30 +248,55 @@ pub fn apply_orphan_marks(stack: &mut LayerStack, scan: &OrphanScanResult) -> Re
     })
 }
 
-/// Soft-marks `ids` in `layer_id` under `actor`, stamping every `retired_at` with one `write_time`.
+/// Soft-marks `ids` in `layer_id` under `actor`, in bounded transactions of [`crate::WRITE_CHUNK_SIZE`] IDs.
 ///
 /// This is the marking step of a deliberate retire. It is the same primitive GC marks with, so the nodes it retires are
 /// revived by `db gc revive`, and each retire keeps to the per-copy rule: only the live copy of an ID is stamped. The
-/// caller picks the actor, which keeps a deliberate retire apart from GC's ingestion-drift marks in the timeline. A
-/// timeline records that actor only when `stack` has one attached.
+/// caller picks the actor, which keeps a deliberate retire apart from GC's ingestion-drift marks in the timeline. The
+/// entries are fed, so a retire reaches sync targets.
+///
+/// Every `retired_at` of a chunk carries the chunk's one write time. A failure rolls its chunk back and stops the
+/// retire. Earlier chunks stay committed. The error says how many nodes were retired and committed before the failure.
 ///
 /// An ID with no live copy is counted in `already_retired` and records nothing.
-pub fn retire_nodes<'a>(
-    stack: &LayerStack,
+pub fn retire_nodes(
+    stack: &mut LayerStack,
     layer_id: &LayerId,
-    ids: impl IntoIterator<Item = &'a str>,
+    ids: &[String],
     actor: &str,
-    write_time: Option<i64>,
 ) -> Result<OrphanMarkResult> {
-    let mut marked: u64 = 0;
-    let mut already_retired: u64 = 0;
-    for canonical_id in ids {
-        if stack.remove_node_at(layer_id.as_str(), canonical_id, actor, write_time)? {
-            marked += 1;
-        } else {
-            already_retired += 1;
-        }
+    retire_nodes_in_chunks_of(crate::WRITE_CHUNK_SIZE, stack, layer_id, ids, actor)
+}
+
+/// As [`retire_nodes`], with the chunk size given. A test passes a small one to cross chunk boundaries.
+pub(crate) fn retire_nodes_in_chunks_of(
+    chunk_size: usize,
+    stack: &mut LayerStack,
+    layer_id: &LayerId,
+    ids: &[String],
+    actor: &str,
+) -> Result<OrphanMarkResult> {
+    let mut outcomes: Vec<bool> = Vec::with_capacity(ids.len());
+    let result = stack.write_in_chunks_of(
+        chunk_size,
+        layer_id.as_str(),
+        ids,
+        |chunk_stack, write_time, canonical_id| {
+            outcomes.push(chunk_stack.remove_node_at(layer_id.as_str(), canonical_id, actor, Some(write_time))?);
+            Ok(())
+        },
+    );
+    if let Err(error) = result {
+        let committed = outcomes.len() / chunk_size * chunk_size;
+        let retired = outcomes[..committed].iter().filter(|marked| **marked).count();
+        return Err(Error::Gc(format!(
+            "retire stopped: at least {retired} of {} IDs were retired and committed before the failure, and they stay \
+             retired. Undo them with `db gc revive`: {error}",
+            ids.len()
+        )));
     }
+    let marked = outcomes.iter().filter(|marked| **marked).count() as u64;
+    let already_retired = outcomes.len() as u64 - marked;
     Ok(OrphanMarkResult {
         layer_id: layer_id.clone(),
         marked,

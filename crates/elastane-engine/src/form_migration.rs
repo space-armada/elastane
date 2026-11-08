@@ -220,11 +220,21 @@ fn read_pages(stack: &LayerStack, layer_id: &str, pages: HashSet<DocPageKey>, li
     Ok(())
 }
 
+/// One section the step retires, and the successor to link it from when it has none linked yet.
+struct Retirement {
+    link_from: Option<String>,
+    old: String,
+}
+
 /// Runs the form-migration step over the request's files in one layer.
 ///
 /// With `dry_run`, it reports the targets and writes nothing. `now_ms` stamps the edges.
+///
+/// The step plans every retirement from the layer as it stands, then writes them in bounded transactions of
+/// [`crate::WRITE_CHUNK_SIZE`] sections. A section's edge and its retirement share a transaction. A failure rolls the
+/// chunk back, and earlier chunks stay committed.
 pub fn migrate_forms(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     request: &FormMigrationRequest,
     dry_run: bool,
@@ -274,6 +284,7 @@ pub fn migrate_forms(
         id: layer_id.to_owned(),
     })?;
 
+    let mut plan: Vec<Retirement> = Vec::new();
     for file in working {
         let own_page = live.pages.get(&file.own).cloned().unwrap_or_default();
         if own_page.is_empty() {
@@ -297,32 +308,17 @@ pub fn migrate_forms(
                 continue;
             }
             for old in &target_page {
+                let mut link_from = None;
                 if let Some(successor) = successor_of(old, &target_page, &own_page) {
                     let linked = read_existing_supersedes_targets(layer, successor)?;
                     if !linked.contains(&old.canonical_id) {
-                        let props = HashMap::from([
-                            (
-                                EDGE_PROP_DETECTION_METHOD.to_owned(),
-                                Value::String(METHOD_FORM_MIGRATION.into()),
-                            ),
-                            (EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms)),
-                        ]);
-                        let inserted = stack.insert_edge_between_live(
-                            layer_id,
-                            successor,
-                            &old.canonical_id,
-                            SUPERSEDES_EDGE_TYPE,
-                            props,
-                            FORM_MIGRATION_ACTOR,
-                        )?;
-                        if inserted {
-                            migration.report.edges += 1;
-                        }
+                        link_from = Some(successor.to_owned());
                     }
                 }
-                if stack.remove_node(layer_id, &old.canonical_id, FORM_MIGRATION_ACTOR)? {
-                    migration.report.retired_nodes += 1;
-                }
+                plan.push(Retirement {
+                    link_from,
+                    old: old.canonical_id.clone(),
+                });
             }
             // The target has no live section now, so a later file naming it finds nothing to retire twice.
             live.pages.remove(&target);
@@ -331,6 +327,32 @@ pub fn migrate_forms(
             }
         }
     }
+
+    stack.write_in_chunks(layer_id, &plan, |chunk_stack, write_time, retirement| {
+        if let Some(successor) = &retirement.link_from {
+            let props = HashMap::from([
+                (
+                    EDGE_PROP_DETECTION_METHOD.to_owned(),
+                    Value::String(METHOD_FORM_MIGRATION.into()),
+                ),
+                (EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_ms)),
+            ]);
+            if chunk_stack.insert_edge_between_live(
+                layer_id,
+                successor,
+                &retirement.old,
+                SUPERSEDES_EDGE_TYPE,
+                props,
+                FORM_MIGRATION_ACTOR,
+            )? {
+                migration.report.edges += 1;
+            }
+        }
+        if chunk_stack.remove_node_at(layer_id, &retirement.old, FORM_MIGRATION_ACTOR, Some(write_time))? {
+            migration.report.retired_nodes += 1;
+        }
+        Ok(())
+    })?;
     Ok(migration)
 }
 
@@ -473,7 +495,7 @@ mod tests {
         }
     }
 
-    fn run(stack: &LayerStack, files: Vec<MigratedFile>, dry_run: bool, now_ms: i64) -> Migration {
+    fn run(stack: &mut LayerStack, files: Vec<MigratedFile>, dry_run: bool, now_ms: i64) -> Migration {
         migrate_forms(stack, LAYER, &request(files), dry_run, now_ms).unwrap()
     }
 
@@ -518,9 +540,9 @@ mod tests {
 
     #[test]
     fn a_live_own_page_retires_the_legacy_page_and_links_each_matching_section() {
-        let stack = stack_with(&[NEW_INTRO, NEW_SETUP, OLD_INTRO, OLD_SETUP, OLD_GONE]);
+        let mut stack = stack_with(&[NEW_INTRO, NEW_SETUP, OLD_INTRO, OLD_SETUP, OLD_GONE]);
 
-        let migration = run(&stack, vec![a_file()], false, 7);
+        let migration = run(&mut stack, vec![a_file()], false, 7);
         let report = migration.report;
 
         assert_eq!(report.targets, 1);
@@ -547,9 +569,9 @@ mod tests {
 
     #[test]
     fn an_own_page_that_is_not_live_blocks_the_retire() {
-        let stack = stack_with(&[OLD_INTRO, OLD_SETUP]);
+        let mut stack = stack_with(&[OLD_INTRO, OLD_SETUP]);
 
-        let report = run(&stack, vec![a_file()], false, 7).report;
+        let report = run(&mut stack, vec![a_file()], false, 7).report;
 
         assert_eq!(report.own_not_live, 1);
         assert_eq!(report.targets, 0);
@@ -562,9 +584,9 @@ mod tests {
 
     #[test]
     fn a_dry_run_reports_the_targets_and_changes_nothing() {
-        let stack = stack_with(&[NEW_INTRO, OLD_INTRO]);
+        let mut stack = stack_with(&[NEW_INTRO, OLD_INTRO]);
 
-        let migration = run(&stack, vec![a_file()], true, 7);
+        let migration = run(&mut stack, vec![a_file()], true, 7);
 
         assert_eq!(migration.report.targets, 1);
         assert_eq!((migration.report.retired_nodes, migration.report.edges), (0, 0));
@@ -575,17 +597,17 @@ mod tests {
 
     #[test]
     fn a_second_run_finds_nothing_and_a_revived_legacy_node_gains_no_second_edge() {
-        let stack = stack_with(&[NEW_INTRO, OLD_INTRO]);
-        run(&stack, vec![a_file()], false, 7);
+        let mut stack = stack_with(&[NEW_INTRO, OLD_INTRO]);
+        run(&mut stack, vec![a_file()], false, 7);
 
-        let again = run(&stack, vec![a_file()], false, 8).report;
+        let again = run(&mut stack, vec![a_file()], false, 8).report;
         assert_eq!((again.targets, again.retired_nodes, again.edges), (0, 0, 0));
 
         // An older binary upserts the legacy ID again: a live copy beside the retired one.
         let layer = stack.get_layer(LAYER).unwrap();
         let props = HashMap::from([("canonical_id".to_owned(), Value::String(OLD_INTRO.into()))]);
         layer.insert_node("Memory", props).unwrap();
-        let revived = run(&stack, vec![a_file()], false, 9).report;
+        let revived = run(&mut stack, vec![a_file()], false, 9).report;
         assert_eq!(revived.retired_nodes, 1, "the live copy is retired again");
         assert_eq!(revived.edges, 0, "the edge from the first run still stands");
         assert!(!live(&stack, OLD_INTRO));
@@ -593,10 +615,10 @@ mod tests {
 
     #[test]
     fn a_file_whose_forms_coincide_is_left_alone() {
-        let stack = stack_with(&[OLD_INTRO]);
+        let mut stack = stack_with(&[OLD_INTRO]);
         let same = file(("docs", "a.md"), ("docs", "a.md"));
 
-        let report = run(&stack, vec![same], false, 7).report;
+        let report = run(&mut stack, vec![same], false, 7).report;
 
         assert_eq!((report.targets, report.own_not_live, report.retired_nodes), (0, 0, 0));
         assert!(live(&stack, OLD_INTRO), "the own page is never a target");
@@ -605,7 +627,7 @@ mod tests {
     #[test]
     fn a_split_section_is_linked_only_when_one_section_of_each_form_shares_its_anchor() {
         // Sub-chunk hashes differ between forms, so only the anchor without the hash can match.
-        let stack = stack_with(&[
+        let mut stack = stack_with(&[
             "ingest:doc:@repo/github.com/o/r:docs/a.md:intro#aaaaaaaa",
             "ingest:doc:docs:a.md:intro#bbbbbbbb",
             "ingest:doc:@repo/github.com/o/r:docs/a.md:big#11111111",
@@ -614,7 +636,7 @@ mod tests {
             "ingest:doc:docs:a.md:big#44444444",
         ]);
 
-        let report = run(&stack, vec![a_file()], false, 7).report;
+        let report = run(&mut stack, vec![a_file()], false, 7).report;
 
         assert_eq!(report.retired_nodes, 3);
         assert_eq!(
@@ -658,13 +680,13 @@ mod tests {
 
     #[test]
     fn a_file_that_gained_an_id_retires_its_path_page_and_clears_that_entry() {
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             (ID_INTRO, Some(ALIAS), Some("docs/a.md")),
             (NEW_INTRO, None, None),
             (NEW_SETUP, None, None),
         ]);
 
-        let migration = run(&stack, vec![page_id_file()], false, 7);
+        let migration = run(&mut stack, vec![page_id_file()], false, 7);
 
         assert_eq!(migration.report.targets, 1);
         assert_eq!(migration.report.retired_nodes, 2);
@@ -682,7 +704,7 @@ mod tests {
 
     #[test]
     fn a_file_that_lost_its_id_retires_the_page_id_page_that_carries_its_alias() {
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             (NEW_INTRO, None, None),
             (ID_INTRO, Some(ALIAS), Some("docs/a.md")),
             (ID_SETUP, Some(ALIAS), Some("docs/a.md")),
@@ -690,7 +712,7 @@ mod tests {
         let mut request = request(vec![path_file()]);
         request.source_system = Some("wiki".to_owned());
 
-        let migration = migrate_forms(&stack, LAYER, &request, false, 7).unwrap();
+        let migration = migrate_forms(&mut stack, LAYER, &request, false, 7).unwrap();
 
         assert_eq!(migration.report.targets, 1);
         assert_eq!(migration.report.retired_nodes, 2);
@@ -707,7 +729,7 @@ mod tests {
     #[test]
     fn an_id_edited_to_another_value_retires_the_old_page_but_not_the_new_one() {
         // The file now carries P-2. Its old page P-1 has the same alias, and the new page does too.
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             ("ingest:doc:wiki:P-1:intro", Some(ALIAS), Some("docs/a.md")),
             ("ingest:doc:wiki:P-2:intro", Some(ALIAS), Some("docs/a.md")),
         ]);
@@ -717,7 +739,7 @@ mod tests {
             path: Some(page(REPO, "docs/a.md")),
         };
 
-        let migration = run(&stack, vec![file], false, 7);
+        let migration = run(&mut stack, vec![file], false, 7);
 
         assert_eq!(migration.report.retired_nodes, 1);
         assert!(
@@ -732,7 +754,7 @@ mod tests {
     #[test]
     fn a_page_id_another_file_in_the_run_owns_or_claims_is_never_a_target() {
         // P-1 carries this file's alias, but another file in the run owns P-1. P-3 is claimed by a later request.
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             ("ingest:doc:wiki:P-1:intro", Some(ALIAS), Some("docs/b.md")),
             ("ingest:doc:wiki:P-2:intro", Some(ALIAS), Some("docs/a.md")),
             ("ingest:doc:wiki:P-3:intro", Some(ALIAS), Some("docs/c.md")),
@@ -750,7 +772,7 @@ mod tests {
         let mut request = request(vec![this, other]);
         request.claimed = vec![page("wiki", "P-3")];
 
-        let migration = migrate_forms(&stack, LAYER, &request, false, 7).unwrap();
+        let migration = migrate_forms(&mut stack, LAYER, &request, false, 7).unwrap();
 
         assert_eq!(migration.report.retired_nodes, 0);
         for id in ["P-1", "P-2", "P-3"] {
@@ -762,7 +784,7 @@ mod tests {
     fn a_legacy_alias_matches_only_in_the_runs_source_system() {
         // Two sources share the basename `docs`. Their legacy-form aliases are the same string.
         let legacy_alias = "ingest:doc:docs:a.md";
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             ("ingest:doc:docs:a.md:intro", None, None),
             ("ingest:doc:wiki:P-1:intro", Some(legacy_alias), Some("a.md")),
             ("ingest:doc:other:Q-1:intro", Some(legacy_alias), Some("a.md")),
@@ -775,7 +797,7 @@ mod tests {
         let mut request = request(vec![file]);
         request.source_system = Some("wiki".to_owned());
 
-        let migration = migrate_forms(&stack, LAYER, &request, false, 7).unwrap();
+        let migration = migrate_forms(&mut stack, LAYER, &request, false, 7).unwrap();
 
         assert_eq!(migration.report.retired_nodes, 1);
         assert!(!live(&stack, "ingest:doc:wiki:P-1:intro"));
@@ -787,21 +809,21 @@ mod tests {
         // With no source system, a legacy-form alias matches nothing.
         let mut none = request.clone();
         none.source_system = None;
-        let again = migrate_forms(&stack, LAYER, &none, false, 8).unwrap();
+        let again = migrate_forms(&mut stack, LAYER, &none, false, 8).unwrap();
         assert_eq!(again.report.retired_nodes, 0);
         assert!(live(&stack, "ingest:doc:other:Q-1:intro"));
     }
 
     #[test]
     fn a_repo_form_alias_matches_across_source_systems() {
-        let stack = stack_with_props(&[
+        let mut stack = stack_with_props(&[
             (NEW_INTRO, None, None),
             ("ingest:doc:wiki:P-1:intro", Some(ALIAS), Some("docs/a.md")),
             ("ingest:doc:other:Q-1:intro", Some(ALIAS), Some("docs/a.md")),
         ]);
 
         // No source system is named, and the key still names one repo's file.
-        let migration = run(&stack, vec![path_file()], false, 7);
+        let migration = run(&mut stack, vec![path_file()], false, 7);
 
         assert_eq!(migration.report.targets, 2);
         assert!(!live(&stack, "ingest:doc:wiki:P-1:intro") && !live(&stack, "ingest:doc:other:Q-1:intro"));
@@ -809,9 +831,9 @@ mod tests {
 
     #[test]
     fn a_page_id_file_whose_own_page_is_not_live_retires_nothing_and_clears_its_entry() {
-        let stack = stack_with(&[NEW_INTRO, NEW_SETUP]);
+        let mut stack = stack_with(&[NEW_INTRO, NEW_SETUP]);
 
-        let migration = run(&stack, vec![page_id_file()], false, 7);
+        let migration = run(&mut stack, vec![page_id_file()], false, 7);
 
         assert_eq!(migration.report.own_not_live, 1);
         assert_eq!(migration.report.retired_nodes, 0);
@@ -824,7 +846,7 @@ mod tests {
             }],
             "the entry that says the file landed is cleared"
         );
-        let dry = run(&stack, vec![page_id_file()], true, 7);
+        let dry = run(&mut stack, vec![page_id_file()], true, 7);
         assert!(dry.clear_skip.is_empty(), "a dry run clears nothing");
     }
 

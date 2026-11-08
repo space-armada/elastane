@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use elastane_core::LayerId;
 use elastane_core::auth::resolve_local_layer_actor;
-use elastane_engine::{DatabaseManager, EnsuredLayer};
+use elastane_engine::{DatabaseManager, EnsuredLayer, WRITE_CHUNK_SIZE};
 use elastane_protocol::{
     CatchUpQuery, IngestTipDto, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
     TipAdd, UpsertOutcome,
@@ -995,7 +995,7 @@ fn run_local(
         }
     };
 
-    let stack = manager.build_layer_stack().map_err(|e| CliError::IngestCommits {
+    let mut stack = manager.build_layer_stack().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to build layer stack: {e}"),
     })?;
     if routed_layer.is_some() {
@@ -1011,62 +1011,88 @@ fn run_local(
     let mut already_ingested = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    for (idx, commit) in filtered.iter().enumerate() {
-        let enriched = format_enriched_text(commit, repo_name);
-        let canonical_id = build_commit_canonical_id(repo_identity, &commit.sha)?;
+    // Commits write in bounded transactions. A commit whose write is refused before it changes anything, such as one
+    // already ingested, is reported and the transaction goes on. A transaction that fails to commit stops the run. Its
+    // progress lines print only once it has committed.
+    for (chunk_index, chunk) in filtered.chunks(WRITE_CHUNK_SIZE).enumerate() {
+        let transaction = stack
+            .begin_write(layer_id.as_str())
+            .map_err(|e| CliError::IngestCommits { reason: e.to_string() })?;
+        let mut progress: Vec<String> = Vec::with_capacity(chunk.len());
 
-        let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
-        properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
-        properties.insert("body".to_owned(), grafeo::Value::String(enriched.into()));
-        properties.insert("memory_type".to_owned(), grafeo::Value::String("episodic".into()));
-        properties.insert(
-            "commit_sha".to_owned(),
-            grafeo::Value::String(commit.sha.clone().into()),
-        );
-        properties.insert(
-            "commit_author".to_owned(),
-            grafeo::Value::String(commit.author.clone().into()),
-        );
-        properties.insert(
-            "commit_date".to_owned(),
-            grafeo::Value::String(commit.date.clone().into()),
-        );
-        properties.insert(
-            "repository".to_owned(),
-            grafeo::Value::String(repo_identity.to_owned().into()),
-        );
-        if let Some(config_id) = embedding_config_id {
-            properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
-        }
+        for (offset, commit) in chunk.iter().enumerate() {
+            let idx = chunk_index * WRITE_CHUNK_SIZE + offset;
+            let enriched = format_enriched_text(commit, repo_name);
+            let canonical_id = build_commit_canonical_id(repo_identity, &commit.sha)?;
 
-        let outcome = match stack.insert_node(layer_id.as_str(), "Memory", properties, "ingest-commits") {
-            Ok(_) => {
-                processed += 1;
-                ""
+            let mut properties: HashMap<String, grafeo::Value> = HashMap::new();
+            properties.insert("canonical_id".to_owned(), grafeo::Value::String(canonical_id.into()));
+            properties.insert("body".to_owned(), grafeo::Value::String(enriched.into()));
+            properties.insert("memory_type".to_owned(), grafeo::Value::String("episodic".into()));
+            properties.insert(
+                "commit_sha".to_owned(),
+                grafeo::Value::String(commit.sha.clone().into()),
+            );
+            properties.insert(
+                "commit_author".to_owned(),
+                grafeo::Value::String(commit.author.clone().into()),
+            );
+            properties.insert(
+                "commit_date".to_owned(),
+                grafeo::Value::String(commit.date.clone().into()),
+            );
+            properties.insert(
+                "repository".to_owned(),
+                grafeo::Value::String(repo_identity.to_owned().into()),
+            );
+            if let Some(config_id) = embedding_config_id {
+                properties.insert("embedding_config_id".to_owned(), grafeo::Value::Int64(config_id));
             }
-            Err(e) => {
-                if matches!(
-                    e,
-                    elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })
-                ) {
+
+            let outcome = match transaction.insert_node(layer_id.as_str(), "Memory", properties, "ingest-commits") {
+                Ok(_) => {
+                    processed += 1;
+                    ""
+                }
+                Err(elastane_engine::Error::Core(elastane_core::Error::NodeAlreadyExists { .. })) => {
                     already_ingested += 1;
                     " (skipped — already ingested)"
-                } else {
+                }
+                // Both refusals come from checks that run before the insert touches the layer, so the
+                // transaction holds nothing of this commit. Any other error may follow a partial write, and
+                // the chunk's transaction is dropped to roll it back.
+                Err(e @ elastane_engine::Error::DecreeBlocksWrite { .. }) => {
                     errors.push(format!("{}: {e}", &commit.sha[..7]));
                     " (error)"
                 }
-            }
-        };
+                Err(e) => {
+                    return Err(CliError::IngestCommits {
+                        reason: format!(
+                            "{}: {e}. The chunk it belongs to was rolled back; earlier chunks stay written",
+                            &commit.sha[..7]
+                        ),
+                    });
+                }
+            };
 
-        if !json {
-            println!(
+            progress.push(format!(
                 "[{}/{}] {} {}{}",
                 idx + 1,
                 total,
                 &commit.sha[..7],
                 commit.subject,
                 outcome
-            );
+            ));
+        }
+
+        transaction
+            .finish()
+            .map_err(|e| CliError::IngestCommits { reason: e.to_string() })?;
+
+        if !json {
+            for line in progress {
+                println!("{line}");
+            }
         }
     }
 

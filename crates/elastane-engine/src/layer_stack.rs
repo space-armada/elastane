@@ -414,17 +414,26 @@ impl LayerStack {
         &mut self,
         layer_id: &str,
         items: &[T],
+        write: impl FnMut(&LayerStack, i64, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.write_in_chunks_of(WRITE_CHUNK_SIZE, layer_id, items, write)
+    }
+
+    /// As [`Self::write_in_chunks`], with the chunk size given. A test passes a small one to cross chunk boundaries.
+    pub(crate) fn write_in_chunks_of<T>(
+        &mut self,
+        chunk_size: usize,
+        layer_id: &str,
+        items: &[T],
         mut write: impl FnMut(&LayerStack, i64, &T) -> Result<()>,
     ) -> Result<()> {
-        for chunk in items.chunks(WRITE_CHUNK_SIZE) {
+        for chunk in items.chunks(chunk_size) {
             let transaction = self.begin_write(layer_id)?;
             let write_time = transaction.write_time();
             for item in chunk {
                 write(&transaction, write_time, item)?;
             }
-            transaction.commit()?;
-            self.sync_layer(layer_id)?;
-            self.drain_after_write(layer_id)?;
+            transaction.finish()?;
         }
         Ok(())
     }

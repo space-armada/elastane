@@ -160,15 +160,47 @@ impl LayerStackWrite<'_> {
 
     /// Commits exactly once. Drop rolls an unfinished transaction back through its layer session.
     pub fn commit(self) -> Result<()> {
-        if let Some(sink) = &self.stack.outbox {
-            sink.check()?;
-        }
-        self.stack
-            .get_layer(&self.layer_id)
-            .expect("write layer exists")
-            .commit_write()?;
+        commit_transaction(&self.stack, &self.layer_id)
+    }
+
+    /// Commits, syncs the layer, and copies the transaction's audit entries to the timeline.
+    ///
+    /// A copy that fails after the commit is [`Error::AuditEntriesPending`]. The data is durable then, and the entries
+    /// wait for the next copy.
+    pub fn finish(self) -> Result<()> {
+        self.finish_then(|| {})
+    }
+
+    /// As [`Self::finish`], running `after_commit` once the commit has landed.
+    ///
+    /// The data is committed whether or not the sync succeeds, so follow-on work runs before the sync error is
+    /// reported. It does not run when the commit fails. The audit entries are copied only after a sync that succeeded,
+    /// since a copy for data that may not be durable would record a write that can vanish.
+    pub fn finish_then(self, after_commit: impl FnOnce()) -> Result<()> {
+        let Self {
+            stack,
+            _owner: owner,
+            layer_id,
+            ..
+        } = self;
+
+        commit_transaction(&stack, &layer_id)?;
+        drop(stack);
+
+        let synced = owner.sync_layer(&layer_id);
+        after_commit();
+        synced?;
+        owner.drain_after_write(&layer_id)?;
         Ok(())
     }
+}
+
+fn commit_transaction(stack: &LayerStack, layer_id: &str) -> Result<()> {
+    if let Some(sink) = &stack.outbox {
+        sink.check()?;
+    }
+    stack.get_layer(layer_id).expect("write layer exists").commit_write()?;
+    Ok(())
 }
 
 /// What a layer's sentinel is created with when the mint finds the layer has none.
@@ -909,6 +941,61 @@ mod tests {
         );
         let write = stack.begin_write("pages").unwrap();
         assert!(write.outbox.is_none(), "an unaudited transaction files nothing");
+    }
+
+    /// Catches a chunked pass that commits nothing when a later chunk fails, or that keeps the failed chunk's items or
+    /// entries. Chunk size 2 over five items fails on the third, so the first chunk commits and the second rolls back.
+    #[test]
+    fn a_failed_chunk_rolls_back_and_the_earlier_chunk_stays_committed_with_its_entries() {
+        let (mut stack, timeline) = fixture();
+        let ids: Vec<String> = (0..5).map(|n| format!("wiki:page:p:s{n}")).collect();
+
+        let error = stack
+            .write_in_chunks_of(2, "pages", &ids, |chunk, write_time, id| {
+                if id.ends_with("s2") {
+                    return Err(Error::Gc("injected".into()));
+                }
+                let mut props = properties("body");
+                props.insert("canonical_id".into(), Value::String(id.as_str().into()));
+                chunk.insert_node_at("pages", "Memory", props, "actor", Some(write_time))?;
+                Ok(())
+            })
+            .unwrap_err();
+
+        assert!(matches!(error, Error::Gc(_)), "{error:?}");
+        let layer = stack.get_layer("pages").unwrap();
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(layer.node_by_canonical_id(id).unwrap().is_some(), n < 2, "{id}");
+            assert_eq!(timeline.query_entity(id).unwrap().len(), usize::from(n < 2), "{id}");
+        }
+        assert_eq!(pending_outbox_count(layer).unwrap(), 0);
+    }
+
+    /// Catches a retire that stops partway and reports no count. The first chunk commits and its copy fails, so the
+    /// retire stops there. The error names how many nodes stay retired and that they do.
+    #[test]
+    fn a_retire_that_stops_partway_says_how_many_nodes_stay_retired() {
+        let (mut stack, timeline) = fixture();
+        let ids: Vec<String> = (0..5).map(|n| format!("ingest:doc:p:s{n}")).collect();
+        for id in &ids {
+            let mut props = properties("body");
+            props.insert("canonical_id".into(), Value::String(id.as_str().into()));
+            stack.get_layer("pages").unwrap().insert_node("Memory", props).unwrap();
+        }
+        timeline.db().fence("timeline unavailable");
+
+        let error = crate::gc::retire_nodes_in_chunks_of(2, &mut stack, &pages(), &ids, "retire:alice").unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("at least 2 of 5 IDs were retired and committed"),
+            "{message}"
+        );
+        assert!(message.contains("stay retired"), "{message}");
+        let layer = stack.get_layer("pages").unwrap();
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(layer.node_by_canonical_id(id).unwrap().is_some(), n >= 2, "{id}");
+        }
     }
 
     #[test]

@@ -980,6 +980,42 @@ fn an_already_applied_retry_syncs_the_layer_before_it_replies() {
     assert!(message.contains(&work.page.token), "{message}");
 }
 
+/// Catches a writer whose follow-on work is skipped when the layer sync fails after the commit. The data has landed,
+/// so the follow-on runs and the sync error still comes back. The audit entries are not copied for data that may not
+/// be durable, so they stay in the outbox.
+#[test]
+fn a_layer_sync_failure_after_the_commit_still_runs_the_follow_on_and_reports_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut fixture = Fixture::open(directory.path(), batch());
+    let followed = Rc::new(RefCell::new(false));
+    let ran = Rc::clone(&followed);
+    let id = "memory:sync-failure";
+    let properties = std::collections::HashMap::from([
+        ("canonical_id".to_owned(), grafeo::Value::String(id.into())),
+        ("body".to_owned(), grafeo::Value::String("body".into())),
+    ]);
+
+    let result = with_observer(
+        |event| {
+            if event.point == "sync.before" && is_database(event, "alice.grafeo") {
+                return Err(grafeo::Error::Internal("injected layer sync failure".into()));
+            }
+            Ok(())
+        },
+        || {
+            let transaction = fixture.stack.begin_write(LAYER).unwrap();
+            transaction.insert_node(LAYER, "Memory", properties, "actor").unwrap();
+            transaction.finish_then(|| *ran.borrow_mut() = true)
+        },
+    );
+
+    assert!(result.is_err(), "the sync failure must come back");
+    assert!(*followed.borrow(), "the data landed, so the follow-on work runs");
+    assert!(layer(&fixture).node_by_canonical_id(id).unwrap().is_some());
+    assert!(elastane_engine::pending_outbox_count(layer(&fixture)).unwrap() > 0);
+    assert!(fixture.timeline.query_entity(id).unwrap().is_empty());
+}
+
 #[test]
 fn an_uninterrupted_page_write_copies_each_event_once_and_adds_no_recovery_entry() {
     for tool in TOOLS {
