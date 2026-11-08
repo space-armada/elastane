@@ -169,7 +169,7 @@ pub(crate) fn retire(
         });
     }
 
-    let mark = gc::retire_nodes(stack, layer_id, &matched_ids, actor)?;
+    let mark = gc::retire_nodes(stack, layer_id, &matched_ids, actor).map_err(|error| retire_failure(&error))?;
     Ok(RetireReport {
         layer_id: layer_id.clone(),
         applied: true,
@@ -179,6 +179,18 @@ pub(crate) fn retire(
         without_coordinates,
         commit_nodes,
     })
+}
+
+/// A retire failure as the operator reads it. A retire that stopped partway left some nodes retired, and `db gc revive`
+/// undoes exactly those. Other bulk writers have no such undo, so the shared error does not carry the hint.
+fn retire_failure(error: &elastane_engine::Error) -> RetireError {
+    match error {
+        elastane_engine::Error::ChunkedWriteStopped { .. } => RetireError::Storage(format!(
+            "{error}. Undo the committed retirements with `elastane db gc revive --layer <layer> <id>...` on the \
+             database's host"
+        )),
+        _ => RetireError::Storage(error.to_string()),
+    }
 }
 
 fn wiki_page_refusal(id: &str) -> String {
@@ -368,6 +380,23 @@ mod tests {
 
     fn s(text: &str) -> Value {
         Value::String(text.into())
+    }
+
+    /// Catches a retire that stopped partway and leaves the operator without the undo. Only the stopped-partway error
+    /// gets the hint, because a failure with nothing committed has nothing to revive.
+    #[test]
+    fn a_retire_that_stopped_partway_tells_the_operator_how_to_undo_the_committed_part() {
+        let stopped = elastane_engine::Error::ChunkedWriteStopped {
+            committed: 500,
+            total: 501,
+            source: Box::new(elastane_engine::Error::Gc("injected".to_owned())),
+        };
+        let message = retire_failure(&stopped).message().to_owned();
+        assert!(message.contains("500 of 501 items committed"), "{message}");
+        assert!(message.contains("db gc revive"), "{message}");
+
+        let bare = retire_failure(&elastane_engine::Error::Gc("injected".to_owned()));
+        assert!(!bare.message().contains("revive"), "{bare}");
     }
 
     fn layer_id() -> LayerId {

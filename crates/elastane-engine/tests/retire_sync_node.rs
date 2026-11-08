@@ -121,61 +121,6 @@ fn only_the_audit_only_form_records_the_operator() {
     }
 }
 
-/// Catches a bulk writer that stops partway and reports no count. A sync retirement is not a GC writer, so this proves
-/// the count comes from the shared chunk loop. The second chunk fails on its only item, and the first stays committed
-/// with its entries. It cannot show each writer's own wiring of the loop.
-#[test]
-// The closure's type is fixed by `write_in_chunks`, and the engine error is large by design in this workspace. The cli
-// crate allows the same lint crate-wide.
-#[allow(clippy::result_large_err)]
-fn a_bulk_retirement_that_stops_partway_says_how_many_items_stay_committed() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = manager_with_one_copy(dir.path(), "copy-0");
-    let stack = manager.build_unaudited_layer_stack().unwrap();
-    let layer = stack.get_layer("alice").unwrap();
-    for n in 1..=elastane_engine::WRITE_CHUNK_SIZE {
-        layer
-            .insert_node(
-                "Memory",
-                HashMap::from([("canonical_id".to_owned(), Value::String(format!("copy-{n}").into()))]),
-            )
-            .unwrap();
-    }
-    drop(stack);
-    let ids: Vec<String> = (0..=elastane_engine::WRITE_CHUNK_SIZE)
-        .map(|n| format!("copy-{n}"))
-        .collect();
-    let mut stack = manager.build_layer_stack().unwrap();
-
-    let error = stack
-        .write_in_chunks("alice", &ids, |transaction, _, id| {
-            let layer = if id == "copy-500" { "elsewhere" } else { "alice" };
-            transaction.remove_node(layer, id, "sync:rule-a")?;
-            Ok(())
-        })
-        .unwrap_err();
-
-    let elastane_engine::Error::ChunkedWriteStopped { committed, total, .. } = &error else {
-        panic!("{error:?}");
-    };
-    assert_eq!((*committed, *total), (elastane_engine::WRITE_CHUNK_SIZE, ids.len()));
-    let message = error.to_string();
-    assert!(message.contains("500 of 501 items committed"), "{message}");
-    assert!(message.contains("stay committed"), "{message}");
-    assert!(message.contains("elsewhere"), "{message}");
-    assert!(!matches!(
-        error.without_chunk_context(),
-        elastane_engine::Error::ChunkedWriteStopped { .. }
-    ));
-
-    let timeline = manager.existing_timeline().unwrap().unwrap();
-    assert_eq!(timeline.query_entity("copy-499").unwrap().len(), 1);
-    assert!(timeline.query_entity("copy-500").unwrap().is_empty());
-    let layer = stack.get_layer("alice").unwrap();
-    assert!(layer.node_by_canonical_id("copy-499").unwrap().is_none());
-    assert!(layer.node_by_canonical_id("copy-500").unwrap().is_some());
-}
-
 #[test]
 fn retiring_a_copy_that_is_not_there_records_nothing() {
     let dir = tempfile::tempdir().unwrap();

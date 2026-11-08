@@ -10068,6 +10068,14 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
     {
         return (StatusCode::SERVICE_UNAVAILABLE, error.to_string());
     }
+
+    // A bulk write that stopped partway has landed some items. The cause's own status would tell the client nothing
+    // was written, so only the retry signal above survives, and everything else is a landed write with an
+    // incomplete outcome.
+    if matches!(error, elastane_engine::Error::ChunkedWriteStopped { .. }) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+
     let status = match kind {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
@@ -20435,6 +20443,60 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("note:taken"), "{message}");
+    }
+
+    fn stopped_after(committed: usize, cause: elastane_engine::Error) -> elastane_engine::Error {
+        elastane_engine::Error::ChunkedWriteStopped {
+            committed,
+            total: 10,
+            source: Box::new(cause),
+        }
+    }
+
+    fn node_not_found() -> elastane_engine::Error {
+        elastane_engine::Error::NodeNotFound {
+            canonical_id: "note:gone".to_owned(),
+            layer_id: "alice".to_owned(),
+        }
+    }
+
+    fn log_unavailable() -> elastane_engine::Error {
+        elastane_engine::Error::Core(elastane_core::Error::Grafeo(grafeo::Error::Transaction(
+            grafeo_common::utils::error::TransactionError::LogUnavailable("database is fenced".to_owned()),
+        )))
+    }
+
+    /// Catches a bulk write that landed items and still answers 404, which tells the client nothing was written.
+    #[test]
+    fn a_bulk_write_stopped_partway_by_a_lookup_failure_maps_to_500_not_404() {
+        let (status, message) = map_error(stopped_after(5, node_not_found()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(message.contains("5 of 10 items committed"), "{message}");
+        assert!(message.contains("note:gone"), "{message}");
+
+        let (status, _) = map_error(stopped_after(
+            5,
+            elastane_engine::Error::DecreeBlocksWrite {
+                canonical_id: "note:gone".to_owned(),
+                decree_layer: "shared".to_owned(),
+                target_layer: "alice".to_owned(),
+            },
+        ));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// Catches a partial commit that drops the retry signal. A fenced log still clears with a restart.
+    #[test]
+    fn a_bulk_write_stopped_partway_by_an_unavailable_log_keeps_503() {
+        let (status, message) = map_error(stopped_after(5, log_unavailable()));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(message.contains("5 of 10 items committed"), "{message}");
+    }
+
+    #[test]
+    fn a_failure_with_nothing_committed_keeps_its_own_status() {
+        assert_eq!(map_error(node_not_found()).0, StatusCode::NOT_FOUND);
+        assert_eq!(map_error(log_unavailable()).0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     // ── caller IDs, infer conflicts and write_revision ──────────────

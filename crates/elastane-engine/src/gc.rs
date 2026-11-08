@@ -256,7 +256,9 @@ pub fn apply_orphan_marks(stack: &mut LayerStack, scan: &OrphanScanResult) -> Re
 /// entries are fed, so a retire reaches sync targets.
 ///
 /// Every `retired_at` of a chunk carries the chunk's one write time. A failure rolls its chunk back and stops the
-/// retire. Earlier chunks stay committed. The error says how many IDs they covered, and `db gc revive` undoes them.
+/// retire. Earlier chunks stay committed, and the error says how many IDs they covered.
+///
+/// The error does not say how to undo them. `db gc revive` does, and a retire caller adds that hint.
 ///
 /// An ID with no live copy is counted in `already_retired` and records nothing.
 pub fn retire_nodes(

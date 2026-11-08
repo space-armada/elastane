@@ -52,6 +52,10 @@ A bulk pass commits in chunks of 500 items, one transaction per layer per chunk.
 A chunk that fails rolls back. Earlier chunks stay committed. When any did, the error says how many items they
 covered, and that the items stay committed. This holds for every bulk writer, since one loop runs them all.
 
+A server request that stopped this way answers 500, whatever the cause's own status would be, because some items
+landed. A cause that is an unavailable log answers 503, so a client still retries after the restart that clears it.
+A bulk failure with nothing committed answers with the cause's own status.
+
 These passes are chunked:
 
 - garbage collection: scan, revive, both lineage passes and lineage revert
@@ -116,7 +120,7 @@ Ingest records a `PRODUCED_BY` link from every item to its `IngestionRun` node, 
 unchanged items adds one such entry per item and feeds nothing.
 
 A source coordinate written on a copy that carries sync source stamps is audit-only too. The same write on a native
-node is fed.
+node is fed. So is the write on a synced copy when the transaction has already filed a fed entry for that node.
 
 ## Fed writers
 
