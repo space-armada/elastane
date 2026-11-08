@@ -5585,10 +5585,11 @@ mod tests {
         assert!(error.contains(&format!("{command} --dry-run")), "{error}");
         assert!(error.contains(&format!("{command} --force")), "{error}");
         {
-            let mut manager = DatabaseManager::open_existing(&source).unwrap();
+            let manager = DatabaseManager::open_existing(&source).unwrap();
             manager
-                .open_timeline()
+                .timeline()
                 .unwrap()
+                .db()
                 .session()
                 .execute("MATCH (n:ChangelogEntry) SET n.entity_id = 'fork'")
                 .unwrap();

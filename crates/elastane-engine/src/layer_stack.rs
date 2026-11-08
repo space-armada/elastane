@@ -418,8 +418,10 @@ impl LayerStack {
     ///
     /// Each chunk is one transaction: it commits with its audit entries, syncs the layer, and copies the entries to the
     /// timeline before the next chunk begins. An item that fails rolls its chunk back. Earlier chunks stay committed.
-    /// A copy that fails after a commit stops the pass with [`Error::AuditEntriesPending`], because the next chunk
-    /// would be refused.
+    /// A copy that fails after a commit stops the pass, because the next chunk would be refused.
+    ///
+    /// A failure after at least one item committed is [`Error::ChunkedWriteStopped`]. It carries the count of
+    /// committed items and the failure as its source. A failure with nothing committed comes back as it is.
     pub fn write_in_chunks<T>(
         &mut self,
         layer_id: &str,
@@ -437,15 +439,38 @@ impl LayerStack {
         items: &[T],
         mut write: impl FnMut(&LayerStack, i64, &T) -> Result<()>,
     ) -> Result<()> {
-        for chunk in items.chunks(chunk_size) {
-            let transaction = self.begin_write(layer_id)?;
-            let write_time = transaction.write_time();
-            for item in chunk {
-                write(&transaction, write_time, item)?;
+        for (index, chunk) in items.chunks(chunk_size).enumerate() {
+            let mut landed = false;
+            if let Err(source) = self.write_chunk(layer_id, chunk, &mut write, &mut landed) {
+                let committed = index * chunk_size + if landed { chunk.len() } else { 0 };
+                if committed == 0 {
+                    return Err(source);
+                }
+                return Err(Error::ChunkedWriteStopped {
+                    committed,
+                    total: items.len(),
+                    source: Box::new(source),
+                });
             }
-            transaction.finish()?;
         }
         Ok(())
+    }
+
+    /// Writes one chunk in one transaction. `landed` is set once the commit has landed, so a failed sync or copy
+    /// after it still counts the chunk as committed.
+    fn write_chunk<T>(
+        &mut self,
+        layer_id: &str,
+        chunk: &[T],
+        write: &mut impl FnMut(&LayerStack, i64, &T) -> Result<()>,
+        landed: &mut bool,
+    ) -> Result<()> {
+        let transaction = self.begin_write(layer_id)?;
+        let write_time = transaction.write_time();
+        for item in chunk {
+            write(&transaction, write_time, item)?;
+        }
+        transaction.finish_then(|| *landed = true)
     }
 
     /// The timeline to record into, creating its file on the first write that needs it.
@@ -4274,7 +4299,9 @@ impl LayerStack {
     ///
     /// The Update carries the node as the transaction leaves it. A native node gets the fed form. A synced copy, one
     /// that carries the sync source stamps, gets the audit-only form, since a fed write to it would replace the origin's
-    /// own node over a two-way sync rule. The audit-only form is confined to this method's server-written keys.
+    /// own node over a two-way sync rule. When the transaction has already filed a fed entry for the node, the fed form
+    /// follows it, so that entry is not left out of date. The audit-only form is confined to this method's
+    /// server-written keys.
     /// Returns whether anything changed, and `false` for an ID with no live copy.
     pub fn set_server_keys(
         &self,
@@ -4490,7 +4517,14 @@ impl LayerStack {
                 .ok()
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
         };
-        if audit_only_when_synced && synced {
+        // A fed entry for this node is already pending in the transaction. Beside it, an audit-only entry would leave
+        // that fed entry out of date for a copier that never reads the audit-only label. The fed form adds no echo
+        // the pending entry does not already carry.
+        let fed_pending = self
+            .outbox
+            .as_ref()
+            .is_some_and(|sink| sink.has_fed_entry(canonical_id));
+        if audit_only_when_synced && synced && !fed_pending {
             self.record_audit_only_in_fed_transaction(
                 actor,
                 layer.id(),

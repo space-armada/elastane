@@ -190,7 +190,7 @@ pub(crate) fn cmd_db_crossref(
 /// set, nothing is written, and in-memory sets track what would change so the counts stay accurate.
 ///
 /// Every write commits in bounded transactions on the layer, one chunk at a time. The node inserts and removes record
-/// their entries in the transaction. The edge writes stay raw, and they run through the transaction's layer.
+/// their entries in the transaction. An edge write records an update to its source node in the same transaction.
 fn seed_layer(stack: &mut elastane_engine::LayerStack, layer_id: &str, dry_run: bool) -> CliResult<LayerCounts> {
     let mut counts = LayerCounts::default();
     // Placeholder cids known to exist (already present, just minted, or — in

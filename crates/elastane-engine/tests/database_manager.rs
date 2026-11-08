@@ -69,9 +69,9 @@ fn open_layer_duplicate_errors() {
 #[test]
 fn open_timeline_creates_db_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut mgr = DatabaseManager::open(tmp.path()).unwrap();
+    let mgr = DatabaseManager::open(tmp.path()).unwrap();
 
-    let _db = mgr.open_timeline().unwrap();
+    let _timeline = mgr.timeline().unwrap();
 
     assert!(tmp.path().join("_timeline.grafeo").exists());
 }
@@ -79,10 +79,10 @@ fn open_timeline_creates_db_file() {
 #[test]
 fn the_timeline_size_is_absent_before_the_database_exists_and_present_once_opened() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut mgr = DatabaseManager::open(tmp.path()).unwrap();
+    let mgr = DatabaseManager::open(tmp.path()).unwrap();
     assert_eq!(mgr.timeline_size_bytes(), None);
 
-    let _db = mgr.open_timeline().unwrap();
+    let _timeline = mgr.timeline().unwrap();
     assert!(mgr.timeline_size_bytes().is_some(), "the file exists once opened");
 }
 
@@ -98,22 +98,22 @@ fn the_timeline_size_sums_a_legacy_directory() {
 }
 
 #[test]
-fn get_timeline_returns_none_before_open() {
+fn existing_timeline_is_none_before_the_file_exists() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = DatabaseManager::open(tmp.path()).unwrap();
 
-    assert!(mgr.get_timeline().is_none());
+    assert!(mgr.existing_timeline().unwrap().is_none());
 }
 
 #[test]
-fn open_timeline_is_idempotent() {
+fn timeline_returns_one_shared_instance() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut mgr = DatabaseManager::open(tmp.path()).unwrap();
+    let mgr = DatabaseManager::open(tmp.path()).unwrap();
 
-    let db1 = mgr.open_timeline().unwrap();
-    let db2 = mgr.open_timeline().unwrap();
+    let first = mgr.timeline().unwrap();
+    let second = mgr.timeline().unwrap();
 
-    assert!(std::sync::Arc::ptr_eq(&db1, &db2));
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
 }
 
 #[test]

@@ -2037,7 +2037,8 @@ The audit actor is `retire:` and the operator identity, such as
 a deliberate removal stays apart from the drift GC flags. The entries are fed,
 unlike GC's audit-only entries. A call commits in chunks of 500 nodes, and every
 node of one chunk gets one retire time. A chunk that fails rolls back, and the
-earlier chunks stay retired and committed.
+earlier chunks stay retired and committed. The error says how many nodes they
+covered.
 
 Undo a retire on the database's host with
 `elastane db gc revive --layer ID ID...`. No remote undo exists.

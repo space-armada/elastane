@@ -312,6 +312,16 @@ pub enum Error {
         cause: String,
     },
 
+    /// A bulk write failed after earlier chunks committed. Each chunk is one transaction, so the committed items stay
+    /// committed. A failure with nothing committed is not wrapped.
+    #[error("stopped with {committed} of {total} items committed, and they stay committed: {source}")]
+    ChunkedWriteStopped {
+        committed: usize,
+        total: usize,
+        #[source]
+        source: Box<Error>,
+    },
+
     /// The page filter could not decide which layer's version of a page the reader sees.
     #[error("page version lookup failed: {0}")]
     PageVersion(String),
@@ -479,6 +489,17 @@ pub enum Error {
     /// decree's guaranteed authority.
     #[error("decree resolution failed: winning decree layer for `{canonical_id}` is not among its grouped candidates")]
     DecreeWinnerUnresolved { canonical_id: String },
+}
+
+impl Error {
+    /// The failure itself, with any [`Error::ChunkedWriteStopped`] wrapper removed. A caller that decides on the kind of
+    /// failure, such as an HTTP status, looks through the wrapper.
+    pub fn without_chunk_context(&self) -> &Error {
+        match self {
+            Error::ChunkedWriteStopped { source, .. } => source.without_chunk_context(),
+            other => other,
+        }
+    }
 }
 
 #[cfg(test)]

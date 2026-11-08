@@ -32,6 +32,7 @@ pub(crate) struct OutboxSink {
     operator: Option<EntryOperator>,
     ordinal: AtomicU64,
     error: Mutex<Option<Error>>,
+    fed_entities: Mutex<HashSet<String>>,
 }
 
 impl OutboxSink {
@@ -43,7 +44,19 @@ impl OutboxSink {
             operator,
             ordinal: AtomicU64::new(0),
             error: Mutex::new(None),
+            fed_entities: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Whether this transaction has filed a fed entry for `entity_id`.
+    ///
+    /// A build that predates audit-only entries copies the fed label alone and judges an entity by its last fed entry.
+    /// An audit-only entry filed after a fed one for the same entity would leave that entry out of date for it.
+    pub fn has_fed_entry(&self, entity_id: &str) -> bool {
+        self.fed_entities
+            .lock()
+            .expect("outbox fed set poisoned")
+            .contains(entity_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -94,6 +107,12 @@ impl OutboxSink {
         } else {
             OUTBOX_LABEL
         };
+        if !audit_only {
+            self.fed_entities
+                .lock()
+                .expect("outbox fed set poisoned")
+                .insert(entity_id.to_owned());
+        }
         let ordinal = self.ordinal.fetch_add(1, Ordering::Relaxed);
         let key =
             serde_json::to_string(&(self.layer_id.as_str(), self.write_time, ordinal)).expect("key serialization");
@@ -699,6 +718,67 @@ mod tests {
         assert!(timeline.query_layer_after_entry_id(&pages(), 0).unwrap().is_empty());
     }
 
+    /// Catches a synced copy's coordinate write that files audit-only beside a fed entry for the same node in one
+    /// transaction. An older build never sees the audit-only label, so it judges the fed entry alone. The fed
+    /// after-image lacks the new coordinate, so the older copier would file a fed recovery entry for a synced copy.
+    #[test]
+    fn a_coordinate_write_after_a_fed_entry_of_the_same_node_leaves_nothing_for_an_older_copier_to_mistake() {
+        const SYNCED: &str = "ingest:doc:docs:a.md:s";
+        let synced = |body: &str| {
+            let mut props = properties(body);
+            props.insert("canonical_id".into(), Value::String(SYNCED.into()));
+            props.insert(
+                "_provenance_sync_source_instance".into(),
+                Value::String("origin".into()),
+            );
+            props
+        };
+
+        let (mut stack, timeline) = fixture();
+        stack
+            .get_layer("pages")
+            .unwrap()
+            .insert_node("Memory", synced("v1"))
+            .unwrap();
+        let write = stack.begin_write("pages").unwrap();
+        write
+            .upsert_node("pages", "Memory", synced("v2"), &[], "ingest")
+            .unwrap();
+        assert!(
+            write
+                .set_server_keys(
+                    "pages",
+                    SYNCED,
+                    &[("_coord_path", Value::String("moved.md".into()))],
+                    &[],
+                    "ingest",
+                )
+                .unwrap()
+        );
+        write.commit().unwrap();
+
+        stack
+            .get_layer("pages")
+            .unwrap()
+            .execute_query(&format!("MATCH (n:{AUDIT_ONLY_OUTBOX_LABEL}) DELETE n"))
+            .unwrap();
+        stack.drain_page_outbox("pages").unwrap();
+
+        let history = timeline.query_entity(SYNCED).unwrap();
+        assert!(history.iter().all(|e| e.actor != RECOVERY_ACTOR), "{history:?}");
+        assert!(
+            history
+                .last()
+                .unwrap()
+                .after
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("moved.md"),
+            "the last fed entry holds the coordinate: {history:?}"
+        );
+    }
+
     /// Records one pending Update whose after-image is the live node's with `change` applied, and drains it.
     ///
     /// The live node holds a recomputed key, an embedding vector and a list of floats. Returns the node's history.
@@ -1054,7 +1134,14 @@ mod tests {
             })
             .unwrap_err();
 
-        assert!(matches!(error, Error::Gc(_)), "{error:?}");
+        assert!(
+            matches!(
+                &error,
+                Error::ChunkedWriteStopped { committed: 2, total: 5, source } if matches!(**source, Error::Gc(_))
+            ),
+            "{error:?}"
+        );
+        assert!(matches!(error.without_chunk_context(), Error::Gc(_)));
         let layer = stack.get_layer("pages").unwrap();
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(layer.node_by_canonical_id(id).unwrap().is_some(), n < 2, "{id}");
@@ -1079,11 +1166,8 @@ mod tests {
         let error = crate::gc::retire_nodes_in_chunks_of(2, &mut stack, &pages(), &ids, "retire:alice").unwrap_err();
 
         let message = error.to_string();
-        assert!(
-            message.contains("at least 2 of 5 IDs were retired and committed"),
-            "{message}"
-        );
-        assert!(message.contains("stay retired"), "{message}");
+        assert!(message.contains("2 of 5 items committed"), "{message}");
+        assert!(message.contains("stay committed"), "{message}");
         let layer = stack.get_layer("pages").unwrap();
         for (n, id) in ids.iter().enumerate() {
             assert_eq!(layer.node_by_canonical_id(id).unwrap().is_some(), n >= 2, "{id}");

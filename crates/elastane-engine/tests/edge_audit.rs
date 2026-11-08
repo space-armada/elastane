@@ -10,6 +10,10 @@ use elastane_engine::{AuditMode, EdgeRewrite, Error, LayerStack, merge_entities_
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
 
+mod common;
+
+use common::node;
+
 const LAYER: &str = "team";
 const ACTOR: &str = "tester";
 
@@ -28,13 +32,6 @@ fn in_transaction<T>(stack: &mut LayerStack, body: impl FnOnce(&LayerStack) -> T
     let out = body(&write);
     write.finish().unwrap();
     out
-}
-
-fn node(cid: &str) -> HashMap<String, Value> {
-    HashMap::from([
-        ("canonical_id".to_owned(), Value::String(cid.into())),
-        ("body".to_owned(), Value::String(cid.into())),
-    ])
 }
 
 fn insert(stack: &LayerStack, label: &str, cid: &str) {

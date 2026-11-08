@@ -892,22 +892,12 @@ impl DatabaseManager {
         self.open_layer(id)
     }
 
-    /// Opens the timeline database under `{base_dir}`.
-    ///
-    /// New slugs use the single-file `_timeline.grafeo`; a slug predating the
-    /// single-file format opens its legacy `_timeline.db` directory. Returns an
-    /// error if the database cannot be opened. If the timeline database is
-    /// already open, returns the existing instance.
-    ///
-    /// This creates the file when the slug has none. A caller that only reads must use
-    /// [`existing_timeline`](Self::existing_timeline).
-    pub fn open_timeline(&mut self) -> Result<Arc<GrafeoDB>> {
-        self.connect_fences();
-        Ok(self.timeline.create()?.db_arc())
-    }
-
     /// The manager's one timeline, created on first use. Every caller gets the same instance, so one counter mints
     /// every entry ID.
+    ///
+    /// New slugs use the single-file `_timeline.grafeo`. A slug predating the single-file format opens its legacy
+    /// `_timeline.db` directory. This creates the file when the slug has none. A caller that only reads must use
+    /// [`existing_timeline`](Self::existing_timeline).
     pub fn timeline(&self) -> Result<Arc<elastane_timeline::Timeline>> {
         self.connect_fences();
         self.timeline.create()
@@ -917,11 +907,6 @@ impl DatabaseManager {
     pub fn existing_timeline(&self) -> Result<Option<Arc<elastane_timeline::Timeline>>> {
         self.connect_fences();
         self.timeline.existing()
-    }
-
-    /// Returns the timeline database, or `None` if not yet opened.
-    pub fn get_timeline(&self) -> Option<Arc<GrafeoDB>> {
-        self.timeline.opened().map(|timeline| timeline.db_arc())
     }
 
     /// The bytes the timeline database holds on disk, or `None` when the slug has none yet.

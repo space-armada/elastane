@@ -6,7 +6,6 @@ use elastane_core::{Layer, LayerId, TierHierarchy, TierName};
 use elastane_engine::{
     DatabaseManager, Error, LayerStack, SyncConflictStrategy, SyncMode, SyncOptions, sync_local_layers,
 };
-use elastane_timeline::Timeline;
 
 fn hierarchy() -> TierHierarchy {
     TierHierarchy::new(
@@ -1173,8 +1172,8 @@ fn full_sync_persists_the_source_checkpoint_before_incremental_replay() {
             .unwrap()
             .expect("full sync persists its checkpoint");
         assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 1);
-        let mut source_manager = DatabaseManager::open_existing(source.path()).unwrap();
-        let timeline = Timeline::from_db(source_manager.open_timeline().unwrap()).unwrap();
+        let source_manager = DatabaseManager::open_existing(source.path()).unwrap();
+        let timeline = source_manager.timeline().unwrap();
         let entries = timeline.query_layer_after_entry_id(&options.source_layer, 0).unwrap();
         assert_eq!(
             cursor.checkpoint.as_ref().unwrap().timestamp_ms,
@@ -1598,8 +1597,8 @@ fn full_removal_cap_and_preview_leave_imports_cursor_and_watermark_unchanged() {
     )
     .unwrap();
     assert_eq!(report.deleted, 3);
-    let mut manager = DatabaseManager::open_existing(target.path()).unwrap();
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let timeline = manager.timeline().unwrap();
     let entries = timeline.query_layer_after_entry_id(&options.target_layer, 0).unwrap();
     assert_eq!(entries.len(), 3);
     assert!(
@@ -1684,8 +1683,9 @@ fn fork_watermark_guards_other_rules_before_writes_and_accept_fork_resets_it() {
         let mut options = full_options(source.path(), target.path());
         sync_local_layers(&options).unwrap();
         {
-            let mut manager = DatabaseManager::open_existing(source.path()).unwrap();
-            let db = manager.open_timeline().unwrap();
+            let manager = DatabaseManager::open_existing(source.path()).unwrap();
+            let timeline = manager.timeline().unwrap();
+            let db = timeline.db();
             let value = if field == "timestamp_ms" {
                 Value::Int64(1)
             } else {
@@ -1998,10 +1998,11 @@ fn fork_check_holds_beside_audit_only_entries_and_still_catches_a_tampered_check
     sync_local_layers(&options).unwrap();
 
     {
-        let mut manager = DatabaseManager::open_existing(source.path()).unwrap();
+        let manager = DatabaseManager::open_existing(source.path()).unwrap();
         manager
-            .open_timeline()
+            .timeline()
             .unwrap()
+            .db()
             .session()
             .execute("MATCH (n:ChangelogEntry) SET n.timestamp_ms = 1")
             .unwrap();

@@ -49,7 +49,8 @@ Each transaction takes one write time. Entries in a transaction carry it as thei
 ## Bulk passes
 
 A bulk pass commits in chunks of 500 items, one transaction per layer per chunk. Each chunk takes its own write time.
-A chunk that fails rolls back. Earlier chunks stay committed, and the error says how many items they covered.
+A chunk that fails rolls back. Earlier chunks stay committed. When any did, the error says how many items they
+covered, and that the items stay committed. This holds for every bulk writer, since one loop runs them all.
 
 These passes are chunked:
 
@@ -71,8 +72,16 @@ pending. The status is 500. The entries wait in the layer's outbox. They are cop
 next write to that layer. A failed timeline sync fences the database, and then only a restart copies them.
 
 Before a write begins, it copies its layer's pending entries first. When that copy fails, the write is refused, nothing
-is written, and the message says earlier entries are pending. A layer never holds pending fed and audit-only entries
-together.
+is written, and the message says earlier entries are pending. So no two transactions leave pending fed and audit-only
+entries together.
+
+One transaction can hold both kinds. An ingest batch files an audit-only `PRODUCED_BY` link beside a fed entry for the
+same item. The link's node properties equal the fed entry's. A copier that reads the fed label alone then finds
+nothing late.
+
+A source coordinate on a copy that carries sync source stamps is audit-only too. When the transaction has already
+filed a fed entry for that copy, the coordinate write is fed as well. Otherwise the fed entry would be out of date for
+that copier.
 
 Audit-only entries wait under their own outbox label, so an older build's copier never sees them.
 

@@ -1,6 +1,6 @@
 //! The manager owns one timeline, opens it on the first write, and every stack it builds records into it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -8,6 +8,10 @@ use grafeo::Value;
 
 use elastane_core::{LayerId, TierHierarchy, TierName};
 use elastane_engine::{AuditMode, DatabaseManager, Error, LayerStack};
+
+mod common;
+
+use common::node;
 
 fn hierarchy() -> TierHierarchy {
     TierHierarchy::new(
@@ -31,13 +35,6 @@ fn manager(dir: &Path) -> DatabaseManager {
         )
         .unwrap();
     manager
-}
-
-fn node(id: &str) -> HashMap<String, Value> {
-    HashMap::from([
-        ("canonical_id".to_owned(), Value::String(id.into())),
-        ("body".to_owned(), Value::String("text".into())),
-    ])
 }
 
 fn timeline_exists(dir: &Path) -> bool {

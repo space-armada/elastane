@@ -13,7 +13,7 @@ use elastane_core::{
 };
 use elastane_engine::DatabaseManager;
 use elastane_engine::certification_rule::{read_rule_marker, write_rule_marker};
-use elastane_timeline::{ChangeAction, Timeline};
+use elastane_timeline::ChangeAction;
 
 fn hierarchy() -> TierHierarchy {
     let names = ["shared", "user"].map(|t| TierName::new(t).unwrap());
@@ -107,8 +107,8 @@ fn insert_certified(db: &GrafeoDB, cid: &str, mut props: HashMap<String, Value>,
 }
 
 fn timeline_entries(dir: &Path, cid: &str) -> Vec<elastane_timeline::ChangelogEntry> {
-    let mut manager = DatabaseManager::open_existing(dir).unwrap();
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let manager = DatabaseManager::open_existing(dir).unwrap();
+    let timeline = manager.timeline().unwrap();
     timeline.query_entity(cid).unwrap()
 }
 
@@ -385,7 +385,7 @@ fn a_fresh_certifications_after_snapshot_reproduces_its_fingerprint() {
     let mut manager = create(dir.path());
     certify_with_timeline(&mut manager, content("db failover", 20));
 
-    let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+    let timeline = manager.timeline().unwrap();
     let entry = timeline
         .query_entity("c1")
         .unwrap()

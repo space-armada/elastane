@@ -256,7 +256,7 @@ pub fn apply_orphan_marks(stack: &mut LayerStack, scan: &OrphanScanResult) -> Re
 /// entries are fed, so a retire reaches sync targets.
 ///
 /// Every `retired_at` of a chunk carries the chunk's one write time. A failure rolls its chunk back and stops the
-/// retire. Earlier chunks stay committed. The error says how many nodes were retired and committed before the failure.
+/// retire. Earlier chunks stay committed. The error says how many IDs they covered, and `db gc revive` undoes them.
 ///
 /// An ID with no live copy is counted in `already_retired` and records nothing.
 pub fn retire_nodes(
@@ -276,27 +276,21 @@ pub(crate) fn retire_nodes_in_chunks_of(
     ids: &[String],
     actor: &str,
 ) -> Result<OrphanMarkResult> {
-    let mut outcomes: Vec<bool> = Vec::with_capacity(ids.len());
-    let result = stack.write_in_chunks_of(
+    let mut marked: u64 = 0;
+    let mut already_retired: u64 = 0;
+    stack.write_in_chunks_of(
         chunk_size,
         layer_id.as_str(),
         ids,
         |chunk_stack, write_time, canonical_id| {
-            outcomes.push(chunk_stack.remove_node_at(layer_id.as_str(), canonical_id, actor, Some(write_time))?);
+            if chunk_stack.remove_node_at(layer_id.as_str(), canonical_id, actor, Some(write_time))? {
+                marked += 1;
+            } else {
+                already_retired += 1;
+            }
             Ok(())
         },
-    );
-    if let Err(error) = result {
-        let committed = outcomes.len() / chunk_size * chunk_size;
-        let retired = outcomes[..committed].iter().filter(|marked| **marked).count();
-        return Err(Error::Gc(format!(
-            "retire stopped: at least {retired} of {} IDs were retired and committed before the failure, and they stay \
-             retired. Undo them with `db gc revive`: {error}",
-            ids.len()
-        )));
-    }
-    let marked = outcomes.iter().filter(|marked| **marked).count() as u64;
-    let already_retired = outcomes.len() as u64 - marked;
+    )?;
     Ok(OrphanMarkResult {
         layer_id: layer_id.clone(),
         marked,
@@ -422,27 +416,17 @@ fn refuse_page_owned_revive(canonical_id: &str) -> Result<()> {
 /// IDs. Returns, for each ID in order, whether a retired copy came back.
 ///
 /// A page-owned ID is refused before any write. A failure stops the pass. Earlier chunks stay committed and the chunk
-/// that failed rolls back. The error says how many IDs were revived and committed before it.
+/// that failed rolls back. The error says how many IDs the earlier chunks covered.
 pub fn revive_orphans(stack: &mut LayerStack, layer_id: &str, canonical_ids: &[String]) -> Result<Vec<bool>> {
     for canonical_id in canonical_ids {
         refuse_page_owned_revive(canonical_id)?;
     }
     let mut outcomes = Vec::with_capacity(canonical_ids.len());
-    let result = stack.write_in_chunks(layer_id, canonical_ids, |chunk_stack, _write_time, canonical_id| {
+    stack.write_in_chunks(layer_id, canonical_ids, |chunk_stack, _write_time, canonical_id| {
         outcomes.push(chunk_stack.unretire_node(layer_id, canonical_id, GC_REVIVE_ACTOR)?);
         Ok(())
-    });
-    match result {
-        Ok(()) => Ok(outcomes),
-        Err(error) => {
-            let committed = outcomes.len() / crate::WRITE_CHUNK_SIZE * crate::WRITE_CHUNK_SIZE;
-            let revived = outcomes[..committed].iter().filter(|revived| **revived).count();
-            Err(Error::Gc(format!(
-                "revive stopped: at least {revived} of {} IDs were revived and committed before the failure: {error}",
-                canonical_ids.len()
-            )))
-        }
-    }
+    })?;
+    Ok(outcomes)
 }
 
 /// One parsed scan row.

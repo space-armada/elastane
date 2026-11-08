@@ -10062,12 +10062,13 @@ fn map_core_error(error: elastane_core::Error) -> (StatusCode, String) {
 }
 
 pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
-    if matches!(&error, elastane_engine::Error::Core(elastane_core::Error::Grafeo(error))
+    let kind = error.without_chunk_context();
+    if matches!(kind, elastane_engine::Error::Core(elastane_core::Error::Grafeo(error))
         if error.error_code() == grafeo_common::utils::error::ErrorCode::LogUnavailable)
     {
         return (StatusCode::SERVICE_UNAVAILABLE, error.to_string());
     }
-    let status = match &error {
+    let status = match kind {
         elastane_engine::Error::LayerNotFound { .. } | elastane_engine::Error::NodeNotFound { .. } => {
             StatusCode::NOT_FOUND
         }

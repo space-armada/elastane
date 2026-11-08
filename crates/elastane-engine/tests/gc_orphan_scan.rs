@@ -346,7 +346,7 @@ fn a_batch_revive_commits_in_chunks_and_a_failed_chunk_stops_the_pass() {
 
     let error = revive_orphans(&mut stack, "gc_revive_batch", &ids).unwrap_err();
 
-    assert!(error.to_string().contains("at least 500 of 501 IDs"), "{error}");
+    assert!(error.to_string().contains("500 of 501 items committed"), "{error}");
     let revived = timeline.query_actor(GC_REVIVE_ACTOR, std::time::UNIX_EPOCH).unwrap();
     assert_eq!(revived.len(), WRITE_CHUNK_SIZE, "the first chunk stays committed");
     assert!(revived.iter().all(|e| e.audit_only));
