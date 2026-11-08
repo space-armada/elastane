@@ -309,7 +309,9 @@ mod tests {
     const LAYER: &str = "team";
 
     fn build_stack() -> LayerStack {
-        let mut stack = LayerStack::in_memory_audited();
+        // The trace is a read path. The tests build fixtures and retire nodes outside a transaction, and no audit
+        // entry is under test.
+        let mut stack = LayerStack::with_audit_mode(crate::AuditMode::Unaudited);
         let id = LayerId::new(LAYER).unwrap();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(5))));
         stack

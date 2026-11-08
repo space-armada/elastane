@@ -717,18 +717,17 @@ fn persist_batch_in_chunks(
                 };
                 write_run_node(&transaction, meta, op, &layer_id, report, actor, now_ms)?;
 
-                // Bypass `insert_edge` deliberately: it records a node-Update timeline entry on the source
-                // Memory for every edge, which would add one Update entry per item (including no-op
-                // upserts) just for edge attachment and undo the timeline-collapse. The provenance signal
-                // lives on the IngestionRun node and its outgoing structure; it should not pollute
-                // Memory-node history. The edges go through the transaction's layer session, so they commit
-                // with the items.
+                // One audit-only entry per item, whatever the upsert outcome. A fed entry on an unchanged item
+                // would re-feed it to every sync target on every run.
                 let run_cid = ingestion_run_canonical_id(&meta.run_uuid, &layer_id);
-                let edge_layer = transaction
-                    .get_layer(layer_id.as_str())
-                    .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
                 for (canonical_id, _) in &committed {
-                    edge_layer.insert_edge(canonical_id, &run_cid, "PRODUCED_BY", HashMap::new())?;
+                    transaction.insert_produced_by_edge(
+                        layer_id.as_str(),
+                        canonical_id,
+                        &run_cid,
+                        "PRODUCED_BY",
+                        actor,
+                    )?;
                 }
             }
 
@@ -1193,6 +1192,20 @@ mod tests {
         elastane_engine::pending_outbox_count(stack.get_layer(layer).unwrap()).unwrap()
     }
 
+    /// The entries of one entity that the change feed serves.
+    fn fed_entries(timeline: &Timeline, cid: &str) -> Vec<elastane_timeline::ChangelogEntry> {
+        let mut entries = timeline.query_entity(cid).unwrap();
+        entries.retain(|entry| !entry.audit_only);
+        entries
+    }
+
+    /// The entries of one entity that the change feed never serves.
+    fn audit_only_entries(timeline: &Timeline, cid: &str) -> Vec<elastane_timeline::ChangelogEntry> {
+        let mut entries = timeline.query_entity(cid).unwrap();
+        entries.retain(|entry| entry.audit_only);
+        entries
+    }
+
     /// Catches a batch that opens one transaction for all its items, which files the second layer's entries under the
     /// first layer's outbox, and an item order that follows the grouping instead of the request. It cannot show the
     /// outbox rows themselves, since the batch copies them before it returns. The outbox key names the layer a row
@@ -1225,13 +1238,18 @@ mod tests {
 
         for (cid, layer) in [(a1, "alice"), (b1, "bob"), (a2, "alice")] {
             let entries = timeline.query_entity(cid).unwrap();
-            assert_eq!(entries.len(), 1, "{cid}: {entries:?}");
-            assert_eq!(entries[0].layer.as_str(), layer, "{cid}");
-            let key = entries[0]
-                .outbox_key
-                .as_deref()
-                .expect("an outbox entry carries its key");
-            assert!(key.starts_with(&format!("[\"{layer}\",")), "{cid}: {key}");
+            assert_eq!(
+                entries.len(),
+                2,
+                "a create and the audit-only run link: {cid}: {entries:?}"
+            );
+            for entry in &entries {
+                assert_eq!(entry.layer.as_str(), layer, "{cid}");
+                let key = entry.outbox_key.as_deref().expect("an outbox entry carries its key");
+                assert!(key.starts_with(&format!("[\"{layer}\",")), "{cid}: {key}");
+            }
+            assert_eq!(fed_entries(&timeline, cid).len(), 1, "{cid}");
+            assert_eq!(audit_only_entries(&timeline, cid).len(), 1, "{cid}");
         }
         for layer in ["alice", "bob"] {
             let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named(layer));
@@ -1430,14 +1448,45 @@ mod tests {
             recovery_entries(&timeline)
         );
         assert_eq!(
-            timeline.query_entity("ingest:doc:docs:a.md:s0").unwrap().len(),
+            fed_entries(&timeline, "ingest:doc:docs:a.md:s0").len(),
             1,
-            "an unchanged chunk with unchanged coordinates records nothing"
+            "an unchanged chunk with unchanged coordinates feeds nothing after its create"
         );
-        let moved = timeline.query_entity("ingest:doc:docs:a.md:s1").unwrap();
+        let moved = fed_entries(&timeline, "ingest:doc:docs:a.md:s1");
         assert_eq!(moved.len(), 2, "{moved:?}");
         assert!(moved[1].after.as_ref().unwrap().to_string().contains("moved.md"));
         assert_eq!(outbox_row_count(&stack, "alice"), 0);
+    }
+
+    /// Catches a run link filed in the fed form, which would re-feed every item of a re-ingest to every sync target.
+    /// The links go to the run node of each run, so the same items gain one link per run. The change feed must serve
+    /// none of them. It cannot show how a rule's conflict strategy treats a fed link.
+    #[test]
+    fn a_re_ingest_of_unchanged_items_feeds_nothing() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let alice = layer_named("alice");
+        let cids = ["ingest:doc:docs:a.md:s0", "ingest:doc:docs:a.md:s1"];
+        let items: Vec<_> = cids.iter().map(|cid| doc_item(cid, "same body")).collect();
+
+        persist_in_chunks_of(WRITE_CHUNK_SIZE, &mut stack, prepare(items.clone(), &alice)).unwrap();
+        let fed_after_first_run = timeline.latest_layer_entry_id(&alice).unwrap().unwrap();
+
+        persist_in_chunks_of(WRITE_CHUNK_SIZE, &mut stack, prepare(items, &alice)).unwrap();
+
+        assert!(
+            timeline
+                .query_layer_after_entry_id(&alice, fed_after_first_run)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.entity_id == ingestion_run_canonical_id(RUN_UUID, &alice)),
+            "only the run node's own report may follow, and the items feed nothing"
+        );
+        for cid in cids {
+            assert_eq!(fed_entries(&timeline, cid).len(), 1, "{cid}: the create only");
+            assert_eq!(audit_only_entries(&timeline, cid).len(), 2, "{cid}: one link per run");
+        }
+        assert!(recovery_entries(&timeline).is_empty());
     }
 
     /// Catches a batch that names one canonical ID twice, first created and then unchanged with other coordinates.
@@ -1462,7 +1511,7 @@ mod tests {
             "{:?}",
             recovery_entries(&timeline)
         );
-        let history = timeline.query_entity(cid).unwrap();
+        let history = fed_entries(&timeline, cid);
         assert_eq!(history.len(), 2, "{history:?}");
         assert_eq!(history[0].action, elastane_timeline::ChangeAction::Create);
         assert_eq!(history[1].action, elastane_timeline::ChangeAction::Update);
@@ -1484,7 +1533,7 @@ mod tests {
         persist_in_chunks_of(2, &mut stack, prepared).unwrap();
 
         for (cid, _) in &items {
-            assert_eq!(timeline.query_entity(cid).unwrap().len(), 1, "{cid}");
+            assert_eq!(fed_entries(&timeline, cid).len(), 1, "{cid}");
         }
         let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named("alice"));
         let history = timeline.query_entity(&run_cid).unwrap();
@@ -1531,7 +1580,8 @@ mod tests {
         for (n, (cid, _)) in items.iter().enumerate() {
             let live = alice.node_by_canonical_id(cid).unwrap().is_some();
             assert_eq!(live, n < 4, "{cid}");
-            assert_eq!(timeline.query_entity(cid).unwrap().len(), usize::from(n < 4), "{cid}");
+            assert_eq!(fed_entries(&timeline, cid).len(), usize::from(n < 4), "{cid}");
+            assert_eq!(audit_only_entries(&timeline, cid).len(), usize::from(n < 4), "{cid}");
         }
         assert!(stored_report(&stack).is_none(), "the report belongs to the last chunk");
         assert_eq!(outbox_row_count(&stack, "alice"), 0);

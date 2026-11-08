@@ -249,8 +249,7 @@ fn seed_layer(stack: &mut elastane_engine::LayerStack, layer_id: &str, dry_run: 
                 &mut known_refs,
                 &mut counts,
             )?;
-            let layer = view.get_layer(layer_id).expect("layer present");
-            emit_edge(layer, &chunk.canonical_id, &ref_cid, dry_run, &mut counts)?;
+            emit_edge(view, layer_id, &chunk.canonical_id, &ref_cid, dry_run, &mut counts)?;
             token_targets.insert(ref_cid);
         }
         counts.docs_scanned += 1;
@@ -288,8 +287,8 @@ struct RemovedLinkEdges {
 /// Those token edges are exactly what token seeding would write, so keeping them leaves the final graph as if every
 /// edge were removed and the tokens re-seeded. It also keeps a second run from rewriting them. A chunk without
 /// `cites` keeps every edge. Only the live copy of a chunk loses edges: an edge on a retired copy is history, and
-/// removing it would also reach copies this pass has no reason to touch. The removal writes through the raw layer,
-/// as the edge insert does, so it leaves no timeline entry.
+/// removing it would also reach copies this pass has no reason to touch. Each removal records a node update on the
+/// live source, as the edge insert does.
 fn remove_link_edges(
     stack: &mut elastane_engine::LayerStack,
     layer_id: &str,
@@ -328,9 +327,8 @@ fn remove_link_edges(
     }
     if !dry_run {
         stack.write_in_chunks(layer_id, &doomed, |view, _, (from, to)| {
-            let layer = view.get_layer(layer_id).expect("layer present");
-            layer.remove_edge_from_live(from, to, REFERENCES_EDGE_TYPE)?;
-            Ok(())
+            view.remove_edge_from_live(layer_id, from, to, REFERENCES_EDGE_TYPE, CROSSREF_ACTOR)
+                .map(|_| ())
         })?;
     }
     Ok(removed)
@@ -432,12 +430,18 @@ fn ensure_placeholder(
 
 /// Emit the content → referent edge if it does not already exist. Updates the shared edge counters.
 fn emit_edge(
-    layer: &dyn Layer,
+    stack: &elastane_engine::LayerStack,
+    layer_id: &str,
     from_cid: &str,
     to_cid: &str,
     dry_run: bool,
     counts: &mut LayerCounts,
 ) -> elastane_engine::Result<()> {
+    let layer = stack
+        .get_layer(layer_id)
+        .ok_or_else(|| elastane_engine::Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
     if reference_edge_exists(layer, from_cid, to_cid)? {
         counts.edges_already_linked += 1;
         return Ok(());
@@ -445,7 +449,14 @@ fn emit_edge(
     counts.edges_created += 1;
     if !dry_run {
         // Pinned to the live copies. A bare insert also attaches the edge to every retired copy of either end.
-        layer.insert_edge_between_live(from_cid, to_cid, REFERENCES_EDGE_TYPE, HashMap::new())?;
+        stack.insert_edge_between_live(
+            layer_id,
+            from_cid,
+            to_cid,
+            REFERENCES_EDGE_TYPE,
+            HashMap::new(),
+            CROSSREF_ACTOR,
+        )?;
     }
     Ok(())
 }
@@ -627,18 +638,23 @@ mod tests {
         assert_eq!(count_reference_edges(l, doc), 2);
 
         // Contract: the minted referents reach the timeline under the pass's actor, copied from the outbox after
-        // the commit. The raw edges record nothing here.
+        // the commit. Each edge records one node update on the document that carries it.
         let timeline = stack
             .existing_timeline()
             .unwrap()
             .expect("the pass created the timeline");
         let entries = timeline.query_actor(CROSSREF_ACTOR, std::time::UNIX_EPOCH).unwrap();
-        assert_eq!(entries.len(), 2, "one Create per minted referent: {entries:?}");
-        assert!(
-            entries
-                .iter()
-                .all(|e| e.action == elastane_timeline::ChangeAction::Create)
-        );
+        let creates = entries
+            .iter()
+            .filter(|e| e.action == elastane_timeline::ChangeAction::Create)
+            .count();
+        let updates: Vec<_> = entries
+            .iter()
+            .filter(|e| e.action == elastane_timeline::ChangeAction::Update)
+            .map(|e| e.entity_id.as_str())
+            .collect();
+        assert_eq!(creates, 2, "one Create per minted referent: {entries:?}");
+        assert_eq!(updates, [doc, doc], "one Update per edge, on its source: {entries:?}");
         assert_eq!(
             elastane_engine::pending_outbox_count(l).unwrap(),
             0,
@@ -1023,6 +1039,33 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(retired_edges.rows().len(), 2, "history stays on the retired copy");
+    }
+
+    /// Catches a link edge removal that leaves no entry, so a sync target keeps the edge. Each removal records one
+    /// update on the live chunk that carried the edge. It cannot show the retired copy's edges, which the test above
+    /// covers.
+    #[test]
+    fn removing_a_link_edge_records_an_update_on_its_live_source() {
+        let dir = tempfile::tempdir().unwrap();
+        old_link_graph(dir.path(), true);
+
+        let manager = transport::open_existing(dir.path()).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
+        assert!(counts.link_edges_removed > 0);
+
+        let timeline = stack.existing_timeline().unwrap().expect("the pass recorded entries");
+        let updates = timeline
+            .query_actor(CROSSREF_ACTOR, std::time::UNIX_EPOCH)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == elastane_timeline::ChangeAction::Update && entry.entity_id == GUIDE)
+            .count();
+        assert!(
+            updates as u64 >= counts.link_edges_removed,
+            "{updates} updates for {} removed edges",
+            counts.link_edges_removed
+        );
     }
 
     #[test]

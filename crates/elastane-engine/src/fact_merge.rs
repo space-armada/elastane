@@ -146,7 +146,7 @@ fn merge_with_survivor(
 ) -> Result<FactMergeOutcome> {
     // Re-anchor while the loser is still live; retire and link last so the
     // MERGED_FROM edge targets the already-retired predecessor.
-    let mentions_reanchored = reanchor_mentions(layer, survivor, loser)?;
+    let mentions_reanchored = reanchor_mentions(stack, layer, layer_id, survivor, loser, actor)?;
 
     stack.remove_node(layer_id, loser, actor)?;
 
@@ -189,17 +189,24 @@ fn select_fact_survivor<'a>(layer: &dyn Layer, a: &'a str, b: &'a str) -> Result
 /// Moves `(loser)-[:MENTIONS]->(entity)` edges onto the survivor, deduping against
 /// entities the survivor already mentions. A `MENTIONS` edge cannot self-loop (its
 /// target is an entity, never the fact), so only the source end is rewritten.
-fn reanchor_mentions(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<u64> {
+fn reanchor_mentions(
+    stack: &LayerStack,
+    layer: &dyn Layer,
+    layer_id: &str,
+    survivor: &str,
+    loser: &str,
+    actor: &str,
+) -> Result<u64> {
     let mut survivor_entities = outbound_mentions_targets(layer, survivor)?
         .into_iter()
         .collect::<HashSet<String>>();
     let mut moved = 0u64;
     for entity in outbound_mentions_targets(layer, loser)? {
         if !survivor_entities.contains(&entity) {
-            layer.insert_edge(survivor, &entity, MENTIONS_EDGE_TYPE, HashMap::new())?;
+            stack.insert_edge_or_rewrite(layer_id, survivor, &entity, MENTIONS_EDGE_TYPE, HashMap::new(), actor)?;
             survivor_entities.insert(entity.clone());
         }
-        layer.remove_edge(loser, &entity, MENTIONS_EDGE_TYPE)?;
+        stack.remove_edge_or_rewrite(layer_id, loser, &entity, MENTIONS_EDGE_TYPE, actor)?;
         moved += 1;
     }
     Ok(moved)

@@ -277,13 +277,47 @@ async fn rejected_pair_is_not_re_flagged_by_the_sweep() {
     assert_eq!(first.review_edges_written, 1);
 
     // An operator rejects it, then a second sweep must not re-flag it.
-    elastane_engine::reject_duplicate(&stack, LAYER, "e:pg", "e:store", "test").unwrap();
+    let write = stack.begin_write(LAYER).unwrap();
+    elastane_engine::reject_duplicate(&write, LAYER, "e:pg", "e:store", "test").unwrap();
+    write.finish().unwrap();
     let second = run(&mut stack, &DedupConfig::default()).await;
     assert_eq!(second.review_edges_written, 0, "the rejected pair is suppressed");
     assert_eq!(
         possible_duplicate_method(&stack, "e:pg", "e:store"),
         None,
         "no POSSIBLE_DUPLICATE edge is re-created for the rejected pair",
+    );
+}
+
+/// Catches a sweep that rolls its chunk back when a retired fact mentions the loser. A retired fact has no live copy to
+/// carry an audit entry, so its re-anchoring goes through the raw rewrite. The merge must commit, and the retired fact
+/// must end up mentioning the survivor.
+#[tokio::test]
+async fn a_merge_commits_when_a_retired_fact_mentions_the_loser() {
+    let mut stack = build_stack();
+    insert_entity(&stack, "e:keep", "kubernetes", "Technology");
+    insert_entity(&stack, "e:lose", "kubernetesx", "Technology");
+    insert_fact(&stack, "f:live-1", "live one");
+    insert_fact(&stack, "f:live-2", "live two");
+    insert_fact(&stack, "f:old", "retired");
+    mention(&stack, "f:live-1", "e:keep");
+    mention(&stack, "f:live-2", "e:keep");
+    mention(&stack, "f:old", "e:lose");
+    layer(&stack).remove_node("f:old").unwrap();
+
+    let result = run(&mut stack, &DedupConfig::default()).await;
+
+    assert_eq!(result.merges_applied, 1);
+    assert!(is_live(&stack, "e:keep") && !is_live(&stack, "e:lose"));
+    let mentions: Vec<String> = outgoing(&stack, "f:old")
+        .into_iter()
+        .filter(|(ty, _)| ty == "MENTIONS")
+        .map(|(_, target)| target)
+        .collect();
+    assert_eq!(
+        mentions,
+        ["e:keep"],
+        "the retired fact mentions the survivor, not the loser"
     );
 }
 

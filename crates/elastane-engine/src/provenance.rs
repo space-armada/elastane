@@ -29,11 +29,10 @@
 //! `insert_edge`, matching the `MENTIONS` / `RELATES_TO` / `PRODUCED_BY`
 //! precedents.
 //!
-//! The mint helper writes the edge directly through [`Layer::insert_edge`]
-//! rather than [`crate::LayerStack::insert_edge`], so it records no
-//! `ChangeAction::Update` on the fact node. This follows the `PRODUCED_BY` /
-//! `MENTIONS` precedent and keeps re-enrichment (which diffs these edges every
-//! run) from churning fact history.
+//! The mint helper writes the edge through [`crate::LayerStack::insert_edge`], so a
+//! new edge records a `ChangeAction::Update` on the fact node. A sync target
+//! learns of the edge only when the fact is exported again. Re-enrichment diffs
+//! these edges every run, and an edge that already exists records nothing.
 
 use std::collections::HashMap;
 
@@ -41,7 +40,7 @@ use grafeo::Value;
 
 use elastane_core::Layer;
 
-use crate::Result;
+use crate::{Error, LayerStack, Result};
 
 /// Edge type linking an extracted fact to the source chunk it was derived
 /// from. A content → referent peer edge (`(fact) -[DERIVED_FROM]-> (chunk)`),
@@ -54,12 +53,21 @@ pub const DERIVED_FROM_EDGE_TYPE: &str = "DERIVED_FROM";
 ///
 /// Idempotent: when the fact already carries a `DERIVED_FROM` edge to the same
 /// chunk the call is a no-op and returns `Ok(false)`; a freshly written edge
-/// returns `Ok(true)`. Both endpoints must already exist in `layer`
-/// ([`Layer::insert_edge`] matches on `canonical_id`).
+/// returns `Ok(true)`. Both endpoints must already exist in the layer.
 ///
-/// Writes through [`Layer::insert_edge`] directly (no timeline entry), matching
-/// the `PRODUCED_BY` / `MENTIONS` provenance-edge precedent.
-pub fn link_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> Result<bool> {
+/// A new edge records a node update on the fact, since a sync target learns of the
+/// edge only when the fact is exported again. An edge that already exists records
+/// nothing.
+pub fn link_derived_from(
+    stack: &LayerStack,
+    layer_id: &str,
+    fact_cid: &str,
+    chunk_cid: &str,
+    actor: &str,
+) -> Result<bool> {
+    let layer = stack.get_layer(layer_id).ok_or_else(|| Error::LayerNotFound {
+        id: layer_id.to_owned(),
+    })?;
     let existing = read_string_column(
         layer,
         "MATCH (f {canonical_id: $cid})-[:DERIVED_FROM]->(c) RETURN c.canonical_id",
@@ -68,7 +76,14 @@ pub fn link_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> 
     if existing.iter().any(|c| c == chunk_cid) {
         return Ok(false);
     }
-    layer.insert_edge(fact_cid, chunk_cid, DERIVED_FROM_EDGE_TYPE, HashMap::new())?;
+    stack.insert_edge(
+        layer_id,
+        fact_cid,
+        chunk_cid,
+        DERIVED_FROM_EDGE_TYPE,
+        HashMap::new(),
+        actor,
+    )?;
     Ok(true)
 }
 
@@ -82,11 +97,18 @@ pub fn link_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> 
 /// never here.
 ///
 /// Idempotent: removing an absent edge is a no-op returning `Ok(false)`; a removed
-/// edge returns `Ok(true)`. Writes through [`Layer::remove_edge`] directly (no
-/// timeline entry), matching the `link_derived_from` precedent so the per-run edge
-/// diff does not churn fact-node history.
-pub fn unlink_derived_from(layer: &dyn Layer, fact_cid: &str, chunk_cid: &str) -> Result<bool> {
-    let removed = layer.remove_edge(fact_cid, chunk_cid, DERIVED_FROM_EDGE_TYPE)?;
+/// edge returns `Ok(true)`. A removed edge records a node update on the fact, so a
+/// sync target that holds the fact learns the edge is gone. An absent edge records
+/// nothing. A retired fact has no live copy to record, so its edge is removed
+/// without an entry.
+pub fn unlink_derived_from(
+    stack: &LayerStack,
+    layer_id: &str,
+    fact_cid: &str,
+    chunk_cid: &str,
+    actor: &str,
+) -> Result<bool> {
+    let removed = stack.remove_edge_or_rewrite(layer_id, fact_cid, chunk_cid, DERIVED_FROM_EDGE_TYPE, actor)?;
     Ok(removed > 0)
 }
 
@@ -202,19 +224,28 @@ mod tests {
             .unwrap()
     }
 
+    /// Runs `body` in one write transaction on the `alice` layer and commits it.
+    fn write<T>(stack: &mut crate::LayerStack, body: impl FnOnce(&crate::LayerStack) -> T) -> T {
+        let transaction = stack.begin_write("alice").unwrap();
+        let out = body(&transaction);
+        transaction.finish().unwrap();
+        out
+    }
+
     #[test]
     fn link_derived_from_creates_edge_in_content_to_referent_direction() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         let fact = "fact:alice:abcd";
         let chunk = "ingest:doc:docs:guide.md:setup";
-        insert_memory(layer, fact, "alice owns billing");
-        insert_memory(layer, chunk, "Billing is owned by Alice.");
-
-        let minted = link_derived_from(layer, fact, chunk).unwrap();
+        let minted = write(&mut stack, |tx| {
+            insert_memory(tx.get_layer("alice").unwrap(), fact, "alice owns billing");
+            insert_memory(tx.get_layer("alice").unwrap(), chunk, "Billing is owned by Alice.");
+            link_derived_from(tx, "alice", fact, chunk, "test").unwrap()
+        });
+        let layer = stack.get_layer("alice").unwrap();
         assert!(minted, "first mint should write a new edge");
 
         // The edge points fact -> chunk, not the reverse.
@@ -231,23 +262,58 @@ mod tests {
         assert!(from_chunk.is_empty(), "chunk must not carry an outgoing DERIVED_FROM");
     }
 
+    /// Catches a link that leaves no entry, so a sync target never learns of the anchor. Only a new edge may record, and
+    /// a retired fact has no live copy to carry an entry, so removing its anchor records nothing. It cannot show how a
+    /// target treats the update.
+    #[test]
+    fn a_new_link_records_an_update_on_the_fact_and_a_retired_fact_records_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let mut stack = build_stack(dir.path());
+        let (live, retired, chunk) = ("fact:live", "fact:retired", "ingest:doc:docs:guide.md:setup");
+        write(&mut stack, |tx| {
+            let layer = tx.get_layer("alice").unwrap();
+            for cid in [live, retired, chunk] {
+                insert_memory(layer, cid, "body");
+            }
+            layer
+                .insert_edge(retired, chunk, DERIVED_FROM_EDGE_TYPE, HashMap::new())
+                .unwrap();
+            layer.remove_node(retired).unwrap();
+        });
+
+        write(&mut stack, |tx| {
+            assert!(link_derived_from(tx, "alice", live, chunk, "linker").unwrap());
+            assert!(!link_derived_from(tx, "alice", live, chunk, "linker").unwrap());
+            assert!(unlink_derived_from(tx, "alice", retired, chunk, "linker").unwrap());
+        });
+
+        let timeline = stack.existing_timeline().unwrap().expect("the link recorded an entry");
+        let entries = timeline.query_entity(live).unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].action, elastane_timeline::ChangeAction::Update);
+        assert_eq!(entries[0].actor, "linker");
+        assert!(timeline.query_entity(retired).unwrap().is_empty());
+    }
+
     #[test]
     fn link_derived_from_is_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         let fact = "fact:alice:abcd";
         let chunk = "ingest:doc:docs:guide.md:setup";
-        insert_memory(layer, fact, "x");
-        insert_memory(layer, chunk, "y");
-
-        assert!(link_derived_from(layer, fact, chunk).unwrap());
-        assert!(
-            !link_derived_from(layer, fact, chunk).unwrap(),
-            "re-mint of the same pair must be a no-op"
-        );
+        write(&mut stack, |tx| {
+            insert_memory(tx.get_layer("alice").unwrap(), fact, "x");
+            insert_memory(tx.get_layer("alice").unwrap(), chunk, "y");
+            assert!(link_derived_from(tx, "alice", fact, chunk, "test").unwrap());
+            assert!(
+                !link_derived_from(tx, "alice", fact, chunk, "test").unwrap(),
+                "re-mint of the same pair must be a no-op"
+            );
+        });
+        let layer = stack.get_layer("alice").unwrap();
 
         let count = outgoing_edges(layer, fact)
             .into_iter()
@@ -260,20 +326,26 @@ mod tests {
     fn unlink_derived_from_removes_only_the_named_edge() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         let fact = "fact:alice:abcd";
         let chunk_1 = "ingest:doc:docs:a.md:setup";
         let chunk_2 = "ingest:doc:docs:b.md:setup";
-        insert_memory(layer, fact, "alice owns billing");
-        insert_memory(layer, chunk_1, "Billing is owned by Alice.");
-        insert_memory(layer, chunk_2, "Alice owns billing.");
-        link_derived_from(layer, fact, chunk_1).unwrap();
-        link_derived_from(layer, fact, chunk_2).unwrap();
+        let (first, second) = write(&mut stack, |tx| {
+            insert_memory(tx.get_layer("alice").unwrap(), fact, "alice owns billing");
+            insert_memory(tx.get_layer("alice").unwrap(), chunk_1, "Billing is owned by Alice.");
+            insert_memory(tx.get_layer("alice").unwrap(), chunk_2, "Alice owns billing.");
+            link_derived_from(tx, "alice", fact, chunk_1, "test").unwrap();
+            link_derived_from(tx, "alice", fact, chunk_2, "test").unwrap();
+            (
+                unlink_derived_from(tx, "alice", fact, chunk_1, "test").unwrap(),
+                unlink_derived_from(tx, "alice", fact, chunk_1, "test").unwrap(),
+            )
+        });
+        let layer = stack.get_layer("alice").unwrap();
 
         // Removing one anchor leaves the other anchor and both nodes intact.
-        assert!(unlink_derived_from(layer, fact, chunk_1).unwrap(), "edge was present");
+        assert!(first, "edge was present");
         assert_eq!(source_chunks_of_fact(layer, fact).unwrap(), vec![chunk_2.to_owned()]);
         assert!(
             layer.node_by_canonical_id(fact).unwrap().is_some(),
@@ -285,34 +357,34 @@ mod tests {
         );
 
         // Removing an already-absent edge is a no-op.
-        assert!(
-            !unlink_derived_from(layer, fact, chunk_1).unwrap(),
-            "re-removal of an absent edge is a no-op"
-        );
+        assert!(!second, "re-removal of an absent edge is a no-op");
     }
 
     #[test]
     fn facts_derived_from_returns_all_anchored_facts() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         let chunk = "ingest:doc:docs:guide.md:setup";
         let fact_a = "fact:alice:aaaa";
         let fact_b = "fact:alice:bbbb";
         let unrelated = "fact:alice:cccc";
         let other_chunk = "ingest:doc:docs:guide.md:other";
-        insert_memory(layer, chunk, "c");
-        insert_memory(layer, fact_a, "a");
-        insert_memory(layer, fact_b, "b");
-        insert_memory(layer, unrelated, "u");
-        insert_memory(layer, other_chunk, "o");
+        write(&mut stack, |tx| {
+            let layer = tx.get_layer("alice").unwrap();
+            insert_memory(layer, chunk, "c");
+            insert_memory(layer, fact_a, "a");
+            insert_memory(layer, fact_b, "b");
+            insert_memory(layer, unrelated, "u");
+            insert_memory(layer, other_chunk, "o");
 
-        link_derived_from(layer, fact_a, chunk).unwrap();
-        link_derived_from(layer, fact_b, chunk).unwrap();
-        // Unrelated fact anchored elsewhere must not appear for `chunk`.
-        link_derived_from(layer, unrelated, other_chunk).unwrap();
+            link_derived_from(tx, "alice", fact_a, chunk, "test").unwrap();
+            link_derived_from(tx, "alice", fact_b, chunk, "test").unwrap();
+            // Unrelated fact anchored elsewhere must not appear for `chunk`.
+            link_derived_from(tx, "alice", unrelated, other_chunk, "test").unwrap();
+        });
+        let layer = stack.get_layer("alice").unwrap();
 
         let anchored = facts_derived_from(layer, chunk).unwrap();
         assert_eq!(anchored, vec![fact_a.to_owned(), fact_b.to_owned()]);
@@ -322,20 +394,23 @@ mod tests {
     fn source_chunks_of_fact_returns_all_anchors() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         // The same claim asserted by two source chunks (multi-source
         // reinforcement): one fact, two anchors.
         let fact = "fact:alice:abcd";
         let chunk_1 = "ingest:doc:docs:a.md:setup";
         let chunk_2 = "ingest:doc:docs:b.md:setup";
-        insert_memory(layer, fact, "alice owns billing");
-        insert_memory(layer, chunk_1, "Billing is owned by Alice.");
-        insert_memory(layer, chunk_2, "Alice owns billing.");
+        write(&mut stack, |tx| {
+            let layer = tx.get_layer("alice").unwrap();
+            insert_memory(layer, fact, "alice owns billing");
+            insert_memory(layer, chunk_1, "Billing is owned by Alice.");
+            insert_memory(layer, chunk_2, "Alice owns billing.");
 
-        link_derived_from(layer, fact, chunk_1).unwrap();
-        link_derived_from(layer, fact, chunk_2).unwrap();
+            link_derived_from(tx, "alice", fact, chunk_1, "test").unwrap();
+            link_derived_from(tx, "alice", fact, chunk_2, "test").unwrap();
+        });
+        let layer = stack.get_layer("alice").unwrap();
 
         let anchors = source_chunks_of_fact(layer, fact).unwrap();
         assert_eq!(anchors, vec![chunk_1.to_owned(), chunk_2.to_owned()]);
@@ -345,13 +420,16 @@ mod tests {
     fn default_search_is_unaffected_by_derived_from_edge() {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
-        let stack = build_stack(dir.path());
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = build_stack(dir.path());
 
         let fact_a = "fact:alice:aaaa";
         let fact_b = "fact:alice:bbbb";
-        insert_memory(layer, fact_a, "billing ownership belongs to alice");
-        insert_memory(layer, fact_b, "billing ownership belongs to alice");
+        write(&mut stack, |tx| {
+            let layer = tx.get_layer("alice").unwrap();
+            insert_memory(layer, fact_a, "billing ownership belongs to alice");
+            insert_memory(layer, fact_b, "billing ownership belongs to alice");
+        });
+        let layer = stack.get_layer("alice").unwrap();
         layer.create_text_index("Memory", "body").unwrap();
 
         // Compare result *membership*, not order: the two facts share identical
@@ -372,7 +450,10 @@ mod tests {
 
         // A DERIVED_FROM edge between two Memory nodes must not change the
         // default (label-scoped, non-edge-traversing) search result set.
-        link_derived_from(layer, fact_a, fact_b).unwrap();
+        write(&mut stack, |tx| {
+            link_derived_from(tx, "alice", fact_a, fact_b, "test").unwrap();
+        });
+        let layer = stack.get_layer("alice").unwrap();
 
         let after_ids = search_ids(layer);
 

@@ -532,11 +532,8 @@ fn enrich_chunks(
 
             // Anchor every fact (new and pre-existing) to this chunk: a fact already
             // asserted by another chunk gains a second live anchor here.
-            let layer = transaction.get_layer(layer_id).ok_or_else(|| CliError::Server {
-                reason: format!("layer missing from stack: {layer_id}"),
-            })?;
             for fact_cid in &fact_cids {
-                if elastane_engine::link_derived_from(layer, fact_cid, chunk_cid)? {
+                if elastane_engine::link_derived_from(&transaction, layer_id, fact_cid, chunk_cid, actor)? {
                     counts.derived_from_created += 1;
                 } else {
                     counts.derived_from_existing += 1;
@@ -549,11 +546,10 @@ fn enrich_chunks(
         // Old − New: drop the anchors this chunk no longer produces. Only the edge
         // is removed; a fact left with no live anchor is an orphan-prune candidate
         // retired separately by `gc`, never here.
-        let layer = transaction.get_layer(layer_id).ok_or_else(|| CliError::Server {
-            reason: format!("layer missing from stack: {layer_id}"),
-        })?;
         for stale in &old_anchors {
-            if !new_anchors.contains(stale) && elastane_engine::unlink_derived_from(layer, stale, chunk_cid)? {
+            if !new_anchors.contains(stale)
+                && elastane_engine::unlink_derived_from(&transaction, layer_id, stale, chunk_cid, actor)?
+            {
                 counts.derived_from_removed += 1;
             }
         }

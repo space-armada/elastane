@@ -248,8 +248,10 @@ fn certify_with_timeline(manager: &mut DatabaseManager, at_certification: HashMa
     props.insert("canonical_id".to_owned(), Value::String("c1".into()));
     insert_node(&db, "Memory", &props);
 
-    let stack = manager.build_layer_stack().unwrap();
-    stack.certify("c1", "alice", "reviewer", None).unwrap();
+    let mut stack = manager.build_layer_stack().unwrap();
+    let write = stack.begin_write("alice").unwrap();
+    write.certify("c1", "alice", "reviewer", None).unwrap();
+    write.finish().unwrap();
 }
 
 /// Rewrites the certification the way the earlier rule stamped it, then

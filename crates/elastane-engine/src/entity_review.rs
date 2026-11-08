@@ -129,7 +129,9 @@ pub fn reject_duplicate(stack: &LayerStack, layer_id: &str, cid_a: &str, cid_b: 
     }
     let (high, low) = ordered_pair(cid_a, cid_b);
 
-    stack.remove_edge(layer_id, high, low, POSSIBLE_DUPLICATE_EDGE_TYPE, actor)?;
+    // The higher entity may have been merged away since the pair was flagged. A retired source has no entry to
+    // carry, so its edge goes through the named raw rewrite.
+    stack.remove_edge_or_rewrite(layer_id, high, low, POSSIBLE_DUPLICATE_EDGE_TYPE, actor)?;
 
     let layer = stack.get_layer(layer_id).ok_or_else(|| Error::LayerNotFound {
         id: layer_id.to_owned(),
@@ -140,7 +142,7 @@ pub fn reject_duplicate(stack: &LayerStack, layer_id: &str, cid_a: &str, cid_b: 
 
     let mut props = HashMap::with_capacity(1);
     props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_millis()));
-    stack.insert_edge(layer_id, high, low, NOT_DUPLICATE_EDGE_TYPE, props, actor)?;
+    stack.insert_edge_or_rewrite(layer_id, high, low, NOT_DUPLICATE_EDGE_TYPE, props, actor)?;
     Ok(())
 }
 

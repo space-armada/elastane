@@ -524,9 +524,11 @@ mod tests {
         for timestamp in [50, 100] {
             let (mut stack, timeline) = fixture();
             let id = "wiki:page:p:section";
-            stack
+            let first = stack.begin_write("pages").unwrap();
+            first
                 .insert_node_at("pages", "Memory", properties("current"), "later", Some(50))
                 .unwrap();
+            first.finish().unwrap();
             timeline
                 .db()
                 .execute(&format!("MATCH (n:ChangelogEntry) SET n.timestamp_ms = {timestamp}"))
@@ -917,9 +919,24 @@ mod tests {
             bare.revoke_certification("fact:1", "pages", "reviewer"),
         ];
         for refusal in refusals {
-            assert!(matches!(refusal, Err(Error::AuditUnavailable { .. })), "{refusal:?}");
+            assert!(
+                matches!(refusal, Err(Error::AuditOutsideTransaction { .. })),
+                "{refusal:?}"
+            );
         }
         assert_eq!(snapshot(&bare, "pages"), before);
+
+        let write = bare.begin_write("pages").unwrap();
+        let refusals = [
+            write.certify("fact:1", "pages", "reviewer", None).map(|_| ()),
+            write.clear_decree("fact:1", "pages", "reviewer").map(|_| ()),
+            write.revoke_certification("fact:1", "pages", "reviewer"),
+        ];
+        for refusal in refusals {
+            assert!(matches!(refusal, Err(Error::AuditUnavailable { .. })), "{refusal:?}");
+        }
+        assert_eq!(snapshot(&write, "pages"), before);
+        drop(write);
 
         let (mut stack, _timeline) = fixture();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
@@ -937,6 +954,44 @@ mod tests {
         assert_eq!(snapshot(&write, "other"), before);
     }
 
+    /// Catches a write that reaches the timeline outside a transaction. Its entry would not commit with its data, and a
+    /// failed timeline write would only log. The stack holds a timeline here, so only the transaction check stops it.
+    /// It cannot show that a path the suite never reaches is covered.
+    #[test]
+    fn an_audited_or_audit_only_stack_refuses_every_data_write_outside_a_transaction() {
+        for mode in [AuditMode::Audited, AuditMode::AuditOnly] {
+            let timeline = Arc::new(Timeline::in_memory().unwrap());
+            let mut stack = LayerStack::with_timeline(mode, Arc::clone(&timeline));
+            stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(pages(), Priority::new(0))));
+            stack
+                .get_layer("pages")
+                .unwrap()
+                .insert_node("Memory", properties("v1"))
+                .unwrap();
+
+            let refusals = [
+                stack
+                    .insert_node("pages", "Memory", HashMap::new(), "actor")
+                    .map(|_| ()),
+                stack.remove_node("pages", ID, "actor").map(|_| ()),
+                stack.insert_edge("pages", ID, ID, "RELATES_TO", HashMap::new(), "actor"),
+                stack.remove_edge("pages", ID, ID, "RELATES_TO", "actor").map(|_| ()),
+                stack.unretire_node("pages", ID, "actor").map(|_| ()),
+                stack.insert_produced_by_edge("pages", ID, "run", "PRODUCED_BY", "actor"),
+                stack
+                    .rewrite_retired_source_edge("pages", ID, "MENTIONS", crate::EdgeRewrite::Remove { to: "x" })
+                    .map(|_| ()),
+            ];
+            for refusal in refusals {
+                assert!(
+                    matches!(refusal, Err(Error::AuditOutsideTransaction { .. })),
+                    "{mode:?}: {refusal:?}"
+                );
+            }
+            assert!(timeline.query_entity(ID).unwrap().is_empty(), "{mode:?}");
+        }
+    }
+
     /// Catches an audited stack with no timeline that writes anyway, and an unaudited stack that records.
     #[test]
     fn the_backstop_keys_on_the_audit_mode_and_not_on_the_timeline() {
@@ -948,9 +1003,15 @@ mod tests {
             let error = stack
                 .insert_node("pages", "Memory", properties("v1"), "actor")
                 .unwrap_err();
+            assert!(matches!(error, Error::AuditOutsideTransaction { .. }), "{error:?}");
+
+            let write = stack.begin_write("pages").unwrap();
+            let error = write
+                .insert_node("pages", "Memory", properties("v1"), "actor")
+                .unwrap_err();
             assert!(matches!(error, Error::AuditUnavailable { .. }), "{error:?}");
             assert!(
-                stack
+                write
                     .get_layer("pages")
                     .unwrap()
                     .node_by_canonical_id(ID)

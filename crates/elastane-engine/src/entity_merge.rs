@@ -158,8 +158,9 @@ fn merge_with_survivor(
 ) -> Result<MergeOutcome> {
     // Re-anchor while the loser is still live; retire and link last so the
     // MERGED_FROM edge targets the already-retired predecessor.
-    let mentions_reanchored = reanchor_mentions(layer, survivor, loser)?;
-    let (relations_reanchored, self_loops_dropped) = reanchor_relations(layer, survivor, loser)?;
+    let mentions_reanchored = reanchor_mentions(stack, layer, layer_id, survivor, loser, actor)?;
+    let (relations_reanchored, self_loops_dropped) =
+        reanchor_relations(stack, layer, layer_id, survivor, loser, actor)?;
 
     stack.remove_node(layer_id, loser, actor)?;
 
@@ -200,17 +201,27 @@ fn select_survivor<'a>(a: &'a str, a_refs: u64, b: &'a str, b_refs: u64) -> (&'a
 /// Moves `(fact)-[:MENTIONS]->(loser)` edges onto the survivor, deduping against
 /// facts that already mention the survivor. A `MENTIONS` edge cannot self-loop
 /// (its source is a fact, never an entity), so only the target end is rewritten.
-fn reanchor_mentions(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<u64> {
+///
+/// A retired fact has no live copy to record, so its edges go through the retired-source exemption of
+/// `rewrite_retired_source_edge`, which the `_or_rewrite` calls reach.
+fn reanchor_mentions(
+    stack: &LayerStack,
+    layer: &dyn Layer,
+    layer_id: &str,
+    survivor: &str,
+    loser: &str,
+    actor: &str,
+) -> Result<u64> {
     let mut survivor_facts = inbound_mentions_sources(layer, survivor)?
         .into_iter()
         .collect::<HashSet<String>>();
     let mut moved = 0u64;
     for fact in inbound_mentions_sources(layer, loser)? {
         if !survivor_facts.contains(&fact) {
-            layer.insert_edge(&fact, survivor, MENTIONS_EDGE_TYPE, HashMap::new())?;
+            stack.insert_edge_or_rewrite(layer_id, &fact, survivor, MENTIONS_EDGE_TYPE, HashMap::new(), actor)?;
             survivor_facts.insert(fact.clone());
         }
-        layer.remove_edge(&fact, loser, MENTIONS_EDGE_TYPE)?;
+        stack.remove_edge_or_rewrite(layer_id, &fact, loser, MENTIONS_EDGE_TYPE, actor)?;
         moved += 1;
     }
     Ok(moved)
@@ -220,7 +231,16 @@ fn reanchor_mentions(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<u
 /// Dedups against `(endpoint, relation_type)` the survivor already holds, drops
 /// edges that would become survivor self-loops, and removes every `RELATES_TO`
 /// edge touching the loser. Returns `(relations_reanchored, self_loops_dropped)`.
-fn reanchor_relations(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<(u64, u64)> {
+///
+/// An edge whose source entity is retired goes through the retired-source exemption, as the mentions do.
+fn reanchor_relations(
+    stack: &LayerStack,
+    layer: &dyn Layer,
+    layer_id: &str,
+    survivor: &str,
+    loser: &str,
+    actor: &str,
+) -> Result<(u64, u64)> {
     let loser_out = outbound_relations(layer, loser)?;
     let loser_in = inbound_relations(layer, loser)?;
 
@@ -243,7 +263,14 @@ fn reanchor_relations(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<
         }
         let key = (new_target.to_owned(), rt.clone());
         if survivor_out.insert(key) {
-            layer.insert_edge(survivor, new_target, RELATES_TO_EDGE_TYPE, relation_props(rt))?;
+            stack.insert_edge_or_rewrite(
+                layer_id,
+                survivor,
+                new_target,
+                RELATES_TO_EDGE_TYPE,
+                relation_props(rt),
+                actor,
+            )?;
         }
         reanchored += 1;
     }
@@ -260,7 +287,14 @@ fn reanchor_relations(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<
         }
         let key = (source.clone(), rt.clone());
         if survivor_in.insert(key) {
-            layer.insert_edge(source, survivor, RELATES_TO_EDGE_TYPE, relation_props(rt))?;
+            stack.insert_edge_or_rewrite(
+                layer_id,
+                source,
+                survivor,
+                RELATES_TO_EDGE_TYPE,
+                relation_props(rt),
+                actor,
+            )?;
         }
         reanchored += 1;
     }
@@ -270,7 +304,7 @@ fn reanchor_relations(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<
     let mut removed: HashSet<(String, String)> = HashSet::new();
     for (target, _) in &loser_out {
         if removed.insert((loser.to_owned(), target.clone())) {
-            layer.remove_edge(loser, target, RELATES_TO_EDGE_TYPE)?;
+            stack.remove_edge_or_rewrite(layer_id, loser, target, RELATES_TO_EDGE_TYPE, actor)?;
         }
     }
     for (source, _) in &loser_in {
@@ -278,7 +312,7 @@ fn reanchor_relations(layer: &dyn Layer, survivor: &str, loser: &str) -> Result<
             continue;
         }
         if removed.insert((source.clone(), loser.to_owned())) {
-            layer.remove_edge(source, loser, RELATES_TO_EDGE_TYPE)?;
+            stack.remove_edge_or_rewrite(layer_id, source, loser, RELATES_TO_EDGE_TYPE, actor)?;
         }
     }
 

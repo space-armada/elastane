@@ -39,6 +39,7 @@ fn map(value: &Value) -> HashMap<String, Value> {
     }
 }
 
+/// Inserts one pinned edge idempotently. Returns whether an edge was written.
 fn insert_pinned_edge(
     layer: &dyn Layer,
     from: &str,
@@ -46,7 +47,7 @@ fn insert_pinned_edge(
     to: &str,
     to_at: Option<i64>,
     edge: &SubgraphEdge,
-) -> Result<()> {
+) -> Result<bool> {
     let mut params = HashMap::from([
         ("from".into(), Value::String(from.into())),
         ("to".into(), Value::String(to.into())),
@@ -70,7 +71,7 @@ fn insert_pinned_edge(
         matches!(row.first(), Some(Value::String(kind)) if kind.as_ref() == edge.edge_type)
             && row.get(1).is_some_and(|value| map(value) == edge.properties)
     }) {
-        return Ok(());
+        return Ok(false);
     }
     if let (Some(from_at), Some(to_at)) = (from_at, to_at) {
         if !layer.insert_edge_between_instances(
@@ -89,7 +90,7 @@ fn insert_pinned_edge(
                 "sync edge endpoints disappeared: `{from}` -> `{to}`; retry a full sync"
             )));
         }
-        return Ok(());
+        return Ok(true);
     }
     let properties = edge
         .properties
@@ -107,19 +108,19 @@ fn insert_pinned_edge(
         &format!("MATCH {ends} INSERT (a)-[:`{kind}` {{{properties}}}]->(b)"),
         params,
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Inserts one pinned live copy's edge list idempotently, then marks that copy complete.
 ///
 /// A failed edge leaves the completion key absent, so the next run can finish the list. Both transports use this
-/// service while holding exclusive ownership of the database.
-pub fn complete_sync_edges(
+/// service while holding exclusive ownership of the database. Returns whether any edge was written.
+pub(crate) fn complete_sync_edges(
     layer: &dyn Layer,
     id: &str,
     source_filter: &SyncProvenanceFilter,
     completion: &SyncEdgeCompletion,
-) -> Result<()> {
+) -> Result<bool> {
     let source = layer.export_subgraph(id)?;
     let string = |key: &str| match source.properties.get(key) {
         Some(Value::String(value)) => Some(value.as_ref()),
@@ -139,9 +140,10 @@ pub fn complete_sync_edges(
             "sync copy `{id}` changed before its edges completed; retry a full sync"
         )));
     }
+    let mut wrote_edge = false;
     for edge in &completion.edges {
         let target = layer.export_subgraph(&edge.target_canonical_id)?;
-        insert_pinned_edge(
+        wrote_edge |= insert_pinned_edge(
             layer,
             id,
             completion.inserted_at,
@@ -156,7 +158,7 @@ pub fn complete_sync_edges(
         &format!("MATCH (n {{canonical_id: $id}}) WHERE n.retired_at IS NULL AND {source_pin} SET n.{SYNC_EDGES_COMPLETE} = true"),
         params,
     )?;
-    Ok(())
+    Ok(wrote_edge)
 }
 
 /// `DERIVED_FROM` is a live provenance peer in this system, despite its name.
@@ -190,7 +192,11 @@ fn property_parts(properties: &HashMap<String, Value>, prefix: &str, params: &mu
 ///
 /// Grafeo commits or rolls back the node and every captured edge together. A retry therefore cannot skip a live copy
 /// whose incoming edges never committed. Retirement lineage keeps pointing at the predecessor.
-pub fn import_sync_subgraph(layer: &dyn Layer, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<ImportResult> {
+pub(crate) fn import_sync_subgraph(
+    layer: &dyn Layer,
+    subgraph: &Subgraph,
+    metadata: &ImportMetadata,
+) -> Result<ImportResult> {
     if !subgraph.edges.is_empty() {
         return Err(invalid("sync imports nodes before completing their pinned edge lists"));
     }

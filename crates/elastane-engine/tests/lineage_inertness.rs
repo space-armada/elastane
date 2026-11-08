@@ -101,7 +101,9 @@ fn insert_supersedes(stack: &LayerStack, layer_id: &str, from_cid: &str, to_cid:
 }
 
 fn build_search_stack() -> LayerStack {
-    let mut stack = LayerStack::in_memory_audited();
+    // No audit entry is under test. The tests write lineage edges outside a transaction, so the stack is declared
+    // unaudited.
+    let mut stack = LayerStack::with_audit_mode(elastane_engine::AuditMode::Unaudited);
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("personal", 10)));
@@ -109,7 +111,7 @@ fn build_search_stack() -> LayerStack {
 }
 
 fn build_consensus_stack() -> LayerStack {
-    let mut stack = LayerStack::in_memory_audited();
+    let mut stack = LayerStack::with_audit_mode(elastane_engine::AuditMode::Unaudited);
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));

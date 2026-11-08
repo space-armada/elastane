@@ -527,26 +527,37 @@ fn revive_orphan_records_update_timeline_entry_with_revive_actor() {
     assert_eq!(revive_entry.action, ChangeAction::Update);
 }
 
-/// Writes `bodies` in turn through the stack's upsert, so each one retires the copy before it.
-fn upsert_versions(stack: &LayerStack, layer_id: &str, canonical_id: &str, bodies: &[&str]) {
+/// Writes `bodies` in turn through the stack's upsert, so each one retires the copy before it. Each version is its own
+/// transaction.
+fn upsert_versions(stack: &mut LayerStack, layer_id: &str, canonical_id: &str, bodies: &[&str]) {
     for (i, body) in bodies.iter().enumerate() {
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
         props.insert("body".to_owned(), Value::String((*body).into()));
         // Distinct write times keep the copies' retire times apart.
         let at = 1_000 * (i as i64 + 1);
-        stack
+        let write = stack.begin_write(layer_id).unwrap();
+        write
             .upsert_node_at(layer_id, "Memory", props, &[], "test", Some(at))
             .unwrap();
+        write.finish().unwrap();
     }
+}
+
+/// Retires the live copy of `canonical_id` in its own transaction.
+fn remove_in_transaction(stack: &mut LayerStack, layer_id: &str, canonical_id: &str) -> bool {
+    let write = stack.begin_write(layer_id).unwrap();
+    let removed = write.remove_node(layer_id, canonical_id, "test").unwrap();
+    write.finish().unwrap();
+    removed
 }
 
 #[test]
 fn revive_orphan_restores_one_copy_after_several_edits() {
     let (mut stack, _timeline) = stack_with_timeline("gc_revive_edits");
     let cid = "ingest:doc:docs:guide.md:setup";
-    upsert_versions(&stack, "gc_revive_edits", cid, &["v1", "v2", "v3"]);
-    assert!(stack.remove_node("gc_revive_edits", cid, "test").unwrap());
+    upsert_versions(&mut stack, "gc_revive_edits", cid, &["v1", "v2", "v3"]);
+    assert!(remove_in_transaction(&mut stack, "gc_revive_edits", cid));
 
     assert!(revive_orphan(&mut stack, "gc_revive_edits", cid).unwrap());
 
@@ -566,7 +577,7 @@ fn revive_orphan_restores_one_copy_after_several_edits() {
 fn revive_orphan_refuses_when_a_live_copy_exists() {
     let (mut stack, timeline) = stack_with_timeline("gc_revive_live");
     let cid = "ingest:doc:docs:guide.md:setup";
-    upsert_versions(&stack, "gc_revive_live", cid, &["v1", "v2"]);
+    upsert_versions(&mut stack, "gc_revive_live", cid, &["v1", "v2"]);
     let entries_before = timeline.query_entity(cid).unwrap().len();
 
     let err = revive_orphan(&mut stack, "gc_revive_live", cid).unwrap_err();
@@ -625,7 +636,7 @@ fn revive_orphan_refuses_a_wiki_page_section_and_names_the_page_restore() {
     let l = stack.get_layer("gc_revive_wiki").unwrap();
     let cid = "wiki:page:notes:intro";
     insert_doc_node(l, cid, Some(10));
-    assert!(stack.remove_node("gc_revive_wiki", cid, "test").unwrap());
+    assert!(remove_in_transaction(&mut stack, "gc_revive_wiki", cid));
     let entries_before = timeline.query_entity(cid).unwrap().len();
 
     let err = revive_orphan(&mut stack, "gc_revive_wiki", cid).unwrap_err();

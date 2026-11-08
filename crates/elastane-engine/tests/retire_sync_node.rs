@@ -89,6 +89,38 @@ fn an_overwrite_retirement_commits_an_audit_only_delete_the_feed_never_serves() 
     );
 }
 
+/// Catches an operator recorded on a fed delete, which would change the shape of an entry the feed serves, and an
+/// audit-only delete that forgets who ran the request. The actor names a rule the client chose, so the operator field
+/// is the verified record of the caller.
+#[test]
+fn only_the_audit_only_form_records_the_operator() {
+    let operator = || elastane_timeline::EntryOperator {
+        identity: "alice@example.com".to_owned(),
+        source: elastane_timeline::OperatorSource::Authenticated,
+    };
+    for (form, id) in [
+        (SyncRetirement::RemovalPass, "op-1"),
+        (SyncRetirement::Overwrite, "op-2"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = manager_with_one_copy(dir.path(), id);
+        let retired = manager
+            .retire_sync_nodes(&alice(), &[id.to_owned()], "sync:rule-a", form, Some(operator()))
+            .unwrap();
+        assert_eq!(retired, [id]);
+
+        let timeline = manager.existing_timeline().unwrap().unwrap();
+        let entries = timeline.query_entity(id).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].audit_only, form == SyncRetirement::Overwrite);
+        assert_eq!(
+            entries[0].operator,
+            (form == SyncRetirement::Overwrite).then(operator),
+            "{id}"
+        );
+    }
+}
+
 #[test]
 fn retiring_a_copy_that_is_not_there_records_nothing() {
     let dir = tempfile::tempdir().unwrap();

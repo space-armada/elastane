@@ -1246,6 +1246,8 @@ mod tests {
 
     use super::*;
 
+    // These tests build the graph and read it back through the stack. They write edges outside a transaction, and no
+    // audit entry is under test, so each one builds the stack through the manager's unaudited constructor.
     const LAYER: &str = "team";
 
     fn hierarchy() -> TierHierarchy {
@@ -1307,7 +1309,7 @@ mod tests {
 
         {
             let manager = open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
+            let stack = manager.build_unaudited_layer_stack().unwrap();
             let layer = stack.get_layer(LAYER).unwrap();
             insert_entity(layer, "e:a", "Apple");
             insert_entity(layer, "e:b", "Apricot");
@@ -1342,7 +1344,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_fact(layer, "fact:a", "postgres uses mvcc");
         insert_fact(layer, "fact:b", "postgres handles concurrency with mvcc");
@@ -1374,7 +1376,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_fact(layer, "fact:a", "alice owns billing");
         insert_chunk(layer, "ingest:doc:docs:guide.md:setup", "guide.md", "setup");
@@ -1410,7 +1412,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_entity(layer, "e:alice", "Alice");
         insert_fact(layer, "fact:a", "alice owns billing");
@@ -1444,7 +1446,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_entity(layer, "e:alice", "Alice");
         insert_entity(layer, "e:billing", "Billing");
@@ -1494,7 +1496,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_entity(layer, "e:alice", "Alice");
         insert_entity(layer, "e:billing", "Billing");
@@ -1518,7 +1520,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_entity(layer, "e:alice", "Alice");
         insert_entity(layer, "e:billing", "Billing");
@@ -1535,7 +1537,7 @@ mod tests {
         init_db(dir.path());
 
         let manager = open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let stack = manager.build_unaudited_layer_stack().unwrap();
         let layer = stack.get_layer(LAYER).unwrap();
         insert_entity(layer, "e:alice", "Alice");
         insert_entity(layer, "e:billing", "Billing");

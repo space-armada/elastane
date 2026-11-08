@@ -221,6 +221,59 @@ pub enum Error {
         mode: &'static str,
     },
 
+    /// A write on an audited stack was made outside a write transaction.
+    #[error(
+        "`{operation}` on layer `{layer_id}` was made outside a write transaction: this stack is {mode}, and only a \
+         transaction commits an audit entry with its data. Begin one with `begin_write`, or build the stack through \
+         its unaudited constructor with a reason when the write is exempt"
+    )]
+    AuditOutsideTransaction {
+        operation: String,
+        layer_id: String,
+        mode: &'static str,
+    },
+
+    /// An edge write changed an edge whose source has no live copy to carry the audit entry.
+    #[error(
+        "the `{edge_type}` edge from `{canonical_id}` in layer `{layer_id}` cannot be recorded: the source has no live \
+         copy, so no entry could carry its state. Rewrite an edge on a retired source with \
+         `rewrite_retired_source_edge`"
+    )]
+    EdgeSourceNotLive {
+        layer_id: String,
+        canonical_id: String,
+        edge_type: String,
+    },
+
+    /// The retired-source edge rewrite was asked to touch a source that has a live copy.
+    #[error(
+        "`rewrite_retired_source_edge` refuses `{canonical_id}` in layer `{layer_id}`: the source has a live copy, and \
+         a rewrite of its edges is a change a reader sees. Use `insert_edge` or `remove_edge` so the change is recorded"
+    )]
+    LiveSourceEdgeRewrite { layer_id: String, canonical_id: String },
+
+    /// A named per-write method was asked for an edge it does not serve.
+    #[error("`{method}` does not write the `{edge_type}` edge to `{target}`: {reason}. Use {instead}")]
+    EdgeNotServed {
+        method: &'static str,
+        edge_type: String,
+        target: String,
+        reason: &'static str,
+        instead: &'static str,
+    },
+
+    /// A named per-write method was called on a stack whose audit mode it does not serve.
+    #[error(
+        "`{method}` needs {required} stack but this one is {mode}: {reason}. Build the stack through the database \
+         manager's {required} constructor"
+    )]
+    WrongAuditMode {
+        method: &'static str,
+        required: &'static str,
+        mode: &'static str,
+        reason: &'static str,
+    },
+
     /// A rematerialization step reported no quorum for a consensus that was already decided.
     #[error(
         "rematerializing `{canonical_id}` in layer `{layer_id}` found no quorum for a decided consensus: the layers \

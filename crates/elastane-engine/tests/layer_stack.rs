@@ -22,12 +22,32 @@ fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
     SeparateDbLayer::new_in_memory_with_cdc(id, Priority::new(priority)).unwrap()
 }
 
+/// Builds an unaudited stack with "shared" (priority=0) and "private" (priority=10).
+///
+/// A test that checks what a stack operation does to the layers, and writes outside a transaction, builds this one. No
+/// audit entry is under test there. A test that checks an audit entry builds an audited stack and writes in a
+/// transaction.
+fn build_unaudited_stack() -> LayerStack {
+    let mut stack = LayerStack::with_audit_mode(AuditMode::Unaudited);
+    stack.add_layer(Box::new(layer("shared", 0)));
+    stack.add_layer(Box::new(layer("private", 10)));
+    stack
+}
+
 /// Builds a stack with "shared" (priority=0) and "private" (priority=10).
 fn build_stack() -> LayerStack {
     let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack
+}
+
+/// Runs `body` in one write transaction on `layer_id`, commits it, and copies its entries to the timeline.
+fn in_transaction<T>(stack: &mut LayerStack, layer_id: &str, body: impl FnOnce(&LayerStack) -> T) -> T {
+    let write = stack.begin_write(layer_id).unwrap();
+    let out = body(&write);
+    write.finish().unwrap();
+    out
 }
 
 /// Inserts a node into a layer via the Layer trait.
@@ -61,7 +81,7 @@ fn assert_layer_ids(actual: &[LayerId], expected: &[&str]) {
 
 #[test]
 fn insert_node_collision_is_its_own_error_that_names_the_id() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let mut props = HashMap::new();
     props.insert("canonical_id".to_owned(), Value::String("note:taken".into()));
     props.insert("body".to_owned(), Value::String("first".into()));
@@ -1191,7 +1211,7 @@ fn upsert_props(canonical_id: &str, body: &str) -> HashMap<String, Value> {
 
 #[test]
 fn upsert_node_creates_when_absent() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let (cid, outcome) = stack
         .upsert_node("private", "Memory", upsert_props("up-1", "first"), &[], "alice")
@@ -1208,7 +1228,7 @@ fn upsert_node_creates_when_absent() {
 
 #[test]
 fn upsert_node_returns_unchanged_when_diff_is_empty() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     stack
         .upsert_node("private", "Memory", upsert_props("up-2", "same"), &[], "alice")
@@ -1222,7 +1242,7 @@ fn upsert_node_returns_unchanged_when_diff_is_empty() {
 
 #[test]
 fn upsert_node_returns_unchanged_when_only_non_diffable_keys_differ() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let mut first = upsert_props("up-3", "stable");
     first.insert("embedding".to_owned(), Value::from(vec![1.0_f32, 2.0, 3.0].as_slice()));
@@ -1251,7 +1271,7 @@ fn upsert_node_returns_unchanged_when_only_non_diffable_keys_differ() {
 
 #[test]
 fn upsert_node_replaces_properties_on_real_update() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     stack
         .upsert_node("private", "Memory", upsert_props("up-4", "old"), &[], "alice")
@@ -1269,7 +1289,7 @@ fn upsert_node_replaces_properties_on_real_update() {
 
 #[test]
 fn upsert_node_is_layer_scoped() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     insert_node_with_properties(
         stack.get_layer("shared").unwrap(),
@@ -1324,7 +1344,7 @@ fn upsert_node_returns_layer_not_found_for_unknown_layer() {
 
 #[test]
 fn upsert_node_returns_invalid_canonical_id_when_missing() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let mut props = HashMap::new();
     props.insert("body".to_owned(), Value::String("orphan".into()));
@@ -1340,9 +1360,10 @@ fn upsert_node_records_create_timeline_entry_on_first_insert() {
     let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
 
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl1", "first"), &[], "alice")
-        .unwrap();
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl1", "first"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Created);
 
     let entries = timeline.query_entity("up-tl1").unwrap();
@@ -1357,14 +1378,16 @@ fn upsert_node_records_no_timeline_entry_on_unchanged() {
     let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
 
-    stack
-        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
-        .unwrap();
-    // Drain the Create entry so the next assertion reflects only the no-op call.
+    in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+            .unwrap();
+    });
+    // The first transaction copied its Create entry, so the next assertion reflects only the no-op call.
     let before = timeline.query_entity("up-tl2").unwrap().len();
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
-        .unwrap();
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl2", "same"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Unchanged);
 
     let after = timeline.query_entity("up-tl2").unwrap().len();
@@ -1377,12 +1400,14 @@ fn upsert_node_records_update_timeline_entry_on_real_change() {
     let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
 
-    stack
-        .upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
-        .unwrap();
-    let (_, outcome) = stack
-        .upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
-        .unwrap();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl3", "old"), &[], "alice")
+            .unwrap();
+    });
+    let (_, outcome) = in_transaction(&mut stack, "private", |tx| {
+        tx.upsert_node("private", "Memory", upsert_props("up-tl3", "new"), &[], "alice")
+            .unwrap()
+    });
     assert_eq!(outcome, elastane_engine::UpsertOutcome::Updated);
 
     let entries = timeline.query_entity("up-tl3").unwrap();
@@ -1413,7 +1438,7 @@ fn copies_property(layer: &dyn Layer, canonical_id: &str, key: &str) -> Vec<Valu
 
 #[test]
 fn upsert_node_at_stamps_the_new_copy_and_retires_the_old_one_at_one_time() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1439,7 +1464,7 @@ fn upsert_node_at_stamps_the_new_copy_and_retires_the_old_one_at_one_time() {
 
 #[test]
 fn upsert_node_without_a_write_time_uses_one_clock_reading_for_both_stamps() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1460,7 +1485,7 @@ fn upsert_node_without_a_write_time_uses_one_clock_reading_for_both_stamps() {
 
 #[test]
 fn an_unchanged_upsert_adds_no_copy_and_keeps_inserted_at() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1490,7 +1515,7 @@ fn an_unchanged_upsert_adds_no_copy_and_keeps_inserted_at() {
 
 #[test]
 fn insert_node_at_and_remove_node_at_take_the_callers_write_time() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     stack
@@ -1504,7 +1529,7 @@ fn insert_node_at_and_remove_node_at_take_the_callers_write_time() {
 
 #[test]
 fn two_rewrites_at_one_requested_time_still_get_distinct_stamps() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let private = stack.get_layer("private").unwrap();
 
     for version in ["v1", "v2", "v3"] {
@@ -1539,7 +1564,7 @@ fn two_rewrites_at_one_requested_time_still_get_distinct_stamps() {
 #[test]
 fn rewrites_stamp_above_a_copy_inserted_in_the_future() {
     let ahead = elastane_core::now_epoch_millis() + 3_600_000;
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let shared = stack.get_layer("shared").unwrap();
 
     shared
@@ -1566,7 +1591,7 @@ fn rewrites_stamp_above_a_copy_inserted_in_the_future() {
 #[test]
 fn clear_decree_stamps_above_a_copy_inserted_in_the_future() {
     let ahead = elastane_core::now_epoch_millis() + 3_600_000;
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     let shared = stack.get_layer("shared").unwrap();
 
     let mut properties = upsert_props("wt-7", "v1");
@@ -1590,9 +1615,9 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
     let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
 
-    for (version, at) in [("old", 100), ("new", 200)] {
-        stack
-            .upsert_node_at(
+    in_transaction(&mut stack, "private", |tx| {
+        for (version, at) in [("old", 100), ("new", 200)] {
+            tx.upsert_node_at(
                 "private",
                 "Memory",
                 upsert_props("sec", version),
@@ -1601,11 +1626,11 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
                 Some(at),
             )
             .unwrap();
-    }
-    stack
-        .upsert_node_at("private", "Memory", upsert_props("gone", "v1"), &[], "alice", Some(100))
-        .unwrap();
-    stack.remove_node_at("private", "gone", "alice", Some(150)).unwrap();
+        }
+        tx.upsert_node_at("private", "Memory", upsert_props("gone", "v1"), &[], "alice", Some(100))
+            .unwrap();
+        tx.remove_node_at("private", "gone", "alice", Some(150)).unwrap();
+    });
 
     let from = elastane_core::NodeInstance {
         canonical_id: "sec",
@@ -1615,20 +1640,20 @@ fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
         canonical_id: "gone",
         inserted_at: 100,
     };
-    assert!(
-        stack
-            .insert_edge_between_instances("private", &from, &to, "SUPERSEDES", HashMap::new(), "alice")
-            .unwrap()
-    );
     let stale = elastane_core::NodeInstance {
         canonical_id: "gone",
         inserted_at: 101,
     };
-    assert!(
-        !stack
-            .insert_edge_between_instances("private", &from, &stale, "SUPERSEDES", HashMap::new(), "alice")
-            .unwrap()
-    );
+    in_transaction(&mut stack, "private", |tx| {
+        assert!(
+            tx.insert_edge_between_instances("private", &from, &to, "SUPERSEDES", HashMap::new(), "alice")
+                .unwrap()
+        );
+        assert!(
+            !tx.insert_edge_between_instances("private", &from, &stale, "SUPERSEDES", HashMap::new(), "alice")
+                .unwrap()
+        );
+    });
 
     let private = stack.get_layer("private").unwrap();
     let edges = private
@@ -6979,7 +7004,7 @@ fn internalize_records_changelog_entry() {
 /// canonical_id into a lower-authority layer, and no copy is created.
 #[test]
 fn insert_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-1", "policy", "binding");
 
     let err = stack
@@ -7001,7 +7026,7 @@ fn insert_blocked_by_higher_binding_decree() {
 /// A binding decree refuses an upsert that would create a fresh lower-layer copy.
 #[test]
 fn upsert_create_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-2", "policy", "binding");
 
     let err = stack
@@ -7014,7 +7039,7 @@ fn upsert_create_blocked_by_higher_binding_decree() {
 /// lower-layer copy of the same canonical_id.
 #[test]
 fn upsert_update_blocked_by_higher_binding_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     // A lower copy already exists (seeded directly, before any decree).
     insert_named_node(stack.get_layer("private").unwrap(), "dw-3", "Memory", "old");
     // A binding decree later appears in a higher layer.
@@ -7029,7 +7054,7 @@ fn upsert_update_blocked_by_higher_binding_decree() {
 /// An advisory decree does not block a lower-layer write.
 #[test]
 fn advisory_decree_does_not_block_write() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-4", "advice", "advisory");
 
     let (_, outcome) = stack
@@ -7041,7 +7066,7 @@ fn advisory_decree_does_not_block_write() {
 /// With no higher decree, an ordinary lower-layer write still succeeds.
 #[test]
 fn write_succeeds_without_higher_decree() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let cid = stack
         .insert_node("private", "Memory", upsert_props("dw-5", "free"), "alice")
@@ -7053,7 +7078,7 @@ fn write_succeeds_without_higher_decree() {
 /// only strictly higher-authority layers, so a same-layer revise is allowed.
 #[test]
 fn write_into_decree_own_layer_is_not_blocked() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dw-6", "policy", "binding");
 
     let mut props = upsert_props("dw-6", "revised");
@@ -7110,7 +7135,7 @@ fn internalize_advisory_decree_strips_status_and_marks_provenance() {
 /// properties (the knowledge survives), and returns the cleared strength.
 #[test]
 fn clear_decree_strips_status_and_keeps_other_props() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-1", "policy", "binding");
 
     let cleared = stack.clear_decree("dc-1", "shared", "svc").unwrap();
@@ -7132,7 +7157,7 @@ fn clear_decree_strips_status_and_keeps_other_props() {
 /// canonical_id is no longer refused: the node is now an ordinary fact.
 #[test]
 fn clear_decree_demotes_so_lower_write_is_no_longer_blocked() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-2", "policy", "binding");
 
     // While the binding decree stands, the lower-layer write is refused.
@@ -7153,7 +7178,7 @@ fn clear_decree_demotes_so_lower_write_is_no_longer_blocked() {
 /// Clearing a node that carries no decree is a loud error, not a silent no-op.
 #[test]
 fn clear_decree_on_non_decree_is_a_loud_error() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "dc-3", "Concept", "plain");
 
     let err = stack.clear_decree("dc-3", "shared", "svc").unwrap_err();
@@ -7163,7 +7188,7 @@ fn clear_decree_on_non_decree_is_a_loud_error() {
 /// Clearing a decree that does not exist surfaces a not-found error.
 #[test]
 fn clear_decree_missing_node_is_not_found() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let err = stack.clear_decree("dc-missing", "shared", "svc").unwrap_err();
     assert!(err.to_string().contains("node not found"), "got: {err}");
@@ -7173,10 +7198,12 @@ fn clear_decree_missing_node_is_not_found() {
 /// before/after snapshots, so the audit shows an explicit un-decree.
 #[test]
 fn clear_decree_records_changelog_entry() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
     insert_decree_concept(stack.get_layer("shared").unwrap(), "dc-4", "policy", "binding");
 
-    stack.clear_decree("dc-4", "shared", "svc").unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.clear_decree("dc-4", "shared", "svc").unwrap();
+    });
 
     let entries = timeline.query_entity("dc-4").unwrap();
     let entry = entries.last().expect("a changelog entry should exist");
@@ -7195,7 +7222,7 @@ fn clear_decree_records_changelog_entry() {
 /// content-matching fingerprint and leaves the fact's own properties intact.
 #[test]
 fn certify_stamps_current_certification() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-1", "Memory", "runbook");
 
     let cert = stack.certify("cert-1", "shared", "alice", None).unwrap();
@@ -7223,7 +7250,7 @@ fn certify_stamps_current_certification() {
 /// An optional external review reference is stored when supplied.
 #[test]
 fn certify_records_optional_reference() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-ref", "Memory", "api contract");
 
     stack
@@ -7239,7 +7266,7 @@ fn certify_records_optional_reference() {
 /// accumulating markers.
 #[test]
 fn certify_replaces_existing_certification() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-2", "Memory", "policy");
 
     stack.certify("cert-2", "shared", "alice", Some("REVIEW-1")).unwrap();
@@ -7257,7 +7284,7 @@ fn certify_replaces_existing_certification() {
 /// same canonical_id still succeeds.
 #[test]
 fn certify_is_inert_to_resolution() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-3", "Memory", "shared fact");
 
     stack.certify("cert-3", "shared", "alice", None).unwrap();
@@ -7271,7 +7298,7 @@ fn certify_is_inert_to_resolution() {
 /// Revoking strips every `_certification_*` property and keeps the fact.
 #[test]
 fn revoke_certification_strips_marker_and_keeps_fact() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-4", "Memory", "runbook");
     stack.certify("cert-4", "shared", "alice", Some("REVIEW-1")).unwrap();
 
@@ -7293,7 +7320,7 @@ fn revoke_certification_strips_marker_and_keeps_fact() {
 /// Revoking a fact that carries no certification is a loud error.
 #[test]
 fn revoke_certification_on_uncertified_is_a_loud_error() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-5", "Memory", "plain");
 
     let err = stack.revoke_certification("cert-5", "shared", "alice").unwrap_err();
@@ -7303,7 +7330,7 @@ fn revoke_certification_on_uncertified_is_a_loud_error() {
 /// Revoking a certification on a missing node surfaces a not-found error.
 #[test]
 fn revoke_certification_missing_node_is_not_found() {
-    let stack = build_stack();
+    let stack = build_unaudited_stack();
 
     let err = stack
         .revoke_certification("cert-missing", "shared", "alice")
@@ -7315,10 +7342,12 @@ fn revoke_certification_missing_node_is_not_found() {
 /// server-derived actor and before/after snapshots.
 #[test]
 fn certify_and_revoke_record_changelog_entries() {
-    let (stack, timeline) = build_stack_with_timeline();
+    let (mut stack, timeline) = build_stack_with_timeline();
     insert_named_node(stack.get_layer("shared").unwrap(), "cert-6", "Memory", "runbook");
 
-    stack.certify("cert-6", "shared", "alice", None).unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.certify("cert-6", "shared", "alice", None).unwrap();
+    });
     let after_certify = timeline.query_entity("cert-6").unwrap();
     let entry = after_certify.last().expect("a certify entry should exist");
     assert_eq!(entry.actor, "alice");
@@ -7327,7 +7356,9 @@ fn certify_and_revoke_record_changelog_entries() {
     assert!(entry.before.is_some());
     assert!(entry.after.is_some());
 
-    stack.revoke_certification("cert-6", "shared", "bob").unwrap();
+    in_transaction(&mut stack, "shared", |tx| {
+        tx.revoke_certification("cert-6", "shared", "bob").unwrap();
+    });
     let after_revoke = timeline.query_entity("cert-6").unwrap();
     let entry = after_revoke.last().expect("a revoke entry should exist");
     assert_eq!(entry.actor, "bob");
@@ -7353,13 +7384,15 @@ fn certification_state(stack: &LayerStack, layer_id: &str, canonical_id: &str) -
 /// and an uncertified sibling with the same content still agree.
 #[test]
 fn certifying_a_source_does_not_break_consensus() {
-    let stack = build_context_stack();
+    let mut stack = build_context_stack();
 
     for id in ["alice", "bob"] {
         let l = stack.get_layer(id).unwrap();
         insert_node_with_properties(l, "cert-consensus", "Concept", &[("name", Value::String("v1".into()))]);
     }
-    stack.certify("cert-consensus", "alice", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "alice", |tx| {
+        tx.certify("cert-consensus", "alice", "reviewer", None).unwrap();
+    });
 
     let config = ConsensusConfig {
         quorum_k: 2,
@@ -7386,8 +7419,11 @@ fn materialize_does_not_inherit_source_certification() {
     }
     // Certify both sources so the winner carries a certification regardless of
     // agreeing-layer ordering.
-    stack.certify("mat-cert", "alice", "reviewer", None).unwrap();
-    stack.certify("mat-cert", "bob", "reviewer", None).unwrap();
+    for id in ["alice", "bob"] {
+        in_transaction(&mut stack, id, |tx| {
+            tx.certify("mat-cert", id, "reviewer", None).unwrap();
+        });
+    }
 
     stack
         .materialize_by_consensus("mat-cert", "alice", "test-actor", None)
@@ -7421,7 +7457,9 @@ fn rematerialize_keeps_certification_current_when_content_unchanged() {
         .unwrap();
 
     // A reviewer certifies the materialized fact itself.
-    stack.certify("remat-cert-cur", "team-foo", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "team-foo", |tx| {
+        tx.certify("remat-cert-cur", "team-foo", "reviewer", None).unwrap();
+    });
     assert_eq!(certification_state(&stack, "team-foo", "remat-cert-cur"), Some(true));
 
     // Touch only an excluded field on the winner, so the semantic content is
@@ -7465,7 +7503,9 @@ fn rematerialize_marks_certification_stale_when_content_changes() {
         .materialize_by_consensus("remat-cert-stale", "alice", "test-actor", None)
         .unwrap();
 
-    stack.certify("remat-cert-stale", "team-foo", "reviewer", None).unwrap();
+    in_transaction(&mut stack, "team-foo", |tx| {
+        tx.certify("remat-cert-stale", "team-foo", "reviewer", None).unwrap();
+    });
     assert_eq!(certification_state(&stack, "team-foo", "remat-cert-stale"), Some(true));
 
     // Change the semantic content on both sources so consensus still holds but
@@ -8116,9 +8156,10 @@ fn set_server_keys_serves_coordinates_only_and_records_an_update_only_on_change(
     let mut properties = memory_properties("sk-1");
     properties.insert("_coord_source".to_owned(), Value::String("repo".into()));
     properties.insert("_coord_path".to_owned(), Value::String("a.md".into()));
-    stack
-        .insert_node_at("private", "Memory", properties, "actor", None)
-        .unwrap();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Memory", properties, "actor", None)
+            .unwrap();
+    });
     let timeline = stack_timeline(&stack);
 
     let write = stack.begin_write("private").unwrap();
@@ -8199,9 +8240,10 @@ fn set_server_keys_serves_coordinates_only_and_records_an_update_only_on_change(
 #[test]
 fn set_caller_properties_refuses_server_keys_and_records_an_update_only_on_change() {
     let mut stack = build_stack();
-    stack
-        .insert_node_at("private", "Run", memory_properties("cp-run"), "actor", None)
-        .unwrap();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Run", memory_properties("cp-run"), "actor", None)
+            .unwrap();
+    });
     let timeline = stack_timeline(&stack);
 
     let write = stack.begin_write("private").unwrap();
@@ -8248,12 +8290,11 @@ fn set_server_keys_files_the_audit_only_form_for_a_synced_copy_and_the_fed_form_
         "_provenance_sync_source_instance".to_owned(),
         Value::String("origin".into()),
     );
-    stack
-        .insert_node_at("private", "Memory", synced, "actor", None)
-        .unwrap();
-    stack
-        .insert_node_at("private", "Memory", memory_properties("sk-native"), "actor", None)
-        .unwrap();
+    in_transaction(&mut stack, "private", |tx| {
+        tx.insert_node_at("private", "Memory", synced, "actor", None).unwrap();
+        tx.insert_node_at("private", "Memory", memory_properties("sk-native"), "actor", None)
+            .unwrap();
+    });
     let timeline = stack_timeline(&stack);
 
     let write = stack.begin_write("private").unwrap();

@@ -18,8 +18,8 @@ use elastane_core::{
     content_fingerprint, decompose_fusion_contributions, is_page_owned_id, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
-use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, EntryOperator, Timeline, WriteProvenance};
-use tracing::{info, warn};
+use elastane_timeline::{ChangeAction, EntryOperator, Timeline, WriteProvenance};
+use tracing::info;
 
 use crate::error::{Error, Result};
 use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
@@ -873,7 +873,11 @@ impl LayerStack {
         }
     }
 
-    /// Inserts an edge and records a node update entry for the source node.
+    /// Inserts an edge between every copy of the two IDs and records a node update entry for the source node.
+    ///
+    /// An insert that adds no edge records nothing. That happens when either end does not exist. On a stack that
+    /// records, a source with no live copy is refused before anything is written, since no entry could carry its
+    /// state. See [`Self::rewrite_retired_source_edge`].
     pub fn insert_edge(
         &self,
         layer_id: &str,
@@ -884,12 +888,118 @@ impl LayerStack {
         actor: &str,
     ) -> Result<()> {
         let layer = self.writable_layer(layer_id, "insert edge")?;
+        self.ensure_live_source(layer.as_ref(), from_canonical_id, edge_type)?;
 
         let before = layer
             .export_subgraph(from_canonical_id)
             .ok()
             .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let edges_before = count_edges(layer.as_ref(), from_canonical_id, to_canonical_id, edge_type)?;
         layer.insert_edge(from_canonical_id, to_canonical_id, edge_type, properties)?;
+        if count_edges(layer.as_ref(), from_canonical_id, to_canonical_id, edge_type)? > edges_before {
+            self.record_edge_update(layer.as_ref(), from_canonical_id, edge_type, actor, before)?;
+        }
+        Ok(())
+    }
+
+    /// Links an item to the `IngestionRun` that produced it, and records the link audit-only.
+    ///
+    /// An ingest run writes this edge from every item it touches, unchanged ones included, to a run node that is new
+    /// each run. A fed entry on an unchanged item would re-feed it to every sync target on every run, and under a
+    /// two-way `SourceWins` rule would overwrite the target's newer local edit with the source's unchanged copy. The
+    /// entry is therefore audit-only whatever the transaction's mode, and the method has no branch on the upsert
+    /// outcome that could route an item onto the fed form. A changed item needs no fed entry here, since its own
+    /// Create or Update sits in the same transaction and the export carries the new edge.
+    ///
+    /// The method serves the one edge. It refuses any other edge type, and any target that is not an `IngestionRun`.
+    /// An insert that adds no edge records nothing.
+    pub fn insert_produced_by_edge(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        run_canonical_id: &str,
+        edge_type: &str,
+        actor: &str,
+    ) -> Result<()> {
+        const METHOD: &str = "insert_produced_by_edge";
+        const RUN_LABEL: &str = "IngestionRun";
+        if edge_type != "PRODUCED_BY" {
+            return Err(Error::EdgeNotServed {
+                method: METHOD,
+                edge_type: edge_type.to_owned(),
+                target: run_canonical_id.to_owned(),
+                reason: "only the edge from an item to the ingestion run that produced it is served",
+                instead: "insert_edge",
+            });
+        }
+
+        let layer = self.writable_layer(layer_id, "insert edge")?;
+        self.ensure_live_source(layer.as_ref(), from_canonical_id, edge_type)?;
+        let runs = layer.execute_query_with_params(
+            &format!("MATCH (r:{RUN_LABEL} {{canonical_id: $run}}) RETURN count(r)"),
+            HashMap::from([("run".to_owned(), Value::String(run_canonical_id.into()))]),
+        )?;
+        if !matches!(runs.rows().first().and_then(|row| row.first()), Some(Value::Int64(n)) if *n > 0) {
+            return Err(Error::EdgeNotServed {
+                method: METHOD,
+                edge_type: edge_type.to_owned(),
+                target: run_canonical_id.to_owned(),
+                reason: "the target is not an ingestion run in this layer",
+                instead: "insert_edge",
+            });
+        }
+
+        let before = layer
+            .export_subgraph(from_canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let edges_before = count_edges(layer.as_ref(), from_canonical_id, run_canonical_id, edge_type)?;
+        layer.insert_edge(from_canonical_id, run_canonical_id, edge_type, HashMap::new())?;
+        if count_edges(layer.as_ref(), from_canonical_id, run_canonical_id, edge_type)? <= edges_before {
+            return Ok(());
+        }
+
+        self.record_audit_only_in_fed_transaction(
+            actor,
+            layer.id(),
+            ChangeAction::Update,
+            from_canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(from_canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+            self.write_provenance.clone(),
+        )
+    }
+
+    /// Refuses an edge write whose source has no live copy, before the write changes anything.
+    ///
+    /// An unaudited stack records nothing, so it has no entry to carry and writes freely.
+    fn ensure_live_source(&self, layer: &dyn Layer, from_canonical_id: &str, edge_type: &str) -> Result<()> {
+        if self.audit_mode == AuditMode::Unaudited || layer.node_by_canonical_id(from_canonical_id)?.is_some() {
+            return Ok(());
+        }
+        Err(Error::EdgeSourceNotLive {
+            layer_id: layer.id().as_str().to_owned(),
+            canonical_id: from_canonical_id.to_owned(),
+            edge_type: edge_type.to_owned(),
+        })
+    }
+
+    /// Records the node update an edge change on `from_canonical_id` leaves, or refuses when the source has no live
+    /// copy to carry the entry.
+    fn record_edge_update(
+        &self,
+        layer: &dyn Layer,
+        from_canonical_id: &str,
+        edge_type: &str,
+        actor: &str,
+        before: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.ensure_live_source(layer, from_canonical_id, edge_type)?;
         self.record_timeline_entry(
             actor,
             layer.id(),
@@ -902,8 +1012,106 @@ impl LayerStack {
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
-        )?;
-        Ok(())
+        )
+    }
+
+    /// Adds an edge, recording the node update when the source has a live copy and rewriting raw when it has none.
+    ///
+    /// Merges and re-enrichment touch the edges of retired nodes too, and a retired node has nothing to record.
+    pub(crate) fn insert_edge_or_rewrite(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        properties: HashMap<String, Value>,
+        actor: &str,
+    ) -> Result<()> {
+        if self.has_live_copy(layer_id, from_canonical_id)? {
+            self.insert_edge(
+                layer_id,
+                from_canonical_id,
+                to_canonical_id,
+                edge_type,
+                properties,
+                actor,
+            )
+        } else {
+            self.rewrite_retired_source_edge(
+                layer_id,
+                from_canonical_id,
+                edge_type,
+                EdgeRewrite::Insert {
+                    to: to_canonical_id,
+                    properties,
+                },
+            )
+            .map(|_| ())
+        }
+    }
+
+    /// Removes an edge by the same split as [`Self::insert_edge_or_rewrite`]. Returns the number of edges removed.
+    pub(crate) fn remove_edge_or_rewrite(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        actor: &str,
+    ) -> Result<u64> {
+        if self.has_live_copy(layer_id, from_canonical_id)? {
+            self.remove_edge(layer_id, from_canonical_id, to_canonical_id, edge_type, actor)
+        } else {
+            self.rewrite_retired_source_edge(
+                layer_id,
+                from_canonical_id,
+                edge_type,
+                EdgeRewrite::Remove { to: to_canonical_id },
+            )
+        }
+    }
+
+    fn has_live_copy(&self, layer_id: &str, canonical_id: &str) -> Result<bool> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+        Ok(layer.node_by_canonical_id(canonical_id)?.is_some())
+    }
+
+    /// Writes an edge rewrite on a source that has no live copy in the layer, and records nothing.
+    ///
+    /// A merge re-anchors the edges of retired facts and entities too. A retired source has no live copy to export, and
+    /// the outbox refuses a non-delete entry with no after-image. A sync target never sees a retired copy, since
+    /// exports read live copies only. Readers that bypass the retired filter do see the rewrite: the provenance traces
+    /// and the lineage walkers read a retired fact's edges. They see the retired source mentioning the survivor, and
+    /// the timeline holds no entry for it. So the rewrite is written raw and no entry is filed.
+    ///
+    /// The method serves edge rewrites only, since [`EdgeRewrite`] has no node write. It refuses a source that has a
+    /// live copy, since that rewrite is a change a reader sees and goes through [`Self::insert_edge`] or
+    /// [`Self::remove_edge`]. Returns the number of edges written or removed.
+    pub fn rewrite_retired_source_edge(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        edge_type: &str,
+        rewrite: EdgeRewrite<'_>,
+    ) -> Result<u64> {
+        let layer = self.writable_layer(layer_id, "rewrite edge")?;
+        if layer.node_by_canonical_id(from_canonical_id)?.is_some() {
+            return Err(Error::LiveSourceEdgeRewrite {
+                layer_id: layer_id.to_owned(),
+                canonical_id: from_canonical_id.to_owned(),
+            });
+        }
+
+        match rewrite {
+            EdgeRewrite::Insert { to, properties } => {
+                let edges_before = count_edges(layer.as_ref(), from_canonical_id, to, edge_type)?;
+                layer.insert_edge(from_canonical_id, to, edge_type, properties)?;
+                Ok(count_edges(layer.as_ref(), from_canonical_id, to, edge_type)?.saturating_sub(edges_before))
+            }
+            EdgeRewrite::Remove { to } => Ok(layer.remove_edge(from_canonical_id, to, edge_type)?),
+        }
     }
 
     /// Hard-deletes every `from_canonical_id -[:edge_type]-> to_canonical_id`
@@ -925,6 +1133,10 @@ impl LayerStack {
         actor: &str,
     ) -> Result<u64> {
         let layer = self.writable_layer(layer_id, "remove edge")?;
+        if count_edges(layer.as_ref(), from_canonical_id, to_canonical_id, edge_type)? == 0 {
+            return Ok(0);
+        }
+        self.ensure_live_source(layer.as_ref(), from_canonical_id, edge_type)?;
 
         let before = layer
             .export_subgraph(from_canonical_id)
@@ -932,19 +1144,32 @@ impl LayerStack {
             .and_then(|sg| serde_json::to_value(&sg.properties).ok());
         let removed = layer.remove_edge(from_canonical_id, to_canonical_id, edge_type)?;
         if removed > 0 {
-            self.record_timeline_entry(
-                actor,
-                layer.id(),
-                ChangeAction::Update,
-                from_canonical_id,
-                before,
-                || {
-                    layer
-                        .export_subgraph(from_canonical_id)
-                        .ok()
-                        .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-                },
-            )?;
+            self.record_edge_update(layer.as_ref(), from_canonical_id, edge_type, actor, before)?;
+        }
+        Ok(removed)
+    }
+
+    /// As [`Self::remove_edge`], removing only the edges that sit on the live copy of the source.
+    ///
+    /// An edge on a retired copy is history, and removing it would reach copies the caller has no reason to touch. The
+    /// node update is recorded only when an edge was removed.
+    pub fn remove_edge_from_live(
+        &self,
+        layer_id: &str,
+        from_canonical_id: &str,
+        to_canonical_id: &str,
+        edge_type: &str,
+        actor: &str,
+    ) -> Result<u64> {
+        let layer = self.writable_layer(layer_id, "remove edge")?;
+
+        let before = layer
+            .export_subgraph(from_canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        let removed = layer.remove_edge_from_live(from_canonical_id, to_canonical_id, edge_type)?;
+        if removed > 0 {
+            self.record_edge_update(layer.as_ref(), from_canonical_id, edge_type, actor, before)?;
         }
         Ok(removed)
     }
@@ -960,7 +1185,7 @@ impl LayerStack {
     /// delete the others. Records a `ChangeAction::Update` timeline entry on
     /// the source node when a matching edge was found and removed; a no-match
     /// is a silent `Ok(false)`, matching [`Self::remove_edge`]'s no-spurious-
-    /// changelog-entry policy.
+    /// changelog-entry policy. A source with no live copy has its edge removed and records nothing.
     pub fn remove_relation_edge(
         &self,
         layer_id: &str,
@@ -983,6 +1208,7 @@ impl LayerStack {
         if probe.is_empty() {
             return Ok(false);
         }
+        let live = layer.node_by_canonical_id(source_cid)?.is_some();
 
         let before = layer
             .export_subgraph(source_cid)
@@ -999,12 +1225,11 @@ impl LayerStack {
             delete_params,
         )?;
 
-        self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, source_cid, before, || {
-            layer
-                .export_subgraph(source_cid)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-        })?;
+        // A source with no live copy has no entry to carry. This is the retired-source exemption of
+        // `rewrite_retired_source_edge`, applied to a removal an operator asked for.
+        if live {
+            self.record_edge_update(layer.as_ref(), source_cid, "RELATES_TO", actor, before)?;
+        }
         Ok(true)
     }
 
@@ -1184,8 +1409,9 @@ impl LayerStack {
     /// The layer a write primitive acts on, or the reason it must not write now.
     ///
     /// A transactional stack covers one layer, and a write to another would commit there on its own and file its audit
-    /// entry under the wrong layer. A stack that audits its writes but holds neither a timeline nor an outbox could not
-    /// record the write. Both refusals come before any data changes.
+    /// entry under the wrong layer. An audited or audit-only stack writes only inside a transaction, since only the
+    /// outbox commits an entry with its data. A transaction whose stack holds no timeline could not record the write
+    /// either. Each refusal comes before any data changes.
     fn writable_layer(&self, layer_id: &str, operation: &str) -> Result<&Arc<dyn Layer>> {
         let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
             id: layer_id.to_owned(),
@@ -1198,11 +1424,14 @@ impl LayerStack {
                 target_layer: layer_id.to_owned(),
             });
         }
-        if self.audit_mode != AuditMode::Unaudited
-            && self.outbox.is_none()
-            && self.timeline.is_none()
-            && self.timeline_source.is_none()
-        {
+        if self.audit_mode != AuditMode::Unaudited && self.transaction_layer.is_none() {
+            return Err(Error::AuditOutsideTransaction {
+                operation: operation.to_owned(),
+                layer_id: layer_id.to_owned(),
+                mode: self.audit_mode.name(),
+            });
+        }
+        if self.audit_mode != AuditMode::Unaudited && self.outbox.is_none() {
             return Err(Error::AuditUnavailable {
                 operation: operation.to_owned(),
                 layer_id: layer_id.to_owned(),
@@ -1214,9 +1443,9 @@ impl LayerStack {
 
     /// Records the audit entry of a write, or refuses the write when the stack cannot record it.
     ///
-    /// Inside a transaction the entry goes to the transaction layer's outbox, so it commits with the data. The
-    /// transaction covers one layer only, and a write to any other layer is refused here. Outside a transaction the
-    /// entry goes straight to the timeline.
+    /// The entry goes to the transaction layer's outbox, so it commits with the data. The transaction covers one layer
+    /// only, and a write to any other layer is refused here. A stack outside a transaction has no outbox, so it
+    /// refuses.
     fn record_timeline_entry<F>(
         &self,
         actor: &str,
@@ -1237,17 +1466,13 @@ impl LayerStack {
             before,
             after,
             self.write_provenance.clone(),
-            false,
         )
     }
 
     /// As [`Self::record_timeline_entry`], with the provenance the entry carries given.
     ///
     /// The transfer family records system-autonomous entries that carry no grant provenance, whatever the stack holds.
-    ///
-    /// `force_audit_only` files the entry in the audit-only form whatever the stack's mode. That is the per-call form
-    /// for a write inside a fed transaction that the change feed must not serve. Only a named method that serves one
-    /// write kind passes it.
+    // The arguments are the fields of one entry. They pass straight through to the outbox sink.
     #[allow(clippy::too_many_arguments)]
     fn record_entry_with<F>(
         &self,
@@ -1258,7 +1483,67 @@ impl LayerStack {
         before: Option<serde_json::Value>,
         after: F,
         provenance: Option<WriteProvenance>,
-        force_audit_only: bool,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<serde_json::Value>,
+    {
+        self.record_entry_in(
+            EntryForm::PerMode,
+            actor,
+            layer_id,
+            action,
+            entity_id,
+            before,
+            after,
+            provenance,
+        )
+    }
+
+    /// Records an entry the change feed never serves, whatever the stack's mode.
+    ///
+    /// This is the per-call audit-only form, for a write inside a fed transaction that must not echo over a sync rule.
+    /// It is confined to two named methods that each serve one write kind: [`Self::insert_produced_by_edge`], for the
+    /// ingest `PRODUCED_BY` edge, and [`Self::set_server_keys`], for a source coordinate on a copy that carries sync
+    /// source stamps. No other method calls it. A third caller is a decision to make in review.
+    // The arguments are the fields of one entry. They pass straight through to the outbox sink.
+    #[allow(clippy::too_many_arguments)]
+    fn record_audit_only_in_fed_transaction<F>(
+        &self,
+        actor: &str,
+        layer_id: &LayerId,
+        action: ChangeAction,
+        entity_id: &str,
+        before: Option<serde_json::Value>,
+        after: F,
+        provenance: Option<WriteProvenance>,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<serde_json::Value>,
+    {
+        self.record_entry_in(
+            EntryForm::AuditOnly,
+            actor,
+            layer_id,
+            action,
+            entity_id,
+            before,
+            after,
+            provenance,
+        )
+    }
+
+    // The arguments are the fields of one entry plus its form. They pass straight through to the outbox sink.
+    #[allow(clippy::too_many_arguments)]
+    fn record_entry_in<F>(
+        &self,
+        form: EntryForm,
+        actor: &str,
+        layer_id: &LayerId,
+        action: ChangeAction,
+        entity_id: &str,
+        before: Option<serde_json::Value>,
+        after: F,
+        provenance: Option<WriteProvenance>,
     ) -> Result<()>
     where
         F: FnOnce() -> Option<serde_json::Value>,
@@ -1274,39 +1559,26 @@ impl LayerStack {
         if self.audit_mode == AuditMode::Unaudited {
             return Ok(());
         }
-        let audit_only = force_audit_only || self.audit_mode == AuditMode::AuditOnly;
-        if let Some(sink) = &self.outbox {
-            let layer = self.get_layer(&sink.layer_id).expect("outbox target exists");
-            if force_audit_only {
-                sink.record_as(true, layer, actor, action, entity_id, before, after(), provenance);
+        let Some(sink) = &self.outbox else {
+            return Err(if self.transaction_layer.is_none() {
+                Error::AuditOutsideTransaction {
+                    operation: action.to_string(),
+                    layer_id: layer_id.as_str().to_owned(),
+                    mode: self.audit_mode.name(),
+                }
             } else {
-                sink.record(layer, actor, action, entity_id, before, after(), provenance);
-            }
-            return Ok(());
-        }
-        let Some(timeline) = self.timeline_to_record()? else {
-            return Err(Error::AuditUnavailable {
-                operation: action.to_string(),
-                layer_id: layer_id.as_str().to_owned(),
-                mode: self.audit_mode.name(),
+                Error::AuditUnavailable {
+                    operation: action.to_string(),
+                    layer_id: layer_id.as_str().to_owned(),
+                    mode: self.audit_mode.name(),
+                }
             });
         };
-        if let Err(e) = timeline.record_entry(&ChangelogEntry {
-            operator: self.operator.clone(),
-            audit_only,
-            outbox_key: None,
-            id: 0,
-            timestamp: SystemTime::now(),
-            actor: actor.to_owned(),
-            layer: layer_id.clone(),
-            action,
-            entity_kind: EntityKind::Node,
-            entity_id: entity_id.to_owned(),
-            before,
-            after: after(),
-            provenance,
-        }) {
-            warn!(error = %e, "failed to record changelog entry");
+
+        let layer = self.get_layer(&sink.layer_id).expect("outbox target exists");
+        match form {
+            EntryForm::AuditOnly => sink.record_as(true, layer, actor, action, entity_id, before, after(), provenance),
+            EntryForm::PerMode => sink.record(layer, actor, action, entity_id, before, after(), provenance),
         }
         Ok(())
     }
@@ -1336,7 +1608,6 @@ impl LayerStack {
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
             None,
-            false,
         )
     }
 
@@ -3956,7 +4227,6 @@ impl LayerStack {
             before,
             || after,
             None,
-            false,
         )
     }
 
@@ -4051,6 +4321,125 @@ impl LayerStack {
         self.update_live_keys(layer_id, canonical_id, properties, &[], actor, "set properties", false)
     }
 
+    /// Refuses a sync write on a stack that does not file its entries audit-only.
+    ///
+    /// The change feed is sync's source of truth, and a fed entry for a write that sync made would echo back over a
+    /// two-way rule. The sync methods serve an audit-only stack only, so a fed stack cannot reach them by mistake.
+    fn require_audit_only(&self, method: &'static str) -> Result<()> {
+        if self.audit_mode == AuditMode::AuditOnly {
+            return Ok(());
+        }
+        Err(Error::WrongAuditMode {
+            method,
+            required: "audit-only",
+            mode: self.audit_mode.name(),
+            reason: "a fed entry for a sync write would echo back over a two-way rule",
+        })
+    }
+
+    /// Imports one node of a sync run and records a Create, or an Update when the layer already holds a live copy.
+    ///
+    /// With `copy_incoming_edges` the import also restores the incoming peer edges that pointed at the copy's retired
+    /// predecessor, in one statement transaction, and a live copy is an error. The layer's own import decides which
+    /// keys the copy carries, so the rule that copies re-derive trust keys and the completion key is never carried is
+    /// unchanged. The entry is audit-only under `actor`, which names the sync rule.
+    pub fn import_sync_copy(
+        &self,
+        layer_id: &str,
+        subgraph: &elastane_core::Subgraph,
+        metadata: &ImportMetadata,
+        copy_incoming_edges: bool,
+        actor: &str,
+    ) -> Result<ImportResult> {
+        self.require_audit_only("import_sync_copy")?;
+        let layer = self.writable_layer(layer_id, "import")?;
+        let canonical_id = subgraph.canonical_id.as_str();
+
+        let before = if layer.node_by_canonical_id(canonical_id)?.is_some() {
+            serde_json::to_value(&layer.export_subgraph(canonical_id)?.properties).ok()
+        } else {
+            None
+        };
+        let action = if before.is_some() {
+            ChangeAction::Update
+        } else {
+            ChangeAction::Create
+        };
+
+        let result = if copy_incoming_edges {
+            crate::sync_edges::import_sync_subgraph(layer.as_ref(), subgraph, metadata)?
+        } else {
+            layer.import_subgraph(subgraph, metadata)?
+        };
+        self.record_timeline_entry(actor, layer.id(), action, canonical_id, before, || {
+            layer
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        })?;
+        Ok(result)
+    }
+
+    /// Inserts a sync copy's pinned edge list and marks the copy complete, recording an Update when an edge was written.
+    ///
+    /// The completion key is a server-side marker and is never carried. An edge list that was already complete writes
+    /// no edge and records nothing.
+    pub fn complete_sync_edges_recorded(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        source: &elastane_core::SyncProvenanceFilter,
+        completion: &elastane_core::SyncEdgeCompletion,
+        actor: &str,
+    ) -> Result<()> {
+        self.require_audit_only("complete_sync_edges_recorded")?;
+        let layer = self.writable_layer(layer_id, "complete sync edges")?;
+
+        let before = layer
+            .export_subgraph(canonical_id)
+            .ok()
+            .and_then(|sg| serde_json::to_value(&sg.properties).ok());
+        if crate::sync_edges::complete_sync_edges(layer.as_ref(), canonical_id, source, completion)? {
+            self.record_edge_update(layer.as_ref(), canonical_id, "sync edge", actor, before)?;
+        }
+        Ok(())
+    }
+
+    /// Stamps a live copy with the sync source it came from, recording an Update when the stamp changed the copy.
+    pub fn stamp_sync_source_recorded(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        source: &elastane_core::SyncProvenanceFilter,
+        actor: &str,
+    ) -> Result<()> {
+        self.require_audit_only("stamp_sync_source_recorded")?;
+        let layer = self.writable_layer(layer_id, "stamp sync source")?;
+
+        let before = layer.export_subgraph(canonical_id).ok().map(|sg| sg.properties);
+        layer.stamp_sync_source(canonical_id, source)?;
+        let Some(before) = before else {
+            return Ok(());
+        };
+
+        let after = layer.export_subgraph(canonical_id).ok().map(|sg| sg.properties);
+        if after.as_ref() == Some(&before) {
+            return Ok(());
+        }
+        self.record_timeline_entry(
+            actor,
+            layer.id(),
+            ChangeAction::Update,
+            canonical_id,
+            serde_json::to_value(&before).ok(),
+            || {
+                after
+                    .as_ref()
+                    .and_then(|properties| serde_json::to_value(properties).ok())
+            },
+        )
+    }
+
     /// Sets and removes keys on the live copy and records the Update when something changed.
     ///
     /// `audit_only_when_synced` files the Update in the audit-only form for a copy that carries the sync source
@@ -4095,21 +4484,25 @@ impl LayerStack {
                 .get(*key)
                 .is_some_and(|value| !matches!(value, Value::Null))
         });
-        self.record_entry_with(
-            actor,
-            layer.id(),
-            ChangeAction::Update,
-            canonical_id,
-            before,
-            || {
-                layer
-                    .export_subgraph(canonical_id)
-                    .ok()
-                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-            },
-            self.write_provenance.clone(),
-            audit_only_when_synced && synced,
-        )?;
+        let after = || {
+            layer
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        };
+        if audit_only_when_synced && synced {
+            self.record_audit_only_in_fed_transaction(
+                actor,
+                layer.id(),
+                ChangeAction::Update,
+                canonical_id,
+                before,
+                after,
+                self.write_provenance.clone(),
+            )?;
+        } else {
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Update, canonical_id, before, after)?;
+        }
         Ok(true)
     }
 }
@@ -4120,6 +4513,44 @@ const SYNC_SOURCE_KEYS: &[&str] = &[
     "_provenance_sync_source_db_id",
     "_provenance_sync_source_layer",
 ];
+
+/// The form an entry is filed in.
+#[derive(Clone, Copy)]
+enum EntryForm {
+    /// The form the stack's audit mode sets.
+    PerMode,
+    /// The audit-only form, whatever the stack's mode.
+    AuditOnly,
+}
+
+/// One edge rewrite on a retired source. The enum is the whole write surface of
+/// [`LayerStack::rewrite_retired_source_edge`], so the method cannot write a node.
+#[derive(Debug, Clone)]
+pub enum EdgeRewrite<'a> {
+    /// Adds an edge from the source to `to`.
+    Insert {
+        to: &'a str,
+        properties: HashMap<String, Value>,
+    },
+    /// Removes every edge of the type from the source to `to`.
+    Remove { to: &'a str },
+}
+
+/// Counts the edges of `edge_type` from every copy of `from` to every copy of `to`.
+fn count_edges(layer: &dyn Layer, from: &str, to: &str, edge_type: &str) -> Result<u64> {
+    ensure_plain_key("count_edges", edge_type)?;
+    let rows = layer.execute_query_with_params(
+        &format!("MATCH (a {{canonical_id: $from}})-[r:{edge_type}]->(b {{canonical_id: $to}}) RETURN count(r)"),
+        HashMap::from([
+            ("from".to_owned(), Value::String(from.into())),
+            ("to".to_owned(), Value::String(to.into())),
+        ]),
+    )?;
+    Ok(match rows.rows().first().and_then(|row| row.first()) {
+        Some(Value::Int64(n)) => *n as u64,
+        _ => 0,
+    })
+}
 
 /// Refuses a key that is not a plain identifier, since a key is spliced into the query text.
 fn ensure_plain_key(method: &'static str, key: &str) -> Result<()> {

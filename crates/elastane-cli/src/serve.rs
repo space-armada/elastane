@@ -5604,25 +5604,37 @@ async fn import_subgraph(
     }
 
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (
+    let operator = resolve_operator_identity(auth_user.as_ref().map(|axum::Extension(u)| u));
+    let identity = operator.identity.clone();
+    let rule_id = request.metadata.sync.as_ref().and_then(|sync| sync.rule_id.as_deref());
+    let sync_actor = sync_write_actor(rule_id, &identity);
+
+    // The import is a sync write, so its entry is audit-only. The change feed never serves it, and a two-way rule
+    // cannot echo it back. The rule name comes from the request, so the entry also records who wrote it.
+    let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(&operator)));
+    if stack.get_layer(request.layer_id.as_str()).is_none() {
+        return Err((
             StatusCode::NOT_FOUND,
             format!("layer `{}` not found", request.layer_id.as_str()),
-        )
-    })?;
-    if request.copy_incoming_edges {
-        elastane_engine::import_sync_subgraph(layer, &request.subgraph, &request.metadata).map_err(map_error)?;
-    } else {
-        layer
-            .import_subgraph(&request.subgraph, &request.metadata)
-            .map_err(map_core_error)?;
+        ));
     }
+    let transaction = stack.begin_write(request.layer_id.as_str()).map_err(map_error)?;
+    transaction
+        .import_sync_copy(
+            request.layer_id.as_str(),
+            &request.subgraph,
+            &request.metadata,
+            request.copy_incoming_edges,
+            &sync_actor,
+        )
+        .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
     drop(stack);
 
     // Sync import is an on-write surface too: fire the gated materialization
-    // trigger for the imported node.
-    let actor = resolve_operator_identity(auth_user.as_ref().map(|axum::Extension(u)| u)).identity;
+    // trigger for the imported node. The trigger is a materialize, so its entry stays fed.
+    let actor = identity;
     trigger_auto_materialize(
         &manager,
         &request.layer_id,
@@ -5645,17 +5657,35 @@ async fn insert_edge(
         let manager = lock_manager(&state)?;
         let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
         check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-        let stack = manager.build_layer_stack().map_err(map_error)?;
-        let layer = stack
-            .get_layer(request.layer_id.as_str())
-            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id)))?;
+        let operator = resolve_operator_identity(auth);
+        let sync_actor = sync_write_actor(None, &operator.identity);
+
+        let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+        stack.set_operator(Some(elastane_engine::gc::gc_operator(&operator)));
+        if stack.get_layer(request.layer_id.as_str()).is_none() {
+            return Err((StatusCode::NOT_FOUND, format!("layer `{}` not found", request.layer_id)));
+        }
+        let transaction = stack.begin_write(request.layer_id.as_str()).map_err(map_error)?;
         if let Some(completion) = &request.completion {
-            elastane_engine::complete_sync_edges(layer, &request.canonical_id, &request.sync_stamp, completion)
+            transaction
+                .complete_sync_edges_recorded(
+                    request.layer_id.as_str(),
+                    &request.canonical_id,
+                    &request.sync_stamp,
+                    completion,
+                    &sync_actor,
+                )
                 .map_err(map_error)?;
         }
-        layer
-            .stamp_sync_source(&request.canonical_id, &request.sync_stamp)
-            .map_err(map_core_error)?;
+        transaction
+            .stamp_sync_source_recorded(
+                request.layer_id.as_str(),
+                &request.canonical_id,
+                &request.sync_stamp,
+                &sync_actor,
+            )
+            .map_err(map_error)?;
+        transaction.finish().map_err(map_error)?;
         return Ok(Json(AckResponse { ok: true }));
     }
     let request: InsertEdgeRequest =
@@ -5663,22 +5693,35 @@ async fn insert_edge(
     let manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
-        (
+    let operator = resolve_operator_identity(auth);
+    let sync_actor = sync_write_actor(None, &operator.identity);
+
+    let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(&operator)));
+    if stack.get_layer(request.layer_id.as_str()).is_none() {
+        return Err((
             StatusCode::NOT_FOUND,
             format!("layer `{}` not found", request.layer_id.as_str()),
-        )
-    })?;
-    layer
+        ));
+    }
+    let transaction = stack.begin_write(request.layer_id.as_str()).map_err(map_error)?;
+    transaction
         .insert_edge(
+            request.layer_id.as_str(),
             &request.canonical_id,
             &request.edge.target_canonical_id,
             &request.edge.edge_type,
             request.edge.properties.clone(),
+            &sync_actor,
         )
-        .map_err(map_core_error)?;
+        .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
     Ok(Json(AckResponse { ok: true }))
+}
+
+/// The actor an audit-only sync write files under: `sync:` and the rule, or the caller when the request names none.
+fn sync_write_actor(rule_id: Option<&str>, identity: &str) -> String {
+    format!("sync:{}", rule_id.unwrap_or(identity))
 }
 
 async fn remove_node(
@@ -5690,15 +5733,24 @@ async fn remove_node(
     let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-    let actor = format!("sync:{}", resolve_operator_identity(auth).identity);
+    let operator = resolve_operator_identity(auth);
+    let actor = format!("sync:{}", operator.identity);
     let form = if request.record_delete {
         elastane_engine::SyncRetirement::RemovalPass
     } else {
         elastane_engine::SyncRetirement::Overwrite
     };
     let removed = manager
-        .retire_sync_node(&request.layer_id, &request.canonical_id, &actor, form)
-        .map_err(map_error)?;
+        .retire_sync_nodes(
+            &request.layer_id,
+            std::slice::from_ref(&request.canonical_id),
+            &actor,
+            form,
+            Some(elastane_engine::gc::gc_operator(&operator)),
+        )
+        .map_err(map_error)?
+        .len()
+        == 1;
     Ok(Json(RemovedNodeResponse { removed }))
 }
 
@@ -9744,10 +9796,6 @@ pub(crate) fn persist_entities_relations_and_mentions(
         entity_cids.push(cid);
     }
 
-    // Bypass `stack.insert_edge` deliberately (matching the PRODUCED_BY
-    // precedent): it records a node-Update timeline entry on the source for
-    // every edge, which would churn fresh nodes' history with one entry per
-    // attached edge.
     let edge_layer = stack.get_layer(layer_id).ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -9755,12 +9803,13 @@ pub(crate) fn persist_entities_relations_and_mentions(
         )
     })?;
 
-    // Attach MENTIONS edges: every fact mentions every entity in the result.
+    // Attach MENTIONS edges: every fact mentions every entity in the result. Each edge records one node update on
+    // the fact, so a sync target that holds the fact learns of the edge.
     for fact_cid in fact_canonical_ids {
         for entity_cid in &entity_cids {
-            edge_layer
-                .insert_edge(fact_cid, entity_cid, "MENTIONS", HashMap::new())
-                .map_err(map_core_error)?;
+            stack
+                .insert_edge(layer_id, fact_cid, entity_cid, "MENTIONS", HashMap::new(), actor)
+                .map_err(map_error)?;
         }
     }
 
@@ -9800,9 +9849,9 @@ pub(crate) fn persist_entities_relations_and_mentions(
             "relation_type".to_owned(),
             grafeo::Value::String(relation.relation_type.clone().into()),
         );
-        edge_layer
-            .insert_edge(&source_cid, &target_cid, "RELATES_TO", properties)
-            .map_err(map_core_error)?;
+        stack
+            .insert_edge(layer_id, &source_cid, &target_cid, "RELATES_TO", properties, actor)
+            .map_err(map_error)?;
     }
 
     // Write-time fuzzy resolution runs last, after every MENTIONS/RELATES_TO
@@ -11505,7 +11554,7 @@ mod tests {
 
     fn timeline_insert_node(dir: &Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
         let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
 
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
@@ -11513,18 +11562,22 @@ mod tests {
         if let Some(updated_at) = updated_at {
             props.insert("updated_at".to_owned(), Value::Int64(updated_at));
         }
-        stack.insert_node(layer_id, "Concept", props, "alice").unwrap();
+        let write = stack.begin_write(layer_id).unwrap();
+        write.insert_node(layer_id, "Concept", props, "alice").unwrap();
+        write.finish().unwrap();
     }
 
     fn timeline_insert_memory(dir: &Path, layer_id: &str, canonical_id: &str, body: &str) {
         // The locked hierarchy, since some fixtures lock a different one than `hierarchy()`.
         let manager = DatabaseManager::open_existing(dir).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
 
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
         props.insert("body".to_owned(), Value::String(body.into()));
-        stack.insert_node(layer_id, "Memory", props, "system").unwrap();
+        let write = stack.begin_write(layer_id).unwrap();
+        write.insert_node(layer_id, "Memory", props, "system").unwrap();
+        write.finish().unwrap();
     }
 
     pub(crate) struct TestServer {
@@ -11974,6 +12027,29 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cursor.checkpoint.as_ref().unwrap().entry_id, 2);
+
+        // Contract: the server records each import audit-only under a sync actor, so its change feed serves none of
+        // them and a reverse rule cannot echo them back.
+        let timeline = manager
+            .existing_timeline()
+            .unwrap()
+            .expect("the target recorded the imports");
+        assert!(
+            timeline
+                .query_layer_after_entry_id(&LayerId::new("shared").unwrap(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        for cid in ["go-1", "rs-1"] {
+            let entries = timeline.query_entity(cid).unwrap();
+            assert!(!entries.is_empty(), "{cid}");
+            assert!(
+                entries
+                    .iter()
+                    .all(|entry| entry.audit_only && entry.actor.starts_with("sync:") && entry.operator.is_some()),
+                "{cid}: the actor names a rule the client chose, so the verified caller is recorded too: {entries:?}"
+            );
+        }
     }
 
     fn init_two_layer_db(dir: &Path) {
@@ -25849,7 +25925,8 @@ mod tests {
             .zip(&entries_before)
             .map(|(id, before)| (id.as_str(), "Delete", before + 1))
             .collect();
-        touched.push((fact.0.as_str(), "Create", 1));
+        // The summary is created, and its link to the one extracted entity records an update on it.
+        touched.push((fact.0.as_str(), "Update", 2));
         for (id, action, expected_entries) in touched {
             let entries = history_entries(&server, &client, auth, id);
             assert_eq!(

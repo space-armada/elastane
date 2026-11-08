@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use grafeo::Value;
 
 use elastane_core::{LayerId, TierHierarchy, TierName};
-use elastane_engine::{AuditMode, DatabaseManager, Error};
+use elastane_engine::{AuditMode, DatabaseManager, Error, LayerStack};
 
 fn hierarchy() -> TierHierarchy {
     TierHierarchy::new(
@@ -44,18 +44,32 @@ fn timeline_exists(dir: &Path) -> bool {
     dir.join("_timeline.grafeo").exists() || dir.join("_timeline.db").exists()
 }
 
+/// Writes one node to `alice` in its own transaction, the way every audited writer does.
+fn try_write_node(stack: &mut LayerStack, id: &str) -> Result<(), String> {
+    let write = stack.begin_write("alice").map_err(|error| error.to_string())?;
+    let write_time = write.write_time();
+    write
+        .insert_node_at("alice", "Memory", node(id), "writer", Some(write_time))
+        .map_err(|error| error.to_string())?;
+    write.finish().map_err(|error| error.to_string())
+}
+
+fn write_node(stack: &mut LayerStack, id: &str) {
+    try_write_node(stack, id).unwrap();
+}
+
 /// Catches two stacks from one manager minting the same entry ID. It cannot show that handlers outside the manager
 /// share the instance.
 #[test]
 fn stacks_from_one_manager_share_one_entry_id_counter() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path());
-    let first = manager.build_layer_stack().unwrap();
-    let second = manager.build_layer_stack().unwrap();
+    let mut first = manager.build_layer_stack().unwrap();
+    let mut second = manager.build_layer_stack().unwrap();
 
-    first.insert_node("alice", "Memory", node("a"), "writer").unwrap();
-    second.insert_node("alice", "Memory", node("b"), "writer").unwrap();
-    first.insert_node("alice", "Memory", node("c"), "writer").unwrap();
+    write_node(&mut first, "a");
+    write_node(&mut second, "b");
+    write_node(&mut first, "c");
 
     let timeline = manager
         .existing_timeline()
@@ -98,8 +112,8 @@ fn only_a_write_creates_the_timeline_file() {
         "startup certification creates no timeline"
     );
 
-    let stack = manager.build_layer_stack().unwrap();
-    stack.insert_node("alice", "Memory", node("a"), "writer").unwrap();
+    let mut stack = manager.build_layer_stack().unwrap();
+    write_node(&mut stack, "a");
     assert!(timeline_exists(dir.path()));
 }
 
@@ -109,8 +123,8 @@ fn the_manager_builds_audited_audit_only_and_unaudited_stacks() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path());
 
-    let audited = manager.build_layer_stack().unwrap();
-    let audit_only = manager.build_audit_only_layer_stack().unwrap();
+    let mut audited = manager.build_layer_stack().unwrap();
+    let mut audit_only = manager.build_audit_only_layer_stack().unwrap();
     let unaudited = manager.build_unaudited_layer_stack().unwrap();
     assert_eq!(audited.audit_mode(), AuditMode::Audited);
     assert_eq!(audit_only.audit_mode(), AuditMode::AuditOnly);
@@ -121,10 +135,8 @@ fn the_manager_builds_audited_audit_only_and_unaudited_stacks() {
         .unwrap();
     assert!(!timeline_exists(dir.path()), "an unaudited write records nothing");
 
-    audited.insert_node("alice", "Memory", node("loud"), "writer").unwrap();
-    audit_only
-        .insert_node("alice", "Memory", node("hidden"), "writer")
-        .unwrap();
+    write_node(&mut audited, "loud");
+    write_node(&mut audit_only, "hidden");
     let timeline = manager.existing_timeline().unwrap().unwrap();
     let alice = LayerId::new("alice").unwrap();
     let all = timeline.query_layer(&alice, UNIX_EPOCH).unwrap();
@@ -143,15 +155,13 @@ fn the_manager_builds_audited_audit_only_and_unaudited_stacks() {
 fn a_write_after_a_timeline_fence_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path());
-    let stack = manager.build_layer_stack().unwrap();
-    stack.insert_node("alice", "Memory", node("before"), "writer").unwrap();
+    let mut stack = manager.build_layer_stack().unwrap();
+    write_node(&mut stack, "before");
 
     manager.timeline().unwrap().db().fence("timeline sync failed");
 
-    let error = stack
-        .insert_node("alice", "Memory", node("after"), "writer")
-        .unwrap_err();
-    assert!(error.to_string().contains("fenced"), "{error}");
+    let error = try_write_node(&mut stack, "after").unwrap_err();
+    assert!(error.contains("fenced"), "{error}");
     assert!(
         manager
             .build_layer_stack()

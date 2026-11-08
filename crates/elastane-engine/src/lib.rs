@@ -69,7 +69,7 @@ pub use graph_traversal::{
     AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,
 };
 pub use layer_stack::{
-    AuditMode, LayerStack, PAGE_FILTER_MAX_REFETCHES, PageShadowFilter, PendingAudit, WRITE_CHUNK_SIZE,
+    AuditMode, EdgeRewrite, LayerStack, PAGE_FILTER_MAX_REFETCHES, PageShadowFilter, PendingAudit, WRITE_CHUNK_SIZE,
     changes_consensus_compared_property, diff_properties_match,
 };
 #[doc(hidden)]
@@ -93,7 +93,6 @@ pub use sync::{
     lookup_sync_cursor, page_decree_refusal, sync_layers, sync_layers_with_options, sync_local_layers,
     sync_local_layers_with_options,
 };
-pub use sync_edges::{complete_sync_edges, import_sync_subgraph};
 pub use timeline_source::TimelineSource;
 
 mod write_transaction;

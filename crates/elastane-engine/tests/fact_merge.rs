@@ -16,7 +16,9 @@ const LAYER: &str = "team";
 const ACTOR: &str = "test";
 
 fn build_stack() -> LayerStack {
-    let mut stack = LayerStack::in_memory_audited();
+    // These tests check the merge's effect on the graph. They merge outside a transaction, so the stack is declared
+    // unaudited.
+    let mut stack = LayerStack::with_audit_mode(elastane_engine::AuditMode::Unaudited);
     let id = LayerId::new(LAYER).unwrap();
     stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(5))));
     stack

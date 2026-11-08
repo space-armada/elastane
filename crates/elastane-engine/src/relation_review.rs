@@ -154,7 +154,8 @@ pub fn reject_relation(
     let mut props = HashMap::with_capacity(2);
     props.insert("relation_type".to_owned(), Value::String(relation_type.into()));
     props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(now_millis()));
-    stack.insert_edge(layer_id, source_cid, target_cid, NOT_RELATES_TO_EDGE_TYPE, props, actor)?;
+    // A pre-emptive rejection may name a source with no live copy. Its marker goes through the named raw rewrite.
+    stack.insert_edge_or_rewrite(layer_id, source_cid, target_cid, NOT_RELATES_TO_EDGE_TYPE, props, actor)?;
     Ok(())
 }
 
@@ -199,7 +200,9 @@ mod tests {
     const LAYER: &str = "team";
 
     fn build_stack() -> LayerStack {
-        let mut stack = LayerStack::in_memory_audited();
+        // The tests check the verdicts' effect on the graph. They write outside a transaction, and no audit entry is
+        // under test.
+        let mut stack = LayerStack::with_audit_mode(crate::AuditMode::Unaudited);
         let id = LayerId::new(LAYER).unwrap();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(5))));
         stack

@@ -976,14 +976,52 @@ impl DatabaseManager {
     ///
     /// A copy of the entry that fails after the commit is [`Error::AuditEntriesPending`]. The copy stays retired.
     pub fn retire_sync_node(&mut self, layer: &LayerId, id: &str, actor: &str, form: SyncRetirement) -> Result<bool> {
+        Ok(!self
+            .retire_sync_nodes(layer, std::slice::from_ref(&id.to_owned()), actor, form, None)?
+            .is_empty())
+    }
+
+    /// Retires sync copies in bounded transactions and returns the IDs that had a live copy to retire.
+    ///
+    /// Each chunk commits its entries with its retirements. A chunk that fails rolls back, and earlier chunks stay
+    /// committed. `operator` names who ran the request. Only the audit-only form records it, because a fed entry is
+    /// served over the change feed and keeps the shape it had.
+    pub fn retire_sync_nodes(
+        &mut self,
+        layer: &LayerId,
+        ids: &[String],
+        actor: &str,
+        form: SyncRetirement,
+        operator: Option<elastane_timeline::EntryOperator>,
+    ) -> Result<Vec<String>> {
+        self.retire_sync_nodes_in_chunks_of(crate::WRITE_CHUNK_SIZE, layer, ids, actor, form, operator)
+    }
+
+    pub(crate) fn retire_sync_nodes_in_chunks_of(
+        &mut self,
+        chunk_size: usize,
+        layer: &LayerId,
+        ids: &[String],
+        actor: &str,
+        form: SyncRetirement,
+        operator: Option<elastane_timeline::EntryOperator>,
+    ) -> Result<Vec<String>> {
         let mut stack = match form {
             SyncRetirement::RemovalPass => self.build_layer_stack()?,
-            SyncRetirement::Overwrite => self.build_audit_only_layer_stack()?,
+            SyncRetirement::Overwrite => {
+                let mut stack = self.build_audit_only_layer_stack()?;
+                stack.set_operator(operator);
+                stack
+            }
         };
-        let write = stack.begin_write(layer.as_str())?;
-        let removed = write.remove_node(layer.as_str(), id, actor)?;
-        write.finish()?;
-        Ok(removed)
+        let mut retired = Vec::new();
+        stack.write_in_chunks_of(chunk_size, layer.as_str(), ids, |transaction, _, id| {
+            if transaction.remove_node(layer.as_str(), id, actor)? {
+                retired.push(id.clone());
+            }
+            Ok(())
+        })?;
+        Ok(retired)
     }
 
     pub fn get_database_sync_cursor(

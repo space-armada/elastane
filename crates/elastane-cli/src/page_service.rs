@@ -2531,7 +2531,11 @@ mod tests {
             5,
         );
         put_md(&stack, "shared", &format!("{PAGE}:gone"), 2, 0, "Gone.", 5);
-        stack.remove_node("shared", &format!("{PAGE}:gone"), "tester").unwrap();
+        stack
+            .get_layer("shared")
+            .unwrap()
+            .remove_node(&format!("{PAGE}:gone"))
+            .unwrap();
 
         let ids = live_chunk_ids(stack.get_layer("shared").unwrap(), PAGE).unwrap();
 

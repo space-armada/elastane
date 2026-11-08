@@ -5698,9 +5698,11 @@ mod tests {
         let v1 = put(&mut stack, "p", "# A\n\nOne.\n", ABSENT_VERSION).await.unwrap();
         // Retire the page through the stack, as a delete would.
         let write_time = v1.write_time.unwrap() + 1;
-        stack
+        let write = stack.begin_write(LAYER).unwrap();
+        write
             .remove_node_at(LAYER, "wiki:page:p:a", "tester", Some(write_time))
             .unwrap();
+        write.finish().unwrap();
         let copies = copies_of(&stack, "p");
         assert_eq!(copies.current_token(), ABSENT_VERSION);
         let versions = page_versions(&copies.copies);

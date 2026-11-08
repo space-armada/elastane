@@ -535,7 +535,11 @@ mod tests {
         let (mut stack, _) = stack();
         let id = format!("{PAGE}:intro");
         put(&stack, &id, None);
-        stack.remove_node_at(LAYER, &id, "earlier", Some(1_000)).unwrap();
+        stack
+            .get_layer(LAYER)
+            .unwrap()
+            .remove_node_at(&id, Some(1_000))
+            .unwrap();
         put(&stack, &id, None);
 
         do_retire(&mut stack, RetireTarget::Ids(std::slice::from_ref(&id)), &apply()).unwrap();

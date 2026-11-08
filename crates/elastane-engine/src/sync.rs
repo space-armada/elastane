@@ -188,15 +188,39 @@ struct SyncCandidate {
     overwrite_target: bool,
 }
 
+/// One node a sync run imports with no edges. An overwrite retires the target's copy first.
+struct NodeImport<'a> {
+    subgraph: &'a Subgraph,
+    overwrite: bool,
+}
+
+/// The actor a sync run files its writes under.
+fn sync_actor(rule_id: Option<&str>) -> String {
+    format!("sync:{}", rule_id.unwrap_or("one-shot"))
+}
+
+/// A side of a sync run.
+///
+/// The three write methods take a batch, so a local peer commits it in bounded chunks. A remote peer sends one request
+/// per node, since the wire carries one node per request. `actor` names the sync rule on a local peer's audit-only
+/// entries. A remote peer's server derives its own.
 trait SyncPeer {
     fn database_id(&mut self, layer: &LayerId) -> Result<String>;
     fn stamped_ids(&mut self, layer: &LayerId, source: &SyncProvenanceFilter) -> Result<Vec<String>>;
     fn retired_times(&mut self, layer: &LayerId, ids: &[String]) -> Result<std::collections::BTreeMap<String, i64>>;
-    fn stamp_source(&mut self, layer: &LayerId, id: &str, source: &SyncProvenanceFilter) -> Result<()>;
+    fn stamp_sources(
+        &mut self,
+        layer: &LayerId,
+        ids: &[String],
+        source: &SyncProvenanceFilter,
+        actor: &str,
+    ) -> Result<()>;
     fn exact_entry(&mut self, layer: &LayerId, id: u64) -> Result<Option<ChangelogEntry>>;
     fn cursor_state(&mut self, key: &SyncKey) -> Result<(Option<DatabaseSyncCursor>, Option<SyncCheckpoint>)>;
     fn save_cursor_state(&mut self, cursor: &DatabaseSyncCursor, reset: bool) -> Result<()>;
-    fn retire_for_sync(&mut self, layer: &LayerId, id: &str, actor: &str) -> Result<bool>;
+    /// Retires the copies the removal pass names, and returns the IDs that had a live copy. A local peer commits the
+    /// fed deletes in chunks. A remote peer sends one request per delete.
+    fn retire_many_for_sync(&mut self, layer: &LayerId, ids: &[String], actor: &str) -> Result<Vec<String>>;
     fn instance_id(&self) -> &str;
     fn ensure_layer_exists(&mut self, layer: &LayerId) -> Result<()>;
     fn list_canonical_ids(&mut self, layer: &LayerId) -> Result<Vec<String>>;
@@ -204,32 +228,41 @@ trait SyncPeer {
     fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>>;
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()>;
+    fn import_nodes(
+        &mut self,
+        layer: &LayerId,
+        imports: &[NodeImport<'_>],
+        metadata: &ImportMetadata,
+        actor: &str,
+    ) -> Result<()>;
     fn complete_edges(
         &mut self,
         layer: &LayerId,
-        canonical_id: &str,
         source: &SyncProvenanceFilter,
-        completion: &elastane_core::SyncEdgeCompletion,
+        completions: &[(String, elastane_core::SyncEdgeCompletion)],
+        actor: &str,
     ) -> Result<()>;
-    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool>;
 }
 
 struct LocalSyncPeer {
     instance_id: String,
     manager: DatabaseManager,
+    /// Every write of a sync run files audit-only entries, so the change feed never serves what sync wrote.
     stack: LayerStack,
+    /// The most nodes one write transaction holds. A test passes a small one to cross chunk boundaries.
+    chunk_size: usize,
 }
 
 impl LocalSyncPeer {
     fn open(db_dir: &Path) -> Result<Self> {
         let db_dir = canonicalize_db_dir(db_dir)?;
         let manager = DatabaseManager::open_existing(&db_dir)?;
-        let stack = manager.build_layer_stack()?;
+        let stack = manager.build_audit_only_layer_stack()?;
         Ok(Self {
             instance_id: db_dir.display().to_string(),
             manager,
             stack,
+            chunk_size: crate::WRITE_CHUNK_SIZE,
         })
     }
 
@@ -252,8 +285,17 @@ impl SyncPeer for LocalSyncPeer {
     fn retired_times(&mut self, layer: &LayerId, ids: &[String]) -> Result<std::collections::BTreeMap<String, i64>> {
         Ok(self.layer(layer)?.sync_retired_times(ids)?)
     }
-    fn stamp_source(&mut self, layer: &LayerId, id: &str, source: &SyncProvenanceFilter) -> Result<()> {
-        Ok(self.layer(layer)?.stamp_sync_source(id, source)?)
+    fn stamp_sources(
+        &mut self,
+        layer: &LayerId,
+        ids: &[String],
+        source: &SyncProvenanceFilter,
+        actor: &str,
+    ) -> Result<()> {
+        self.stack
+            .write_in_chunks_of(self.chunk_size, layer.as_str(), ids, |transaction, _, id| {
+                transaction.stamp_sync_source_recorded(layer.as_str(), id, source, actor)
+            })
     }
     fn exact_entry(&mut self, layer: &LayerId, id: u64) -> Result<Option<ChangelogEntry>> {
         let Some(timeline) = self.manager.existing_timeline()? else {
@@ -270,9 +312,15 @@ impl SyncPeer for LocalSyncPeer {
     fn save_cursor_state(&mut self, cursor: &DatabaseSyncCursor, reset: bool) -> Result<()> {
         self.manager.save_database_sync_cursor(cursor, reset)
     }
-    fn retire_for_sync(&mut self, layer: &LayerId, id: &str, actor: &str) -> Result<bool> {
-        self.manager
-            .retire_sync_node(layer, id, actor, crate::SyncRetirement::RemovalPass)
+    fn retire_many_for_sync(&mut self, layer: &LayerId, ids: &[String], actor: &str) -> Result<Vec<String>> {
+        self.manager.retire_sync_nodes_in_chunks_of(
+            self.chunk_size,
+            layer,
+            ids,
+            actor,
+            crate::SyncRetirement::RemovalPass,
+            None,
+        )
     }
     fn instance_id(&self) -> &str {
         &self.instance_id
@@ -313,38 +361,61 @@ impl SyncPeer for LocalSyncPeer {
         Ok(timeline.query_layer_after_entry_id(layer, after_entry_id)?)
     }
 
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
-        // The source may hold an earlier-rule fingerprint. Convert the subgraph
-        // as received, before the layer rewrites anything.
-        let mut subgraph = subgraph.clone();
-        elastane_core::convert_subgraph_fingerprint(&mut subgraph);
-        // The client skips a refused node before it gets here. A caller that did not is refused, not trusted.
-        apply_page_decree_rule(&mut subgraph).map_err(|refusal| Error::PageOwnedOperation {
-            canonical_id: subgraph.canonical_id.clone(),
-            operation: "import",
-            remedy: match refusal {
-                PageDecreeRefusal::Binding => PAGE_DECREE_SKIP_REMEDY,
-                PageDecreeRefusal::Malformed(_) => PAGE_DECREE_MALFORMED_REMEDY,
+    fn import_nodes(
+        &mut self,
+        layer: &LayerId,
+        imports: &[NodeImport<'_>],
+        metadata: &ImportMetadata,
+        actor: &str,
+    ) -> Result<()> {
+        // The source may hold an earlier-rule fingerprint. Convert each subgraph as received, before the layer
+        // rewrites anything. The client skips a refused node before it gets here. A caller that did not is refused,
+        // not trusted. Every node is checked before the first write, so a refusal leaves the layer as it was.
+        let mut prepared = Vec::with_capacity(imports.len());
+        for import in imports {
+            let mut subgraph = import.subgraph.clone();
+            elastane_core::convert_subgraph_fingerprint(&mut subgraph);
+            apply_page_decree_rule(&mut subgraph).map_err(|refusal| Error::PageOwnedOperation {
+                canonical_id: subgraph.canonical_id.clone(),
+                operation: "import",
+                remedy: match refusal {
+                    PageDecreeRefusal::Binding => PAGE_DECREE_SKIP_REMEDY,
+                    PageDecreeRefusal::Malformed(_) => PAGE_DECREE_MALFORMED_REMEDY,
+                },
+            })?;
+            prepared.push((subgraph, import.overwrite));
+        }
+
+        self.stack.write_in_chunks_of(
+            self.chunk_size,
+            layer.as_str(),
+            &prepared,
+            |transaction, _, (subgraph, overwrite)| {
+                if *overwrite {
+                    transaction.remove_node(layer.as_str(), &subgraph.canonical_id, actor)?;
+                }
+                transaction.import_sync_copy(layer.as_str(), subgraph, metadata, true, actor)?;
+                Ok(())
             },
-        })?;
-        crate::import_sync_subgraph(self.layer(layer)?, &subgraph, metadata)?;
-        Ok(())
+        )
     }
 
     fn complete_edges(
         &mut self,
         layer: &LayerId,
-        canonical_id: &str,
         source: &SyncProvenanceFilter,
-        completion: &elastane_core::SyncEdgeCompletion,
+        completions: &[(String, elastane_core::SyncEdgeCompletion)],
+        actor: &str,
     ) -> Result<()> {
-        crate::complete_sync_edges(self.layer(layer)?, canonical_id, source, completion)?;
-        self.layer(layer)?.stamp_sync_source(canonical_id, source)?;
-        Ok(())
-    }
-
-    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool> {
-        Ok(self.layer(layer)?.remove_node(canonical_id)?)
+        self.stack.write_in_chunks_of(
+            self.chunk_size,
+            layer.as_str(),
+            completions,
+            |transaction, _, (id, completion)| {
+                transaction.complete_sync_edges_recorded(layer.as_str(), id, source, completion, actor)?;
+                transaction.stamp_sync_source_recorded(layer.as_str(), id, source, actor)
+            },
+        )
     }
 }
 
@@ -444,16 +515,18 @@ impl SyncPeer for RemoteSyncPeer {
             reason: "source omitted requested retired_candidates; upgrade the source server".into(),
         })
     }
-    fn stamp_source(&mut self, layer: &LayerId, id: &str, source: &SyncProvenanceFilter) -> Result<()> {
-        let _: AckResponse = self.post(
-            "sync/insert-edge",
-            &elastane_protocol::SyncInsertEdgeRequest {
-                layer_id: layer.clone(),
-                canonical_id: id.into(),
-                sync_stamp: source.clone(),
-                completion: None,
-            },
-        )?;
+    fn stamp_sources(&mut self, layer: &LayerId, ids: &[String], source: &SyncProvenanceFilter, _: &str) -> Result<()> {
+        for id in ids {
+            let _: AckResponse = self.post(
+                "sync/insert-edge",
+                &elastane_protocol::SyncInsertEdgeRequest {
+                    layer_id: layer.clone(),
+                    canonical_id: id.clone(),
+                    sync_stamp: source.clone(),
+                    completion: None,
+                },
+            )?;
+        }
         Ok(())
     }
     fn exact_entry(&mut self, layer: &LayerId, id: u64) -> Result<Option<ChangelogEntry>> {
@@ -484,16 +557,22 @@ impl SyncPeer for RemoteSyncPeer {
         )?;
         Ok(())
     }
-    fn retire_for_sync(&mut self, layer: &LayerId, id: &str, _: &str) -> Result<bool> {
-        let response: RemovedNodeResponse = self.post(
-            "sync/remove-node",
-            &elastane_protocol::SyncRemoveRequest {
-                layer_id: layer.clone(),
-                canonical_id: id.into(),
-                record_delete: true,
-            },
-        )?;
-        Ok(response.removed)
+    fn retire_many_for_sync(&mut self, layer: &LayerId, ids: &[String], _: &str) -> Result<Vec<String>> {
+        let mut retired = Vec::new();
+        for id in ids {
+            let response: RemovedNodeResponse = self.post(
+                "sync/remove-node",
+                &elastane_protocol::SyncRemoveRequest {
+                    layer_id: layer.clone(),
+                    canonical_id: id.clone(),
+                    record_delete: true,
+                },
+            )?;
+            if response.removed {
+                retired.push(id.clone());
+            }
+        }
+        Ok(retired)
     }
     fn instance_id(&self) -> &str {
         &self.instance_id
@@ -565,47 +644,55 @@ impl SyncPeer for RemoteSyncPeer {
         Ok(response.entries)
     }
 
-    fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
-        let _: AckResponse = self.post(
-            "sync/import-subgraph",
-            &elastane_protocol::SyncImportRequest {
-                layer_id: layer.clone(),
-                subgraph: subgraph.clone(),
-                metadata: metadata.clone(),
-                copy_incoming_edges: true,
-            },
-        )?;
+    fn import_nodes(
+        &mut self,
+        layer: &LayerId,
+        imports: &[NodeImport<'_>],
+        metadata: &ImportMetadata,
+        _: &str,
+    ) -> Result<()> {
+        for import in imports {
+            if import.overwrite {
+                let _: RemovedNodeResponse = self.post(
+                    "sync/remove-node",
+                    &LayerNodeRequest {
+                        layer_id: layer.clone(),
+                        canonical_id: import.subgraph.canonical_id.clone(),
+                    },
+                )?;
+            }
+            let _: AckResponse = self.post(
+                "sync/import-subgraph",
+                &elastane_protocol::SyncImportRequest {
+                    layer_id: layer.clone(),
+                    subgraph: import.subgraph.clone(),
+                    metadata: metadata.clone(),
+                    copy_incoming_edges: true,
+                },
+            )?;
+        }
         Ok(())
     }
 
     fn complete_edges(
         &mut self,
         layer: &LayerId,
-        canonical_id: &str,
         source: &SyncProvenanceFilter,
-        completion: &elastane_core::SyncEdgeCompletion,
+        completions: &[(String, elastane_core::SyncEdgeCompletion)],
+        _: &str,
     ) -> Result<()> {
-        let _: AckResponse = self.post(
-            "sync/insert-edge",
-            &elastane_protocol::SyncInsertEdgeRequest {
-                layer_id: layer.clone(),
-                canonical_id: canonical_id.to_owned(),
-                sync_stamp: source.clone(),
-                completion: Some(completion.clone()),
-            },
-        )?;
+        for (canonical_id, completion) in completions {
+            let _: AckResponse = self.post(
+                "sync/insert-edge",
+                &elastane_protocol::SyncInsertEdgeRequest {
+                    layer_id: layer.clone(),
+                    canonical_id: canonical_id.clone(),
+                    sync_stamp: source.clone(),
+                    completion: Some(completion.clone()),
+                },
+            )?;
+        }
         Ok(())
-    }
-
-    fn remove_node(&mut self, layer: &LayerId, canonical_id: &str) -> Result<bool> {
-        let response: RemovedNodeResponse = self.post(
-            "sync/remove-node",
-            &LayerNodeRequest {
-                layer_id: layer.clone(),
-                canonical_id: canonical_id.to_owned(),
-            },
-        )?;
-        Ok(response.removed)
     }
 }
 
@@ -914,26 +1001,26 @@ fn run_sync(
         request.rule_id.clone(),
     );
     metadata.sync.as_mut().expect("sync metadata").source_db_id = Some(filter.source_db_id.clone());
+    let actor = sync_actor(key.rule_id.as_deref());
+    let write = SyncWrite {
+        metadata: &metadata,
+        filter: &filter,
+        actor: &actor,
+    };
     import_candidates(
         target,
         &request.target_layer,
-        &metadata,
-        &filter,
+        &write,
         plan.candidates,
         plan.repairs,
         &mut plan.report,
     )?;
-    for id in plan.restamps {
-        target.stamp_source(&request.target_layer, &id, &filter)?;
-    }
+    target.stamp_sources(&request.target_layer, &plan.restamps, &filter, &actor)?;
     plan.report.removed_ids.clear();
-    let actor = format!("sync:{}", key.rule_id.as_deref().unwrap_or("one-shot"));
-    for id in plan.removals {
-        if target.retire_for_sync(&request.target_layer, &id, &actor)? {
-            plan.report.deleted += 1;
-            plan.report.removed_ids.push(id.clone());
-            tracing::info!(rule_id = key.rule_id.as_deref().unwrap_or("one-shot"), canonical_id = %id, "sync retired target copy");
-        }
+    for id in target.retire_many_for_sync(&request.target_layer, &plan.removals, &actor)? {
+        plan.report.deleted += 1;
+        tracing::info!(rule_id = key.rule_id.as_deref().unwrap_or("one-shot"), canonical_id = %id, "sync retired target copy");
+        plan.report.removed_ids.push(id);
     }
     target.save_cursor_state(
         &DatabaseSyncCursor {
@@ -1022,11 +1109,17 @@ fn open_sync_peer(endpoint: &SyncEndpoint) -> Result<Box<dyn SyncPeer>> {
     }
 }
 
+/// What every write of one sync run shares: the import metadata, the source filter and the actor.
+struct SyncWrite<'a> {
+    metadata: &'a ImportMetadata,
+    filter: &'a SyncProvenanceFilter,
+    actor: &'a str,
+}
+
 fn import_candidates(
     target: &mut dyn SyncPeer,
     target_layer: &LayerId,
-    metadata: &ImportMetadata,
-    filter: &SyncProvenanceFilter,
+    write: &SyncWrite<'_>,
     candidates: Vec<SyncCandidate>,
     repairs: Vec<Subgraph>,
     report: &mut SyncReport,
@@ -1047,18 +1140,27 @@ fn import_candidates(
     }
     let candidates = kept;
 
-    for candidate in &candidates {
-        if candidate.overwrite_target {
-            target.remove_node(target_layer, &candidate.subgraph.canonical_id)?;
-            report.overwritten += 1;
-        }
+    let node_only: Vec<Subgraph> = candidates
+        .iter()
+        .map(|candidate| {
+            let mut node = candidate.subgraph.clone();
+            node.edges.clear();
+            node
+        })
+        .collect();
+    let imports: Vec<NodeImport<'_>> = candidates
+        .iter()
+        .zip(&node_only)
+        .map(|(candidate, subgraph)| NodeImport {
+            subgraph,
+            overwrite: candidate.overwrite_target,
+        })
+        .collect();
+    target.import_nodes(target_layer, &imports, write.metadata, write.actor)?;
+    report.overwritten += candidates.iter().filter(|c| c.overwrite_target).count();
+    report.imported += candidates.len();
 
-        let mut node_only = candidate.subgraph.clone();
-        node_only.edges.clear();
-        target.import_subgraph(target_layer, &node_only, metadata)?;
-        report.imported += 1;
-    }
-
+    let mut completions = Vec::new();
     for subgraph in candidates
         .iter()
         .map(|candidate| &candidate.subgraph)
@@ -1079,19 +1181,18 @@ fn import_candidates(
                     .push((edge.target_canonical_id.clone(), edge.edge_type.clone()));
             }
         }
-        target.complete_edges(
-            target_layer,
-            &subgraph.canonical_id,
-            filter,
-            &elastane_core::SyncEdgeCompletion {
+        completions.push((
+            subgraph.canonical_id.clone(),
+            elastane_core::SyncEdgeCompletion {
                 inserted_at: match copy.properties.get("inserted_at") {
                     Some(Value::Int64(at)) => Some(*at),
                     _ => None,
                 },
                 edges,
             },
-        )?;
+        ));
     }
+    target.complete_edges(target_layer, write.filter, &completions, write.actor)?;
 
     Ok(())
 }
@@ -1270,7 +1371,7 @@ mod tests {
         fn retired_times(&mut self, _: &LayerId, _: &[String]) -> Result<std::collections::BTreeMap<String, i64>> {
             Ok(Default::default())
         }
-        fn stamp_source(&mut self, _: &LayerId, _: &str, _: &SyncProvenanceFilter) -> Result<()> {
+        fn stamp_sources(&mut self, _: &LayerId, _: &[String], _: &SyncProvenanceFilter, _: &str) -> Result<()> {
             Ok(())
         }
         fn exact_entry(&mut self, _: &LayerId, id: u64) -> Result<Option<ChangelogEntry>> {
@@ -1298,8 +1399,8 @@ mod tests {
             });
             Ok(())
         }
-        fn retire_for_sync(&mut self, _: &LayerId, _: &str, _: &str) -> Result<bool> {
-            Ok(false)
+        fn retire_many_for_sync(&mut self, _: &LayerId, _: &[String], _: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
         }
         fn instance_id(&self) -> &str {
             &self.instance
@@ -1328,21 +1429,101 @@ mod tests {
         fn query_layer_after_entry_id(&mut self, _: &LayerId, after: u64) -> Result<Vec<ChangelogEntry>> {
             Ok(self.entries.iter().filter(|e| e.id > after).cloned().collect())
         }
-        fn import_subgraph(&mut self, _: &LayerId, _: &Subgraph, _: &ImportMetadata) -> Result<()> {
+        fn import_nodes(&mut self, _: &LayerId, _: &[NodeImport<'_>], _: &ImportMetadata, _: &str) -> Result<()> {
             Ok(())
         }
         fn complete_edges(
             &mut self,
             _: &LayerId,
-            _: &str,
             _: &SyncProvenanceFilter,
-            _: &elastane_core::SyncEdgeCompletion,
+            _: &[(String, elastane_core::SyncEdgeCompletion)],
+            _: &str,
         ) -> Result<()> {
             Ok(())
         }
-        fn remove_node(&mut self, _: &LayerId, _: &str) -> Result<bool> {
-            Ok(false)
+    }
+
+    /// Catches a local peer that commits a whole import in one transaction, or one node per transaction. Each
+    /// transaction stamps its entries with its own write time, so five nodes in chunks of two show three write times.
+    /// It cannot show the fixed chunk size a real run uses.
+    #[test]
+    fn a_local_peer_commits_its_imports_in_chunks_of_the_given_size() {
+        let (_dir, peer, layer, _ids) = peer_holding_five_imported_nodes();
+
+        let timeline = peer.manager.existing_timeline().unwrap().unwrap();
+        let entries = timeline.query_layer(&layer, UNIX_EPOCH).unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.audit_only && entry.actor == "sync:rule")
+        );
+        let write_times: std::collections::BTreeSet<_> = entries.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(write_times.len(), 3, "chunks of 2, 2 and 1");
+    }
+
+    /// Catches a removal pass that commits one delete per transaction, or all of them in one. Five copies retired in
+    /// chunks of two commit in three transactions, and each stamps its fed deletes with its own write time. The fed form
+    /// and the `sync:` actor stay.
+    #[test]
+    fn a_local_peer_commits_its_removal_pass_in_chunks_of_the_given_size() {
+        let (_dir, mut peer, layer, ids) = peer_holding_five_imported_nodes();
+
+        let retired = peer.retire_many_for_sync(&layer, &ids, "sync:rule").unwrap();
+
+        assert_eq!(retired, ids);
+        let timeline = peer.manager.existing_timeline().unwrap().unwrap();
+        let deletes: Vec<_> = timeline
+            .query_layer(&layer, UNIX_EPOCH)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == ChangeAction::Delete)
+            .collect();
+        assert_eq!(deletes.len(), 5);
+        assert!(
+            deletes
+                .iter()
+                .all(|entry| !entry.audit_only && entry.actor == "sync:rule")
+        );
+        let write_times: std::collections::BTreeSet<_> = deletes.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(write_times.len(), 3, "chunks of 2, 2 and 1");
+    }
+
+    fn peer_holding_five_imported_nodes() -> (tempfile::TempDir, LocalSyncPeer, LayerId, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let user = elastane_core::TierName::new("user").unwrap();
+        let layer = LayerId::new("shared").unwrap();
+        {
+            let hierarchy = elastane_core::TierHierarchy::new(vec![user.clone()]).unwrap();
+            let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy).unwrap();
+            manager
+                .create_layer(&layer, "shared", &user, None, &std::collections::BTreeMap::new())
+                .unwrap();
         }
+        let mut peer = LocalSyncPeer::open(dir.path()).unwrap();
+        peer.chunk_size = 2;
+        let subgraphs: Vec<Subgraph> = (0..5)
+            .map(|n| Subgraph {
+                canonical_id: format!("n-{n}"),
+                label: "Concept".into(),
+                properties: HashMap::new(),
+                edges: Vec::new(),
+            })
+            .collect();
+        let imports: Vec<NodeImport<'_>> = subgraphs
+            .iter()
+            .map(|subgraph| NodeImport {
+                subgraph,
+                overwrite: false,
+            })
+            .collect();
+        let mut metadata = sync_import_metadata("source", LayerId::new("alice").unwrap(), Some("rule".into()));
+        metadata.sync.as_mut().unwrap().source_db_id = Some("source-db".into());
+
+        peer.import_nodes(&layer, &imports, &metadata, "sync:rule").unwrap();
+
+        let ids = subgraphs.iter().map(|subgraph| subgraph.canonical_id.clone()).collect();
+        (dir, peer, layer, ids)
     }
 
     #[test]

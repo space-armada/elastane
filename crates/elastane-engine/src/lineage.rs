@@ -23,8 +23,7 @@
 //! the *successor* node. Because edge insertion does not mutate the source
 //! node's property bag, the recorded before/after JSON is identical;
 //! operators investigating `system:gc:lineage` timeline entries will see
-//! empty diffs (same shape as the existing `PRODUCED_BY` precedent in the
-//! CLI serve module).
+//! empty diffs. Every other edge write records the same shape of entry.
 //!
 //! Operates over the soft-marked orphans the orphan-GC scan (see
 //! [`crate::gc`]) has already produced. The scan bypasses the auto-applied
@@ -486,7 +485,9 @@ pub fn revert_lineage_edges(
     };
 
     stack.write_in_chunks(layer_id, &targets, |chunk_stack, _write_time, to_cid| {
-        let removed = chunk_stack.remove_edge(
+        // The successor may have been retired since the edge was written. A retired source has no entry to carry, so
+        // its edge goes through the named raw rewrite.
+        let removed = chunk_stack.remove_edge_or_rewrite(
             layer_id,
             from_canonical_id,
             to_cid,
