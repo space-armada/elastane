@@ -68,6 +68,8 @@ Architecture:
 
 - [Access Control](docs/architecture/access-control.md) — authentication,
   per-tier scope policies, and how operations are classified
+- [Audit](docs/architecture/audit.md) — what the timeline records, which
+  entries sync serves, and which writes are exempt
 - [Admin API](docs/architecture/admin-api.md) — the `/admin/*` surface,
   principal-type model, and bootstrap flow
 - [MCP Tools](docs/architecture/mcp-tools.md) — catalog of the tools

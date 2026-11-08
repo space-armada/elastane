@@ -411,7 +411,8 @@ too.
 
 #### `memory_history`
 
-Timeline entries (creates, updates, deletes) for a single memory.
+Timeline entries (creates, updates, deletes) for a single memory. Fed and
+audit-only entries both appear. See [Audit](audit.md).
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
@@ -618,9 +619,14 @@ A storage failure reports what happened and how to retry:
 - **Written with audit pending (500).** The page is durable, but timeline
   copying failed. The message says the write landed. Its entries stay pending
   and are copied again at server start. When the failure did not fence a
-  database, a later page write to that layer copies them too. A failed timeline
+  database, a later write to that layer copies them first. A failed timeline
   sync does fence, and then nothing copies until the server restarts. A retry
-  with the same `expected_version` is reported as already applied.
+  with the same `expected_version` is reported as already applied. Every other
+  writer answers a failed copy the same way.
+- **Refused while earlier entries are pending (500).** A write to a layer first
+  copies the layer's pending entries. When that copy fails, the write is
+  refused and nothing is written. The message says earlier entries are pending
+  and when they are copied. See [Audit](audit.md#failed-copies-and-pending-entries).
 - **Database fenced (503).** Writes, backup and audit copying are refused
   until restart; reads continue. Fix the storage fault, stop the server, and
   start it again. A rolling restart can stall on the database lock. A failed

@@ -366,12 +366,12 @@ Operations that write to system databases or registry state, not to user-owned
 layers.
 
 These are outside the layer access control model. Layer AC governs who can write
-to which layer, but these operations write to `_registry.db` or `_timeline.db`,
-which are not layers and have no per-user ownership concept.
+to which layer, but these operations write to `_registry.db` or the timeline
+(`_timeline.grafeo`), which are not layers and have no per-user ownership concept.
 
 | Operation | Description | Source |
 |-----------|-------------|--------|
-| Timeline changelog writes | Every mutation records a `ChangelogEntry` with actor, layer, action, and before/after snapshots to `_timeline.db` | `layer_stack.rs`: `record_timeline_entry()` |
+| Timeline changelog writes | Every audited data write stages a `ChangelogEntry` with actor, layer, action, and before/after snapshots in its layer's outbox. The entry commits with the data, and a copier then writes it to `_timeline.grafeo`. Some writes are audit-only or exempt. See [Audit](audit.md) | `layer_stack.rs`: `record_timeline_entry()`, `write_transaction.rs` |
 | Legacy tier auto-assignment | On startup, unclassified layers are assigned to the `legacy` tier in `_registry.db` | `database_manager.rs` |
 | Tier lock | On first data write, the tier hierarchy is locked in `_registry.db` to prevent structural changes | `database_manager.rs`: `create_layer()` |
 | Database auto-creation | On first layer access, the layer database directory and `_registry.db` are created | `database_manager.rs`: `open_with_registry()` |
@@ -463,7 +463,7 @@ questions in order:
 1. **Does it write to a layer the requesting user owns?** Normal user
    operation. `check_write_authorization()` applies automatically.
 
-2. **Does it write to a system database (`_registry.db`, `_timeline.db`)
+2. **Does it write to a system database (`_registry.db`, `_timeline.grafeo`)
    rather than a layer?** Infrastructure operation. No layer AC applies.
    Add it to the infrastructure inventory above.
 
@@ -687,15 +687,21 @@ a whole source is bulk work that runs on the database's host. Its audit actor is
 
 ### Audit
 
-Every authority-layer edit is recorded in the timeline. The actor is always
+Every authority-layer edit is recorded in the timeline, with the exceptions
+listed in [Audit](audit.md). The actor is always
 derived server-side from the verified `AuthenticatedUser.identity`; a
 caller-supplied `actor` is never trusted for attribution. A write authorized by
 a grant additionally snapshots a `WriteProvenance` on the changelog entry: the
 acting `principal_type`, the stable `grant_id`, and the match tuple
 (`grantee_kind` / `grantee_key` / `grantee_value`). Snapshotting the tuple keeps
-a historical entry intelligible even after the grant is revoked. Grant creation
-and revocation are themselves audited admin-plane changes with server-derived
-administrator identity.
+a historical entry intelligible even after the grant is revoked.
+
+The registry records less than the timeline. Grant creation and revocation are
+not timeline entries. A grant row keeps `created_by` and `created_at`, the
+server-derived administrator and the time. A revoke deletes the row, so a
+revoked grant leaves no record of its own. Its `grant_id` and match tuple
+survive only in the `WriteProvenance` of entries that the grant authorized.
+Token and policy changes record nothing.
 
 ### Management
 
@@ -844,8 +850,8 @@ nothing shadows it; it coexists with the decree.
 
 ### Lifecycle
 
-Decrees are created, revised, and cleared through audited, timeline-recorded
-operations:
+Decrees are created, revised, and cleared through timeline-recorded
+operations, each a fed entry in the authority layer's transaction:
 
 - **Create** — `memory add --decree advisory|binding` writes the fact into the
   authority layer and stamps `_decree_strength`.
@@ -951,8 +957,9 @@ changed shows stale, exactly as a local edit would make it stale.
 
 ### Lifecycle
 
-Certification is created and removed through audited, timeline-recorded
-operations:
+Certification is created and removed through timeline-recorded operations,
+each a fed entry in the layer's transaction. A rewrite of a certification
+fingerprint on upgrade is not recorded. See [Audit](audit.md#exemptions).
 
 - **Certify** — `memory certify ID --layer L` stamps or replaces the current
   certification. The server derives the certifier from the authenticated identity

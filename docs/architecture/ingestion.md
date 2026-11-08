@@ -142,7 +142,9 @@ An exact anchor match wins. Otherwise the anchors match without their
 `#hash` suffix, and only when one section of each form shares them. A retired
 section with no match gets no edge. The retire stamps only the live copy.
 Both the retire and the edges are recorded under the actor
-`system:ingest:form-migration`.
+`system:ingest:form-migration`. They are fed entries. Each edge is an update to
+its source section. The step commits in chunks of 500, so a failure partway
+leaves the earlier chunks committed.
 
 A retire also clears the retired page's catch-up entry, so a file that returns
 to its earlier form is written again and not skipped. The catch-up entry of a
@@ -313,8 +315,9 @@ Two consequences fall out of using deterministic IDs:
 
 1. **Re-ingestion is a no-op.** Running `--bulk` twice doesn't duplicate
    content. The upsert path's read-compare step short-circuits when content
-   hasn't changed (a single timeline entry records the no-op for audit) and
-   updates only the changed fields when it has.
+   hasn't changed and updates only the changed fields when it has. An unchanged
+   item records no entry for its content. See [Audit](audit.md) for the two
+   writes it still records.
 2. **Cross-machine convergence.** A CI runner that ingests a repo and a
    developer who ingests the same repo from their machine produce the same
    canonical IDs, so the second run dedupes against the first instead of
@@ -493,8 +496,11 @@ nodes instead of diverging.
 The shared service reads each item's existing node (by canonical ID),
 compares against the incoming content, and:
 
-- Skips the write entirely when content is byte-identical (recorded as a
-  no-op timeline entry, embedding is not regenerated).
+- Skips the content write when content is byte-identical. No content entry is
+  recorded, and the embedding is not regenerated. The item still gets its
+  `last_ingested_at` touch, which is not recorded, and an audit-only
+  `PRODUCED_BY` link to the run node. A changed source coordinate records an
+  update. See [Audit](audit.md).
 - Updates content + metadata + embedding in a single atomic step when
   content has changed.
 - Creates a new node when no existing node matches the canonical ID.
@@ -768,7 +774,10 @@ Pruning the candidates is a loud, gated, destructive step:
 - It is capped at a fraction of the layer's live nodes (10% by default);
   exceeding the cap requires `--force`.
 - Each retirement is recorded on the timeline with the reserved actor
-  `system:gc:orphan-scan` and emits a `SUPERSEDES` lineage edge.
+  `system:gc:orphan-scan` and emits a `SUPERSEDES` lineage edge. The entry is
+  audit-only, so the sync feed never serves it, and it carries an `operator`
+  field naming whoever ran the pass. A scan commits in chunks of 500. See
+  [Audit](audit.md#audit-only-writers).
 - Until pruned, an orphaned node remains live and searchable; its staleness is
   observable through its metadata rather than by disappearing.
 

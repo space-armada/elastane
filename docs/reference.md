@@ -260,9 +260,10 @@ writes stop. Fix the storage fault first, then stop the server and start it
 again. Stop the old process before starting its replacement, since each
 database directory has one writer and the second process cannot take its lock.
 
-Startup recovers committed page versions and drains their pending audit
-events. If a layer's read-write recovery fails but a read-only open succeeds,
-the layer serves committed reads while fenced. Other layers remain available.
+Startup recovers committed page versions and drains pending audit
+events, whichever writer left them. See [Audit](architecture/audit.md) for
+what is recorded. If a layer's read-write recovery fails but a read-only open
+succeeds, the layer serves committed reads while fenced. Other layers remain available.
 A later restart after fixing the fault resumes its writes. Failure to open
 the shared registry or timeline still refuses startup. A copier failure after
 opening them keeps audit entries pending and reports the fault.
@@ -713,6 +714,13 @@ rounded up. It counts pages, not chunks. No flag or config key changes the
 fraction or the floor. A source over its cap is refused as a whole, and the
 refusal prints the exact `--force-source` argument. Bare `--force` does not
 override it.
+
+Every soft-mark and every revive is recorded on the timeline under the actors
+`system:gc:orphan-scan` and `system:gc:revive`. These entries are audit-only: the
+sync feed never serves them. Each carries an `operator` field with the identity
+of whoever ran the pass and how it was established. A pass commits in chunks of
+500, so a failure partway leaves the earlier chunks committed. See
+[architecture/audit.md](architecture/audit.md#audit-only-writers).
 
 A refusal never stops the run. A refused source leaves the other sources in its
 layer alone. A layer refused by the layer cap leaves the other layers alone, and
@@ -1644,7 +1652,8 @@ much a layer has grown. `--output json` carries the same figures.
 
 The server's stats response also reports `fenced_layers` and each layer's
 `pending_page_audit` count when applicable. Pending audit events do not count as
-memory nodes; they remain until the timeline copy is durable. Use the storage
+memory nodes; they remain until the timeline copy is durable. The count covers
+the pending entries of every writer, not only page writes. Use the storage
 fault and [restart procedure](#elastane-serve) to clear a fence after fixing its cause.
 
 ```
@@ -1675,7 +1684,7 @@ elastane memory add CONTENT [--id ID] [--layer ID] [--type TYPE] [--actor NAME] 
 | `--id` | Name the new memory. Without it, the server mints a UUID. Not combinable with `--infer` |
 | `--layer` | Target layer (defaults to the session's writable layer) |
 | `--type` | Memory type (e.g. `note`, `fact`) |
-| `--actor` | Actor recorded on the timeline entry (defaults to system username) |
+| `--actor` | Ignored. The server records the authenticated caller as the timeline entry's actor, or the OS user (`local_os`) when it runs without tokens |
 | `--metadata K=V` | Repeatable key=value pairs; values parsed as JSON, falling back to string. Not combinable with `--infer` |
 | `--metadata-json` | Full JSON object merged with `--metadata` (key conflicts: `--metadata-json` wins). Not combinable with `--infer` |
 | `--infer` | Run LLM fact extraction on the content and store the derived facts. Not combinable with `--id`, `--metadata` or `--metadata-json`, since extraction names its facts by content |
@@ -1919,7 +1928,9 @@ Without `--layer`, the copy in the most authoritative visible layer is exported.
 #### memory import
 
 Import a subgraph from stdin or a file. The import is recorded as a single
-timeline entry with the supplied actor.
+fed timeline entry for the root node. The actor is the authenticated caller, or
+the OS user (`local_os`) when the server runs without tokens. The entry is a
+create, or an update when the layer already holds a live copy.
 
 ```
 elastane memory import [--file PATH] [--layer ID] [--actor NAME]
@@ -2021,10 +2032,14 @@ Wiki pages are not retired here. Remove one with `page_delete` and bring it back
 with `page_restore`. `db gc revive` refuses wiki pages, so a retire there would
 have no undo. A `page:` ID has nothing to retire, since nothing writes one.
 
-The audit actor is `retire:` and the verified operator identity, such as
+The audit actor is `retire:` and the operator identity, such as
 `retire:alice@corp.com`. A retire is never recorded under a `system:gc:` actor, so
-a deliberate removal stays apart from the drift GC flags. Every node of one call
-gets one retire time. Undo a retire on the database's host with
+a deliberate removal stays apart from the drift GC flags. The entries are fed,
+unlike GC's audit-only entries. A call commits in chunks of 500 nodes, and every
+node of one chunk gets one retire time. A chunk that fails rolls back, and the
+earlier chunks stay retired and committed.
+
+Undo a retire on the database's host with
 `elastane db gc revive --layer ID ID...`. No remote undo exists.
 
 A retire removes nodes the next ingest of the same source writes again. To keep a
