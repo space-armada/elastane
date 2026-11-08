@@ -11,6 +11,12 @@
 //! not rescanned. An earlier-rule fingerprint that reaches such a layer without
 //! passing an import path stays unconverted. It reads stale, never false
 //! current.
+//!
+//! Exempt writes: fingerprint conversion, fingerprint reversion and the rule
+//! marker record no timeline entry. Each is a derived write that keeps a
+//! current certification current, and each runs on the raw database handle
+//! because the manager opens no stack before the layers reach the current rule.
+//! Recovery changes what a reader sees, so it records through a stack.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,14 +26,13 @@ use grafeo::Value;
 use tracing::warn;
 
 use elastane_core::{
-    CERTIFICATION_FINGERPRINT, CERTIFICATION_RECOVERY_ACTOR, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION,
-    LayerId, content_fingerprint, converted_fingerprint, legacy_content_fingerprint, recovered_fingerprint,
-    reverted_fingerprint,
+    CERTIFICATION_FINGERPRINT, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, content_fingerprint,
+    converted_fingerprint, legacy_content_fingerprint, recovered_fingerprint, reverted_fingerprint,
 };
 use elastane_timeline::{ChangeAction, EntityKind, Timeline};
 
-use crate::Result;
 use crate::database_manager::SENTINEL_LABEL;
+use crate::{LayerStack, Result};
 
 /// A node that carries a certification fingerprint.
 struct CertifiedNode {
@@ -73,6 +78,9 @@ pub fn read_rule_marker(db: &GrafeoDB) -> Result<Option<i64>> {
 ///
 /// Returns `false` when the layer has no sentinel. A layer without one is never
 /// marked, so each open scans it again. That costs time and nothing else.
+///
+/// This is an exempt derived write. A rule marker is internal state on the sentinel, and it records no timeline entry.
+/// It runs on the raw database handle because the manager opens no stack until every layer is at the current rule.
 pub fn write_rule_marker(db: &GrafeoDB, version: Option<i64>) -> Result<bool> {
     let session = db.session();
     let probe = session
@@ -154,6 +162,10 @@ fn certified_nodes(db: &GrafeoDB) -> Result<Vec<CertifiedNode>> {
 /// Only that property changes. The body, the embedding and its config ID stay
 /// as they are. The node is addressed by its internal ID, since a retired copy
 /// can share its `canonical_id` with a live one.
+///
+/// This is an exempt derived write. A fingerprint rewrite keeps a current certification current, so it records no
+/// timeline entry. It runs on the raw database handle because the manager opens no stack until every layer is at the
+/// current rule. Recovery, which does change what a reader sees, goes through a stack instead.
 fn set_fingerprint(db: &GrafeoDB, node: &CertifiedNode, fingerprint: &str) -> Result<()> {
     let mut params = HashMap::new();
     params.insert("id".to_owned(), node.node_id.clone());
@@ -171,6 +183,9 @@ fn set_fingerprint(db: &GrafeoDB, node: &CertifiedNode, fingerprint: &str) -> Re
 ///
 /// Returns how many it rewrote. It writes no timeline entry, since a current
 /// certification stays current. Retired nodes convert too.
+///
+/// This is an exempt derived write. It runs on the raw database handle because the manager opens no stack until
+/// every layer has been brought to the current rule.
 pub fn convert_layer(db: &GrafeoDB) -> Result<u64> {
     let mut converted = 0;
     for node in certified_nodes(db)? {
@@ -187,6 +202,8 @@ pub fn convert_layer(db: &GrafeoDB) -> Result<u64> {
 ///
 /// Returns how many it rewrote. A certification that is stale stays stale. The
 /// caller clears the marker.
+///
+/// This is an exempt derived write, for the reasons the module documentation gives.
 pub fn revert_layer(db: &GrafeoDB) -> Result<u64> {
     let mut reverted = 0;
     for node in certified_nodes(db)? {
@@ -236,11 +253,15 @@ fn last_certified_snapshot(
 /// content is unchanged, and records a `CertifyFact` entry under a system actor.
 ///
 /// `open_timeline` runs only when a candidate exists. It returns `None` when no
-/// timeline exists, which leaves every candidate stale.
+/// timeline exists, which leaves every candidate stale. `open_stack` builds the
+/// audited stack the recoveries are written through.
+///
+/// Each recovery commits its entry with the fingerprint, in chunks.
 fn recover_layer(
     db: &GrafeoDB,
     layer_id: &LayerId,
     open_timeline: impl FnOnce() -> Result<Option<Arc<Timeline>>>,
+    open_stack: impl FnOnce() -> Result<LayerStack>,
 ) -> Result<(u64, u64)> {
     // A retired node has no live history to prove anything with. It stays as is.
     let candidates: Vec<CertifiedNode> = certified_nodes(db)?
@@ -254,7 +275,8 @@ fn recover_layer(
         return Ok((0, candidates.len() as u64));
     };
 
-    let (mut recovered, mut left_stale) = (0, 0);
+    let mut left_stale = 0;
+    let mut recoveries = Vec::new();
     for node in candidates {
         let Some(snapshot) = last_certified_snapshot(&timeline, layer_id, &node.canonical_id)? else {
             left_stale += 1;
@@ -264,29 +286,34 @@ fn recover_layer(
             left_stale += 1;
             continue;
         };
-
-        // Record first. A failure between the two steps then leaves the node
-        // stale, so the next open retries. At worst the entry is duplicated.
-        let before = serde_json::to_value(&node.properties).ok();
-        let mut after = node.properties.clone();
-        after.insert(
-            CERTIFICATION_FINGERPRINT.to_owned(),
-            Value::String(fingerprint.clone().into()),
-        );
-        timeline.record(
-            CERTIFICATION_RECOVERY_ACTOR,
-            layer_id,
-            ChangeAction::CertifyFact,
-            EntityKind::Node,
-            &node.canonical_id,
-            before,
-            serde_json::to_value(&after).ok(),
-            None,
-        )?;
-        set_fingerprint(db, &node, &fingerprint)?;
-        recovered += 1;
+        recoveries.push((node, fingerprint));
     }
-    Ok((recovered, left_stale))
+    if recoveries.is_empty() {
+        return Ok((0, left_stale));
+    }
+
+    let mut stack = open_stack()?;
+    stack.write_in_chunks(
+        layer_id.as_str(),
+        &recoveries,
+        |write, _write_time, (node, fingerprint)| {
+            let before = serde_json::to_value(&node.properties).ok();
+            let mut after = node.properties.clone();
+            after.insert(
+                CERTIFICATION_FINGERPRINT.to_owned(),
+                Value::String(fingerprint.clone().into()),
+            );
+            write.recover_certification(
+                layer_id,
+                &node.canonical_id,
+                &node.node_id,
+                fingerprint,
+                before,
+                serde_json::to_value(&after).ok(),
+            )
+        },
+    )?;
+    Ok((recoveries.len() as u64, left_stale))
 }
 
 /// Brings one layer to the current rule when its marker does not record it.
@@ -299,6 +326,7 @@ pub(crate) fn bring_layer_current(
     db: &GrafeoDB,
     layer_id: &LayerId,
     open_timeline: impl FnOnce() -> Result<Option<Arc<Timeline>>>,
+    open_stack: impl FnOnce() -> Result<LayerStack>,
 ) -> Result<RuleReport> {
     let mut report = RuleReport::default();
     if read_rule_marker(db)? == Some(FINGERPRINT_RULE_VERSION) {
@@ -307,7 +335,7 @@ pub(crate) fn bring_layer_current(
     }
 
     report.converted = convert_layer(db)?;
-    let recovery_ok = match recover_layer(db, layer_id, open_timeline) {
+    let recovery_ok = match recover_layer(db, layer_id, open_timeline, open_stack) {
         Ok((recovered, left_stale)) => {
             report.recovered = recovered;
             report.left_stale = left_stale;

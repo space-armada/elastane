@@ -21,10 +21,9 @@ fn layer(name: &str) -> SeparateDbLayer {
 /// the pattern used in `tests/layer_stack.rs` for timeline-aware mutation
 /// tests.
 fn stack_with_timeline(layer_name: &str) -> (LayerStack, Arc<Timeline>) {
-    let mut stack = LayerStack::with_audit_mode(AuditMode::AuditOnly);
-    stack.add_layer(Box::new(layer(layer_name)));
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    stack.set_timeline(Arc::clone(&timeline));
+    let mut stack = LayerStack::with_timeline(AuditMode::AuditOnly, Arc::clone(&timeline));
+    stack.add_layer(Box::new(layer(layer_name)));
     (stack, timeline)
 }
 

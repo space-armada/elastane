@@ -3082,7 +3082,7 @@ fn run_local(
             })?;
         Some(crate::enrich_docs_cmd::enrich_layer(
             &runtime,
-            &stack,
+            &mut stack,
             layer_id.as_str(),
             Some(provider.as_ref()),
             Some(&chunk_cids),

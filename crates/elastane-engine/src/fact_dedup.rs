@@ -157,6 +157,8 @@ pub struct FactDedupLayerResult {
 ///
 /// Propagates a loud error (before completing) if the verifier fails or a merge
 /// hits an unexpected store error.
+///
+/// Review edges and merges commit in bounded transactions on the layer.
 #[tracing::instrument(
     level = "info",
     skip_all,
@@ -164,7 +166,7 @@ pub struct FactDedupLayerResult {
     fields(layer_id, feature = "fact-resolution-judge")
 )]
 pub async fn fact_dedup_layer(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     verifier: &dyn FactVerifier,
     config: &FactDedupConfig,
@@ -175,7 +177,7 @@ pub async fn fact_dedup_layer(
 }
 
 async fn fact_dedup_layer_inner(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     verifier: &dyn FactVerifier,
     config: &FactDedupConfig,
@@ -196,18 +198,19 @@ async fn fact_dedup_layer_inner(
         // Each merge retires its loser; `resolve` walks the chain so a later
         // candidate naming an absorbed fact acts on the live survivor instead.
         let mut merged_into: HashMap<String, String> = HashMap::new();
-        for pair in &verify.merge_eligible {
+        stack.write_in_chunks(layer_id, &verify.merge_eligible, |chunk_stack, _write_time, pair| {
             let high = resolve(&merged_into, &pair.high_canonical_id);
             let low = resolve(&merged_into, &pair.low_canonical_id);
             if high == low {
                 merges_skipped += 1;
-                continue;
+                return Ok(());
             }
-            let outcome = merge_facts(stack, layer_id, &high, &low, FACT_DEDUP_ACTOR)?;
+            let outcome = merge_facts(chunk_stack, layer_id, &high, &low, FACT_DEDUP_ACTOR)?;
             mentions_reanchored += outcome.mentions_reanchored;
             merged_into.insert(outcome.loser_canonical_id, outcome.survivor_canonical_id);
             merges_applied += 1;
-        }
+            Ok(())
+        })?;
     }
 
     Ok(FactDedupLayerResult {

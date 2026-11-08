@@ -453,7 +453,7 @@ fn item_layer(item: &MemoryAddRequest, default_layer_id: &LayerId) -> LayerId {
 /// Items are grouped by layer. Each layer's group commits in turn, in transactions of at most
 /// [`WRITE_CHUNK_SIZE`] items, and the entries of a transaction go to its layer's outbox. The run node and the run
 /// report belong to the layer they describe. The layer's first transaction creates the node, and its last transaction
-/// writes the report.
+/// records the report as an update of it.
 ///
 /// A failure rolls its transaction back and stops the batch. Earlier transactions stay committed. A copy of the audit
 /// entries that fails after a commit stops the batch with [`elastane_engine::Error::AuditEntriesPending`].
@@ -679,7 +679,7 @@ fn persist_batch_in_chunks(
                     transaction.upsert_node(layer_id.as_str(), "Memory", properties, &non_diffable, actor)?;
 
                 if matches!(outcome, UpsertOutcome::Unchanged) {
-                    touch_unchanged(&transaction, &layer_id, &returned_cid, &plans[i], now_ms)?;
+                    touch_unchanged(&transaction, &layer_id, &returned_cid, &plans[i], now_ms, actor)?;
                 }
 
                 if let Some(report) = batch_report.as_mut() {
@@ -708,9 +708,7 @@ fn persist_batch_in_chunks(
             // The report accumulates across the multiple add-batch sub-batches of one run, so the existing
             // report (written by an earlier sub-batch) is read back and this batch's tallies are merged
             // into it. A layer whose every item was rejected creates its run node here, so the rejection
-            // report has a home. The node is written after the items so that a node created in this
-            // transaction is created with its report. A report set on a node whose entry is still pending
-            // would draw a recovery entry at the copy.
+            // report has a home. The report is a recorded update, so it never draws a recovery entry.
             if let Some((meta, op)) = run {
                 let report = if position == last_chunk {
                     batch_report.take()
@@ -763,48 +761,43 @@ fn touch_unchanged(
     canonical_id: &str,
     plan: &BatchItemPlan,
     now_ms: i64,
+    actor: &str,
 ) -> Result<(), IngestError> {
-    let touch_layer = transaction
-        .get_layer(layer_id.as_str())
-        .ok_or_else(|| IngestError::Message(format!("layer missing from stack: {layer_id}")))?;
-    let mut params = HashMap::new();
-    params.insert("cid".to_owned(), grafeo::Value::String(canonical_id.to_owned().into()));
-    params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
+    // The ingestion stamp is a recomputed key, so refreshing it is the one write here that records nothing.
+    transaction.touch_recomputed_keys(
+        layer_id.as_str(),
+        canonical_id,
+        &[("last_ingested_at", grafeo::Value::Int64(now_ms))],
+    )?;
+
     // The coordinates are outside the content diff, so a chunk that only gained or changed them is `Unchanged`
-    // and is refreshed here. A coordinate the item does not name is left as it is.
-    let mut set = "SET n.last_ingested_at = $now".to_owned();
-    for (n, key) in COORDINATE_KEYS.iter().enumerate() {
-        if let Some(value) = plan.coordinates.get(*key) {
-            params.insert(format!("c{n}"), value.clone());
-            set.push_str(&format!(", n.{key} = $c{n}"));
-        }
-    }
-    let cid_params = HashMap::from([("cid".to_owned(), grafeo::Value::String(canonical_id.to_owned().into()))]);
-    touch_layer.execute_query_with_params(&format!("MATCH (n {{canonical_id: $cid}}) {set}"), params)?;
+    // and is refreshed here. A coordinate the item does not name is left as it is. A change to one is a fact a
+    // sync target would see, so it records an Update.
+    let set: Vec<(&str, grafeo::Value)> = COORDINATE_KEYS
+        .iter()
+        .filter_map(|key| plan.coordinates.get(*key).map(|value| (*key, value.clone())))
+        .collect();
+
     // An item that names coordinates names the whole set, as the changed path writes it. One it leaves out is
     // dropped, so a node whose source changed form keeps no base URL of the old one.
-    if !plan.coordinates.is_empty() {
-        let dropped: Vec<String> = COORDINATE_KEYS
+    let dropped: Vec<&str> = if plan.coordinates.is_empty() {
+        Vec::new()
+    } else {
+        COORDINATE_KEYS
             .iter()
-            .filter(|key| !plan.coordinates.contains_key(**key))
-            .map(|key| format!("n.{key}"))
-            .collect();
-        if !dropped.is_empty() {
-            touch_layer.execute_query_with_params(
-                &format!("MATCH (n {{canonical_id: $cid}}) REMOVE {}", dropped.join(", ")),
-                cid_params,
-            )?;
-        }
-    }
+            .copied()
+            .filter(|key| !plan.coordinates.contains_key(*key))
+            .collect()
+    };
+    transaction.set_server_keys(layer_id.as_str(), canonical_id, &set, &dropped, actor)?;
     Ok(())
 }
 
 /// Creates the layer's `IngestionRun` node inside the transaction when the layer has none, and merges `batch_report`
 /// into the node's stored report.
 ///
-/// A node created here is created with the merged report, so its entry's after-image is the node as the transaction
-/// leaves it. A node that already exists takes the report with a property write on the transaction's session. No entry
-/// of this transaction is pending for it then.
+/// The report is a recorded update on the run node, whether the node was just created or already existed. The update's
+/// after-image is the node as the transaction leaves it, so the copier finds nothing late.
 fn write_run_node(
     transaction: &LayerStack,
     meta: &IngestionRunMeta,
@@ -841,19 +834,17 @@ fn write_run_node(
     };
 
     if !exists {
-        let mut run_props = build_ingestion_run_properties(meta, operator, layer_id, now_ms)?;
-        if let Some(json) = merged {
-            run_props.insert("report".to_owned(), grafeo::Value::String(json.into()));
-        }
+        let run_props = build_ingestion_run_properties(meta, operator, layer_id, now_ms)?;
         transaction.insert_node(layer_id.as_str(), "IngestionRun", run_props, actor)?;
-        return Ok(());
     }
 
     if let Some(json) = merged {
-        let mut params = HashMap::new();
-        params.insert("cid".to_owned(), grafeo::Value::String(run_cid.into()));
-        params.insert("report".to_owned(), grafeo::Value::String(json.into()));
-        run_layer.execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.report = $report", params)?;
+        transaction.set_caller_properties(
+            layer_id.as_str(),
+            &run_cid,
+            &[("report", grafeo::Value::String(json.into()))],
+            actor,
+        )?;
     }
     Ok(())
 }
@@ -950,10 +941,7 @@ mod tests {
     }
 
     fn build_stack(manager: &mut DatabaseManager) -> LayerStack {
-        let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-        let mut stack = manager.build_layer_stack().unwrap();
-        stack.set_timeline(timeline);
-        stack
+        manager.build_layer_stack().unwrap()
     }
 
     fn doc_item(canonical_id: &str, body: &str) -> MemoryAddRequest {
@@ -1248,8 +1236,15 @@ mod tests {
         for layer in ["alice", "bob"] {
             let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named(layer));
             let entries = timeline.query_entity(&run_cid).unwrap();
-            assert_eq!(entries.len(), 1, "{run_cid}: {entries:?}");
-            assert_eq!(entries[0].layer.as_str(), layer, "the run node belongs to its layer");
+            assert_eq!(
+                entries.len(),
+                2,
+                "a create and the report's update: {run_cid}: {entries:?}"
+            );
+            assert!(
+                entries.iter().all(|entry| entry.layer.as_str() == layer),
+                "the run node belongs to its layer"
+            );
             assert_eq!(outbox_row_count(&stack, layer), 0);
         }
     }
@@ -1403,6 +1398,77 @@ mod tests {
         }
     }
 
+    const SOURCE: &str = "@repo/github.com/org/docs";
+
+    fn recovery_entries(timeline: &Timeline) -> Vec<elastane_timeline::ChangelogEntry> {
+        timeline.query_actor("outbox-recovery", std::time::UNIX_EPOCH).unwrap()
+    }
+
+    /// Catches an unchanged item whose stamp or coordinate touch is a raw write the copier reads as a late write, and
+    /// a changed coordinate that no entry records. The first run creates the chunks, and the second run sends them
+    /// again with new coordinates for one of them.
+    #[test]
+    fn an_ingest_run_over_unchanged_items_records_no_recovery_entry() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let items = vec![
+            doc_item_at("ingest:doc:docs:a.md:s0", "zero", SOURCE, "a.md"),
+            doc_item_at("ingest:doc:docs:a.md:s1", "one", SOURCE, "a.md"),
+        ];
+
+        let prepared = prepare(items.clone(), &layer_named("alice"));
+        persist_in_chunks_of(WRITE_CHUNK_SIZE, &mut stack, prepared).unwrap();
+
+        let mut resent = items;
+        resent[1] = doc_item_at("ingest:doc:docs:a.md:s1", "one", SOURCE, "moved.md");
+        let prepared = prepare(resent, &layer_named("alice"));
+        persist_in_chunks_of(WRITE_CHUNK_SIZE, &mut stack, prepared).unwrap();
+
+        assert!(
+            recovery_entries(&timeline).is_empty(),
+            "{:?}",
+            recovery_entries(&timeline)
+        );
+        assert_eq!(
+            timeline.query_entity("ingest:doc:docs:a.md:s0").unwrap().len(),
+            1,
+            "an unchanged chunk with unchanged coordinates records nothing"
+        );
+        let moved = timeline.query_entity("ingest:doc:docs:a.md:s1").unwrap();
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert!(moved[1].after.as_ref().unwrap().to_string().contains("moved.md"));
+        assert_eq!(outbox_row_count(&stack, "alice"), 0);
+    }
+
+    /// Catches a batch that names one canonical ID twice, first created and then unchanged with other coordinates.
+    /// The create is still pending when the coordinate write lands, so a raw write would draw a recovery entry.
+    #[test]
+    fn a_batch_naming_one_id_twice_with_other_coordinates_records_an_update_and_no_recovery_entry() {
+        let mut stack = two_layer_stack();
+        let timeline = stack.timeline().unwrap().unwrap();
+        let cid = "ingest:doc:docs:a.md:s0";
+        let prepared = prepare(
+            vec![
+                doc_item_at(cid, "zero", SOURCE, "a.md"),
+                doc_item_at(cid, "zero", SOURCE, "moved.md"),
+            ],
+            &layer_named("alice"),
+        );
+
+        persist_in_chunks_of(WRITE_CHUNK_SIZE, &mut stack, prepared).unwrap();
+
+        assert!(
+            recovery_entries(&timeline).is_empty(),
+            "{:?}",
+            recovery_entries(&timeline)
+        );
+        let history = timeline.query_entity(cid).unwrap();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert_eq!(history[0].action, elastane_timeline::ChangeAction::Create);
+        assert_eq!(history[1].action, elastane_timeline::ChangeAction::Update);
+        assert!(history[1].after.as_ref().unwrap().to_string().contains("moved.md"));
+    }
+
     /// Catches a chunked batch that writes the report in a chunk before the last, or that draws a recovery entry for
     /// the run node whose create and report sit in different transactions.
     #[test]
@@ -1422,10 +1488,20 @@ mod tests {
         }
         let run_cid = ingestion_run_canonical_id(RUN_UUID, &layer_named("alice"));
         let history = timeline.query_entity(&run_cid).unwrap();
-        assert_eq!(history.len(), 1, "{history:?}");
+        assert_eq!(history.len(), 2, "{history:?}");
         assert!(
             !history[0].after.as_ref().unwrap().to_string().contains("report"),
             "the first chunk creates the node before the report is known"
+        );
+        assert_eq!(history[1].action, elastane_timeline::ChangeAction::Update);
+        assert!(
+            history[1].after.as_ref().unwrap().to_string().contains("report"),
+            "the last chunk records the report as an update"
+        );
+        assert!(
+            recovery_entries(&timeline).is_empty(),
+            "{:?}",
+            recovery_entries(&timeline)
         );
         let report = stored_report(&stack).expect("the last chunk writes the report");
         assert!(report.contains("\"created\":5"), "{report}");

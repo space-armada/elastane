@@ -56,12 +56,11 @@ fn run(size: usize) -> Run {
         timeline.record_entry(&filler(i)).unwrap();
     }
 
-    let mut stack = LayerStack::with_audit_mode(AuditMode::Audited);
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
         LayerId::new("pages").unwrap(),
         Priority::new(0),
     )));
-    stack.set_timeline(Arc::clone(&timeline));
 
     let write = stack.begin_write("pages").unwrap();
     let write_time = write.write_time();

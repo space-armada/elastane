@@ -375,10 +375,9 @@ mod tests {
     }
 
     fn stack() -> (LayerStack, Arc<Timeline>) {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(layer_id(), Priority::new(0))));
-        let timeline = Arc::new(Timeline::in_memory().unwrap());
-        stack.set_timeline(Arc::clone(&timeline));
+        let timeline = stack.timeline().unwrap().unwrap();
         (stack, timeline)
     }
 

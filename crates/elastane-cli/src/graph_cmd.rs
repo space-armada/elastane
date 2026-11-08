@@ -606,9 +606,11 @@ fn cmd_duplicates_accept(name: &str, layer: &str, cid_a: &str, cid_b: &str, surv
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = open_existing(&db_dir)?;
     require_layer(&manager, name, layer)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
-    let outcome = elastane_engine::accept_duplicate(&stack, layer, cid_a, cid_b, survivor, DUPLICATES_ACTOR)?;
+    let transaction = stack.begin_write(layer)?;
+    let outcome = elastane_engine::accept_duplicate(&transaction, layer, cid_a, cid_b, survivor, DUPLICATES_ACTOR)?;
+    transaction.finish()?;
     println!(
         "merged {loser} into {survivor} (mentions re-anchored: {m}, relations re-anchored: {r}, self-loops dropped: {s})",
         loser = outcome.loser_canonical_id,
@@ -624,9 +626,11 @@ fn cmd_duplicates_reject(name: &str, layer: &str, cid_a: &str, cid_b: &str) -> C
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = open_existing(&db_dir)?;
     require_layer(&manager, name, layer)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
-    elastane_engine::reject_duplicate(&stack, layer, cid_a, cid_b, DUPLICATES_ACTOR)?;
+    let transaction = stack.begin_write(layer)?;
+    elastane_engine::reject_duplicate(&transaction, layer, cid_a, cid_b, DUPLICATES_ACTOR)?;
+    transaction.finish()?;
     println!("recorded {cid_a} and {cid_b} as distinct; they will not re-surface for review");
     Ok(())
 }
@@ -942,9 +946,11 @@ fn cmd_relations_reject(name: &str, layer: &str, source: &str, relation_type: &s
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = open_existing(&db_dir)?;
     require_layer(&manager, name, layer)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
-    elastane_engine::reject_relation(&stack, layer, source, relation_type, target, RELATIONS_ACTOR)?;
+    let transaction = stack.begin_write(layer)?;
+    elastane_engine::reject_relation(&transaction, layer, source, relation_type, target, RELATIONS_ACTOR)?;
+    transaction.finish()?;
     println!("recorded {source} -[{relation_type}]-> {target} as rejected; it will not re-surface after extraction");
     Ok(())
 }

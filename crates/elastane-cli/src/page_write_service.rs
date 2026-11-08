@@ -1607,15 +1607,11 @@ fn upsert_section(
         )
         .map_err(storage)?;
     if matches!(upserted, UpsertOutcome::Unchanged) {
-        // The primitive writes nothing for an unchanged node, so the stamp is touched directly.
-        let mut params = HashMap::new();
-        params.insert("cid".to_owned(), Value::String(id.clone().into()));
-        params.insert("now".to_owned(), Value::Int64(now_ms));
-        layer
-            .execute_query_with_params(
-                "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL SET n.last_ingested_at = $now",
-                params,
-            )
+        // The primitive writes nothing for an unchanged node, so the stamp is touched through the named method that
+        // serves recomputed keys only.
+        target
+            .stack
+            .touch_recomputed_keys(target.layer_id, &id, &[("last_ingested_at", Value::Int64(now_ms))])
             .map_err(storage)?;
     }
     Ok((id, upserted))

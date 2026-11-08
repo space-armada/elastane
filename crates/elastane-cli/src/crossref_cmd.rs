@@ -105,7 +105,7 @@ pub(crate) fn cmd_db_crossref(
 
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
     let targets: Vec<String> = if let Some(id) = layer_filter {
         if !manager.layer_ids().contains(&id) {
@@ -123,7 +123,7 @@ pub(crate) fn cmd_db_crossref(
     let mut layers_processed: u64 = 0;
 
     for layer_id in &targets {
-        let counts = seed_layer(&stack, layer_id, dry_run)?;
+        let counts = seed_layer(&mut stack, layer_id, dry_run)?;
         layers_processed += 1;
         total.docs_scanned += counts.docs_scanned;
         total.references_found += counts.references_found;
@@ -188,7 +188,10 @@ pub(crate) fn cmd_db_crossref(
 /// Idempotent: a placeholder is minted only when absent, and an edge inserted only when no matching `REFERENCES`
 /// edge already exists between the live copies (`insert_edge` is a bare INSERT with no dedup). When `dry_run` is
 /// set, nothing is written, and in-memory sets track what would change so the counts stay accurate.
-fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool) -> CliResult<LayerCounts> {
+///
+/// Every write commits in bounded transactions on the layer, one chunk at a time. The node inserts and removes record
+/// their entries in the transaction. The edge writes stay raw, and they run through the transaction's layer.
+fn seed_layer(stack: &mut elastane_engine::LayerStack, layer_id: &str, dry_run: bool) -> CliResult<LayerCounts> {
     let mut counts = LayerCounts::default();
     // Placeholder cids known to exist (already present, just minted, or — in
     // dry-run — already counted as would-mint), so the same token is not
@@ -232,12 +235,12 @@ fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool
 
     // Every referent that token seeding gives an edge, whether the edge exists or would be written.
     let mut token_targets: HashSet<String> = HashSet::new();
-    for chunk in &chunks {
+    let mut seed_doc = |view: &elastane_engine::LayerStack, _: i64, chunk: &DocChunk| -> elastane_engine::Result<()> {
         for reference in extract_references(&chunk.body) {
             counts.references_found += 1;
             let ref_cid = reference_canonical_id(&reference.token, layer_id);
             ensure_placeholder(
-                stack,
+                view,
                 layer_id,
                 &ref_cid,
                 &reference.token,
@@ -246,15 +249,29 @@ fn seed_layer(stack: &elastane_engine::LayerStack, layer_id: &str, dry_run: bool
                 &mut known_refs,
                 &mut counts,
             )?;
-            let layer = stack.get_layer(layer_id).expect("layer present");
+            let layer = view.get_layer(layer_id).expect("layer present");
             emit_edge(layer, &chunk.canonical_id, &ref_cid, dry_run, &mut counts)?;
             token_targets.insert(ref_cid);
         }
         counts.docs_scanned += 1;
+        Ok(())
+    };
+    if dry_run {
+        for chunk in &chunks {
+            seed_doc(stack, 0, chunk)?;
+        }
+    } else {
+        stack.write_in_chunks(layer_id, &chunks, seed_doc)?;
     }
 
     if migrate {
-        retire_orphan_placeholders(stack, layer_id, &removed, &token_targets, dry_run, &mut counts)?;
+        let orphans = orphan_placeholders(stack, layer_id, &removed, &token_targets)?;
+        counts.placeholders_retired += orphans.len() as u64;
+        if !dry_run {
+            stack.write_in_chunks(layer_id, &orphans, |view, _, target| {
+                view.remove_node(layer_id, target, CROSSREF_ACTOR).map(|_| ())
+            })?;
+        }
     }
 
     Ok(counts)
@@ -274,7 +291,7 @@ struct RemovedLinkEdges {
 /// removing it would also reach copies this pass has no reason to touch. The removal writes through the raw layer,
 /// as the edge insert does, so it leaves no timeline entry.
 fn remove_link_edges(
-    stack: &elastane_engine::LayerStack,
+    stack: &mut elastane_engine::LayerStack,
     layer_id: &str,
     chunks: &[DocChunk],
     dry_run: bool,
@@ -294,6 +311,7 @@ fn remove_link_edges(
         }
     }
 
+    let mut doomed: Vec<(String, String)> = Vec::new();
     for chunk in chunks.iter().filter(|c| c.has_cites) {
         let Some(targets) = outgoing.get(&chunk.canonical_id) else {
             continue;
@@ -303,12 +321,17 @@ fn remove_link_edges(
             .map(|r| reference_canonical_id(&r.token, layer_id))
             .collect();
         for to in targets.iter().filter(|to| !keep.contains(*to)) {
-            if !dry_run {
-                layer.remove_edge_from_live(&chunk.canonical_id, to, REFERENCES_EDGE_TYPE)?;
-            }
+            doomed.push((chunk.canonical_id.clone(), to.clone()));
             counts.link_edges_removed += 1;
             removed.pairs.insert((chunk.canonical_id.clone(), to.clone()));
         }
+    }
+    if !dry_run {
+        stack.write_in_chunks(layer_id, &doomed, |view, _, (from, to)| {
+            let layer = view.get_layer(layer_id).expect("layer present");
+            layer.remove_edge_from_live(from, to, REFERENCES_EDGE_TYPE)?;
+            Ok(())
+        })?;
     }
     Ok(removed)
 }
@@ -321,14 +344,12 @@ fn remove_link_edges(
 /// interrupted run leaves the placeholder after the edges are gone. A placeholder that a token pointed at, or that a
 /// live node outside the migrated chunks still points at, stays. In dry-run the removed edges are still in the graph,
 /// so the removal set and the token targets are subtracted from what the queries return.
-fn retire_orphan_placeholders(
+fn orphan_placeholders(
     stack: &elastane_engine::LayerStack,
     layer_id: &str,
     removed: &RemovedLinkEdges,
     token_targets: &HashSet<String>,
-    dry_run: bool,
-    counts: &mut LayerCounts,
-) -> CliResult<()> {
+) -> CliResult<Vec<String>> {
     let layer = stack.get_layer(layer_id).expect("layer present");
     let nodes = layer.execute_query(&format!(
         "MATCH (n:{REFERENCE_LABEL}) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.key"
@@ -341,6 +362,7 @@ fn retire_orphan_placeholders(
         .filter(|cid| !token_targets.contains(cid))
         .collect();
 
+    let mut orphans = Vec::new();
     for target in &candidates {
         let mut params = HashMap::new();
         params.insert("c".to_owned(), Value::String(target.as_str().into()));
@@ -360,12 +382,9 @@ fn retire_orphan_placeholders(
             continue;
         }
 
-        counts.placeholders_retired += 1;
-        if !dry_run {
-            stack.remove_node(layer_id, target, CROSSREF_ACTOR)?;
-        }
+        orphans.push(target.clone());
     }
-    Ok(())
+    Ok(orphans)
 }
 
 /// Read a string-typed query column, returning `None` for any other type.
@@ -389,7 +408,7 @@ fn ensure_placeholder(
     dry_run: bool,
     known_refs: &mut HashSet<String>,
     counts: &mut LayerCounts,
-) -> CliResult<()> {
+) -> elastane_engine::Result<()> {
     if known_refs.contains(ref_cid) {
         return Ok(());
     }
@@ -418,7 +437,7 @@ fn emit_edge(
     to_cid: &str,
     dry_run: bool,
     counts: &mut LayerCounts,
-) -> CliResult<()> {
+) -> elastane_engine::Result<()> {
     if reference_edge_exists(layer, from_cid, to_cid)? {
         counts.edges_already_linked += 1;
         return Ok(());
@@ -435,7 +454,7 @@ fn emit_edge(
 ///
 /// A re-ingest that changes a chunk retires its old copy and inserts a fresh one with no edges. The edge on the
 /// retired copy must not count, or the fresh copy never gets its edge back.
-fn reference_edge_exists(layer: &dyn Layer, doc_cid: &str, ref_cid: &str) -> CliResult<bool> {
+fn reference_edge_exists(layer: &dyn Layer, doc_cid: &str, ref_cid: &str) -> elastane_engine::Result<bool> {
     let mut params = HashMap::new();
     params.insert("d".to_owned(), Value::String(doc_cid.into()));
     params.insert("e".to_owned(), Value::String(ref_cid.into()));
@@ -587,8 +606,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.docs_scanned, 1);
         assert_eq!(counts.references_found, 2);
         assert_eq!(counts.edges_created, 2);
@@ -606,6 +625,25 @@ mod tests {
         );
         assert!(reference_node_exists(l, &reference_canonical_id("RFC-2119", "alice")));
         assert_eq!(count_reference_edges(l, doc), 2);
+
+        // Contract: the minted referents reach the timeline under the pass's actor, copied from the outbox after
+        // the commit. The raw edges record nothing here.
+        let timeline = stack
+            .existing_timeline()
+            .unwrap()
+            .expect("the pass created the timeline");
+        let entries = timeline.query_actor(CROSSREF_ACTOR, std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(entries.len(), 2, "one Create per minted referent: {entries:?}");
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.action == elastane_timeline::ChangeAction::Create)
+        );
+        assert_eq!(
+            elastane_engine::pending_outbox_count(l).unwrap(),
+            0,
+            "the entries were copied"
+        );
     }
 
     #[test]
@@ -624,8 +662,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.referents_minted, 1, "one shared placeholder for BAR-9");
         assert_eq!(counts.edges_created, 2, "each doc links to it");
 
@@ -658,13 +696,13 @@ mod tests {
 
         {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false).unwrap();
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", false).unwrap();
         }
         let second = {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false).unwrap()
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", false).unwrap()
         };
         assert_eq!(second.edges_created, 0);
         assert_eq!(second.edges_already_linked, 1);
@@ -690,8 +728,8 @@ mod tests {
         }
         {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false).unwrap();
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", false).unwrap();
         }
 
         // A re-ingest that changes the content retires the old copy and inserts a fresh one with no edges.
@@ -704,8 +742,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let second = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let second = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(second.edges_created, 1, "the live copy needs its own edge");
         assert_eq!(second.edges_already_linked, 0, "the retired copy's edge does not count");
 
@@ -724,7 +762,7 @@ mod tests {
         assert_eq!(live.rows().len(), 1, "exactly one edge from the live copy");
 
         // The edge now exists on the live copy, so a further run adds nothing.
-        let third = seed_layer(&stack, "alice", false).unwrap();
+        let third = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(third.edges_created, 0, "a further run is idempotent");
         assert_eq!(third.edges_already_linked, 1);
     }
@@ -744,8 +782,8 @@ mod tests {
 
         let counts = {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", true).unwrap()
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", true).unwrap()
         };
         assert_eq!(counts.edges_created, 2, "dry-run reports would-be edges");
         assert_eq!(counts.referents_minted, 2, "dry-run reports would-be mints");
@@ -774,8 +812,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.docs_scanned, 0);
         assert_eq!(counts.edges_created, 0);
     }
@@ -855,8 +893,8 @@ mod tests {
         old_link_graph(dir.path(), false);
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 0);
         assert_eq!(counts.placeholders_retired, 0);
 
@@ -876,8 +914,8 @@ mod tests {
         old_link_graph(dir.path(), true);
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 2);
         assert_eq!(counts.edges_created, 1, "the token edge");
 
@@ -894,8 +932,8 @@ mod tests {
         old_link_graph(dir.path(), true);
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.placeholders_retired, 1);
 
         let l = stack.get_layer("alice").unwrap();
@@ -921,8 +959,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 2);
         assert_eq!(counts.placeholders_retired, 0);
 
@@ -948,8 +986,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 0, "the edge is the token's too");
         assert_eq!(counts.placeholders_retired, 0);
 
@@ -972,8 +1010,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 0, "the live copy has no link edge");
         assert_eq!(counts.placeholders_retired, 1, "only the retired copy pointed at it");
 
@@ -1001,8 +1039,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.link_edges_removed, 0);
         assert_eq!(counts.placeholders_retired, 1);
 
@@ -1023,8 +1061,8 @@ mod tests {
         }
 
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let counts = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let counts = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(counts.placeholders_retired, 0);
 
         let l = stack.get_layer("alice").unwrap();
@@ -1038,8 +1076,8 @@ mod tests {
 
         let counts = {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", true).unwrap()
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", true).unwrap()
         };
         assert_eq!(counts.link_edges_removed, 2);
         assert_eq!(counts.placeholders_retired, 1);
@@ -1062,12 +1100,12 @@ mod tests {
 
         {
             let manager = transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            seed_layer(&stack, "alice", false).unwrap();
+            let mut stack = manager.build_layer_stack().unwrap();
+            seed_layer(&mut stack, "alice", false).unwrap();
         }
         let manager = transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let second = seed_layer(&stack, "alice", false).unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let second = seed_layer(&mut stack, "alice", false).unwrap();
         assert_eq!(second.link_edges_removed, 0);
         assert_eq!(second.placeholders_retired, 0);
         assert_eq!(second.edges_created, 0);

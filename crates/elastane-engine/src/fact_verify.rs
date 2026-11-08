@@ -84,8 +84,11 @@ pub struct FactVerifyResult {
 /// and contradiction/unrelated pairs take no action.
 ///
 /// Never merges. A pair whose facts are no longer live is skipped and counted.
+///
+/// Every verifier call finishes before the first write. The review edges then commit in bounded transactions on the
+/// layer, so no layer transaction waits on the verifier.
 pub async fn verify_fact_candidates(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     candidates: &[FactCandidate],
     verifier: &dyn FactVerifier,
@@ -97,6 +100,7 @@ pub async fn verify_fact_candidates(
     let bodies = live_fact_bodies(layer)?;
 
     let mut result = FactVerifyResult::default();
+    let mut reviews: Vec<&FactCandidate> = Vec::new();
 
     for candidate in candidates {
         let (Some(high_body), Some(low_body)) = (
@@ -140,20 +144,27 @@ pub async fn verify_fact_candidates(
 
         if review {
             result.review_edges_planned += 1;
-            if !config.dry_run
-                && record_possible_duplicate(
-                    stack,
-                    layer_id,
-                    &candidate.high_canonical_id,
-                    &candidate.low_canonical_id,
-                    candidate.score,
-                    METHOD_SEMANTIC,
-                    FACT_DEDUP_ACTOR,
-                )?
-            {
-                result.review_edges_written += 1;
-            }
+            reviews.push(candidate);
         }
+    }
+
+    if !config.dry_run {
+        let mut written = 0;
+        stack.write_in_chunks(layer_id, &reviews, |chunk_stack, _write_time, candidate| {
+            if record_possible_duplicate(
+                chunk_stack,
+                layer_id,
+                &candidate.high_canonical_id,
+                &candidate.low_canonical_id,
+                candidate.score,
+                METHOD_SEMANTIC,
+                FACT_DEDUP_ACTOR,
+            )? {
+                written += 1;
+            }
+            Ok(())
+        })?;
+        result.review_edges_written = written;
     }
 
     Ok(result)

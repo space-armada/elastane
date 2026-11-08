@@ -78,7 +78,7 @@ use elastane_protocol::{
     VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
-use elastane_timeline::{Timeline, WriteProvenance};
+use elastane_timeline::WriteProvenance;
 use tracing::{debug, error, info, warn};
 
 use crate::copy_policy::{CopyFacts, CopyRefusal, CopyTarget, choose_copy, require_visible_layer};
@@ -4287,7 +4287,7 @@ async fn admin_gc_listings_drop(
 /// and is not a target here: it runs locally only.
 ///
 /// The call previews unless `confirm` is set. The audit actor is `retire:{identity}`, built from the verified token
-/// identity. A timeline is attached so the actor is recorded.
+/// identity.
 async fn admin_retire(
     State(state): State<AppState>,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
@@ -4298,8 +4298,6 @@ async fn admin_retire(
 
     let manager = lock_manager(&state)?;
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    let timeline = manager.timeline().map_err(map_error)?;
-    stack.set_timeline(timeline);
 
     let target = match &req.target {
         AdminRetireTarget::Page { page_key } => crate::retire_service::RetireTarget::Page(page_key),
@@ -5097,14 +5095,8 @@ fn build_stack_for_request(
 /// Cheap when disabled: the destination is the parent tier, so its control is
 /// checked before any layer stack is built or consensus scan is run. The common
 /// default-off deployment pays only one registry read.
-fn trigger_auto_materialize(
-    manager: &DatabaseManager,
-    timeline: Arc<Timeline>,
-    layer_id: &LayerId,
-    canonical_id: &str,
-    actor: &str,
-) {
-    if let Err(e) = run_auto_materialize(manager, timeline, layer_id, canonical_id, actor) {
+fn trigger_auto_materialize(manager: &DatabaseManager, layer_id: &LayerId, canonical_id: &str, actor: &str) {
+    if let Err(e) = run_auto_materialize(manager, layer_id, canonical_id, actor) {
         warn!(
             layer = %layer_id.as_str(),
             canonical_id,
@@ -5116,7 +5108,6 @@ fn trigger_auto_materialize(
 
 fn run_auto_materialize(
     manager: &DatabaseManager,
-    timeline: Arc<Timeline>,
     layer_id: &LayerId,
     canonical_id: &str,
     actor: &str,
@@ -5138,7 +5129,6 @@ fn run_auto_materialize(
 
     let mut stack = manager.build_layer_stack()?;
     stack.set_context_tree(tree);
-    stack.set_timeline(timeline);
     stack.auto_materialize_on_write(canonical_id, layer_id.as_str(), actor, None)?;
     Ok(())
 }
@@ -5632,11 +5622,9 @@ async fn import_subgraph(
 
     // Sync import is an on-write surface too: fire the gated materialization
     // trigger for the imported node.
-    let timeline = manager.timeline().map_err(map_error)?;
     let actor = resolve_operator_identity(auth_user.as_ref().map(|axum::Extension(u)| u)).identity;
     trigger_auto_materialize(
         &manager,
-        timeline,
         &request.layer_id,
         request.subgraph.canonical_id.as_str(),
         &actor,
@@ -5702,11 +5690,14 @@ async fn remove_node(
     let mut manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     check_write_authorization(&state, &headers, &manager, request.layer_id.as_str(), auth)?;
-    let actor = request
-        .record_delete
-        .then(|| format!("sync:{}", resolve_operator_identity(auth).identity));
+    let actor = format!("sync:{}", resolve_operator_identity(auth).identity);
+    let form = if request.record_delete {
+        elastane_engine::SyncRetirement::RemovalPass
+    } else {
+        elastane_engine::SyncRetirement::Overwrite
+    };
     let removed = manager
-        .retire_sync_node(&request.layer_id, &request.canonical_id, actor.as_deref())
+        .retire_sync_node(&request.layer_id, &request.canonical_id, &actor, form)
         .map_err(map_error)?;
     Ok(Json(RemovedNodeResponse { removed }))
 }
@@ -5799,8 +5790,6 @@ async fn internalize(
         }
     }
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
             .sessions
@@ -5813,7 +5802,6 @@ async fn internalize(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
     let result = stack
         .internalize(
@@ -6606,10 +6594,7 @@ async fn memory_add(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
-    stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
     if let Some(ref result) = extraction_result {
@@ -6685,7 +6670,7 @@ async fn memory_add(
         transaction
             .finish_then(|| {
                 for canonical_id in &inserted_ids {
-                    trigger_auto_materialize(&manager, timeline.clone(), &layer_id, canonical_id, &actor);
+                    trigger_auto_materialize(&manager, &layer_id, canonical_id, &actor);
                 }
             })
             .map_err(map_error)?;
@@ -6728,7 +6713,7 @@ async fn memory_add(
             .map_err(map_error)?;
 
         transaction
-            .finish_then(|| trigger_auto_materialize(&manager, timeline.clone(), &layer_id, &canonical_id, &actor))
+            .finish_then(|| trigger_auto_materialize(&manager, &layer_id, &canonical_id, &actor))
             .map_err(map_error)?;
 
         Ok(Json(MemoryAddResponse {
@@ -6922,8 +6907,6 @@ async fn memory_update(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The shared write service decides the decree strength and composes the stored properties.
@@ -6997,8 +6980,6 @@ async fn memory_clear_decree(
 
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The audit actor is always server-derived from the verified identity; the
@@ -7033,12 +7014,9 @@ async fn memory_certify(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     // A certification can attach to any fact in any layer, so certify against the
     // full layer stack rather than the session-active subset.
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(certify_provenance);
 
     // The certifier identity is always server-derived from the verified identity.
@@ -7074,10 +7052,7 @@ async fn memory_revoke_certification(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(certify_provenance);
 
     let actor = resolve_operator_identity(auth).identity;
@@ -7121,8 +7096,6 @@ async fn memory_delete(
 
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The audit actor is always server-derived from the verified identity; the
@@ -7172,8 +7145,6 @@ async fn memory_delete_all(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
             .sessions
@@ -7186,7 +7157,6 @@ async fn memory_delete_all(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     delete_all_in_layer(&mut stack, &target_layer_id, &actor, request.dry_run).map(Json)
@@ -7947,9 +7917,7 @@ async fn page_put(
         provision_own_layer(&state, &mut manager, auth)?;
     }
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_put(
@@ -8015,12 +7983,10 @@ async fn page_delete(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
     if explicit {
         require_visible_layer(&visible, layer_id.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
     }
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_delete(
@@ -8170,9 +8136,7 @@ async fn page_rename(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_rename(
@@ -8235,9 +8199,7 @@ async fn page_restore(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_restore(
@@ -8402,9 +8364,7 @@ async fn page_publish(
     }
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_publish(
@@ -9068,8 +9028,6 @@ async fn memory_add_batch(
         }
     }
 
-    let timeline = manager.timeline().map_err(map_error)?;
-
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
             .sessions
@@ -9082,7 +9040,6 @@ async fn memory_add_batch(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
     // The tip must be the revision the run's node records. Check before anything is written, so a refused tip leaves
@@ -9109,7 +9066,7 @@ async fn memory_add_batch(
     // changed. An unchanged upsert wrote nothing new, so it forms no new consensus.
     let mut on_committed_write = |layer: &LayerId, canonical_id: &str, outcome: UpsertOutcome| {
         if matches!(outcome, UpsertOutcome::Created | UpsertOutcome::Updated) {
-            trigger_auto_materialize(&manager, timeline.clone(), layer, canonical_id, &actor);
+            trigger_auto_materialize(&manager, layer, canonical_id, &actor);
         }
     };
     let results = crate::memory_ingest::persist_batch(
@@ -9437,12 +9394,10 @@ async fn memory_summarize(
 
     // Step 3: Retire the originals and insert the summary in one layer transaction (under lock).
     let manager = lock_manager(&state)?;
-    let timeline = manager.timeline().map_err(map_error)?;
 
     // The audit actor is always server-derived from the verified identity.
     let actor = resolve_operator_identity(auth).identity;
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
-    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     {
@@ -9684,20 +9639,25 @@ async fn memory_import(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let layer_id = resolve_writable_layer(&headers, &mut manager, &state, request.layer_id, auth, true)?;
 
-    check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+    let write_provenance = check_write_authorization(&state, &headers, &manager, layer_id.as_str(), auth)?;
+    // The audit actor is always server-derived from the verified identity.
+    let actor = resolve_operator_identity(auth).identity;
 
-    let stack = build_stack_for_request(&headers, &state, &manager)?;
-    let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
-        (
+    let mut stack = build_stack_for_request(&headers, &state, &manager)?;
+    if stack.get_layer(layer_id.as_str()).is_none() {
+        return Err((
             StatusCode::NOT_FOUND,
             format!("layer `{}` not found", layer_id.as_str()),
-        )
-    })?;
+        ));
+    }
+    stack.set_write_provenance(write_provenance);
 
     let canonical_id = request.subgraph.canonical_id.clone();
-    layer
-        .import_subgraph(&request.subgraph, &ImportMetadata::empty())
-        .map_err(map_core_error)?;
+    let transaction = stack.begin_write(layer_id.as_str()).map_err(map_error)?;
+    transaction
+        .import_subgraph_recorded(layer_id.as_str(), &request.subgraph, &ImportMetadata::empty(), &actor)
+        .map_err(map_error)?;
+    transaction.finish().map_err(map_error)?;
 
     Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
 }
@@ -18554,6 +18514,41 @@ mod tests {
         let stored = export_subgraph_node(&server, &client, "alice", "exported-certified").unwrap();
         assert!(stored["properties"].get(elastane_core::SYNC_EDGES_COMPLETE).is_none());
         assert!(stored_certification_is_current(&stored));
+    }
+
+    /// Catches an import that writes the layer with no timeline entry, one that files a late write for the copier to
+    /// repair, and one that attributes the entry to the request's actor instead of the verified caller.
+    #[test]
+    fn memory_import_records_a_create_under_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        init_search_db(dir.path());
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+
+        for id in ["imported-recorded-a", "imported-recorded-b"] {
+            let payload = serde_json::json!({
+                "layer_id": "alice",
+                "actor": "someone-else",
+                "subgraph": certified_subgraph_json(id, "imported body"),
+            });
+            let resp = client
+                .post(format!("{}/memory/import", server.base_url))
+                .json(&payload)
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200, "body: {}", resp.text().unwrap_or_default());
+        }
+        drop(server);
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let timeline = manager.timeline().unwrap();
+        for id in ["imported-recorded-a", "imported-recorded-b"] {
+            let entries = timeline.query_entity(id).unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].action, elastane_timeline::ChangeAction::Create);
+            assert_ne!(entries[0].actor, "someone-else", "the actor is the verified caller");
+            assert!(entries[0].after.as_ref().unwrap().to_string().contains("imported body"));
+        }
     }
 
     #[test]

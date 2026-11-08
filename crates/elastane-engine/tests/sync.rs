@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 
 use grafeo::Value;
 
@@ -476,10 +475,8 @@ fn with_timeline_stack<F>(dir: &std::path::Path, f: F)
 where
     F: FnOnce(&LayerStack),
 {
-    let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-    let mut stack = manager.build_layer_stack().unwrap();
-    stack.set_timeline(timeline);
+    let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+    let stack = manager.build_layer_stack().unwrap();
     f(&stack);
 }
 

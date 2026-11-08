@@ -21,11 +21,10 @@ use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
 
 fn stack_with_timeline(layer_name: &str) -> (LayerStack, Arc<Timeline>) {
-    let mut stack = LayerStack::with_audit_mode(AuditMode::AuditOnly);
+    let timeline = Arc::new(Timeline::in_memory().unwrap());
+    let mut stack = LayerStack::with_timeline(AuditMode::AuditOnly, Arc::clone(&timeline));
     let id = LayerId::new(layer_name).unwrap();
     stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(0))));
-    let timeline = Arc::new(Timeline::in_memory().unwrap());
-    stack.set_timeline(Arc::clone(&timeline));
     (stack, timeline)
 }
 

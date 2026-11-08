@@ -248,9 +248,7 @@ fn certify_with_timeline(manager: &mut DatabaseManager, at_certification: HashMa
     props.insert("canonical_id".to_owned(), Value::String("c1".into()));
     insert_node(&db, "Memory", &props);
 
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-    let mut stack = manager.build_layer_stack().unwrap();
-    stack.set_timeline(Arc::clone(&timeline));
+    let stack = manager.build_layer_stack().unwrap();
     stack.certify("c1", "alice", "reviewer", None).unwrap();
 }
 
@@ -303,6 +301,18 @@ fn recovery_restamps_a_certification_that_a_reingest_made_stale() {
     assert_eq!(recoveries[0].layer, alice());
     assert!(recoveries[0].before.is_some());
     assert!(recoveries[0].after.is_some());
+
+    // The entry committed with the fingerprint through the layer's outbox. Nothing waits to be copied, and the copy
+    // needed no recovery entry of its own.
+    assert!(entries.iter().all(|e| e.actor != "outbox-recovery"));
+    let manager = DatabaseManager::open_existing(dir.path()).unwrap();
+    let stack = manager.build_layer_stack().unwrap();
+    assert_eq!(
+        elastane_engine::pending_outbox_count(stack.get_layer("alice").unwrap()).unwrap(),
+        0
+    );
+    drop(stack);
+    drop(manager);
 
     // Opening again recovers nothing more.
     let again = timeline_entries(dir.path(), "c1");

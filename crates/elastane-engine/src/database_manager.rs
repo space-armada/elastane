@@ -48,6 +48,15 @@ pub(crate) const LEGACY_REGISTRY_FILENAME: &str = "_registry.db";
 /// The label used for sentinel metadata nodes inside each layer database.
 pub(crate) const SENTINEL_LABEL: &str = "_ElastaneMeta";
 
+/// Why a sync copy is retired, which decides whether its deletion entry reaches the change feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRetirement {
+    /// The removal pass of a sync run. The entry is fed.
+    RemovalPass,
+    /// An overwrite that replaces the copy. The entry is audit-only.
+    Overwrite,
+}
+
 /// Manages the lifecycle of per-layer and timeline [`GrafeoDB`] instances.
 ///
 /// `DatabaseManager` creates the project database directory, opens per-layer
@@ -272,14 +281,18 @@ impl DatabaseManager {
             if db.fence_cause().is_some() {
                 continue;
             }
-            let report =
-                match crate::certification_rule::bring_layer_current(&db, &layer_id, || self.timeline.existing()) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        db.fence(format!("startup write failed: {error}"));
-                        continue;
-                    }
-                };
+            let report = match crate::certification_rule::bring_layer_current(
+                &db,
+                &layer_id,
+                || self.timeline.existing(),
+                || self.build_layer_stack(),
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    db.fence(format!("startup write failed: {error}"));
+                    continue;
+                }
+            };
             if report.left_stale > 0 || report.recovery_failed {
                 tracing::warn!(
                     layer = %layer_id,
@@ -956,37 +969,20 @@ impl DatabaseManager {
             .regenerate_database_id()?)
     }
 
-    /// Retires a sync copy and records its deletion when an actor is supplied.
+    /// Retires a sync copy and commits its deletion entry with the retirement.
     ///
-    /// Timeline failure does not undo retirement. Legacy and overwrite callers omit the actor to avoid publishing
-    /// a delete beside a replacement live copy.
-    pub fn retire_sync_node(&mut self, layer: &LayerId, id: &str, actor: Option<&str>) -> Result<bool> {
-        use elastane_timeline::{ChangeAction, EntityKind};
-
-        // Unaudited: the raw removal records nothing itself. The caller's actor, when present, is recorded below.
-        let stack = self.build_unaudited_layer_stack()?;
-        let removed = stack
-            .get_layer(layer.as_str())
-            .ok_or_else(|| Error::LayerNotFound { id: layer.to_string() })?
-            .remove_node(id)?;
-        if removed && let Some(actor) = actor {
-            let recorded = (|| -> Result<()> {
-                self.timeline()?.record(
-                    actor,
-                    layer,
-                    ChangeAction::Delete,
-                    EntityKind::Node,
-                    id,
-                    None,
-                    None,
-                    None,
-                )?;
-                Ok(())
-            })();
-            if let Err(error) = recorded {
-                tracing::warn!(%error, canonical_id = id, "sync deletion timeline write failed");
-            }
-        }
+    /// The removal pass records the fed form, so a chain still passes deletes on. An overwrite records the audit-only
+    /// form, since a fed delete beside a replacement live copy would remove the replacement downstream.
+    ///
+    /// A copy of the entry that fails after the commit is [`Error::AuditEntriesPending`]. The copy stays retired.
+    pub fn retire_sync_node(&mut self, layer: &LayerId, id: &str, actor: &str, form: SyncRetirement) -> Result<bool> {
+        let mut stack = match form {
+            SyncRetirement::RemovalPass => self.build_layer_stack()?,
+            SyncRetirement::Overwrite => self.build_audit_only_layer_stack()?,
+        };
+        let write = stack.begin_write(layer.as_str())?;
+        let removed = write.remove_node(layer.as_str(), id, actor)?;
+        write.finish()?;
         Ok(removed)
     }
 

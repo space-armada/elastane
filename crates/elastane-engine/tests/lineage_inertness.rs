@@ -368,14 +368,14 @@ fn promote_by_consensus_unchanged_by_supersedes_edges() {
         d.clone()
     }
 
-    let baseline_stack = build_consensus_stack();
+    let mut baseline_stack = build_consensus_stack();
     seed_promote_corpus(&baseline_stack);
     let (baseline_decision, baseline_import) = baseline_stack
         .promote_by_consensus("cp-x", "shared", ConsensusConfig::default(), "system")
         .unwrap()
         .expect("quorum should be met");
 
-    let with_edges_stack = build_consensus_stack();
+    let mut with_edges_stack = build_consensus_stack();
     seed_promote_corpus(&with_edges_stack);
     for layer_id in ["team", "alice", "bob"] {
         insert_supersedes(&with_edges_stack, layer_id, "cp-x", "cp-x-old");

@@ -234,7 +234,7 @@ pub(crate) fn cmd_db_enrich_docs(
         )?)
     };
 
-    let stack = manager.build_layer_stack()?;
+    let mut stack = manager.build_layer_stack()?;
 
     let targets: Vec<String> = if let Some(id) = layer_filter {
         if !manager.layer_ids().contains(&id) {
@@ -250,7 +250,7 @@ pub(crate) fn cmd_db_enrich_docs(
 
     let (projection, per_layer) = run_enrichment(
         &runtime,
-        &stack,
+        &mut stack,
         &targets,
         provider.as_deref(),
         dry_run,
@@ -326,7 +326,7 @@ pub(crate) fn cmd_db_enrich_docs(
 #[allow(clippy::too_many_arguments)]
 fn run_enrichment(
     rt: &tokio::runtime::Runtime,
-    stack: &elastane_engine::LayerStack,
+    stack: &mut elastane_engine::LayerStack,
     targets: &[String],
     extraction: Option<&dyn ExtractionProvider>,
     dry_run: bool,
@@ -430,7 +430,7 @@ pub(crate) fn scan_layer_chunks(
 /// the orphan prune and never retired here.
 fn enrich_chunks(
     rt: &tokio::runtime::Runtime,
-    stack: &elastane_engine::LayerStack,
+    stack: &mut elastane_engine::LayerStack,
     layer_id: &str,
     extraction: &dyn ExtractionProvider,
     chunks: &[(String, String)],
@@ -452,18 +452,29 @@ fn enrich_chunks(
             elastane_engine::facts_derived_from(layer, chunk_cid)?
         };
 
-        // New anchor set: the facts the chunk's current text extracts to. An
-        // empty-bodied chunk has nothing to extract (skip the provider call), so its
-        // new set is empty and every old anchor below is treated as stale.
+        // An empty-bodied chunk has nothing to extract (skip the provider call), so its
+        // new anchor set is empty and every old anchor below is treated as stale.
+        let extracted = if body.trim().is_empty() {
+            None
+        } else {
+            Some(
+                rt.block_on(extraction.extract(body, &ExtractionContext::new(MemoryType::Semantic)))
+                    .map_err(|e| CliError::Server {
+                        reason: format!("extraction failed for chunk `{chunk_cid}`: {e}"),
+                    })?,
+            )
+        };
+        if extracted.is_none() && old_anchors.is_empty() {
+            continue;
+        }
+
+        // The provider call is the expensive step, so each chunk's writes commit as soon as that chunk is
+        // extracted. A failure stops the run and keeps the chunks already committed. The extraction above runs
+        // before the transaction opens, so no layer transaction waits on the network.
+        let transaction = stack.begin_write(layer_id)?;
         let mut new_anchors: Vec<String> = Vec::new();
 
-        if !body.trim().is_empty() {
-            let result = rt
-                .block_on(extraction.extract(body, &ExtractionContext::new(MemoryType::Semantic)))
-                .map_err(|e| CliError::Server {
-                    reason: format!("extraction failed for chunk `{chunk_cid}`: {e}"),
-                })?;
-
+        if let Some(result) = &extracted {
             // One extraction group per chunk run, matching the per-call grouping the
             // server's inline `infer` path stamps.
             let group_id = uuid::Uuid::new_v4().to_string();
@@ -476,7 +487,7 @@ fn enrich_chunks(
                 let cid = serve::fact_canonical_id(layer_id, Some("semantic"), &fact.text);
 
                 let already_present = {
-                    let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+                    let layer = transaction.get_layer(layer_id).ok_or_else(|| CliError::Server {
                         reason: format!("layer missing from stack: {layer_id}"),
                     })?;
                     layer.node_by_canonical_id(&cid)?.is_some()
@@ -490,7 +501,13 @@ fn enrich_chunks(
                     properties.insert("created_at".to_owned(), Value::Int64(serve::now_epoch_ms()));
                     properties.insert("extraction_group".to_owned(), Value::String(group_id.clone().into()));
                     properties.insert("memory_type".to_owned(), Value::String("semantic".into()));
-                    stack.insert_node(layer_id, "Memory", properties, actor)?;
+                    transaction.insert_node_at(
+                        layer_id,
+                        "Memory",
+                        properties,
+                        actor,
+                        Some(transaction.write_time()),
+                    )?;
                 }
 
                 // Dedup within the chunk so a repeated claim does not double-attach
@@ -504,7 +521,7 @@ fn enrich_chunks(
             counts.relations_extracted += result.relations.len() as u64;
 
             serve::persist_entities_relations_and_mentions(
-                stack,
+                &transaction,
                 layer_id,
                 &result.entities,
                 &result.relations,
@@ -515,7 +532,7 @@ fn enrich_chunks(
 
             // Anchor every fact (new and pre-existing) to this chunk: a fact already
             // asserted by another chunk gains a second live anchor here.
-            let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+            let layer = transaction.get_layer(layer_id).ok_or_else(|| CliError::Server {
                 reason: format!("layer missing from stack: {layer_id}"),
             })?;
             for fact_cid in &fact_cids {
@@ -532,7 +549,7 @@ fn enrich_chunks(
         // Old − New: drop the anchors this chunk no longer produces. Only the edge
         // is removed; a fact left with no live anchor is an orphan-prune candidate
         // retired separately by `gc`, never here.
-        let layer = stack.get_layer(layer_id).ok_or_else(|| CliError::Server {
+        let layer = transaction.get_layer(layer_id).ok_or_else(|| CliError::Server {
             reason: format!("layer missing from stack: {layer_id}"),
         })?;
         for stale in &old_anchors {
@@ -540,6 +557,8 @@ fn enrich_chunks(
                 counts.derived_from_removed += 1;
             }
         }
+
+        transaction.finish()?;
     }
 
     Ok(counts)
@@ -553,7 +572,7 @@ fn enrich_chunks(
 /// and `enrich_chunks` directly so its run-bound caps gate the whole run.
 pub(crate) fn enrich_layer(
     rt: &tokio::runtime::Runtime,
-    stack: &elastane_engine::LayerStack,
+    stack: &mut elastane_engine::LayerStack,
     layer_id: &str,
     extraction: Option<&dyn ExtractionProvider>,
     only_chunks: Option<&HashSet<String>>,
@@ -732,10 +751,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -765,6 +784,23 @@ mod tests {
             elastane_engine::source_chunks_of_fact(layer, &fact_cid).unwrap(),
             vec![chunk.to_owned()]
         );
+
+        // Contract: the node writes reach the timeline under the pass's actor, copied from the outbox after the
+        // commit. Nothing stays pending.
+        let timeline = stack
+            .existing_timeline()
+            .unwrap()
+            .expect("the pass created the timeline");
+        let created: Vec<String> = timeline
+            .query_actor(ENRICH_ACTOR, std::time::UNIX_EPOCH)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == elastane_timeline::ChangeAction::Create)
+            .map(|entry| entry.entity_id)
+            .collect();
+        assert_eq!(created.len(), 3, "the fact and its two entities: {created:?}");
+        assert!(created.contains(&fact_cid));
+        assert_eq!(elastane_engine::pending_outbox_count(layer).unwrap(), 0);
     }
 
     #[test]
@@ -782,10 +818,10 @@ mod tests {
         let stub = StubExtraction::new(ownership_result());
 
         {
-            let stack = build_stack(dir.path());
+            let mut stack = build_stack(dir.path());
             enrich_layer(
                 &rt,
-                &stack,
+                &mut stack,
                 "alice",
                 Some(&stub as &dyn ExtractionProvider),
                 None,
@@ -795,10 +831,10 @@ mod tests {
             .unwrap();
         }
 
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let second = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -832,10 +868,10 @@ mod tests {
         // First pass: the chunk asserts the Alice claim.
         {
             let stub = StubExtraction::new(ownership_result());
-            let stack = build_stack(dir.path());
+            let mut stack = build_stack(dir.path());
             enrich_layer(
                 &rt,
-                &stack,
+                &mut stack,
                 "alice",
                 Some(&stub as &dyn ExtractionProvider),
                 None,
@@ -847,11 +883,11 @@ mod tests {
 
         // Second pass over the same chunk now extracts a different claim, so the
         // old anchor is stale.
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let stub = StubExtraction::new(bob_result());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -903,10 +939,10 @@ mod tests {
         // Both chunks assert the same Alice claim: one fact, two anchors.
         {
             let stub = StubExtraction::new(ownership_result());
-            let stack = build_stack(dir.path());
+            let mut stack = build_stack(dir.path());
             enrich_layer(
                 &rt,
-                &stack,
+                &mut stack,
                 "alice",
                 Some(&stub as &dyn ExtractionProvider),
                 None,
@@ -918,13 +954,13 @@ mod tests {
 
         // Re-enrich only chunk_a with a different claim. chunk_a's Alice anchor is
         // stale; chunk_b still asserts it.
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let stub = StubExtraction::new(bob_result());
         let mut only = HashSet::new();
         only.insert(chunk_a.to_owned());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             Some(&only),
@@ -958,10 +994,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -992,10 +1028,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -1021,7 +1057,7 @@ mod tests {
             insert_doc_node(layer, doc_chunk, "Alice owns billing.");
             insert_doc_node(layer, wiki_chunk, "Alice owns billing, says the wiki.");
         }
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
 
         // The scan filter is the one the inline ingest enrichment passes: it names the chunks that run wrote.
         let named: HashSet<String> = [doc_chunk, wiki_chunk].into_iter().map(str::to_owned).collect();
@@ -1043,7 +1079,7 @@ mod tests {
         let stub = StubExtraction::new(ownership_result());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             Some(&named),
@@ -1077,12 +1113,12 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let mut only = HashSet::new();
         only.insert(chunk_a.to_owned());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             Some(&only),
@@ -1120,10 +1156,10 @@ mod tests {
         let rt = runtime();
         // The same claim is extracted from both chunks.
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let counts = enrich_layer(
             &rt,
-            &stack,
+            &mut stack,
             "alice",
             Some(&stub as &dyn ExtractionProvider),
             None,
@@ -1208,10 +1244,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let (projection, per_layer) = run_enrichment(
             &rt,
-            &stack,
+            &mut stack,
             &["alice".to_owned()],
             Some(&stub as &dyn ExtractionProvider),
             true,
@@ -1235,10 +1271,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let err = run_enrichment(
             &rt,
-            &stack,
+            &mut stack,
             &["alice".to_owned()],
             Some(&stub as &dyn ExtractionProvider),
             false,
@@ -1264,11 +1300,11 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         // Projected tokens are 3; a cap of 2 must trip.
         let err = run_enrichment(
             &rt,
-            &stack,
+            &mut stack,
             &["alice".to_owned()],
             Some(&stub as &dyn ExtractionProvider),
             false,
@@ -1294,10 +1330,10 @@ mod tests {
 
         let rt = runtime();
         let stub = StubExtraction::new(ownership_result());
-        let stack = build_stack(dir.path());
+        let mut stack = build_stack(dir.path());
         let (projection, per_layer) = run_enrichment(
             &rt,
-            &stack,
+            &mut stack,
             &["alice".to_owned()],
             Some(&stub as &dyn ExtractionProvider),
             false,

@@ -271,7 +271,8 @@ impl SyncPeer for LocalSyncPeer {
         self.manager.save_database_sync_cursor(cursor, reset)
     }
     fn retire_for_sync(&mut self, layer: &LayerId, id: &str, actor: &str) -> Result<bool> {
-        self.manager.retire_sync_node(layer, id, Some(actor))
+        self.manager
+            .retire_sync_node(layer, id, actor, crate::SyncRetirement::RemovalPass)
     }
     fn instance_id(&self) -> &str {
         &self.instance_id

@@ -467,6 +467,37 @@ mod tests {
         assert!(timeline.query_entity("wiki:page:p:section").unwrap().is_empty());
     }
 
+    /// Catches a writer whose after-image read failed and whose entry would still commit. A non-delete entry with no
+    /// after-image must fail the finish, and the data written beside it must roll back.
+    #[test]
+    fn a_non_delete_entry_with_no_after_image_fails_the_finish_and_commits_nothing() {
+        for action in [ChangeAction::Create, ChangeAction::Update] {
+            let (mut stack, timeline) = fixture();
+            let write = stack.begin_write("pages").unwrap();
+            let write_time = write.write_time();
+            write
+                .insert_node_at("pages", "Memory", properties("new"), "actor", Some(write_time))
+                .unwrap();
+            write.outbox.as_ref().unwrap().record(
+                write.get_layer("pages").unwrap(),
+                "actor",
+                action,
+                "wiki:page:p:other",
+                None,
+                None,
+                None,
+            );
+
+            let error = write.finish().unwrap_err();
+
+            assert!(error.to_string().contains("could not be read"), "{error}");
+            let layer = stack.get_layer("pages").unwrap();
+            assert!(layer.node_by_canonical_id("wiki:page:p:section").unwrap().is_none());
+            assert_eq!(pending_outbox_count(layer).unwrap(), 0);
+            assert!(timeline.query_entity("wiki:page:p:section").unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn committed_outbox_entries_copy_once_with_the_original_actor_and_timestamp() {
         let (mut stack, timeline) = fixture();

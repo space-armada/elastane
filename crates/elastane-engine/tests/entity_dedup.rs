@@ -173,7 +173,7 @@ impl EmbeddingProvider for DirectedProvider {
     }
 }
 
-async fn run(stack: &LayerStack, config: &DedupConfig) -> elastane_engine::DedupLayerResult {
+async fn run(stack: &mut LayerStack, config: &DedupConfig) -> elastane_engine::DedupLayerResult {
     dedup_layer(stack, LAYER, &DirectedProvider, config, None)
         .await
         .unwrap()
@@ -181,11 +181,11 @@ async fn run(stack: &LayerStack, config: &DedupConfig) -> elastane_engine::Dedup
 
 #[tokio::test]
 async fn fuzzy_auto_merge_collapses_near_duplicate() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:pg", "Postgres", "Technology");
     insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
 
-    let result = run(&stack, &DedupConfig::default()).await;
+    let result = run(&mut stack, &DedupConfig::default()).await;
 
     assert_eq!(result.merges_applied, 1);
     assert_eq!(result.entities_embedded, 2);
@@ -201,17 +201,41 @@ async fn fuzzy_auto_merge_collapses_near_duplicate() {
             .any(|(ty, t)| ty == MERGED_FROM_EDGE_TYPE && t == loser),
         "survivor records MERGED_FROM to loser"
     );
+
+    // Contract: the sweep's merge reaches the timeline under the sweep's actor. The loser's Delete and the
+    // survivor's MERGED_FROM Update commit with the merge and are copied afterwards, so none stays pending and
+    // none is judged late.
+    let timeline = stack
+        .existing_timeline()
+        .unwrap()
+        .expect("the sweep recorded into a timeline");
+    let entries = timeline
+        .query_actor(elastane_engine::entity_dedup::DEDUP_ACTOR, std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.entity_id == loser && e.action == elastane_timeline::ChangeAction::Delete),
+        "the loser's retirement is recorded: {entries:?}"
+    );
+    assert!(
+        timeline
+            .query_actor("outbox-recovery", std::time::UNIX_EPOCH)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(elastane_engine::pending_outbox_count(layer(&stack)).unwrap(), 0);
 }
 
 #[tokio::test]
 async fn semantic_auto_merge_collapses_overlap_free_pair() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Fuzzy-dissimilar names that both fall in the same semantic angle bucket, so
     // only the semantic tier flags them.
     insert_entity(&stack, "e:a", "the datastore", "Concept");
     insert_entity(&stack, "e:b", "primary record keeper", "Concept");
 
-    let result = run(&stack, &DedupConfig::default()).await;
+    let result = run(&mut stack, &DedupConfig::default()).await;
 
     assert_eq!(result.fuzzy_auto_merges, 0, "names do not fuzzy-match");
     assert_eq!(result.semantic_auto_merges, 1);
@@ -221,7 +245,7 @@ async fn semantic_auto_merge_collapses_overlap_free_pair() {
 
 #[tokio::test]
 async fn semantic_review_band_records_possible_duplicate_edge() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:pg", "Postgres", "Technology");
     // Fuzzy-dissimilar name; the mention body carries the `postgres`+`variant`
     // keywords that land the resolution embedding in the semantic review band.
@@ -229,7 +253,7 @@ async fn semantic_review_band_records_possible_duplicate_edge() {
     insert_fact(&stack, "f:1", "postgres variant internal details");
     mention(&stack, "f:1", "e:store");
 
-    let result = run(&stack, &DedupConfig::default()).await;
+    let result = run(&mut stack, &DedupConfig::default()).await;
 
     assert_eq!(result.merges_applied, 0, "review band does not merge");
     assert_eq!(result.review_edges_written, 1);
@@ -242,19 +266,19 @@ async fn semantic_review_band_records_possible_duplicate_edge() {
 
 #[tokio::test]
 async fn rejected_pair_is_not_re_flagged_by_the_sweep() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:pg", "Postgres", "Technology");
     insert_entity(&stack, "e:store", "Storage engine", "Technology");
     insert_fact(&stack, "f:1", "postgres variant internal details");
     mention(&stack, "f:1", "e:store");
 
     // First sweep flags the review-band pair.
-    let first = run(&stack, &DedupConfig::default()).await;
+    let first = run(&mut stack, &DedupConfig::default()).await;
     assert_eq!(first.review_edges_written, 1);
 
     // An operator rejects it, then a second sweep must not re-flag it.
     elastane_engine::reject_duplicate(&stack, LAYER, "e:pg", "e:store", "test").unwrap();
-    let second = run(&stack, &DedupConfig::default()).await;
+    let second = run(&mut stack, &DedupConfig::default()).await;
     assert_eq!(second.review_edges_written, 0, "the rejected pair is suppressed");
     assert_eq!(
         possible_duplicate_method(&stack, "e:pg", "e:store"),
@@ -265,12 +289,12 @@ async fn rejected_pair_is_not_re_flagged_by_the_sweep() {
 
 #[tokio::test]
 async fn chain_of_duplicates_collapses_onto_one_survivor() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:1", "kubernetes", "Technology");
     insert_entity(&stack, "e:2", "kubernetesx", "Technology");
     insert_entity(&stack, "e:3", "kubernetesy", "Technology");
 
-    let result = run(&stack, &DedupConfig::default()).await;
+    let result = run(&mut stack, &DedupConfig::default()).await;
 
     // Three mutually-merging pairs collapse to a single survivor: the first merge
     // retires a node, and the remaining candidates remap through the chain rather
@@ -281,7 +305,7 @@ async fn chain_of_duplicates_collapses_onto_one_survivor() {
 
 #[tokio::test]
 async fn dry_run_previews_without_merging_but_still_embeds() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:pg", "Postgres", "Technology");
     insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
 
@@ -289,7 +313,7 @@ async fn dry_run_previews_without_merging_but_still_embeds() {
         dry_run: true,
         ..DedupConfig::default()
     };
-    let result = run(&stack, &config).await;
+    let result = run(&mut stack, &config).await;
 
     assert!(result.dry_run);
     assert!(result.merges_planned >= 1);
@@ -308,7 +332,7 @@ async fn dry_run_previews_without_merging_but_still_embeds() {
 
 #[tokio::test]
 async fn fails_loudly_when_fuzzy_budget_exceeded() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:1", "alpha", "Technology");
     insert_entity(&stack, "e:2", "beta", "Technology");
     insert_entity(&stack, "e:3", "gamma", "Technology");
@@ -320,7 +344,7 @@ async fn fails_loudly_when_fuzzy_budget_exceeded() {
         },
         ..DedupConfig::default()
     };
-    let err = dedup_layer(&stack, LAYER, &DirectedProvider, &config, None)
+    let err = dedup_layer(&mut stack, LAYER, &DirectedProvider, &config, None)
         .await
         .unwrap_err();
 
@@ -334,14 +358,14 @@ async fn fails_loudly_when_fuzzy_budget_exceeded() {
 
 #[tokio::test]
 async fn second_run_is_idempotent() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_entity(&stack, "e:pg", "Postgres", "Technology");
     insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
 
-    let first = run(&stack, &DedupConfig::default()).await;
+    let first = run(&mut stack, &DedupConfig::default()).await;
     assert_eq!(first.merges_applied, 1);
 
-    let second = run(&stack, &DedupConfig::default()).await;
+    let second = run(&mut stack, &DedupConfig::default()).await;
     assert_eq!(second.merges_applied, 0, "nothing new to merge");
     assert_eq!(second.review_edges_written, 0);
     assert_eq!(live_entity_count(&stack), 1);
@@ -412,10 +436,10 @@ mod metrics_tests {
     fn apply_sweep_emits_counters_with_expected_labels() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 insert_entity(&stack, "e:pg", "Postgres", "Technology");
                 insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
-                dedup_layer(&stack, LAYER, &DirectedProvider, &DedupConfig::default(), None)
+                dedup_layer(&mut stack, LAYER, &DirectedProvider, &DedupConfig::default(), None)
                     .await
                     .unwrap();
             });
@@ -476,14 +500,14 @@ mod metrics_tests {
     fn dry_run_sweep_labels_mode_as_preview() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 insert_entity(&stack, "e:pg", "Postgres", "Technology");
                 insert_entity(&stack, "e:pgsql", "PostgreSQL", "Technology");
                 let config = DedupConfig {
                     dry_run: true,
                     ..DedupConfig::default()
                 };
-                dedup_layer(&stack, LAYER, &DirectedProvider, &config, None)
+                dedup_layer(&mut stack, LAYER, &DirectedProvider, &config, None)
                     .await
                     .unwrap();
             });
@@ -521,10 +545,10 @@ mod metrics_tests {
     fn failed_sweep_emits_error_outcome_and_no_work_counters() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 // Layer not added to the stack — sweep errors out before any work.
                 let err = dedup_layer(
-                    &stack,
+                    &mut stack,
                     "missing-layer",
                     &DirectedProvider,
                     &DedupConfig::default(),

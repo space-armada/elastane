@@ -159,6 +159,11 @@ struct Planned {
 ///
 /// Propagates [`Error::FuzzyBudgetExceeded`] loudly (before any mutation) when a
 /// type's brute-force comparison count exceeds the configured cap.
+///
+/// Merges and review edges commit in bounded transactions on the layer.
+///
+/// The resolution embeddings are written through an unaudited view of `stack`. A vector value is exempt from the
+/// audit, and the embedding calls are slow, so they never run inside a layer transaction.
 #[tracing::instrument(
     level = "info",
     skip_all,
@@ -166,7 +171,7 @@ struct Planned {
     fields(layer_id, feature = "entity-resolution")
 )]
 pub async fn dedup_layer(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     provider: &dyn EmbeddingProvider,
     config: &DedupConfig,
@@ -178,7 +183,7 @@ pub async fn dedup_layer(
 }
 
 async fn dedup_layer_inner(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     provider: &dyn EmbeddingProvider,
     config: &DedupConfig,
@@ -189,13 +194,22 @@ async fn dedup_layer_inner(
     })?;
     let layer_id_typed = layer.id().clone();
 
+    // Unaudited: the sweep's embedding writes are vector values and their config stamp, which every write recomputes.
+    // A fed entry would push this database's vectors to a sync target that holds another model's.
+    let embedding_stack = stack.unaudited_view();
+    let embedding_layer = embedding_stack
+        .get_layer(layer_id)
+        .ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+
     // Fuzzy first and read-only, so a pathological set fails loudly before the
     // sweep mints a single embedding or moves a single edge.
     let fuzzy = fuzzy_scan_layer(stack, layer_id, &config.fuzzy)?;
 
     // The resolution embedding is an inert sidecar on its own index, so it is
     // generated even in a dry run to make semantic candidates previewable.
-    let embed = generate_resolution_embeddings(layer, provider, &config.embedding, progress).await?;
+    let embed = generate_resolution_embeddings(embedding_layer, provider, &config.embedding, progress).await?;
 
     let semantic = semantic_scan_layer(stack, layer_id, &config.semantic)?;
 
@@ -284,30 +298,32 @@ async fn dedup_layer_inner(
     // naming an absorbed node acts on the live survivor instead.
     let mut merged_into: HashMap<String, String> = HashMap::new();
     let mut merges_applied = 0u64;
-    for p in &merges {
+    stack.write_in_chunks(layer_id, &merges, |chunk_stack, _write_time, p| {
         let a = resolve(&merged_into, &p.high);
         let b = resolve(&merged_into, &p.low);
         if a == b {
-            continue;
+            return Ok(());
         }
-        let outcome = merge_entities(stack, layer_id, &a, &b, DEDUP_ACTOR)?;
+        let outcome = merge_entities(chunk_stack, layer_id, &a, &b, DEDUP_ACTOR)?;
         merged_into.insert(outcome.loser_canonical_id, outcome.survivor_canonical_id);
         merges_applied += 1;
-    }
+        Ok(())
+    })?;
 
     let mut review_edges_written = 0u64;
-    for p in &reviews {
+    stack.write_in_chunks(layer_id, &reviews, |chunk_stack, _write_time, p| {
         let a = resolve(&merged_into, &p.high);
         let b = resolve(&merged_into, &p.low);
         // The pair collapsed into one node, so it is no longer a possible
         // duplicate; skip it.
         if a == b {
-            continue;
+            return Ok(());
         }
-        if record_possible_duplicate(stack, layer_id, &a, &b, p.score, p.method, DEDUP_ACTOR)? {
+        if record_possible_duplicate(chunk_stack, layer_id, &a, &b, p.score, p.method, DEDUP_ACTOR)? {
             review_edges_written += 1;
         }
-    }
+        Ok(())
+    })?;
 
     Ok(DedupLayerResult {
         layer_id: layer_id_typed,

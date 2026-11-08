@@ -9,13 +9,13 @@ use rayon::prelude::*;
 
 use elastane_core::{
     AgreementGroup, CERTIFICATION_CERTIFIED_AT, CERTIFICATION_CERTIFIED_BY, CERTIFICATION_FINGERPRINT,
-    CERTIFICATION_REF, CascadeMaterializationResult, Certification, ConflictPolicy, ConflictReport, ConflictResolver,
-    ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer, ContextTree, CrossLayerFusionExplain,
-    DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, HitClassification, HitExplain, ImportMetadata,
-    ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult, MaterializationStrategy, MetadataFilter,
-    NEVER_CARRIED_KEYS, NodeInstance, PerLayerFusion, Priority, Provenance, RankedHit, RankingPolicy,
-    RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName, content_fingerprint,
-    decompose_fusion_contributions, is_page_owned_id, page_key_of,
+    CERTIFICATION_RECOVERY_ACTOR, CERTIFICATION_REF, CascadeMaterializationResult, Certification, ConflictPolicy,
+    ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision, ContentSynthesizer,
+    ContextTree, CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy,
+    HitClassification, HitExplain, ImportMetadata, ImportResult, Layer, LayerId, LayeredEntity, LayeredQueryResult,
+    MaterializationStrategy, MetadataFilter, NEVER_CARRIED_KEYS, NodeInstance, PerLayerFusion, Priority, Provenance,
+    RankedHit, RankingPolicy, RematerializationOutcome, SearchHit, SearchRequest, TierConfigMap, TierName,
+    content_fingerprint, decompose_fusion_contributions, is_page_owned_id, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
 use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, EntryOperator, Timeline, WriteProvenance};
@@ -145,7 +145,10 @@ pub struct LayerStack {
     context_tree: Option<ContextTree>,
     /// Guards against re-entrant materialization at the same tier.
     /// Key is `(canonical_id, tier_name)`.
-    materialization_guards: Mutex<HashSet<(String, String)>>,
+    ///
+    /// A write transaction shares its owner's set. A cascade writes one tier per transaction, so a set of its own
+    /// would forget the guards the cascade holds.
+    materialization_guards: Arc<Mutex<HashSet<(String, String)>>>,
 }
 
 /// A committed write whose audit entries could not be copied to the timeline.
@@ -210,6 +213,13 @@ impl AuditMode {
     }
 }
 
+/// How one rematerialization step ended.
+enum TierStep {
+    Materialized(Box<(ConsensusDecision, ImportResult)>),
+    NoQuorum,
+    GuardHeld,
+}
+
 /// Direction of a cross-layer transfer.
 #[derive(Clone, Copy)]
 enum TransferDirection {
@@ -266,7 +276,7 @@ impl LayerStack {
             tier_configs: TierConfigMap::new(),
             layer_tier_map: HashMap::new(),
             context_tree: None,
-            materialization_guards: Mutex::new(HashSet::new()),
+            materialization_guards: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -333,7 +343,7 @@ impl LayerStack {
             tier_configs: self.tier_configs.clone(),
             layer_tier_map: self.layer_tier_map.clone(),
             context_tree: self.context_tree.clone(),
-            materialization_guards: Mutex::new(HashSet::new()),
+            materialization_guards: Arc::clone(&self.materialization_guards),
         };
         Ok(crate::LayerStackWrite {
             stack,
@@ -506,8 +516,33 @@ impl LayerStack {
         self.conflict_policy = policy;
     }
 
-    /// Sets the timeline for recording changelog entries during transfers.
-    pub fn set_timeline(&mut self, timeline: Arc<Timeline>) {
+    /// Creates an empty stack in the given audit mode that records into a timeline the caller already holds.
+    ///
+    /// The database manager builds every production stack and attaches its own timeline source, so no production
+    /// caller needs this. Hand-built stacks in tests use it when they must name the audit mode or share a particular
+    /// timeline, such as an audit-only stack or a fault-injected one. A test that needs neither uses
+    /// [`Self::in_memory_audited`].
+    #[doc(hidden)]
+    pub fn with_timeline(audit_mode: AuditMode, timeline: Arc<Timeline>) -> Self {
+        let mut stack = Self::with_audit_mode(audit_mode);
+        stack.set_timeline(timeline);
+        stack
+    }
+
+    /// A view of this stack over the same layers that records nothing.
+    ///
+    /// This is the declared form of an exempt write that runs beside an audited writer, such as resolution embeddings,
+    /// whose vector values are exempt from the audit. The view shares the layers, so it must not write a layer while a
+    /// write transaction of this stack is open on it.
+    pub(crate) fn unaudited_view(&self) -> Self {
+        let mut view = Self::with_audit_mode(AuditMode::Unaudited);
+        view.layers = self.layers.clone();
+        view.layer_tier_map = self.layer_tier_map.clone();
+        view
+    }
+
+    /// Attaches a ready timeline to a stack built inside this crate.
+    pub(crate) fn set_timeline(&mut self, timeline: Arc<Timeline>) {
         self.timeline = Some(timeline);
     }
 
@@ -645,6 +680,43 @@ impl LayerStack {
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
         })?;
         Ok(inserted)
+    }
+
+    /// Imports an exported subgraph into `layer_id` and records a Create, or an Update when the layer already holds a
+    /// live copy.
+    ///
+    /// The layer's own import decides which keys the copy carries, so the rule that copies re-derive trust keys is
+    /// unchanged. The entry is the fed form under `actor`. A binding decree in a higher layer is not consulted, as
+    /// before.
+    pub fn import_subgraph_recorded(
+        &self,
+        layer_id: &str,
+        subgraph: &elastane_core::Subgraph,
+        metadata: &ImportMetadata,
+        actor: &str,
+    ) -> Result<ImportResult> {
+        let layer = self.writable_layer(layer_id, "import")?;
+        let canonical_id = subgraph.canonical_id.as_str();
+
+        let before = if layer.node_by_canonical_id(canonical_id)?.is_some() {
+            serde_json::to_value(&layer.export_subgraph(canonical_id)?.properties).ok()
+        } else {
+            None
+        };
+        let action = if before.is_some() {
+            ChangeAction::Update
+        } else {
+            ChangeAction::Create
+        };
+
+        let result = layer.import_subgraph(subgraph, metadata)?;
+        self.record_timeline_entry(actor, layer.id(), action, canonical_id, before, || {
+            layer
+                .export_subgraph(canonical_id)
+                .ok()
+                .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+        })?;
+        Ok(result)
     }
 
     /// Inserts a node when absent or replaces it when present, returning the
@@ -1157,6 +1229,40 @@ impl LayerStack {
     where
         F: FnOnce() -> Option<serde_json::Value>,
     {
+        self.record_entry_with(
+            actor,
+            layer_id,
+            action,
+            entity_id,
+            before,
+            after,
+            self.write_provenance.clone(),
+            false,
+        )
+    }
+
+    /// As [`Self::record_timeline_entry`], with the provenance the entry carries given.
+    ///
+    /// The transfer family records system-autonomous entries that carry no grant provenance, whatever the stack holds.
+    ///
+    /// `force_audit_only` files the entry in the audit-only form whatever the stack's mode. That is the per-call form
+    /// for a write inside a fed transaction that the change feed must not serve. Only a named method that serves one
+    /// write kind passes it.
+    #[allow(clippy::too_many_arguments)]
+    fn record_entry_with<F>(
+        &self,
+        actor: &str,
+        layer_id: &LayerId,
+        action: ChangeAction,
+        entity_id: &str,
+        before: Option<serde_json::Value>,
+        after: F,
+        provenance: Option<WriteProvenance>,
+        force_audit_only: bool,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Option<serde_json::Value>,
+    {
         if let Some(transaction_layer) = &self.transaction_layer
             && transaction_layer != layer_id.as_str()
         {
@@ -1168,17 +1274,14 @@ impl LayerStack {
         if self.audit_mode == AuditMode::Unaudited {
             return Ok(());
         }
+        let audit_only = force_audit_only || self.audit_mode == AuditMode::AuditOnly;
         if let Some(sink) = &self.outbox {
             let layer = self.get_layer(&sink.layer_id).expect("outbox target exists");
-            sink.record(
-                layer,
-                actor,
-                action,
-                entity_id,
-                before,
-                after(),
-                self.write_provenance.clone(),
-            );
+            if force_audit_only {
+                sink.record_as(true, layer, actor, action, entity_id, before, after(), provenance);
+            } else {
+                sink.record(layer, actor, action, entity_id, before, after(), provenance);
+            }
             return Ok(());
         }
         let Some(timeline) = self.timeline_to_record()? else {
@@ -1190,7 +1293,7 @@ impl LayerStack {
         };
         if let Err(e) = timeline.record_entry(&ChangelogEntry {
             operator: self.operator.clone(),
-            audit_only: self.audit_mode == AuditMode::AuditOnly,
+            audit_only,
             outbox_key: None,
             id: 0,
             timestamp: SystemTime::now(),
@@ -1201,22 +1304,40 @@ impl LayerStack {
             entity_id: entity_id.to_owned(),
             before,
             after: after(),
-            provenance: self.write_provenance.clone(),
+            provenance,
         }) {
             warn!(error = %e, "failed to record changelog entry");
         }
         Ok(())
     }
 
-    /// The timeline a writer that records straight to the timeline, outside any outbox, writes to.
+    /// Records the entry of a transfer-family write into `target`, reading the after-image through the same layer.
     ///
-    /// It is `None` when the stack records nothing or holds no timeline. It creates the timeline file when the stack
-    /// holds only the source.
-    fn direct_timeline(&self) -> Result<Option<Arc<Timeline>>> {
-        if self.audit_mode == AuditMode::Unaudited {
-            return Ok(None);
-        }
-        self.timeline_to_record()
+    /// Inside a transaction `target` is the transaction's layer, so the after-image comes from its session. The entry
+    /// carries no grant provenance. A failed read of the after-image fails the transaction.
+    fn record_transfer(
+        &self,
+        target: &dyn Layer,
+        actor: &str,
+        action: ChangeAction,
+        canonical_id: &str,
+        before: Option<serde_json::Value>,
+    ) -> Result<()> {
+        self.record_entry_with(
+            actor,
+            target.id(),
+            action,
+            canonical_id,
+            before,
+            || {
+                target
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+            None,
+            false,
+        )
     }
 
     /// Evaluates quorum consensus for a single `canonical_id` across all
@@ -1297,7 +1418,7 @@ impl LayerStack {
     /// [`ImportResult`] that includes any edges dropped because their targets
     /// did not exist in the destination layer.
     pub fn promote(
-        &self,
+        &mut self,
         canonical_id: &str,
         source_layer_id: &str,
         target_layer_id: &str,
@@ -1319,7 +1440,7 @@ impl LayerStack {
     /// [`ImportResult`] that includes any edges dropped because their targets
     /// did not exist in the destination layer.
     pub fn demote(
-        &self,
+        &mut self,
         canonical_id: &str,
         source_layer_id: &str,
         target_layer_id: &str,
@@ -1344,7 +1465,7 @@ impl LayerStack {
     /// The promoted node's provenance includes `_provenance_agreeing_layers`
     /// and `_provenance_dissenting_layers` for auditability.
     pub fn promote_by_consensus(
-        &self,
+        &mut self,
         canonical_id: &str,
         shared_layer_id: &str,
         config: ConsensusConfig,
@@ -1355,6 +1476,24 @@ impl LayerStack {
         if !decision.quorum_met {
             return Ok(None);
         }
+
+        let write = self.begin_write(shared_layer_id)?;
+        let result = write.promote_decided(canonical_id, shared_layer_id, &decision, actor)?;
+        write.finish()?;
+        Ok(Some((decision, result)))
+    }
+
+    /// Imports the winning version of a decided consensus into `target_layer_id` and records the promotion.
+    ///
+    /// The caller owns the target's write transaction. The source is read from the committed layer.
+    fn promote_decided(
+        &self,
+        canonical_id: &str,
+        target_layer_id: &str,
+        decision: &ConsensusDecision,
+        actor: &str,
+    ) -> Result<ImportResult> {
+        let target = self.writable_layer(target_layer_id, "promote by consensus")?;
 
         let source_layer_id = decision
             .agreeing_layers
@@ -1367,9 +1506,6 @@ impl LayerStack {
             .ok_or_else(|| Error::LayerNotFound {
                 id: source_layer_id.as_str().to_owned(),
             })?;
-        let target = self.layers.get(shared_layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: shared_layer_id.to_owned(),
-        })?;
 
         let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
             elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
@@ -1399,35 +1535,18 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(timeline) = self.direct_timeline()? {
-            let before = serde_json::to_value(&subgraph.properties).ok();
-            let after = target
-                .export_subgraph(canonical_id)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-
-            let action = ChangeAction::ConsensusPromote {
+        self.record_transfer(
+            target.as_ref(),
+            actor,
+            ChangeAction::ConsensusPromote {
                 from: source.id().clone(),
                 to: target.id().clone(),
-            };
+            },
+            canonical_id,
+            serde_json::to_value(&subgraph.properties).ok(),
+        )?;
 
-            if let Err(e) = timeline.record(
-                actor,
-                target.id(),
-                action,
-                EntityKind::Node,
-                canonical_id,
-                before,
-                after,
-                // System-autonomous transfer (promote/demote/materialize/
-                // internalize); no explicit grant authorized it.
-                None,
-            ) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
-        }
-
-        Ok(Some((decision, result)))
+        Ok(result)
     }
 
     // ── Tier-aware consensus methods ──────────────────────────────
@@ -1462,7 +1581,7 @@ impl LayerStack {
     /// Promotes a node by consensus using the threshold configured for the
     /// given tier.
     pub fn promote_by_consensus_for_tier(
-        &self,
+        &mut self,
         canonical_id: &str,
         shared_layer_id: &str,
         tier: &TierName,
@@ -1666,7 +1785,7 @@ impl LayerStack {
     /// [`resolve_materialization_target`](Self::resolve_materialization_target).
     /// Returns an error if the agreeing layers have no shared ancestor.
     pub fn promote_by_consensus_in_context(
-        &self,
+        &mut self,
         canonical_id: &str,
         trigger_layer_id: &str,
         config: ConsensusConfig,
@@ -1680,87 +1799,16 @@ impl LayerStack {
 
         let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
 
-        let source_layer_id = decision
-            .agreeing_layers
-            .first()
-            .expect("quorum_met requires at least one agreeing layer");
-
-        let source = self
-            .layers
-            .get(source_layer_id.as_str())
-            .ok_or_else(|| Error::LayerNotFound {
-                id: source_layer_id.as_str().to_owned(),
-            })?;
-        let target = self
-            .layers
-            .get(target_lid.as_str())
-            .ok_or_else(|| Error::LayerNotFound {
-                id: target_lid.as_str().to_owned(),
-            })?;
-
-        let subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
-            elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
-                canonical_id: canonical_id.to_owned(),
-                layer_id: source_layer_id.as_str().to_owned(),
-            },
-            other => Error::Core(other),
-        })?;
-
-        let now_millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_millis() as i64;
-
-        let mut provenance = Provenance::new(source.id().clone(), actor, now_millis);
-        provenance.promoted_from = Some(source.id().clone());
-        provenance.promoted_by = Some(actor.to_owned());
-        provenance.transferred_at = Some(now_millis);
-        provenance.agreeing_layers = decision.agreeing_layers.clone();
-        provenance.dissenting_layers = decision.dissenting_layers.clone();
-
-        let result = target.import_subgraph(
-            &subgraph,
-            &ImportMetadata {
-                provenance: Some(provenance),
-                sync: None,
-            },
-        )?;
-
-        if let Some(timeline) = self.direct_timeline()? {
-            let before = serde_json::to_value(&subgraph.properties).ok();
-            let after = target
-                .export_subgraph(canonical_id)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-
-            let action = ChangeAction::ConsensusPromote {
-                from: source.id().clone(),
-                to: target.id().clone(),
-            };
-
-            if let Err(e) = timeline.record(
-                actor,
-                target.id(),
-                action,
-                EntityKind::Node,
-                canonical_id,
-                before,
-                after,
-                // System-autonomous transfer (promote/demote/materialize/
-                // internalize); no explicit grant authorized it.
-                None,
-            ) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
-        }
-
+        let write = self.begin_write(target_lid.as_str())?;
+        let result = write.promote_decided(canonical_id, target_lid.as_str(), &decision, actor)?;
+        write.finish()?;
         Ok(Some((decision, result)))
     }
 
     /// Promotes by context-scoped consensus using the threshold configured for
     /// the trigger layer's tier.
     pub fn promote_by_consensus_in_context_for_tier(
-        &self,
+        &mut self,
         canonical_id: &str,
         trigger_layer_id: &str,
         actor: &str,
@@ -1797,7 +1845,7 @@ impl LayerStack {
     ///
     /// Returns `Ok(None)` when quorum is not met or the guard is already held.
     pub fn materialize_by_consensus(
-        &self,
+        &mut self,
         canonical_id: &str,
         trigger_layer_id: &str,
         actor: &str,
@@ -1821,7 +1869,7 @@ impl LayerStack {
     /// Returns `Ok(None)` when the gate is closed, quorum is not met, or the
     /// guard is already held.
     pub fn auto_materialize_on_write(
-        &self,
+        &mut self,
         canonical_id: &str,
         trigger_layer_id: &str,
         actor: &str,
@@ -1847,7 +1895,7 @@ impl LayerStack {
     /// gated by the destination tier's `auto_materialize` control; otherwise the
     /// gate is ignored and every step runs (the manual path).
     fn materialize_by_consensus_inner(
-        &self,
+        &mut self,
         canonical_id: &str,
         trigger_layer_id: &str,
         actor: &str,
@@ -1867,52 +1915,28 @@ impl LayerStack {
             return Err(refusal);
         }
 
-        let tree = self.require_context_tree()?;
+        // Each tier is its own transaction, so the walk reads the tree and the tier configuration from copies.
+        let tree = self.require_context_tree()?.clone();
         let trigger_lid = LayerId::new(trigger_layer_id)?;
 
         // Gate the initial step on the destination (parent) tier before running
         // any consensus scan, so the default-off path stays cheap.
-        if honor_auto_gate && !self.auto_gate_open(tree, &trigger_lid)? {
+        if honor_auto_gate && !self.auto_gate_open(&tree, &trigger_lid)? {
             return Ok(None);
         }
 
-        let tier = tree.tier_of(&trigger_lid)?;
-        let tier_config = self.tier_configs.get(tier);
-        let config = tier_config.to_consensus_config();
+        let config = self.tier_configs.get(tree.tier_of(&trigger_lid)?).to_consensus_config();
 
         let decision = self.evaluate_consensus_in_context(canonical_id, trigger_layer_id, config)?;
         if !decision.quorum_met {
             return Ok(None);
         }
 
-        // Re-entrancy guard: prevent same-tier re-triggering.
-        let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
-        {
-            let mut guards = self.materialization_guards.lock().unwrap();
-            if !guards.insert(guard_key.clone()) {
-                return Ok(None);
-            }
-        }
-
-        let result = self.do_materialize(
-            canonical_id,
-            &decision,
-            tier_config.materialization_strategy,
-            synthesizer,
-            actor,
-            &HashMap::new(),
-        );
-
-        // Always release the guard.
-        {
-            let mut guards = self.materialization_guards.lock().unwrap();
-            guards.remove(&guard_key);
-        }
-
-        let (first_decision, first_import) = match result? {
-            Some(pair) => pair,
-            None => return Ok(None),
-        };
+        let (first_decision, first_import) =
+            match self.materialize_tier(canonical_id, &tree, &trigger_lid, &decision, synthesizer, actor)? {
+                Some(pair) => pair,
+                None => return Ok(None),
+            };
 
         let mut tiers = vec![(first_decision.clone(), first_import)];
         let mut current_trigger = self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
@@ -1926,13 +1950,14 @@ impl LayerStack {
             }
 
             // Gate this cascade step on the tier it would promote into.
-            if honor_auto_gate && !self.auto_gate_open(tree, &current_trigger)? {
+            if honor_auto_gate && !self.auto_gate_open(&tree, &current_trigger)? {
                 break;
             }
 
-            let cascade_tier = tree.tier_of(&current_trigger)?;
-            let cascade_tier_config = self.tier_configs.get(cascade_tier);
-            let cascade_config = cascade_tier_config.to_consensus_config();
+            let cascade_config = self
+                .tier_configs
+                .get(tree.tier_of(&current_trigger)?)
+                .to_consensus_config();
 
             let cascade_decision =
                 self.evaluate_consensus_in_context(canonical_id, current_trigger.as_str(), cascade_config)?;
@@ -1940,30 +1965,14 @@ impl LayerStack {
                 break;
             }
 
-            // Acquire tier-aware re-entrancy guard for this cascade tier.
-            let cascade_guard_key = (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
-            {
-                let mut guards = self.materialization_guards.lock().unwrap();
-                if !guards.insert(cascade_guard_key.clone()) {
-                    break;
-                }
-            }
-
-            let cascade_result = self.do_materialize(
+            match self.materialize_tier(
                 canonical_id,
+                &tree,
+                &current_trigger,
                 &cascade_decision,
-                cascade_tier_config.materialization_strategy,
                 synthesizer,
                 actor,
-                &HashMap::new(),
-            );
-
-            {
-                let mut guards = self.materialization_guards.lock().unwrap();
-                guards.remove(&cascade_guard_key);
-            }
-
-            match cascade_result? {
+            )? {
                 Some((dec, imp)) => {
                     let next_target = self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
                     tiers.push((dec, imp));
@@ -1976,8 +1985,62 @@ impl LayerStack {
         Ok(Some(CascadeMaterializationResult { tiers }))
     }
 
+    /// Materializes one tier's decision in a transaction on the tier's target layer.
+    ///
+    /// Returns `None` when the tier's re-entrancy guard is already held.
+    fn materialize_tier(
+        &mut self,
+        canonical_id: &str,
+        tree: &ContextTree,
+        trigger: &LayerId,
+        decision: &ConsensusDecision,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+        actor: &str,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let tier = tree.tier_of(trigger)?.clone();
+        let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
+
+        let write = self.begin_write(target_lid.as_str())?;
+        let outcome = write.guarded_materialize(canonical_id, &tier, decision, synthesizer, actor, &HashMap::new())?;
+        write.finish()?;
+        Ok(outcome)
+    }
+
+    /// Takes the tier's re-entrancy guard, materializes, and releases the guard however the materialization ends.
+    ///
+    /// Returns `None` when another materialization of the same ID already holds the guard at this tier.
+    fn guarded_materialize(
+        &self,
+        canonical_id: &str,
+        tier: &TierName,
+        decision: &ConsensusDecision,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+        actor: &str,
+        preserved_certification: &HashMap<String, Value>,
+    ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
+        let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
+        if !self.materialization_guards.lock().unwrap().insert(guard_key.clone()) {
+            return Ok(None);
+        }
+
+        let strategy = self.tier_configs.get(tier).materialization_strategy;
+        let result = self.do_materialize(
+            canonical_id,
+            decision,
+            strategy,
+            synthesizer,
+            actor,
+            preserved_certification,
+        );
+
+        self.materialization_guards.lock().unwrap().remove(&guard_key);
+        result
+    }
+
     /// Internal helper that performs the actual materialization after consensus
     /// has been confirmed and the re-entrancy guard acquired.
+    ///
+    /// It writes the target through the caller's write transaction on that layer.
     fn do_materialize(
         &self,
         canonical_id: &str,
@@ -1989,6 +2052,7 @@ impl LayerStack {
     ) -> Result<Option<(ConsensusDecision, ImportResult)>> {
         ensure_not_page_owned(canonical_id)?;
         let target_lid = self.resolve_materialization_target(canonical_id, &decision.agreeing_layers)?;
+        self.writable_layer(target_lid.as_str(), "materialize")?;
 
         // Build the subgraph content based on strategy.
         let mut subgraph = match strategy {
@@ -2070,35 +2134,27 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(timeline) = self.direct_timeline()? {
-            let before = serde_json::to_value(&subgraph.properties).ok();
-            let after = target
-                .export_subgraph(canonical_id)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-
-            let action = ChangeAction::Materialize {
+        self.record_transfer(
+            target.as_ref(),
+            actor,
+            ChangeAction::Materialize {
                 sources: decision.agreeing_layers.clone(),
                 target: target.id().clone(),
-            };
-
-            if let Err(e) = timeline.record(
-                actor,
-                target.id(),
-                action,
-                EntityKind::Node,
-                canonical_id,
-                before,
-                after,
-                // System-autonomous transfer (promote/demote/materialize/
-                // internalize); no explicit grant authorized it.
-                None,
-            ) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
-        }
+            },
+            canonical_id,
+            serde_json::to_value(&subgraph.properties).ok(),
+        )?;
 
         Ok(Some((decision.clone(), import_result)))
+    }
+
+    /// Retires the materialized copy of `canonical_id` in `layer_id` and records a Delete.
+    ///
+    /// Rematerialization retires a stale copy even when no new copy follows: when consensus broke, when a cascade tier
+    /// lost quorum, and when the tier's guard is held. The caller owns the layer's write transaction.
+    fn retire_materialized(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<()> {
+        self.remove_node(layer_id, canonical_id, actor)?;
+        Ok(())
     }
 
     /// Re-evaluates consensus after a source entity has been updated.
@@ -2117,9 +2173,8 @@ impl LayerStack {
     ///
     /// Returns [`RematerializationOutcome::NoChange`] if no materialized entity
     /// existed for this `canonical_id` in the parent layer.
-    #[allow(clippy::while_let_loop)]
     pub fn rematerialize_on_update(
-        &self,
+        &mut self,
         canonical_id: &str,
         updated_layer_id: &str,
         actor: &str,
@@ -2128,7 +2183,8 @@ impl LayerStack {
         // The scan skips page-owned IDs, so without this check a page-owned copy would read as broken consensus and be
         // removed.
         ensure_not_page_owned(canonical_id)?;
-        let tree = self.require_context_tree()?;
+        // Each tier is its own transaction, so the walk reads the tree from a copy.
+        let tree = self.require_context_tree()?.clone();
         let updated_lid = LayerId::new(updated_layer_id)?;
 
         // Walk upward from the updated layer, checking each parent for a
@@ -2136,15 +2192,9 @@ impl LayerStack {
         let mut current_lid = updated_lid;
         let mut retired_layers = Vec::new();
 
-        loop {
-            let parent = match tree.parent_of(&current_lid)? {
-                Some(p) => p.clone(),
-                None => break, // reached root
-            };
-
-            let parent_layer = match self.layers.get(parent.as_str()) {
-                Some(l) => l,
-                None => break,
+        while let Some(parent) = tree.parent_of(&current_lid)?.cloned() {
+            let Some(parent_layer) = self.layers.get(parent.as_str()) else {
+                break;
             };
 
             // Check if a materialized entity exists in the parent.
@@ -2153,132 +2203,124 @@ impl LayerStack {
             }
 
             // Re-evaluate consensus among the updated layer's tier siblings.
-            let tier = tree.tier_of(&current_lid)?;
-            let tier_config = self.tier_configs.get(tier);
-            let config = tier_config.to_consensus_config();
-
+            let config = self.tier_configs.get(tree.tier_of(&current_lid)?).to_consensus_config();
             let decision = self.evaluate_consensus_in_context(canonical_id, current_lid.as_str(), config)?;
 
-            if decision.quorum_met {
-                // Consensus still holds — replace the materialized entity with
-                // fresh content and cascade upward. Capture the materialized
-                // fact's own certification before retiring it so the rebuild can
-                // restore it; the fingerprint then decides current vs. stale.
-                let preserved = certification_properties(parent_layer.as_ref(), canonical_id);
-                parent_layer.remove_node(canonical_id)?;
-
-                let guard_key = (canonical_id.to_owned(), tier.as_str().to_owned());
-                {
-                    let mut guards = self.materialization_guards.lock().unwrap();
-                    if !guards.insert(guard_key.clone()) {
-                        return Ok(RematerializationOutcome::NoChange);
-                    }
-                }
-
-                let result = self.do_materialize(
-                    canonical_id,
-                    &decision,
-                    tier_config.materialization_strategy,
-                    synthesizer,
-                    actor,
-                    &preserved,
-                );
-
-                {
-                    let mut guards = self.materialization_guards.lock().unwrap();
-                    guards.remove(&guard_key);
-                }
-
-                let (first_decision, first_import) = match result? {
-                    Some(pair) => pair,
-                    None => return Ok(RematerializationOutcome::NoChange),
-                };
-
-                let mut tiers = vec![(first_decision.clone(), first_import)];
-                let mut cascade_trigger =
-                    self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
-
-                // Cascade upward through parent tiers.
-                loop {
-                    if tree.parent_of(&cascade_trigger)?.is_none() {
-                        break;
-                    }
-
-                    let cascade_tier = tree.tier_of(&cascade_trigger)?;
-
-                    // Check if parent has an existing materialized entity.
-                    let cascade_parent = match tree.parent_of(&cascade_trigger)? {
-                        Some(p) => p.clone(),
-                        None => break,
-                    };
-                    // Preserve this tier's own certification before retiring the
-                    // materialized entity, mirroring the initial re-materialize.
-                    let mut cascade_preserved = HashMap::new();
-                    if let Some(pl) = self.layers.get(cascade_parent.as_str())
-                        && pl.node_by_canonical_id(canonical_id)?.is_some()
-                    {
-                        cascade_preserved = certification_properties(pl.as_ref(), canonical_id);
-                        pl.remove_node(canonical_id)?;
-                    }
-
-                    let cascade_tier_config = self.tier_configs.get(cascade_tier);
-                    let cascade_config = cascade_tier_config.to_consensus_config();
-
-                    let cascade_decision =
-                        self.evaluate_consensus_in_context(canonical_id, cascade_trigger.as_str(), cascade_config)?;
-                    if !cascade_decision.quorum_met {
-                        break;
-                    }
-
-                    let cascade_guard_key = (canonical_id.to_owned(), cascade_tier.as_str().to_owned());
-                    {
-                        let mut guards = self.materialization_guards.lock().unwrap();
-                        if !guards.insert(cascade_guard_key.clone()) {
-                            break;
-                        }
-                    }
-
-                    let cascade_result = self.do_materialize(
-                        canonical_id,
-                        &cascade_decision,
-                        cascade_tier_config.materialization_strategy,
-                        synthesizer,
-                        actor,
-                        &cascade_preserved,
-                    );
-
-                    {
-                        let mut guards = self.materialization_guards.lock().unwrap();
-                        guards.remove(&cascade_guard_key);
-                    }
-
-                    match cascade_result? {
-                        Some((dec, imp)) => {
-                            let next_target =
-                                self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
-                            tiers.push((dec, imp));
-                            cascade_trigger = next_target;
-                        }
-                        None => break,
-                    }
-                }
-
-                return Ok(RematerializationOutcome::Updated(CascadeMaterializationResult {
-                    tiers,
-                }));
-            } else {
+            if !decision.quorum_met {
                 // Consensus broke — retire the materialized entity and continue
                 // checking upward (retirement may cascade).
-                parent_layer.remove_node(canonical_id)?;
+                let write = self.begin_write(parent.as_str())?;
+                write.retire_materialized(parent.as_str(), canonical_id, actor)?;
+                write.finish()?;
                 retired_layers.push(parent.clone());
                 current_lid = parent;
+                continue;
             }
+
+            // Consensus still holds — replace the materialized entity with fresh content and cascade upward.
+            let (first_decision, first_import) =
+                match self.rematerialize_tier(canonical_id, &tree, &current_lid, Some(decision), actor, synthesizer)? {
+                    TierStep::Materialized(step) => *step,
+                    TierStep::GuardHeld => return Ok(RematerializationOutcome::NoChange),
+                    TierStep::NoQuorum => {
+                        return Err(Error::RematerializationRaced {
+                            canonical_id: canonical_id.to_owned(),
+                            layer_id: parent.as_str().to_owned(),
+                        });
+                    }
+                };
+
+            let mut tiers = vec![(first_decision.clone(), first_import)];
+            let mut cascade_trigger =
+                self.resolve_materialization_target(canonical_id, &first_decision.agreeing_layers)?;
+
+            // Cascade upward through parent tiers.
+            while tree.parent_of(&cascade_trigger)?.is_some() {
+                match self.rematerialize_tier(canonical_id, &tree, &cascade_trigger, None, actor, synthesizer)? {
+                    TierStep::Materialized(step) => {
+                        let (dec, imp) = *step;
+                        let next_target = self.resolve_materialization_target(canonical_id, &dec.agreeing_layers)?;
+                        tiers.push((dec, imp));
+                        cascade_trigger = next_target;
+                    }
+                    TierStep::NoQuorum | TierStep::GuardHeld => break,
+                }
+            }
+
+            return Ok(RematerializationOutcome::Updated(CascadeMaterializationResult {
+                tiers,
+            }));
         }
 
         if retired_layers.is_empty() {
             Ok(RematerializationOutcome::NoChange)
         } else {
             Ok(RematerializationOutcome::Retired(retired_layers))
+        }
+    }
+
+    /// Rebuilds one tier's materialized copy in a transaction on the tier's parent layer.
+    ///
+    /// `decision` is the consensus already evaluated for `trigger`, or `None` for a cascade step, which evaluates it
+    /// after retiring the stale copy. The retirement and the new copy share the transaction. A retirement with no new
+    /// copy after it still commits.
+    fn rematerialize_tier(
+        &mut self,
+        canonical_id: &str,
+        tree: &ContextTree,
+        trigger: &LayerId,
+        decision: Option<ConsensusDecision>,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+    ) -> Result<TierStep> {
+        let Some(parent) = tree.parent_of(trigger)?.cloned() else {
+            return Ok(TierStep::NoQuorum);
+        };
+        let tier = tree.tier_of(trigger)?.clone();
+
+        let write = self.begin_write(parent.as_str())?;
+        let step = write.rematerialize_tier_in(canonical_id, &parent, trigger, &tier, decision, actor, synthesizer)?;
+        write.finish()?;
+        Ok(step)
+    }
+
+    /// The body of a rematerialization step, run on the parent layer's write transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn rematerialize_tier_in(
+        &self,
+        canonical_id: &str,
+        parent: &LayerId,
+        trigger: &LayerId,
+        tier: &TierName,
+        decision: Option<ConsensusDecision>,
+        actor: &str,
+        synthesizer: Option<&dyn ContentSynthesizer>,
+    ) -> Result<TierStep> {
+        let parent_layer = self.writable_layer(parent.as_str(), "rematerialize")?;
+
+        // Preserve this tier's own certification before retiring the materialized entity. The fingerprint then
+        // decides whether the rebuilt copy stays current or goes stale.
+        let mut preserved = HashMap::new();
+        if parent_layer.node_by_canonical_id(canonical_id)?.is_some() {
+            preserved = certification_properties(parent_layer.as_ref(), canonical_id);
+            self.retire_materialized(parent.as_str(), canonical_id, actor)?;
+        }
+
+        let decision = match decision {
+            Some(decision) => decision,
+            None => {
+                let config = self.tier_configs.get(tier).to_consensus_config();
+                let decision = self.evaluate_consensus_in_context(canonical_id, trigger.as_str(), config)?;
+                if !decision.quorum_met {
+                    return Ok(TierStep::NoQuorum);
+                }
+                decision
+            }
+        };
+
+        match self.guarded_materialize(canonical_id, tier, &decision, synthesizer, actor, &preserved)? {
+            Some(step) => Ok(TierStep::Materialized(Box::new(step))),
+            None => Ok(TierStep::GuardHeld),
         }
     }
 
@@ -3469,6 +3511,21 @@ impl LayerStack {
     }
 
     fn transfer(
+        &mut self,
+        canonical_id: &str,
+        source_layer_id: &str,
+        target_layer_id: &str,
+        actor: &str,
+        direction: TransferDirection,
+    ) -> Result<ImportResult> {
+        let write = self.begin_write(target_layer_id)?;
+        let result = write.transfer_in(canonical_id, source_layer_id, target_layer_id, actor, direction)?;
+        write.finish()?;
+        Ok(result)
+    }
+
+    /// The body of a transfer, run on the target's write transaction. The source is read from the committed layer.
+    fn transfer_in(
         &self,
         canonical_id: &str,
         source_layer_id: &str,
@@ -3479,9 +3536,7 @@ impl LayerStack {
         let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
             id: source_layer_id.to_owned(),
         })?;
-        let target = self.layers.get(target_layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: target_layer_id.to_owned(),
-        })?;
+        let target = self.writable_layer(target_layer_id, "transfer")?;
 
         let src_pri = source.priority().value();
         let tgt_pri = target.priority().value();
@@ -3538,39 +3593,23 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(timeline) = self.direct_timeline()? {
-            let before = serde_json::to_value(&subgraph.properties).ok();
-            let after = target
-                .export_subgraph(canonical_id)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-
-            let action = match direction {
-                TransferDirection::Promote => ChangeAction::Promote {
-                    from: source.id().clone(),
-                    to: target.id().clone(),
-                },
-                TransferDirection::Demote => ChangeAction::Demote {
-                    from: source.id().clone(),
-                    to: target.id().clone(),
-                },
-            };
-
-            if let Err(e) = timeline.record(
-                actor,
-                target.id(),
-                action,
-                EntityKind::Node,
-                canonical_id,
-                before,
-                after,
-                // System-autonomous transfer (promote/demote/materialize/
-                // internalize); no explicit grant authorized it.
-                None,
-            ) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
-        }
+        let action = match direction {
+            TransferDirection::Promote => ChangeAction::Promote {
+                from: source.id().clone(),
+                to: target.id().clone(),
+            },
+            TransferDirection::Demote => ChangeAction::Demote {
+                from: source.id().clone(),
+                to: target.id().clone(),
+            },
+        };
+        self.record_transfer(
+            target.as_ref(),
+            actor,
+            action,
+            canonical_id,
+            serde_json::to_value(&subgraph.properties).ok(),
+        )?;
 
         Ok(result)
     }
@@ -3584,7 +3623,7 @@ impl LayerStack {
     /// the `name` property on the derived copy, allowing the user to refine
     /// content during internalization.
     pub fn internalize(
-        &self,
+        &mut self,
         canonical_id: &str,
         source_layer_id: &str,
         target_layer_id: &str,
@@ -3600,12 +3639,25 @@ impl LayerStack {
                 remedy,
             });
         }
+        let write = self.begin_write(target_layer_id)?;
+        let result = write.internalize_in(canonical_id, source_layer_id, target_layer_id, actor, text_override)?;
+        write.finish()?;
+        Ok(result)
+    }
+
+    /// The body of an internalize, run on the target's write transaction. The source is read from the committed layer.
+    fn internalize_in(
+        &self,
+        canonical_id: &str,
+        source_layer_id: &str,
+        target_layer_id: &str,
+        actor: &str,
+        text_override: Option<&str>,
+    ) -> Result<ImportResult> {
         let source = self.layers.get(source_layer_id).ok_or_else(|| Error::LayerNotFound {
             id: source_layer_id.to_owned(),
         })?;
-        let target = self.layers.get(target_layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: target_layer_id.to_owned(),
-        })?;
+        let target = self.writable_layer(target_layer_id, "internalize")?;
 
         let mut subgraph = source.export_subgraph(canonical_id).map_err(|e| match e {
             elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
@@ -3664,33 +3716,16 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(timeline) = self.direct_timeline()? {
-            let before = serde_json::to_value(&subgraph.properties).ok();
-            let after = target
-                .export_subgraph(canonical_id)
-                .ok()
-                .and_then(|sg| serde_json::to_value(&sg.properties).ok());
-
-            let action = ChangeAction::Internalize {
+        self.record_transfer(
+            target.as_ref(),
+            actor,
+            ChangeAction::Internalize {
                 from: source.id().clone(),
                 to: target.id().clone(),
-            };
-
-            if let Err(e) = timeline.record(
-                actor,
-                target.id(),
-                action,
-                EntityKind::Node,
-                canonical_id,
-                before,
-                after,
-                // System-autonomous transfer (promote/demote/materialize/
-                // internalize); no explicit grant authorized it.
-                None,
-            ) {
-                warn!(error = %e, "failed to record changelog entry");
-            }
-        }
+            },
+            canonical_id,
+            serde_json::to_value(&subgraph.properties).ok(),
+        )?;
 
         Ok(result)
     }
@@ -3892,6 +3927,250 @@ impl LayerStack {
 
         Ok(())
     }
+
+    /// Re-stamps a live node's certification fingerprint and files the recovery entry, in the caller's transaction.
+    ///
+    /// `node_id` is the database's own ID for the copy, since a retired copy can share the canonical ID.
+    pub(crate) fn recover_certification(
+        &self,
+        layer_id: &LayerId,
+        canonical_id: &str,
+        node_id: &Value,
+        fingerprint: &str,
+        before: Option<serde_json::Value>,
+        after: Option<serde_json::Value>,
+    ) -> Result<()> {
+        let layer = self.writable_layer(layer_id.as_str(), "recover certification")?;
+        layer.execute_query_with_params(
+            &format!("MATCH (n) WHERE id(n) = $id SET n.{CERTIFICATION_FINGERPRINT} = $fp"),
+            HashMap::from([
+                ("id".to_owned(), node_id.clone()),
+                ("fp".to_owned(), Value::String(fingerprint.into())),
+            ]),
+        )?;
+        self.record_entry_with(
+            CERTIFICATION_RECOVERY_ACTOR,
+            layer.id(),
+            ChangeAction::CertifyFact,
+            canonical_id,
+            before,
+            || after,
+            None,
+            false,
+        )
+    }
+
+    /// Sets keys the server recomputes on the live copy of a node, and records nothing.
+    ///
+    /// This is the one per-write exemption inside an audited transaction for a recomputed key. A change to such a key
+    /// never changes what a fact says, and the consensus diff and the outbox's lateness check both ignore it. Any other
+    /// key is refused, so a content change cannot slip through unrecorded.
+    ///
+    /// The body and the embedding are never touched. The method sets the named keys and leaves every other property of
+    /// the copy as it is.
+    ///
+    /// Returns `false` when the ID has no live copy. A retired copy is left alone.
+    pub fn touch_recomputed_keys(&self, layer_id: &str, canonical_id: &str, keys: &[(&str, Value)]) -> Result<bool> {
+        const METHOD: &str = "touch_recomputed_keys";
+        for (key, _) in keys {
+            if !elastane_core::is_recomputed_key(key) {
+                return Err(Error::KeyNotServed {
+                    method: METHOD,
+                    key: (*key).to_owned(),
+                    reason: "only keys a write recomputes may change without an entry",
+                    instead: "upsert_node for content, or set_server_keys for a source coordinate",
+                });
+            }
+            ensure_plain_key(METHOD, key)?;
+        }
+
+        let layer = self.writable_layer(layer_id, "touch")?;
+        if layer.node_by_canonical_id(canonical_id)?.is_none() {
+            return Ok(false);
+        }
+        write_live_keys(
+            layer.as_ref(),
+            canonical_id,
+            keys.iter().map(|(k, v)| (*k, v.clone())),
+            &[],
+        )?;
+        Ok(true)
+    }
+
+    /// Sets or removes source coordinates on the live copy of a node, and records an Update only when a value changes.
+    ///
+    /// Only the keys that place a chunk in its source are served. A key that is body-derived, a sync stamp, a copy
+    /// stamp or `updated_at` is refused. A key a write recomputes goes through [`Self::touch_recomputed_keys`].
+    ///
+    /// The Update carries the node as the transaction leaves it. A native node gets the fed form. A synced copy, one
+    /// that carries the sync source stamps, gets the audit-only form, since a fed write to it would replace the origin's
+    /// own node over a two-way sync rule. The audit-only form is confined to this method's server-written keys.
+    /// Returns whether anything changed, and `false` for an ID with no live copy.
+    pub fn set_server_keys(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        set: &[(&str, Value)],
+        remove: &[&str],
+        actor: &str,
+    ) -> Result<bool> {
+        const METHOD: &str = "set_server_keys";
+        for key in set.iter().map(|(key, _)| *key).chain(remove.iter().copied()) {
+            if elastane_core::server_key_class(key) != Some(elastane_core::ServerKeyClass::Coordinates) {
+                return Err(Error::KeyNotServed {
+                    method: METHOD,
+                    key: key.to_owned(),
+                    reason: "only source coordinates are served",
+                    instead: "touch_recomputed_keys for a recomputed key, or upsert_node for content",
+                });
+            }
+        }
+        self.update_live_keys(layer_id, canonical_id, set, remove, actor, "set server keys", true)
+    }
+
+    /// Sets caller-level properties on the live copy of a node, and records an Update only when a value changes.
+    ///
+    /// A key the server writes is refused, since each of those has a method of its own.
+    pub fn set_caller_properties(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        properties: &[(&str, Value)],
+        actor: &str,
+    ) -> Result<bool> {
+        for (key, _) in properties {
+            if elastane_core::is_server_written_key(key) {
+                return Err(Error::KeyNotServed {
+                    method: "set_caller_properties",
+                    key: (*key).to_owned(),
+                    reason: "the server writes this key",
+                    instead: "touch_recomputed_keys, set_server_keys or upsert_node",
+                });
+            }
+        }
+        self.update_live_keys(layer_id, canonical_id, properties, &[], actor, "set properties", false)
+    }
+
+    /// Sets and removes keys on the live copy and records the Update when something changed.
+    ///
+    /// `audit_only_when_synced` files the Update in the audit-only form for a copy that carries the sync source
+    /// stamps. A copy without them gets the fed form.
+    #[allow(clippy::too_many_arguments)]
+    fn update_live_keys(
+        &self,
+        layer_id: &str,
+        canonical_id: &str,
+        set: &[(&str, Value)],
+        remove: &[&str],
+        actor: &str,
+        operation: &str,
+        audit_only_when_synced: bool,
+    ) -> Result<bool> {
+        let layer = self.writable_layer(layer_id, operation)?;
+        if layer.node_by_canonical_id(canonical_id)?.is_none() {
+            return Ok(false);
+        }
+
+        let current = layer.export_subgraph(canonical_id)?;
+        let changed: Vec<(&str, Value)> = set
+            .iter()
+            .filter(|(key, value)| current.properties.get(*key) != Some(value))
+            .map(|(key, value)| (*key, value.clone()))
+            .collect();
+        let dropped: Vec<&str> = remove
+            .iter()
+            .copied()
+            .filter(|key| current.properties.contains_key(*key))
+            .collect();
+        if changed.is_empty() && dropped.is_empty() {
+            return Ok(false);
+        }
+
+        let before = serde_json::to_value(&current.properties).ok();
+        write_live_keys(layer.as_ref(), canonical_id, changed.into_iter(), &dropped)?;
+
+        let synced = SYNC_SOURCE_KEYS.iter().any(|key| {
+            current
+                .properties
+                .get(*key)
+                .is_some_and(|value| !matches!(value, Value::Null))
+        });
+        self.record_entry_with(
+            actor,
+            layer.id(),
+            ChangeAction::Update,
+            canonical_id,
+            before,
+            || {
+                layer
+                    .export_subgraph(canonical_id)
+                    .ok()
+                    .and_then(|sg| serde_json::to_value(&sg.properties).ok())
+            },
+            self.write_provenance.clone(),
+            audit_only_when_synced && synced,
+        )?;
+        Ok(true)
+    }
+}
+
+/// The stamps a sync import puts on a copy. A node that carries any of them came from another database.
+const SYNC_SOURCE_KEYS: &[&str] = &[
+    "_provenance_sync_source_instance",
+    "_provenance_sync_source_db_id",
+    "_provenance_sync_source_layer",
+];
+
+/// Refuses a key that is not a plain identifier, since a key is spliced into the query text.
+fn ensure_plain_key(method: &'static str, key: &str) -> Result<()> {
+    if !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Ok(());
+    }
+    Err(Error::KeyNotServed {
+        method,
+        key: key.to_owned(),
+        reason: "a key is letters, digits and underscores",
+        instead: "a plain property name",
+    })
+}
+
+/// Sets and removes keys on the live copy of `canonical_id` through `layer`.
+fn write_live_keys<'a>(
+    layer: &dyn Layer,
+    canonical_id: &str,
+    set: impl Iterator<Item = (&'a str, Value)>,
+    remove: &[&str],
+) -> Result<()> {
+    let mut params = HashMap::from([("cid".to_owned(), Value::String(canonical_id.into()))]);
+    let mut assignments = Vec::new();
+    for (n, (key, value)) in set.enumerate() {
+        ensure_plain_key("write_live_keys", key)?;
+        params.insert(format!("v{n}"), value);
+        assignments.push(format!("n.{key} = $v{n}"));
+    }
+    if !assignments.is_empty() {
+        layer.execute_query_with_params(
+            &format!(
+                "MATCH (n {{canonical_id: $cid}}) WHERE n.retired_at IS NULL SET {}",
+                assignments.join(", ")
+            ),
+            params.clone(),
+        )?;
+    }
+    if !remove.is_empty() {
+        for key in remove {
+            ensure_plain_key("write_live_keys", key)?;
+        }
+        let removals: Vec<String> = remove.iter().map(|key| format!("n.{key}")).collect();
+        layer.execute_query_with_params(
+            &format!(
+                "MATCH (n {{canonical_id: $cid}}) WHERE n.retired_at IS NULL REMOVE {}",
+                removals.join(", ")
+            ),
+            HashMap::from([("cid".to_owned(), Value::String(canonical_id.into()))]),
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]

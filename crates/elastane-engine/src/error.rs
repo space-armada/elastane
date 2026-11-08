@@ -221,6 +221,22 @@ pub enum Error {
         mode: &'static str,
     },
 
+    /// A rematerialization step reported no quorum for a consensus that was already decided.
+    #[error(
+        "rematerializing `{canonical_id}` in layer `{layer_id}` found no quorum for a decided consensus: the layers \
+         changed during the call. Run the rematerialization again"
+    )]
+    RematerializationRaced { canonical_id: String, layer_id: String },
+
+    /// A named per-write method was asked to write a key it does not serve.
+    #[error("`{method}` does not write the key `{key}`: {reason}. Use {instead}")]
+    KeyNotServed {
+        method: &'static str,
+        key: String,
+        reason: &'static str,
+        instead: &'static str,
+    },
+
     /// A write transaction on one layer was asked to write another layer.
     #[error(
         "write transaction on layer `{transaction_layer}` cannot write layer `{target_layer}`: a transaction covers \

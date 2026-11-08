@@ -73,7 +73,7 @@ fn possible_duplicate_count(stack: &LayerStack) -> i64 {
 
 #[tokio::test]
 async fn same_pair_is_merge_eligible_and_writes_no_edge() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Identical bodies → fake verifier returns Same @ 0.95.
     insert_fact(&stack, "f:a", "Postgres uses MVCC", 0.0);
     insert_fact(&stack, "f:b", "Postgres uses MVCC", 0.02);
@@ -82,7 +82,7 @@ async fn same_pair_is_merge_eligible_and_writes_no_edge() {
     assert!(!candidates.is_empty(), "scan should recall the near pair");
 
     let result = verify_fact_candidates(
-        &stack,
+        &mut stack,
         LAYER,
         &candidates,
         &FakeFactVerifier,
@@ -99,7 +99,7 @@ async fn same_pair_is_merge_eligible_and_writes_no_edge() {
 
 #[tokio::test]
 async fn low_confidence_same_is_downgraded_to_review() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_fact(&stack, "f:a", "Postgres uses MVCC", 0.0);
     insert_fact(&stack, "f:b", "Postgres uses MVCC", 0.02);
 
@@ -109,7 +109,7 @@ async fn low_confidence_same_is_downgraded_to_review() {
         min_same_confidence: 0.99,
         dry_run: false,
     };
-    let result = verify_fact_candidates(&stack, LAYER, &candidates, &FakeFactVerifier, &config)
+    let result = verify_fact_candidates(&mut stack, LAYER, &candidates, &FakeFactVerifier, &config)
         .await
         .unwrap();
 
@@ -121,7 +121,7 @@ async fn low_confidence_same_is_downgraded_to_review() {
 
 #[tokio::test]
 async fn ambiguous_pair_writes_review_edge() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Share a token but neither is a substring of the other and no negation →
     // the fake verifier returns Ambiguous.
     insert_fact(&stack, "f:a", "cats sleep often", 0.0);
@@ -129,7 +129,7 @@ async fn ambiguous_pair_writes_review_edge() {
 
     let candidates = scan(&stack);
     let result = verify_fact_candidates(
-        &stack,
+        &mut stack,
         LAYER,
         &candidates,
         &FakeFactVerifier,
@@ -146,14 +146,14 @@ async fn ambiguous_pair_writes_review_edge() {
 
 #[tokio::test]
 async fn contradiction_pair_takes_no_action() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Exactly one body contains "not" → the fake verifier returns Contradiction.
     insert_fact(&stack, "f:a", "the API is deprecated", 0.0);
     insert_fact(&stack, "f:b", "the API is not deprecated", 0.02);
 
     let candidates = scan(&stack);
     let result = verify_fact_candidates(
-        &stack,
+        &mut stack,
         LAYER,
         &candidates,
         &FakeFactVerifier,
@@ -170,7 +170,7 @@ async fn contradiction_pair_takes_no_action() {
 
 #[tokio::test]
 async fn dry_run_plans_but_writes_no_edge() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_fact(&stack, "f:a", "cats sleep often", 0.0);
     insert_fact(&stack, "f:b", "cats hunt mice", 0.02);
 
@@ -179,7 +179,7 @@ async fn dry_run_plans_but_writes_no_edge() {
         min_same_confidence: 0.75,
         dry_run: true,
     };
-    let result = verify_fact_candidates(&stack, LAYER, &candidates, &FakeFactVerifier, &config)
+    let result = verify_fact_candidates(&mut stack, LAYER, &candidates, &FakeFactVerifier, &config)
         .await
         .unwrap();
 

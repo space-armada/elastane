@@ -79,32 +79,58 @@ fn possible_duplicate_count(stack: &LayerStack) -> i64 {
 
 #[tokio::test]
 async fn same_pair_merges() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // One body is a substring of the other, so the verifier returns Same (0.95).
     insert_fact(&stack, "m1", "MVCC", 0.0);
     insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
 
-    let result = fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &FactDedupConfig::for_config(CONFIG))
-        .await
-        .unwrap();
+    let result = fact_dedup_layer(
+        &mut stack,
+        LAYER,
+        &FakeFactVerifier,
+        &FactDedupConfig::for_config(CONFIG),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.merge_eligible, 1);
     assert_eq!(result.merges_applied, 1);
     assert_eq!(result.merges_skipped, 0);
     assert_eq!(result.review_edges_written, 0);
     assert_eq!(live_fact_count(&stack), 1, "the loser is retired");
+
+    // Contract: a merge reaches the timeline under the sweep's actor and leaves nothing pending.
+    let timeline = stack
+        .existing_timeline()
+        .unwrap()
+        .expect("the sweep recorded into a timeline");
+    let entries = timeline
+        .query_actor(elastane_engine::FACT_DEDUP_ACTOR, std::time::UNIX_EPOCH)
+        .unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.action == elastane_timeline::ChangeAction::Delete),
+        "the loser's retirement is recorded: {entries:?}"
+    );
+    assert_eq!(elastane_engine::pending_outbox_count(layer(&stack)).unwrap(), 0);
 }
 
 #[tokio::test]
 async fn ambiguous_pair_reviews_without_merging() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Shares a token, neither is a substring, no negation → Ambiguous → review.
     insert_fact(&stack, "m1", "cats sleep often", 0.0);
     insert_fact(&stack, "m2", "cats hunt mice", 0.1);
 
-    let result = fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &FactDedupConfig::for_config(CONFIG))
-        .await
-        .unwrap();
+    let result = fact_dedup_layer(
+        &mut stack,
+        LAYER,
+        &FakeFactVerifier,
+        &FactDedupConfig::for_config(CONFIG),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.ambiguous, 1);
     assert_eq!(result.merge_eligible, 0);
@@ -116,7 +142,7 @@ async fn ambiguous_pair_reviews_without_merging() {
 
 #[tokio::test]
 async fn chained_same_collapses_to_one_survivor() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     // Three identical-body facts: every pair is Same, so the ladder proposes all
     // three pairs. The chain-remap must collapse them onto one survivor rather
     // than failing or skipping a merge when an endpoint is already retired.
@@ -124,9 +150,14 @@ async fn chained_same_collapses_to_one_survivor() {
     insert_fact(&stack, "m2", "Postgres uses MVCC", 0.0);
     insert_fact(&stack, "m3", "Postgres uses MVCC", 0.0);
 
-    let result = fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &FactDedupConfig::for_config(CONFIG))
-        .await
-        .unwrap();
+    let result = fact_dedup_layer(
+        &mut stack,
+        LAYER,
+        &FakeFactVerifier,
+        &FactDedupConfig::for_config(CONFIG),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(result.merge_eligible, 3, "all three ordered pairs are Same");
     assert_eq!(result.merges_applied, 2);
@@ -139,7 +170,7 @@ async fn chained_same_collapses_to_one_survivor() {
 
 #[tokio::test]
 async fn dry_run_writes_nothing() {
-    let stack = build_stack();
+    let mut stack = build_stack();
     insert_fact(&stack, "m1", "MVCC", 0.0);
     insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
     insert_fact(&stack, "m3", "cats sleep often", 0.2);
@@ -152,7 +183,7 @@ async fn dry_run_writes_nothing() {
         },
         ..FactDedupConfig::for_config(CONFIG)
     };
-    let result = fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &config)
+    let result = fact_dedup_layer(&mut stack, LAYER, &FakeFactVerifier, &config)
         .await
         .unwrap();
 
@@ -230,12 +261,17 @@ mod metrics_tests {
     fn apply_sweep_emits_counters_with_expected_labels() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 insert_fact(&stack, "m1", "MVCC", 0.0);
                 insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
-                fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &FactDedupConfig::for_config(CONFIG))
-                    .await
-                    .unwrap();
+                fact_dedup_layer(
+                    &mut stack,
+                    LAYER,
+                    &FakeFactVerifier,
+                    &FactDedupConfig::for_config(CONFIG),
+                )
+                .await
+                .unwrap();
             });
         });
 
@@ -293,7 +329,7 @@ mod metrics_tests {
     fn dry_run_sweep_labels_mode_as_preview() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 insert_fact(&stack, "m1", "MVCC", 0.0);
                 insert_fact(&stack, "m2", "Postgres uses MVCC", 0.1);
                 let config = FactDedupConfig {
@@ -303,7 +339,7 @@ mod metrics_tests {
                     },
                     ..FactDedupConfig::for_config(CONFIG)
                 };
-                fact_dedup_layer(&stack, LAYER, &FakeFactVerifier, &config)
+                fact_dedup_layer(&mut stack, LAYER, &FakeFactVerifier, &config)
                     .await
                     .unwrap();
             });
@@ -340,9 +376,9 @@ mod metrics_tests {
     fn failed_sweep_emits_error_outcome_and_no_work_counters() {
         let snapshot = capture(|| {
             block_on(async {
-                let stack = build_stack();
+                let mut stack = build_stack();
                 let err = fact_dedup_layer(
-                    &stack,
+                    &mut stack,
                     "missing-layer",
                     &FakeFactVerifier,
                     &FactDedupConfig::for_config(CONFIG),

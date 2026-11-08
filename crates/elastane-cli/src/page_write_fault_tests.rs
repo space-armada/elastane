@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use elastane_core::testing::{Boundary, with_observer};
 use elastane_core::{Database, FenceGroup, LayerId};
-use elastane_engine::DatabaseManager;
+use elastane_engine::{AuditMode, DatabaseManager};
 use elastane_layer::SeparateDbLayer;
 use elastane_timeline::{ChangeAction, Timeline};
 use grafeo::{Config, DurabilityMode};
@@ -128,7 +128,7 @@ impl Fixture {
         let timeline_db = Arc::new(Database::with_config(config(&dir.join("_timeline.grafeo"), durability)).unwrap());
         timeline_db.attach_fence_group(Arc::clone(&group), true);
         let timeline = Arc::new(Timeline::from_db(timeline_db).unwrap());
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
         for (name, database, priority) in [
             (LAYER, Arc::clone(&db), 10),
             (
@@ -143,7 +143,6 @@ impl Fixture {
             layer.create_vector_index("Memory", "embedding", Some(4), None).unwrap();
             stack.add_layer(Box::new(layer));
         }
-        stack.set_timeline(Arc::clone(&timeline));
         Self { stack, db, timeline }
     }
 
@@ -631,7 +630,7 @@ fn recover(dir: &Path) -> (DatabaseManager, Fixture) {
     let db = manager.open_layer(&LayerId::new(LAYER).unwrap()).unwrap();
     manager.open_layer(&LayerId::new("shared").unwrap()).unwrap();
     let timeline = manager.timeline().unwrap();
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_timeline(AuditMode::Audited, Arc::clone(&timeline));
     for (name, priority) in [(LAYER, 10), ("shared", 0)] {
         let database = manager.get_layer(&LayerId::new(name).unwrap()).unwrap();
         let layer = SeparateDbLayer::from_db(database, LayerId::new(name).unwrap(), Priority::new(priority));
@@ -639,7 +638,6 @@ fn recover(dir: &Path) -> (DatabaseManager, Fixture) {
         layer.create_vector_index("Memory", "embedding", Some(4), None).unwrap();
         stack.add_layer(Box::new(layer));
     }
-    stack.set_timeline(Arc::clone(&timeline));
     manager.drain_page_outboxes().unwrap();
     (manager, Fixture { stack, db, timeline })
 }
