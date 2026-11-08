@@ -214,7 +214,7 @@ pub struct LineageEmbeddingOutcome {
 /// process lock for the CLI. The scan only read, so the apply re-checks each candidate against the stack it is handed
 /// ([`apply_embedding_lineage_edges`]).
 pub fn apply_embedding_scan(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     scan: &LineageEmbeddingScanResult,
     force: bool,
     dry_run: bool,
@@ -247,8 +247,10 @@ pub fn apply_embedding_scan(
 /// The scan's view may be stale by the time the edges are written, because the scan embeds and searches without the
 /// database's write guard. Each candidate is checked again here: the orphan must still be retired and the successor
 /// still live. A candidate that no longer holds writes no edge and is reported in `skipped_stale`.
+///
+/// The edges commit in bounded transactions. The stack should be an audit-only stack.
 pub fn apply_embedding_lineage_edges(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     scan: &LineageEmbeddingScanResult,
     actor: &str,
     apply_config: &LineageEmbeddingApplyConfig,
@@ -267,6 +269,7 @@ pub fn apply_embedding_lineage_edges(
     let mut skipped_already_linked: Vec<crate::lineage::SkippedOrphan> = Vec::new();
     let mut orphans_stale: u64 = 0;
     let mut skipped_stale: Vec<crate::lineage::SkippedOrphan> = Vec::new();
+    let mut to_write = Vec::new();
 
     // One read of the layer's nodes serves every candidate, so the work held under the caller's lock is one scan and
     // not a scan per candidate.
@@ -319,6 +322,17 @@ pub fn apply_embedding_lineage_edges(
         }
 
         if !apply_config.dry_run {
+            to_write.push((successor_cid, candidate));
+        }
+
+        entry.insert(candidate.orphan_canonical_id.clone());
+        edges_emitted += 1;
+    }
+
+    stack.write_in_chunks(
+        layer_id_str,
+        &to_write,
+        |chunk_stack, _write_time, (successor_cid, candidate)| {
             let mut props = HashMap::with_capacity(3);
             props.insert(
                 EDGE_PROP_DETECTION_METHOD.to_owned(),
@@ -329,19 +343,16 @@ pub fn apply_embedding_lineage_edges(
             }
             props.insert(EDGE_PROP_DETECTED_AT.to_owned(), Value::Int64(apply_config.now_ms));
 
-            stack.insert_edge(
+            chunk_stack.insert_edge(
                 layer_id_str,
                 successor_cid,
                 &candidate.orphan_canonical_id,
                 SUPERSEDES_EDGE_TYPE,
                 props,
                 actor,
-            )?;
-        }
-
-        entry.insert(candidate.orphan_canonical_id.clone());
-        edges_emitted += 1;
-    }
+            )
+        },
+    )?;
 
     Ok(LineageEmbeddingApplyResult {
         layer_id: scan.layer_id.clone(),
@@ -637,8 +648,8 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // Same-namespace pair the heuristic resolves via anchor-stem.
         // The embedding pass must not consider this orphan.
@@ -664,8 +675,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
         layer
             .create_vector_index("Memory", "embedding", Some(2), Some("cosine"))
             .unwrap();
@@ -699,7 +711,7 @@ mod tests {
         assert_eq!(scan.candidates[0].successor_canonical_id.as_deref(), Some(close_live));
 
         let result = apply_embedding_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_EMBEDDING_ACTOR,
             &LineageEmbeddingApplyConfig {
@@ -720,8 +732,8 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
         layer
             .create_vector_index("Memory", "embedding", Some(2), Some("cosine"))
             .unwrap();
@@ -777,8 +789,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // The scan saw a retired orphan and a live successor. These four nodes are what the apply finds now.
         insert_memory(layer, "ingest:doc:a:orphan-revived", "x", None, None);
@@ -801,7 +814,7 @@ mod tests {
         );
 
         let result = apply_embedding_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_EMBEDDING_ACTOR,
             &LineageEmbeddingApplyConfig {
@@ -827,8 +840,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
         for i in 0..2 {
             insert_memory(layer, &format!("ingest:doc:p{i}:orphan"), "x", None, Some(100));
             insert_memory(layer, &format!("ingest:doc:q{i}:succ"), "x", None, None);
@@ -841,16 +855,16 @@ mod tests {
             1,
         );
 
-        let refused = apply_embedding_scan(&stack, &scan, false, false, 1).unwrap();
+        let refused = apply_embedding_scan(&mut stack, &scan, false, false, 1).unwrap();
         assert!(refused.gated && !refused.applied && refused.result.is_none());
         assert!(supersedes_targets(layer, "ingest:doc:q0:succ").is_empty());
 
-        let dry = apply_embedding_scan(&stack, &scan, false, true, 1).unwrap();
+        let dry = apply_embedding_scan(&mut stack, &scan, false, true, 1).unwrap();
         assert!(dry.gated && !dry.applied);
         assert_eq!(dry.result.unwrap().edges_emitted, 2);
         assert!(supersedes_targets(layer, "ingest:doc:q0:succ").is_empty());
 
-        let forced = apply_embedding_scan(&stack, &scan, true, false, 1).unwrap();
+        let forced = apply_embedding_scan(&mut stack, &scan, true, false, 1).unwrap();
         assert!(!forced.gated && forced.applied);
         assert_eq!(forced.result.unwrap().edges_emitted, 2);
         assert_eq!(supersedes_targets(layer, "ingest:doc:q1:succ").len(), 1);

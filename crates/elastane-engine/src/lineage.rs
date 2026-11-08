@@ -362,8 +362,11 @@ pub fn scan_layer_lineage(layer: &dyn Layer, config: &LineageScanConfig) -> Resu
 /// [`LineageScanResult::would_exceed_threshold`] — the threshold gate, dry-
 /// run, and structured logging are operator-UX concerns layered on top by
 /// callers (mirroring the orphan-GC apply pass).
+///
+/// The edges commit in bounded transactions, one per chunk of [`crate::WRITE_CHUNK_SIZE`] edges. The stack should be an
+/// audit-only stack.
 pub fn apply_lineage_edges(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     scan: &LineageScanResult,
     actor: &str,
     apply_config: &LineageApplyConfig,
@@ -380,6 +383,7 @@ pub fn apply_lineage_edges(
     let mut orphans_no_match: u64 = 0;
     let mut orphans_already_linked: u64 = 0;
     let mut skipped_already_linked: Vec<SkippedOrphan> = Vec::new();
+    let mut to_write: Vec<(&str, &HeuristicCandidate)> = Vec::new();
 
     for candidate in &scan.candidates {
         let successor_cid = match candidate.successor_canonical_id.as_deref() {
@@ -406,20 +410,27 @@ pub fn apply_lineage_edges(
         }
 
         if !apply_config.dry_run {
-            let props = build_heuristic_edge_properties(candidate, apply_config.now_ms);
-            stack.insert_edge(
-                layer_id_str,
-                successor_cid,
-                &candidate.orphan_canonical_id,
-                SUPERSEDES_EDGE_TYPE,
-                props,
-                actor,
-            )?;
+            to_write.push((successor_cid, candidate));
         }
 
         entry.insert(candidate.orphan_canonical_id.clone());
         edges_emitted += 1;
     }
+
+    stack.write_in_chunks(
+        layer_id_str,
+        &to_write,
+        |chunk_stack, _write_time, (successor_cid, candidate)| {
+            chunk_stack.insert_edge(
+                layer_id_str,
+                successor_cid,
+                &candidate.orphan_canonical_id,
+                SUPERSEDES_EDGE_TYPE,
+                build_heuristic_edge_properties(candidate, apply_config.now_ms),
+                actor,
+            )
+        },
+    )?;
 
     Ok(LineageApplyResult {
         layer_id: scan.layer_id.clone(),
@@ -444,8 +455,10 @@ pub fn apply_lineage_edges(
 /// Idempotent: re-running is a no-op once every matching edge has been
 /// dropped (the timeline stays quiet because [`LayerStack::remove_edge`]
 /// skips the entry when the drop count is 0).
+///
+/// The drops commit in bounded transactions. The stack should be an audit-only stack.
 pub fn revert_lineage_edges(
-    stack: &LayerStack,
+    stack: &mut LayerStack,
     layer_id: &str,
     from_canonical_id: &str,
     to_canonical_id: Option<&str>,
@@ -459,51 +472,38 @@ pub fn revert_lineage_edges(
     let mut edges_dropped: u64 = 0;
     let mut not_found: u64 = 0;
 
-    match to_canonical_id {
-        Some(to_cid) => {
-            let removed = stack.remove_edge(
-                layer_id,
-                from_canonical_id,
-                to_cid,
-                SUPERSEDES_EDGE_TYPE,
-                GC_LINEAGE_REVERT_ACTOR,
-            )?;
-            if removed == 0 {
-                not_found += 1;
-            } else {
-                edges_dropped += removed;
-                dropped.push(DroppedLineageEdge {
-                    from_canonical_id: from_canonical_id.to_owned(),
-                    to_canonical_id: to_cid.to_owned(),
-                });
-            }
-        }
+    let targets: Vec<String> = match to_canonical_id {
+        Some(to_cid) => vec![to_cid.to_owned()],
         None => {
             let targets = read_existing_supersedes_targets(layer, from_canonical_id)?;
             if targets.is_empty() {
                 not_found += 1;
-            } else {
-                let mut ordered: Vec<String> = targets.into_iter().collect();
-                ordered.sort();
-                for to_cid in ordered {
-                    let removed = stack.remove_edge(
-                        layer_id,
-                        from_canonical_id,
-                        &to_cid,
-                        SUPERSEDES_EDGE_TYPE,
-                        GC_LINEAGE_REVERT_ACTOR,
-                    )?;
-                    if removed > 0 {
-                        edges_dropped += removed;
-                        dropped.push(DroppedLineageEdge {
-                            from_canonical_id: from_canonical_id.to_owned(),
-                            to_canonical_id: to_cid,
-                        });
-                    }
-                }
             }
+            let mut ordered: Vec<String> = targets.into_iter().collect();
+            ordered.sort();
+            ordered
         }
-    }
+    };
+
+    stack.write_in_chunks(layer_id, &targets, |chunk_stack, _write_time, to_cid| {
+        let removed = chunk_stack.remove_edge(
+            layer_id,
+            from_canonical_id,
+            to_cid,
+            SUPERSEDES_EDGE_TYPE,
+            GC_LINEAGE_REVERT_ACTOR,
+        )?;
+        if removed > 0 {
+            edges_dropped += removed;
+            dropped.push(DroppedLineageEdge {
+                from_canonical_id: from_canonical_id.to_owned(),
+                to_canonical_id: to_cid.clone(),
+            });
+        } else if to_canonical_id.is_some() {
+            not_found += 1;
+        }
+        Ok(())
+    })?;
 
     Ok(LineageRevertResult {
         layer_id: layer_id_typed,
@@ -1258,8 +1258,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         insert_memory(layer, "wiki:page:p:intro/b", "dropped", Some(100));
         insert_memory(layer, "wiki:page:p:intro/a", "kept", None);
@@ -1276,8 +1276,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_layer(dir.path(), "alice");
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         insert_memory(layer, "wiki:page:p:a", "one", None);
         insert_memory(layer, "wiki:page:p:b#abcd1234", "two", None);
@@ -1371,8 +1371,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         let orphan = "ingest:doc:docs:guide.md:setup/configure-db";
         let successor = "ingest:doc:docs:guide.md:setup/configure-database";
@@ -1381,7 +1382,7 @@ mod tests {
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let result = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1417,8 +1418,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // Two siblings sharing the parent stem so anchor-stem cannot resolve;
         // body-similarity then picks the closest live body.
@@ -1431,7 +1433,7 @@ mod tests {
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let result = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1468,8 +1470,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // Lone orphan in the namespace — no live node to match against.
         let orphan = "ingest:doc:docs:guide.md:setup";
@@ -1477,7 +1480,7 @@ mod tests {
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let result = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1498,8 +1501,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         let orphan = "ingest:doc:docs:guide.md:setup/old";
         let successor = "ingest:doc:docs:guide.md:setup/new";
@@ -1508,7 +1512,7 @@ mod tests {
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let first = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1522,7 +1526,7 @@ mod tests {
         // Re-run should be a no-op; the candidate is reported as already-linked.
         let scan2 = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let second = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan2,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1546,8 +1550,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // Two orphans converging on one live successor via anchor-stem.
         let orphan_a = "ingest:doc:docs:guide.md:setup/old-a";
@@ -1562,7 +1567,7 @@ mod tests {
 
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         let result = apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -1590,8 +1595,8 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         // Three orphan/successor pairs across three namespaces.
         for i in 0..3 {
@@ -1622,8 +1627,9 @@ mod tests {
         init_layer(dir.path(), "alice");
 
         let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        let layer = stack.get_layer("alice").unwrap();
+        let mut stack = manager.build_layer_stack().unwrap();
+        let reader = manager.build_unaudited_layer_stack().unwrap();
+        let layer = reader.get_layer("alice").unwrap();
 
         insert_memory(layer, "ingest:doc:docs:guide.md:setup/old", "x", Some(100));
         insert_memory(layer, "ingest:doc:docs:guide.md:setup/new", "y", None);
@@ -1631,7 +1637,7 @@ mod tests {
         let pinned = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
         let scan = scan_layer_lineage(layer, &LineageScanConfig::default()).unwrap();
         apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {

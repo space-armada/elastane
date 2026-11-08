@@ -101,7 +101,7 @@ fn insert_supersedes(stack: &LayerStack, layer_id: &str, from_cid: &str, to_cid:
 }
 
 fn build_search_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("personal", 10)));
@@ -109,7 +109,7 @@ fn build_search_stack() -> LayerStack {
 }
 
 fn build_consensus_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));

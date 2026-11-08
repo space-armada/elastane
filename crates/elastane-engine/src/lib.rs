@@ -28,6 +28,7 @@ pub mod relation_review;
 pub mod storage_migration;
 mod sync;
 mod sync_edges;
+mod timeline_source;
 
 pub use backup::{
     BackupRoundReport, ChainManifest, ChainRestoreReport, ChainRound, DbBackupOutcome, RoundKind, read_chain_manifest,
@@ -65,11 +66,12 @@ pub use fact_verify::{
 pub use graph_traversal::{
     AggregateDirection, AggregateEntry, GraphNode, GraphPath, NeighborNode, PathEdge, RelatedQuery, TraversalAnchor,
 };
+pub use layer_stack::{
+    AuditMode, LayerStack, PAGE_FILTER_MAX_REFETCHES, PageShadowFilter, PendingAudit, WRITE_CHUNK_SIZE,
+    changes_consensus_compared_property, diff_properties_match,
+};
 #[doc(hidden)]
 pub use layer_stack::{LayerSearchResult, fuse_cross_layer};
-pub use layer_stack::{
-    LayerStack, PAGE_FILTER_MAX_REFETCHES, PageShadowFilter, changes_consensus_compared_property, diff_properties_match,
-};
 pub use page_copies::{PageCopy, list_page_copies};
 pub use provenance::{
     DERIVED_FROM_EDGE_TYPE, facts_derived_from, link_derived_from, source_chunks_of_fact, unlink_derived_from,
@@ -90,6 +92,7 @@ pub use sync::{
     sync_local_layers_with_options,
 };
 pub use sync_edges::{complete_sync_edges, import_sync_subgraph};
+pub use timeline_source::TimelineSource;
 
 mod write_transaction;
 pub use write_transaction::{LayerStackWrite, drain_outbox, pending_outbox_count};

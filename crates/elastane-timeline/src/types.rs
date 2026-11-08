@@ -105,12 +105,35 @@ pub struct WriteProvenance {
     pub grantee_value: String,
 }
 
+/// How an operator's identity was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorSource {
+    /// A verified token identity.
+    Authenticated,
+    /// A local OS user that `$ELASTANE_USER` or `$USER` asserts.
+    LocalOs,
+}
+
+/// The operator who ran a maintenance pass, beside the fixed actor the pass records under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryOperator {
+    pub identity: String,
+    pub source: OperatorSource,
+}
+
 /// A single entry in the timeline changelog.
 ///
 /// Records a mutation with application-level context: who performed it, which
 /// layer it affected, what kind of action it was, and before/after snapshots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChangelogEntry {
+    /// The operator who ran the pass that wrote this entry. Absent on every entry that is not a maintenance pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<EntryOperator>,
+    /// Whether the change feed must never serve this entry. Audit-only entries live under their own labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_only: bool,
     /// Stable key of a transactional outbox entry; absent on older and ordinary events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_key: Option<String>,
@@ -198,6 +221,8 @@ mod tests {
     #[test]
     fn changelog_entry_fields() {
         let entry = ChangelogEntry {
+            operator: None,
+            audit_only: false,
             outbox_key: None,
             id: 1,
             timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
@@ -224,6 +249,8 @@ mod tests {
     #[test]
     fn the_outbox_key_is_optional_on_the_wire_in_both_directions() {
         let entry = ChangelogEntry {
+            operator: None,
+            audit_only: false,
             outbox_key: Some("[\"alice\",100,0]".to_string()),
             id: 1,
             timestamp: SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),

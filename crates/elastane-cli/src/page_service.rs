@@ -1879,7 +1879,7 @@ mod tests {
     const PAGE: &str = "ingest:doc:docs:guide.md";
 
     fn stack() -> LayerStack {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         for (name, priority) in [("shared", 0), ("team", 5), ("alice", 10)] {
             stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
                 LayerId::new(name).unwrap(),
@@ -2334,7 +2334,7 @@ mod tests {
 
     #[test]
     fn sibling_layers_of_equal_priority_break_ties_by_layer_id() {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         for name in ["zeta", "beta"] {
             stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
                 LayerId::new(name).unwrap(),

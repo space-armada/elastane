@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -19,7 +18,6 @@ use elastane_protocol::{
     MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, SourceCoordinates, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
-use elastane_timeline::Timeline;
 
 use crate::git_lineage;
 use crate::git_tree::{self, UncommittedFile};
@@ -2914,16 +2912,9 @@ pub(crate) fn persist_documents_local(
         ),
     };
 
-    let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestDocs {
-        reason: format!("failed to open timeline: {e}"),
-    })?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| CliError::IngestDocs {
-        reason: format!("failed to load timeline: {e}"),
-    })?;
     let mut stack = manager.build_layer_stack().map_err(|e| CliError::IngestDocs {
         reason: format!("failed to build layer stack: {e}"),
     })?;
-    stack.set_timeline(Arc::new(timeline));
     if routed_layer.is_some() {
         ingest_route::declare_routed_layer_indexes(&stack, &layer_id);
     }
@@ -3156,16 +3147,9 @@ fn migrate_local_standalone(
             ensured => ensured.layer_id().clone(),
         },
     };
-    let mut stack = manager
+    let stack = manager
         .build_layer_stack()
         .map_err(|e| fail(format!("failed to build layer stack: {e}")))?;
-    if !dry_run {
-        let timeline_db = manager
-            .open_timeline()
-            .map_err(|e| fail(format!("failed to open timeline: {e}")))?;
-        let timeline = Timeline::from_db(timeline_db).map_err(|e| fail(format!("failed to load timeline: {e}")))?;
-        stack.set_timeline(Arc::new(timeline));
-    }
     let registry = manager
         .registry()
         .ok_or_else(|| fail("registry unavailable after opening database".to_string()))?;

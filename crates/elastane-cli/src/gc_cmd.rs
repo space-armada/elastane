@@ -308,6 +308,18 @@ struct ScanOptions<'a> {
     force_sources: &'a [String],
 }
 
+/// Builds the stack every GC pass writes through.
+///
+/// GC records audit-only entries, which the change feed never serves. Each entry names the operator who ran the pass,
+/// beside the pass's fixed actor.
+fn audit_only_stack(manager: &DatabaseManager) -> CliResult<elastane_engine::LayerStack> {
+    let mut stack = manager.build_audit_only_layer_stack()?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(
+        &elastane_core::resolve_operator_identity(None),
+    )));
+    Ok(stack)
+}
+
 /// Scans the database in `db_dir`, layer by layer, and marks what it finds unless the run is a dry run.
 ///
 /// No refusal aborts the run. A refused layer cap or source is reported and the run goes on. The run then fails,
@@ -322,7 +334,7 @@ fn scan_db(name: &str, db_dir: &std::path::Path, opts: &ScanOptions<'_>) -> CliR
         force_sources,
     } = *opts;
     let manager = transport::open_existing(db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = audit_only_stack(&manager)?;
 
     let targets: Vec<String> = if let Some(id) = layer_filter {
         if !manager.layer_ids().contains(&id) {
@@ -349,7 +361,7 @@ fn scan_db(name: &str, db_dir: &std::path::Path, opts: &ScanOptions<'_>) -> CliR
         force_sources,
     };
     for layer_id in &targets {
-        let Some(outcome) = gc::scan_and_mark(&stack, manager.registry(), layer_id, &request)? else {
+        let Some(outcome) = gc::scan_and_mark(&mut stack, manager.registry(), layer_id, &request)? else {
             warn!(layer_id = %layer_id, "skipped: layer not accessible");
             continue;
         };
@@ -461,7 +473,7 @@ fn refusal_result(refusals: &[String]) -> CliResult<()> {
 fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = audit_only_stack(&manager)?;
 
     if stack.get_layer(layer_id).is_none() {
         return Err(CliError::Validation {
@@ -471,8 +483,8 @@ fn cmd_gc_revive(name: &str, layer_id: &str, canonical_ids: &[String]) -> CliRes
 
     let mut revived: u64 = 0;
     let mut no_op: u64 = 0;
-    for cid in canonical_ids {
-        let unretired = gc::revive_orphan(&stack, layer_id, cid)?;
+    let outcomes = gc::revive_orphans(&mut stack, layer_id, canonical_ids)?;
+    for (cid, unretired) in canonical_ids.iter().zip(outcomes) {
         if unretired {
             revived += 1;
             info!(
@@ -506,7 +518,7 @@ fn lineage_db(
     force: bool,
 ) -> CliResult<()> {
     let manager = transport::open_existing(db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = audit_only_stack(&manager)?;
 
     let targets = target_layers(name, &manager, layer_filter, all_layers)?;
 
@@ -579,8 +591,12 @@ fn lineage_db(
             .duration_since(UNIX_EPOCH)
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
-        let result =
-            lineage::apply_lineage_edges(&stack, &scan, GC_LINEAGE_ACTOR, &LineageApplyConfig { now_ms, dry_run })?;
+        let result = lineage::apply_lineage_edges(
+            &mut stack,
+            &scan,
+            GC_LINEAGE_ACTOR,
+            &LineageApplyConfig { now_ms, dry_run },
+        )?;
 
         for skipped in &result.skipped_already_linked {
             log_lineage_skip_line(layer_id, skipped);
@@ -670,7 +686,7 @@ fn lineage_embedding_with(
         force,
         ref config,
     } = *opts;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = audit_only_stack(manager)?;
     let targets = target_layers(name, manager, layer_filter, all_layers)?;
 
     let mut total_edges: u64 = 0;
@@ -707,7 +723,7 @@ fn lineage_embedding_with(
             .duration_since(UNIX_EPOCH)
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
-        let outcome = lineage_embedding::apply_embedding_scan(&stack, &scan, force, dry_run, now_ms)?;
+        let outcome = lineage_embedding::apply_embedding_scan(&mut stack, &scan, force, dry_run, now_ms)?;
 
         if outcome.gated {
             print_lineage_embedding_candidate_summary(&scan);
@@ -821,7 +837,7 @@ fn cmd_gc_lineage_revert(
 ) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
     let manager = transport::open_existing(&db_dir)?;
-    let stack = manager.build_layer_stack()?;
+    let mut stack = audit_only_stack(&manager)?;
 
     if stack.get_layer(layer_id).is_none() {
         return Err(CliError::Validation {
@@ -829,7 +845,7 @@ fn cmd_gc_lineage_revert(
         });
     }
 
-    let result = lineage::revert_lineage_edges(&stack, layer_id, from_canonical_id, to_canonical_id)?;
+    let result = lineage::revert_lineage_edges(&mut stack, layer_id, from_canonical_id, to_canonical_id)?;
 
     for dropped in &result.dropped {
         info!(
@@ -1104,6 +1120,40 @@ mod tests {
         assert!(read_retired_at(l, fresh).is_none(), "fresh node must be untouched");
     }
 
+    /// Catches a scan that soft-marks a node and leaves no timeline entry under the scan's actor, or leaves one the
+    /// change feed would serve or one that names no operator.
+    #[test]
+    fn scan_records_its_retirements_under_the_scan_actor() {
+        let dir = tempfile::tempdir().unwrap();
+        init_db(dir.path(), "alice");
+
+        let stale = "ingest:doc:docs:guide.md:setup";
+        {
+            let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            let stack = manager.build_layer_stack().unwrap();
+            let l = stack.get_layer("alice").unwrap();
+            insert_doc_node(l, stale, 10);
+            insert_doc_node(l, "ingest:doc:docs:guide.md:setup#fresh", 20);
+        }
+
+        run_scan(dir.path(), Some("alice"), false, false, false).unwrap();
+
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let timeline = manager
+            .existing_timeline()
+            .unwrap()
+            .expect("a recorded scan leaves a timeline");
+        let entries = timeline
+            .query_actor(GC_ORPHAN_SCAN_ACTOR, std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(entries.len(), 1, "one retirement, one entry: {entries:?}");
+        assert_eq!(entries[0].entity_id, stale);
+        assert_eq!(entries[0].action, elastane_timeline::ChangeAction::Delete);
+        assert!(entries[0].audit_only, "a GC mark stays out of the change feed");
+        let operator = entries[0].operator.as_ref().expect("a GC mark names its operator");
+        assert_eq!(operator.source, elastane_timeline::OperatorSource::LocalOs);
+    }
+
     #[test]
     fn scan_refuses_when_threshold_exceeded_without_force() {
         let dir = tempfile::tempdir().unwrap();
@@ -1181,8 +1231,8 @@ mod tests {
 
         // Now drive a direct revive (no global resolver involved).
         let manager = crate::transport::open_existing(dir.path()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
-        assert!(elastane_engine::gc::revive_orphan(&stack, "alice", stale).unwrap());
+        let mut stack = manager.build_audit_only_layer_stack().unwrap();
+        assert!(elastane_engine::gc::revive_orphan(&mut stack, "alice", stale).unwrap());
 
         let l = stack.get_layer("alice").unwrap();
         assert!(read_retired_at(l, stale).is_none());
@@ -1377,8 +1427,8 @@ mod tests {
 
         {
             let manager = crate::transport::open_existing(dir.path()).unwrap();
-            let stack = manager.build_layer_stack().unwrap();
-            assert!(gc::revive_orphan(&stack, "alice", &gone).unwrap());
+            let mut stack = manager.build_audit_only_layer_stack().unwrap();
+            assert!(gc::revive_orphan(&mut stack, "alice", &gone).unwrap());
         }
         assert!(is_live(dir.path(), "alice", &gone));
     }
@@ -1526,7 +1576,7 @@ mod tests {
         }
 
         let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let mut stack = manager.build_audit_only_layer_stack().unwrap();
         let l = stack.get_layer("alice").unwrap();
         let config = LineageScanConfig {
             heuristic: Default::default(),
@@ -1540,7 +1590,7 @@ mod tests {
 
         // With --force, the apply proceeds.
         let result = lineage::apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {
@@ -2233,8 +2283,8 @@ mod tests {
         to_canonical_id: Option<&str>,
     ) -> CliResult<lineage::LineageRevertResult> {
         let manager = crate::transport::open_existing(db_dir)?;
-        let stack = manager.build_layer_stack()?;
-        let result = lineage::revert_lineage_edges(&stack, layer_id, from_canonical_id, to_canonical_id)?;
+        let mut stack = manager.build_audit_only_layer_stack()?;
+        let result = lineage::revert_lineage_edges(&mut stack, layer_id, from_canonical_id, to_canonical_id)?;
         Ok(result)
     }
 
@@ -2290,11 +2340,11 @@ mod tests {
         // Dry-run the lineage pass again; the single emitted edge should
         // surface in `skipped_already_linked`.
         let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-        let stack = manager.build_layer_stack().unwrap();
+        let mut stack = manager.build_audit_only_layer_stack().unwrap();
         let l = stack.get_layer("alice").unwrap();
         let scan = lineage::scan_layer_lineage(l, &LineageScanConfig::default()).unwrap();
         let result = lineage::apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             GC_LINEAGE_ACTOR,
             &LineageApplyConfig {

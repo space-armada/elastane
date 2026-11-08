@@ -3799,7 +3799,7 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
 fn cmd_materialize_page_copies(name: &str, layer_filter: Option<&str>, all_layers: bool, json: bool) -> CliResult<()> {
     let db_dir = instance::resolve_local_db_dir(name);
 
-    let mut manager = transport::open_existing(&db_dir)?;
+    let manager = transport::open_existing(&db_dir)?;
     let state = registry_state_from_manager(&manager, &db_dir)?;
 
     let layer_ids: Vec<String> = if let Some(id) = layer_filter {
@@ -3815,9 +3815,8 @@ fn cmd_materialize_page_copies(name: &str, layer_filter: Option<&str>, all_layer
     };
 
     let stack = manager.build_layer_stack()?;
-    let timeline_db = manager.open_timeline()?;
-    let timeline = elastane_timeline::Timeline::from_db(timeline_db).map_err(elastane_engine::Error::Timeline)?;
-    let copies = elastane_engine::list_page_copies(&stack, Some(&timeline), &layer_ids)?;
+    let timeline = manager.existing_timeline()?;
+    let copies = elastane_engine::list_page_copies(&stack, timeline.as_deref(), &layer_ids)?;
 
     println!("{}", format_page_copies(&copies, json)?);
     Ok(())
@@ -5501,7 +5500,7 @@ mod tests {
 
     #[test]
     fn configured_sync_recovery_keeps_custom_config_and_quotes_the_rule() {
-        use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+        use elastane_timeline::{ChangeAction, EntityKind};
         use grafeo::Value;
         use std::collections::HashMap;
 
@@ -5516,7 +5515,7 @@ mod tests {
                 .unwrap();
         }
         {
-            let mut manager = DatabaseManager::open_existing(&source).unwrap();
+            let manager = DatabaseManager::open_existing(&source).unwrap();
             let stack = manager.build_layer_stack().unwrap();
             for id in ["first", "second"] {
                 stack
@@ -5528,7 +5527,8 @@ mod tests {
                     )
                     .unwrap();
             }
-            Timeline::from_db(manager.open_timeline().unwrap())
+            manager
+                .timeline()
                 .unwrap()
                 .record(
                     "fixture",

@@ -8,13 +8,11 @@
 //! host only.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use clap::Subcommand;
 
 use elastane_core::{LayerId, resolve_operator_identity};
 use elastane_protocol::{AdminRetireRequest, AdminRetireResponse, AdminRetireTarget};
-use elastane_timeline::Timeline;
 
 use crate::retire_service::{self, RetireError, RetireOptions, RetireReport, RetireTarget, UNDO_HINT};
 use crate::transport::{AdminTarget, Transport, connect_admin_transport, open_existing, post_json};
@@ -236,15 +234,8 @@ fn refusal_to_cli(error: RetireError) -> CliError {
 }
 
 fn retire_local(db_dir: &Path, layer_id: &LayerId, target: RetireTarget<'_>, options: RetireOptions) -> CliResult<()> {
-    let mut manager = open_existing(db_dir)?;
-    let mut stack = manager.build_layer_stack()?;
-
-    // A retire is deliberate, so its identity must reach the timeline. GC attaches none.
-    let timeline_db = manager.open_timeline()?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| CliError::Server {
-        reason: format!("failed to load timeline: {e}"),
-    })?;
-    stack.set_timeline(Arc::new(timeline));
+    let manager = open_existing(db_dir)?;
+    let stack = manager.build_layer_stack()?;
 
     let actor = retire_service::retire_actor(&resolve_operator_identity(None).identity);
     let report = retire_service::retire(&stack, layer_id, target, &actor, &options).map_err(refusal_to_cli)?;

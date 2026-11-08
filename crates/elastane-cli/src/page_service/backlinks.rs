@@ -476,7 +476,7 @@ mod tests {
     const GUIDE: &str = "ingest:doc:docs:guide.md";
 
     fn stack() -> LayerStack {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         for (name, priority) in [("shared", 0), ("team", 5), ("alice", 10)] {
             stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(
                 LayerId::new(name).unwrap(),

@@ -18,6 +18,23 @@ fn lock_holder_suffix(holder: Option<u32>) -> String {
     }
 }
 
+/// Renders [`Error::AuditEntriesPending`], saying when the entries are copied.
+fn audit_pending_text(layer_id: &str, fenced: bool, before_write: bool, cause: &str) -> String {
+    let when = if fenced {
+        "Stop the server and start it again to copy them"
+    } else {
+        "They are copied at the next server start or the next write to this layer"
+    };
+    if before_write {
+        format!(
+            "layer `{layer_id}` holds audit entries from an earlier write that are not copied to the timeline yet, so \
+             this write was refused and nothing was written. {when}: {cause}"
+        )
+    } else {
+        format!("the write is durable, but its audit entries for layer `{layer_id}` remain pending. {when}: {cause}")
+    }
+}
+
 /// Errors produced by `elastane-engine`.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -190,6 +207,40 @@ pub enum Error {
         /// The refused verb, such as `internalize` or `revive`.
         operation: &'static str,
         remedy: &'static str,
+    },
+
+    /// A write was made on a stack that audits its writes but holds no timeline to record them in.
+    #[error(
+        "`{operation}` on layer `{layer_id}` would write with no audit record: this stack is {mode} but has no \
+         timeline. Build the stack through the database manager, or through its unaudited constructor with a reason \
+         when the write is exempt"
+    )]
+    AuditUnavailable {
+        operation: String,
+        layer_id: String,
+        mode: &'static str,
+    },
+
+    /// A write transaction on one layer was asked to write another layer.
+    #[error(
+        "write transaction on layer `{transaction_layer}` cannot write layer `{target_layer}`: a transaction covers \
+         one layer and files its audit entries there. Commit this transaction and begin one on `{target_layer}`"
+    )]
+    WrongTransactionLayer {
+        transaction_layer: String,
+        target_layer: String,
+    },
+
+    /// Audit entries could not be copied to the timeline. A write that committed leaves its own entries pending. A
+    /// write that has not begun finds an earlier write's entries pending and is refused.
+    #[error("{}", audit_pending_text(.layer_id, *.fenced, *.before_write, .cause))]
+    AuditEntriesPending {
+        layer_id: String,
+        /// Whether the layer's database is fenced, which only a restart clears.
+        fenced: bool,
+        /// Whether the entries are an earlier write's and this write was refused.
+        before_write: bool,
+        cause: String,
     },
 
     /// The page filter could not decide which layer's version of a page the reader sees.

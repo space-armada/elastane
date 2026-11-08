@@ -24,7 +24,7 @@ fn cdc_layer(name: &str, priority: i32) -> SeparateDbLayer {
 
 /// Builds a stack with "shared" (priority=0) and "private" (priority=10).
 fn build_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack
@@ -90,7 +90,7 @@ fn insert_node_collision_is_its_own_error_that_names_the_id() {
 
 #[test]
 fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private", 10)));
@@ -144,7 +144,7 @@ fn scan_consensus_candidates_returns_matches_from_user_layers_only() {
 
 #[test]
 fn scan_consensus_candidates_skips_absent_and_retired_nodes() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private_a", 10)));
@@ -190,7 +190,7 @@ fn scan_consensus_candidates_errors_for_missing_shared_layer() {
 
 #[test]
 fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -227,7 +227,7 @@ fn evaluate_consensus_returns_quorum_match_for_three_agreeing_layers() {
 
 #[test]
 fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -261,7 +261,7 @@ fn evaluate_consensus_requires_winning_group_to_meet_quorum_k() {
 
 #[test]
 fn evaluate_consensus_requires_minimum_total_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -289,7 +289,7 @@ fn evaluate_consensus_requires_minimum_total_layers() {
 
 #[test]
 fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -324,7 +324,7 @@ fn evaluate_consensus_reports_dissenting_layers_when_quorum_met() {
 
 #[test]
 fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -360,7 +360,7 @@ fn evaluate_consensus_treats_label_mismatch_as_disagreement() {
 
 #[test]
 fn evaluate_consensus_ignores_system_properties_when_grouping() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -408,7 +408,7 @@ fn evaluate_consensus_ignores_system_properties_when_grouping() {
 
 #[test]
 fn evaluate_consensus_breaks_ties_by_highest_priority_group() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team_a", 5)));
     stack.add_layer(Box::new(layer("team_b", 10)));
@@ -463,7 +463,7 @@ fn evaluate_consensus_errors_for_missing_shared_layer() {
 
 /// Builds a stack with shared (0) and three user layers for consensus tests.
 fn build_consensus_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("alice", 10)));
@@ -521,7 +521,7 @@ fn promote_by_consensus_succeeds_when_quorum_met() {
 
 #[test]
 fn promote_by_consensus_returns_none_when_quorum_not_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -614,7 +614,7 @@ fn promote_by_consensus_source_nodes_remain() {
 #[test]
 fn promote_by_consensus_records_timeline_entry() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("team", 5)));
     stack.add_layer(Box::new(cdc_layer("alice", 10)));
@@ -725,7 +725,7 @@ fn report_conflicts_shows_all_groups_when_quorum_met() {
 
 #[test]
 fn report_conflicts_shows_competing_groups_when_quorum_not_met() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team_a", 5)));
     stack.add_layer(Box::new(layer("team_b", 10)));
@@ -817,7 +817,7 @@ fn report_conflicts_no_candidates() {
 
 #[test]
 fn report_conflicts_three_way_split() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -865,7 +865,7 @@ fn report_conflicts_three_way_split() {
 
 #[test]
 fn report_conflicts_group_properties_exclude_system_fields() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("alice", 10)));
     stack.add_layer(Box::new(layer("bob", 20)));
@@ -1323,7 +1323,7 @@ fn upsert_node_returns_invalid_canonical_id_when_missing() {
 #[test]
 fn upsert_node_records_create_timeline_entry_on_first_insert() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
 
@@ -1341,7 +1341,7 @@ fn upsert_node_records_create_timeline_entry_on_first_insert() {
 #[test]
 fn upsert_node_records_no_timeline_entry_on_unchanged() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
 
@@ -1362,7 +1362,7 @@ fn upsert_node_records_no_timeline_entry_on_unchanged() {
 #[test]
 fn upsert_node_records_update_timeline_entry_on_real_change() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
 
@@ -1576,7 +1576,7 @@ fn clear_decree_stamps_above_a_copy_inserted_in_the_future() {
 #[test]
 fn insert_edge_between_instances_through_the_stack_records_the_source_update() {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
 
@@ -1651,7 +1651,7 @@ fn double_promote_succeeds() {
 
 #[test]
 fn promote_then_demote_roundtrip_preserves_data() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private_a", 10)));
     stack.add_layer(Box::new(layer("private_b", 20)));
@@ -1915,7 +1915,7 @@ fn query_decree_wins_under_higher_priority_wins() {
 
 #[test]
 fn query_decree_wins_under_most_recent_wins() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -1953,7 +1953,7 @@ fn query_decree_wins_under_most_recent_wins() {
 
 #[test]
 fn query_decree_overrides_custom_resolver() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     // A resolver that would always pick the private copy.
@@ -1993,7 +1993,7 @@ fn query_decree_overrides_custom_resolver() {
 
 #[test]
 fn query_return_all_keeps_shadowed_decree_copies() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2050,7 +2050,7 @@ fn query_returns_results_from_all_layers() {
 
 #[test]
 fn query_empty_stack_returns_empty() {
-    let stack = LayerStack::new();
+    let stack = LayerStack::in_memory_audited();
 
     let result = stack.query("MATCH (n) RETURN n.canonical_id").unwrap();
 
@@ -2060,7 +2060,7 @@ fn query_empty_stack_returns_empty() {
 
 #[test]
 fn query_three_layers_priority_ordering() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("private", 10)));
@@ -2138,7 +2138,7 @@ fn insert_timestamped_node(layer: &dyn Layer, canonical_id: &str, label: &str, n
 
 #[test]
 fn query_most_recent_wins() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2162,7 +2162,7 @@ fn query_most_recent_wins() {
 
 #[test]
 fn query_most_recent_wins_higher_priority_breaks_tie() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2184,7 +2184,7 @@ fn query_most_recent_wins_higher_priority_breaks_tie() {
 
 #[test]
 fn query_most_recent_wins_falls_back_without_timestamps() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::MostRecentWins);
@@ -2208,7 +2208,7 @@ fn query_most_recent_wins_falls_back_without_timestamps() {
 
 #[test]
 fn query_return_all() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2233,7 +2233,7 @@ fn query_return_all() {
 
 #[test]
 fn query_return_all_preserves_no_canonical_id() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
     stack.set_conflict_policy(ConflictPolicy::ReturnAll);
@@ -2252,7 +2252,7 @@ fn query_return_all_preserves_no_canonical_id() {
 
 #[test]
 fn query_custom_policy() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2282,7 +2282,7 @@ fn query_custom_policy() {
 
 #[test]
 fn query_custom_policy_skips_single_entity_groups() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2310,7 +2310,7 @@ fn query_custom_policy_skips_single_entity_groups() {
 
 #[test]
 fn query_parallel_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     // 10 layers, each with a unique node.
     for i in 0..10 {
@@ -2331,7 +2331,7 @@ fn query_parallel_many_layers() {
 
 #[test]
 fn query_parallel_dedup_across_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     // 10 layers, all containing the same canonical_id.
     for i in 0..10 {
@@ -2354,7 +2354,7 @@ fn query_parallel_dedup_across_many_layers() {
 
 #[test]
 fn query_parallel_return_all_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
@@ -2376,7 +2376,7 @@ fn query_parallel_return_all_many_layers() {
 
 #[test]
 fn query_parallel_most_recent_wins_many_layers() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     for i in 0..10 {
         let name = format!("layer-{i}");
@@ -2403,7 +2403,7 @@ fn query_parallel_most_recent_wins_many_layers() {
 
 #[test]
 fn query_policy_switch() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("private", 10)));
 
@@ -2431,7 +2431,7 @@ fn query_policy_switch() {
 
 fn build_stack_with_timeline() -> (LayerStack, Arc<Timeline>) {
     let timeline = Arc::new(Timeline::in_memory().unwrap());
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(cdc_layer("shared", 0)));
     stack.add_layer(Box::new(cdc_layer("private", 10)));
     stack.set_timeline(Arc::clone(&timeline));
@@ -2624,7 +2624,7 @@ fn create_search_indexes(layer: &dyn Layer) {
 
 /// Builds a 3-layer stack for federated search tests (indexes created separately after data).
 fn build_search_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("shared", 0)));
     stack.add_layer(Box::new(layer("team", 5)));
     stack.add_layer(Box::new(layer("personal", 10)));
@@ -5292,7 +5292,7 @@ fn build_tiered_stack(user_threshold: usize) -> LayerStack {
         },
     );
 
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.set_tier_configs(configs);
     stack.add_layer_with_tier(Box::new(layer("shared", 0)), tier("shared"));
     stack.add_layer_with_tier(Box::new(layer("alice", 10)), tier("user"));
@@ -5386,7 +5386,7 @@ fn evaluate_consensus_for_tier_falls_back_to_default() {
 
 #[test]
 fn promote_by_consensus_for_tier_promotes_with_k2() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let mut configs = TierConfigMap::new();
     configs.insert(
         tier("user"),
@@ -5422,7 +5422,7 @@ fn promote_by_consensus_for_tier_promotes_with_k2() {
 
 #[test]
 fn promote_by_consensus_for_tier_skips_with_insufficient_agreement() {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let mut configs = TierConfigMap::new();
     configs.insert(
         tier("user"),
@@ -5504,7 +5504,7 @@ fn reg(id: &str, tier_name: &str, parent: Option<&str>) -> LayerRegistration {
 ///     └── charlie (priority=15, tier=user)
 /// ```
 fn build_context_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("global", 0)));
     stack.add_layer(Box::new(layer("team-foo", 5)));
     stack.add_layer(Box::new(layer("team-bar", 5)));
@@ -5845,7 +5845,7 @@ fn resolve_target_errors_without_context_tree() {
 #[test]
 fn resolve_target_errors_for_no_shared_ancestor() {
     // Build a forest with two independent roots.
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("root-a", 0)));
     stack.add_layer(Box::new(layer("root-b", 0)));
     stack.add_layer(Box::new(layer("child-a", 10)));
@@ -6176,7 +6176,7 @@ fn materialize_no_quorum_returns_none() {
 ///     └── dave (priority=25, tier=user)
 /// ```
 fn build_cascade_context_stack() -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("global", 0)));
     stack.add_layer(Box::new(layer("team-foo", 5)));
     stack.add_layer(Box::new(layer("team-bar", 5)));
@@ -6318,7 +6318,7 @@ fn cascade_stops_when_parent_quorum_not_met() {
 #[test]
 fn cascade_stops_at_root() {
     // Two-tier hierarchy: global and user (no intermediate team tier).
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     stack.add_layer(Box::new(layer("root", 0)));
     stack.add_layer(Box::new(layer("u1", 10)));
     stack.add_layer(Box::new(layer("u2", 20)));

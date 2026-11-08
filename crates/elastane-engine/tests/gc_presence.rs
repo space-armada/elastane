@@ -196,8 +196,8 @@ fn a_page_is_retired_whole_when_the_layer_cap_holds_back_its_high_water_chunks()
 
     // The layer cap refuses the high-water candidates. The page was judged deleted, and goes whole.
     result.candidates.clear();
-    let stack = manager.build_layer_stack().unwrap();
-    elastane_engine::gc::apply_orphan_marks(&stack, &result).unwrap();
+    let mut stack = manager.build_audit_only_layer_stack().unwrap();
+    elastane_engine::gc::apply_orphan_marks(&mut stack, &result).unwrap();
 
     for anchor in ["intro", "usage", "newer"] {
         assert!(
@@ -218,9 +218,9 @@ fn a_chunk_flagged_by_both_passes_is_marked_once() {
         corpus_chunk(layer, "a.md", "newer", 60);
     }
     let result = scan(&manager, &[]);
-    let stack = manager.build_layer_stack().unwrap();
+    let mut stack = manager.build_audit_only_layer_stack().unwrap();
 
-    let mark = elastane_engine::gc::apply_orphan_marks(&stack, &result).unwrap();
+    let mark = elastane_engine::gc::apply_orphan_marks(&mut stack, &result).unwrap();
 
     assert_eq!((mark.marked, mark.already_retired), (3, 0));
 }

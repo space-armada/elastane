@@ -852,7 +852,7 @@ mod tests {
                 std::collections::HashMap::from([("canonical_id".to_owned(), grafeo::Value::String(id.into()))]);
             grafeo_layer.insert_node("Memory", props).unwrap();
         }
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         stack.add_layer(Box::new(grafeo_layer));
         let request = migration(vec![(page("@repo/r", "docs/a.md"), page("docs", "a.md"))]);
 

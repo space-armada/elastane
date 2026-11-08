@@ -18,11 +18,13 @@ use elastane_core::{
     decompose_fusion_contributions, is_page_owned_id, page_key_of,
 };
 use elastane_protocol::UpsertOutcome;
-use elastane_timeline::{ChangeAction, EntityKind, Timeline, WriteProvenance};
+use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, EntryOperator, Timeline, WriteProvenance};
 use tracing::{info, warn};
 
 use crate::error::{Error, Result};
 use crate::graph_traversal::{self, RelatedQuery, TraversalAnchor};
+use crate::timeline_source::TimelineSource;
+use crate::write_transaction::{SentinelSeed, stamp_write_time};
 
 /// Picks the one write time for rewriting the live copy of `canonical_id`.
 ///
@@ -126,6 +128,12 @@ pub struct LayerStack {
     layers: HashMap<String, Arc<dyn Layer>>,
     conflict_policy: ConflictPolicy,
     timeline: Option<Arc<Timeline>>,
+    timeline_source: Option<Arc<TimelineSource>>,
+    audit_mode: AuditMode,
+    operator: Option<EntryOperator>,
+    layer_seeds: HashMap<String, SentinelSeed>,
+    /// The one layer a write transaction covers, when this stack is a transaction's.
+    transaction_layer: Option<String>,
     pub(crate) outbox: Option<crate::write_transaction::OutboxSink>,
     /// Grant provenance to stamp on the changelog entries of the next mutation,
     /// set by the caller when an explicit write grant authorized the write.
@@ -138,6 +146,68 @@ pub struct LayerStack {
     /// Guards against re-entrant materialization at the same tier.
     /// Key is `(canonical_id, tier_name)`.
     materialization_guards: Mutex<HashSet<(String, String)>>,
+}
+
+/// A committed write whose audit entries could not be copied to the timeline.
+///
+/// The data is durable. The entries wait in the layer's outbox for the next copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAudit {
+    pub layer_id: String,
+    /// Whether the layer's database is fenced, which only a restart clears.
+    pub fenced: bool,
+    pub cause: String,
+}
+
+impl std::fmt::Display for PendingAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "audit entries for layer `{}` remain pending: {}",
+            self.layer_id, self.cause
+        )
+    }
+}
+
+impl From<PendingAudit> for Error {
+    fn from(pending: PendingAudit) -> Self {
+        Error::AuditEntriesPending {
+            layer_id: pending.layer_id,
+            fenced: pending.fenced,
+            before_write: false,
+            cause: pending.cause,
+        }
+    }
+}
+
+/// The most items one bulk pass writes in a transaction.
+///
+/// Each commit pays a layer-wide stamp scan, a drain and a log sync. So a pass commits in chunks and not per item. A
+/// chunk of this size keeps the drain's copy of one chunk short.
+pub const WRITE_CHUNK_SIZE: usize = 500;
+
+/// How a stack audits the writes made through it.
+///
+/// A constructor sets the mode, so each exemption is a named call that review sees and grep finds. The write
+/// primitives key their backstop on the mode, not on whether a timeline happens to be attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditMode {
+    /// Every write records an entry the change feed serves.
+    Audited,
+    /// Every write records an entry the change feed never serves.
+    AuditOnly,
+    /// No write records an entry. Each user of this mode states why in a comment.
+    Unaudited,
+}
+
+impl AuditMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Audited => "audited",
+            Self::AuditOnly => "audit-only",
+            Self::Unaudited => "unaudited",
+        }
+    }
 }
 
 /// Direction of a cross-layer transfer.
@@ -172,12 +242,25 @@ impl Default for LayerStack {
 }
 
 impl LayerStack {
-    /// Creates an empty `LayerStack`.
+    /// Creates an empty audited `LayerStack` with no timeline.
+    ///
+    /// A write through it fails at the audit backstop until a timeline is attached. The database manager builds
+    /// stacks that carry its timeline, and tests build theirs through [`Self::in_memory_audited`].
     pub fn new() -> Self {
+        Self::with_audit_mode(AuditMode::Audited)
+    }
+
+    /// Creates an empty `LayerStack` with the given audit mode and no timeline.
+    pub fn with_audit_mode(audit_mode: AuditMode) -> Self {
         Self {
             layers: HashMap::new(),
             conflict_policy: ConflictPolicy::default(),
             timeline: None,
+            timeline_source: None,
+            audit_mode,
+            operator: None,
+            layer_seeds: HashMap::new(),
+            transaction_layer: None,
             outbox: None,
             write_provenance: None,
             tier_configs: TierConfigMap::new(),
@@ -191,25 +274,61 @@ impl LayerStack {
     ///
     /// ```compile_fail
     /// let mut stack = elastane_engine::LayerStack::new();
-    /// let write = stack.begin_write("layer", 1).unwrap();
+    /// let write = stack.begin_write("layer").unwrap();
     /// stack.get_layer("layer");
     /// write.commit().unwrap();
     /// ```
-    pub fn begin_write(&mut self, layer_id: &str, write_time: i64) -> Result<crate::LayerStackWrite<'_>> {
+    ///
+    /// The transaction mints its own write time. The mint takes the clock or one past the layer's newest stamp,
+    /// whichever is later.
+    ///
+    /// The mint writes the result as the layer's high-water mark on its sentinel, inside the transaction.
+    ///
+    /// Before the transaction begins, the layer's pending audit rows are copied to the timeline. A copy that fails
+    /// refuses the write with nothing written.
+    ///
+    /// So a layer never holds a fed row and an audit-only row together. An older build's copier cannot meet such a
+    /// pair after a rollback.
+    pub fn begin_write(&mut self, layer_id: &str) -> Result<crate::LayerStackWrite<'_>> {
+        if self.get_layer(layer_id).is_none() {
+            return Err(Error::LayerNotFound { id: layer_id.into() });
+        }
+        if self.audit_mode != AuditMode::Unaudited {
+            self.drain_before_write(layer_id)?;
+        }
+
         let target = self
             .get_layer(layer_id)
             .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?
             .begin_write()?;
+        let write_time = target.next_layer_write_time()?;
+        let seed = self.layer_seeds.get(layer_id).cloned().unwrap_or_else(|| SentinelSeed {
+            name: layer_id.into(),
+            created_at: write_time,
+        });
+        stamp_write_time(target.as_ref(), &seed, write_time)?;
+
         let mut layers = self.layers.clone();
         layers.insert(layer_id.into(), Arc::from(target));
+        let records =
+            self.audit_mode != AuditMode::Unaudited && (self.timeline.is_some() || self.timeline_source.is_some());
         let stack = Self {
             layers,
             conflict_policy: self.conflict_policy.clone(),
             timeline: self.timeline.clone(),
-            outbox: self
-                .timeline
-                .as_ref()
-                .map(|_| crate::write_transaction::OutboxSink::new(layer_id, write_time)),
+            timeline_source: self.timeline_source.clone(),
+            audit_mode: self.audit_mode,
+            operator: self.operator.clone(),
+            layer_seeds: self.layer_seeds.clone(),
+            transaction_layer: Some(layer_id.into()),
+            outbox: records.then(|| {
+                crate::write_transaction::OutboxSink::new(
+                    layer_id,
+                    write_time,
+                    self.audit_mode == AuditMode::AuditOnly,
+                    self.operator.clone(),
+                )
+            }),
             write_provenance: self.write_provenance.clone(),
             tier_configs: self.tier_configs.clone(),
             layer_tier_map: self.layer_tier_map.clone(),
@@ -220,7 +339,27 @@ impl LayerStack {
             stack,
             _owner: self,
             layer_id: layer_id.into(),
+            write_time,
         })
+    }
+
+    fn drain_before_write(&self, layer_id: &str) -> Result<()> {
+        let layer = self
+            .get_layer(layer_id)
+            .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?;
+        if crate::pending_outbox_count(layer)? == 0 {
+            return Ok(());
+        }
+        let Some(timeline) = self.timeline_to_record()? else {
+            return Ok(());
+        };
+        crate::drain_outbox(layer, &timeline).map_err(|error| Error::AuditEntriesPending {
+            layer_id: layer_id.into(),
+            fenced: layer.fence_cause().is_some(),
+            before_write: true,
+            cause: error.to_string(),
+        })?;
+        Ok(())
     }
 
     pub fn sync_layer(&self, layer_id: &str) -> Result<()> {
@@ -230,15 +369,127 @@ impl LayerStack {
         Ok(())
     }
 
+    /// Copies a layer's pending audit rows to the timeline. This creates the timeline only when rows are pending.
     pub fn drain_page_outbox(&self, layer_id: &str) -> Result<u64> {
-        match &self.timeline {
-            Some(timeline) => crate::drain_outbox(
-                self.get_layer(layer_id)
-                    .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?,
-                timeline,
-            ),
+        let layer = self
+            .get_layer(layer_id)
+            .ok_or_else(|| Error::LayerNotFound { id: layer_id.into() })?;
+        if self.timeline.is_none() && self.timeline_source.is_none() {
+            return Ok(0);
+        }
+        let timeline = if crate::pending_outbox_count(layer)? == 0 {
+            self.existing_timeline()?
+        } else {
+            self.timeline_to_record()?
+        };
+        match timeline {
+            Some(timeline) => crate::drain_outbox(layer, &timeline),
             None => Ok(0),
         }
+    }
+
+    /// Copies the audit rows a committed write left, and reports a copy that fails as written with entries pending.
+    ///
+    /// Every transactional writer calls this once after its commit and sync. The error says what a caller reports: the
+    /// data is durable and the entries wait for the next copy.
+    pub fn drain_after_write(&self, layer_id: &str) -> std::result::Result<(), PendingAudit> {
+        self.drain_page_outbox(layer_id)
+            .map(|_| ())
+            .map_err(|error| PendingAudit {
+                layer_id: layer_id.into(),
+                fenced: self
+                    .get_layer(layer_id)
+                    .is_some_and(|layer| layer.fence_cause().is_some()),
+                cause: error.to_string(),
+            })
+    }
+
+    /// Writes `items` to one layer in bounded transactions of at most [`WRITE_CHUNK_SIZE`] items each.
+    ///
+    /// Each chunk is one transaction: it commits with its audit entries, syncs the layer, and copies the entries to the
+    /// timeline before the next chunk begins. An item that fails rolls its chunk back. Earlier chunks stay committed.
+    /// A copy that fails after a commit stops the pass with [`Error::AuditEntriesPending`], because the next chunk
+    /// would be refused.
+    pub fn write_in_chunks<T>(
+        &mut self,
+        layer_id: &str,
+        items: &[T],
+        mut write: impl FnMut(&LayerStack, i64, &T) -> Result<()>,
+    ) -> Result<()> {
+        for chunk in items.chunks(WRITE_CHUNK_SIZE) {
+            let transaction = self.begin_write(layer_id)?;
+            let write_time = transaction.write_time();
+            for item in chunk {
+                write(&transaction, write_time, item)?;
+            }
+            transaction.commit()?;
+            self.sync_layer(layer_id)?;
+            self.drain_after_write(layer_id)?;
+        }
+        Ok(())
+    }
+
+    /// The timeline to record into, creating its file on the first write that needs it.
+    fn timeline_to_record(&self) -> Result<Option<Arc<Timeline>>> {
+        if let Some(timeline) = &self.timeline {
+            return Ok(Some(Arc::clone(timeline)));
+        }
+        match &self.timeline_source {
+            Some(source) => Ok(Some(source.create()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The timeline when it exists. A read never creates the file.
+    pub fn existing_timeline(&self) -> Result<Option<Arc<Timeline>>> {
+        if let Some(timeline) = &self.timeline {
+            return Ok(Some(Arc::clone(timeline)));
+        }
+        match &self.timeline_source {
+            Some(source) => source.existing(),
+            None => Ok(None),
+        }
+    }
+
+    /// The timeline, creating its file when the slug has none. Only a caller that is about to write needs this.
+    pub fn timeline(&self) -> Result<Option<Arc<Timeline>>> {
+        self.timeline_to_record()
+    }
+
+    /// Creates an empty audited stack that records into a fresh in-memory timeline.
+    ///
+    /// The one helper hand-built test stacks use to stay audited.
+    #[doc(hidden)]
+    pub fn in_memory_audited() -> Self {
+        let mut stack = Self::new();
+        stack.set_timeline(Arc::new(Timeline::in_memory().expect("in-memory timeline")));
+        stack
+    }
+
+    /// The audit mode this stack's constructor chose.
+    pub fn audit_mode(&self) -> AuditMode {
+        self.audit_mode
+    }
+
+    /// Sets the timeline source the stack records into. The file is created on the first write that needs it.
+    pub(crate) fn set_timeline_source(&mut self, source: Arc<TimelineSource>) {
+        self.timeline_source = Some(source);
+    }
+
+    /// Records the name and creation time a layer's sentinel is created with when the mint finds none.
+    pub(crate) fn set_layer_seed(&mut self, layer_id: &str, name: &str, created_at: i64) {
+        self.layer_seeds.insert(
+            layer_id.into(),
+            SentinelSeed {
+                name: name.into(),
+                created_at,
+            },
+        );
+    }
+
+    /// Names the operator who ran the pass. Every entry the stack records afterwards carries it.
+    pub fn set_operator(&mut self, operator: Option<EntryOperator>) {
+        self.operator = operator;
     }
 
     /// Sets the conflict resolution policy for federated queries.
@@ -354,9 +605,7 @@ impl LayerStack {
         actor: &str,
         write_time: Option<i64>,
     ) -> Result<String> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "insert")?;
 
         let canonical_id = match properties.get("canonical_id") {
             Some(Value::String(s)) => s.to_string(),
@@ -385,7 +634,7 @@ impl LayerStack {
                 .export_subgraph(&inserted)
                 .ok()
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-        });
+        })?;
         Ok(inserted)
     }
 
@@ -428,9 +677,7 @@ impl LayerStack {
         actor: &str,
         write_time: Option<i64>,
     ) -> Result<(String, UpsertOutcome)> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "upsert")?;
 
         let canonical_id = match properties.get("canonical_id") {
             Some(Value::String(s)) => s.to_string(),
@@ -456,7 +703,7 @@ impl LayerStack {
                     .export_subgraph(&inserted)
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-            });
+            })?;
             return Ok((inserted, UpsertOutcome::Created));
         }
 
@@ -476,7 +723,7 @@ impl LayerStack {
                 .export_subgraph(&canonical_id)
                 .ok()
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-        });
+        })?;
         Ok((canonical_id, UpsertOutcome::Updated))
     }
 
@@ -555,9 +802,7 @@ impl LayerStack {
         properties: HashMap<String, Value>,
         actor: &str,
     ) -> Result<()> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "insert edge")?;
 
         let before = layer
             .export_subgraph(from_canonical_id)
@@ -576,7 +821,7 @@ impl LayerStack {
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -598,9 +843,7 @@ impl LayerStack {
         edge_type: &str,
         actor: &str,
     ) -> Result<u64> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "remove edge")?;
 
         let before = layer
             .export_subgraph(from_canonical_id)
@@ -620,7 +863,7 @@ impl LayerStack {
                         .ok()
                         .and_then(|sg| serde_json::to_value(&sg.properties).ok())
                 },
-            );
+            )?;
         }
         Ok(removed)
     }
@@ -645,9 +888,7 @@ impl LayerStack {
         target_cid: &str,
         actor: &str,
     ) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "remove relation edge")?;
 
         let mut probe_params = HashMap::new();
         probe_params.insert("from_cid".to_owned(), Value::String(source_cid.into()));
@@ -682,7 +923,7 @@ impl LayerStack {
                 .export_subgraph(source_cid)
                 .ok()
                 .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-        });
+        })?;
         Ok(true)
     }
 
@@ -704,9 +945,7 @@ impl LayerStack {
         actor: &str,
         write_time: Option<i64>,
     ) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "remove")?;
 
         let before = layer
             .export_subgraph(canonical_id)
@@ -714,7 +953,7 @@ impl LayerStack {
             .and_then(|sg| serde_json::to_value(&sg.properties).ok());
         let removed = layer.remove_node_at(canonical_id, write_time)?;
         if removed {
-            self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None);
+            self.record_timeline_entry(actor, layer.id(), ChangeAction::Delete, canonical_id, before, || None)?;
         }
         Ok(removed)
     }
@@ -732,9 +971,7 @@ impl LayerStack {
         properties: HashMap<String, Value>,
         actor: &str,
     ) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "insert edge")?;
 
         let before = layer
             .export_subgraph(from_canonical_id)
@@ -754,7 +991,7 @@ impl LayerStack {
                         .ok()
                         .and_then(|sg| serde_json::to_value(&sg.properties).ok())
                 },
-            );
+            )?;
         }
         Ok(inserted)
     }
@@ -772,9 +1009,7 @@ impl LayerStack {
         properties: HashMap<String, Value>,
         actor: &str,
     ) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "insert edge")?;
 
         let before = layer
             .export_subgraph(from.canonical_id)
@@ -794,7 +1029,7 @@ impl LayerStack {
                         .ok()
                         .and_then(|sg| serde_json::to_value(&sg.properties).ok())
                 },
-            );
+            )?;
         }
         Ok(inserted)
     }
@@ -806,9 +1041,7 @@ impl LayerStack {
     /// ID, or several retired copies tied on the newest retire time, is an error. The timeline entry is only recorded
     /// on success so an idempotent revive call produces no spurious changelog noise.
     pub fn unretire_node(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "revive")?;
 
         let unretired = layer.unretire_node(canonical_id)?;
         if unretired {
@@ -817,7 +1050,7 @@ impl LayerStack {
                     .export_subgraph(canonical_id)
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
-            });
+            })?;
         }
         Ok(unretired)
     }
@@ -867,6 +1100,42 @@ impl LayerStack {
         Ok(candidates)
     }
 
+    /// The layer a write primitive acts on, or the reason it must not write now.
+    ///
+    /// A transactional stack covers one layer, and a write to another would commit there on its own and file its audit
+    /// entry under the wrong layer. A stack that audits its writes but holds neither a timeline nor an outbox could not
+    /// record the write. Both refusals come before any data changes.
+    fn writable_layer(&self, layer_id: &str, operation: &str) -> Result<&Arc<dyn Layer>> {
+        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
+            id: layer_id.to_owned(),
+        })?;
+        if let Some(transaction_layer) = &self.transaction_layer
+            && transaction_layer != layer_id
+        {
+            return Err(Error::WrongTransactionLayer {
+                transaction_layer: transaction_layer.clone(),
+                target_layer: layer_id.to_owned(),
+            });
+        }
+        if self.audit_mode != AuditMode::Unaudited
+            && self.outbox.is_none()
+            && self.timeline.is_none()
+            && self.timeline_source.is_none()
+        {
+            return Err(Error::AuditUnavailable {
+                operation: operation.to_owned(),
+                layer_id: layer_id.to_owned(),
+                mode: self.audit_mode.name(),
+            });
+        }
+        Ok(layer)
+    }
+
+    /// Records the audit entry of a write, or refuses the write when the stack cannot record it.
+    ///
+    /// Inside a transaction the entry goes to the transaction layer's outbox, so it commits with the data. The
+    /// transaction covers one layer only, and a write to any other layer is refused here. Outside a transaction the
+    /// entry goes straight to the timeline.
     fn record_timeline_entry<F>(
         &self,
         actor: &str,
@@ -875,9 +1144,21 @@ impl LayerStack {
         entity_id: &str,
         before: Option<serde_json::Value>,
         after: F,
-    ) where
+    ) -> Result<()>
+    where
         F: FnOnce() -> Option<serde_json::Value>,
     {
+        if let Some(transaction_layer) = &self.transaction_layer
+            && transaction_layer != layer_id.as_str()
+        {
+            return Err(Error::WrongTransactionLayer {
+                transaction_layer: transaction_layer.clone(),
+                target_layer: layer_id.as_str().to_owned(),
+            });
+        }
+        if self.audit_mode == AuditMode::Unaudited {
+            return Ok(());
+        }
         if let Some(sink) = &self.outbox {
             let layer = self.get_layer(&sink.layer_id).expect("outbox target exists");
             sink.record(
@@ -889,22 +1170,44 @@ impl LayerStack {
                 after(),
                 self.write_provenance.clone(),
             );
-            return;
+            return Ok(());
         }
-        if let Some(ref timeline) = self.timeline
-            && let Err(e) = timeline.record(
-                actor,
-                layer_id,
-                action,
-                EntityKind::Node,
-                entity_id,
-                before,
-                after(),
-                self.write_provenance.clone(),
-            )
-        {
+        let Some(timeline) = self.timeline_to_record()? else {
+            return Err(Error::AuditUnavailable {
+                operation: action.to_string(),
+                layer_id: layer_id.as_str().to_owned(),
+                mode: self.audit_mode.name(),
+            });
+        };
+        if let Err(e) = timeline.record_entry(&ChangelogEntry {
+            operator: self.operator.clone(),
+            audit_only: self.audit_mode == AuditMode::AuditOnly,
+            outbox_key: None,
+            id: 0,
+            timestamp: SystemTime::now(),
+            actor: actor.to_owned(),
+            layer: layer_id.clone(),
+            action,
+            entity_kind: EntityKind::Node,
+            entity_id: entity_id.to_owned(),
+            before,
+            after: after(),
+            provenance: self.write_provenance.clone(),
+        }) {
             warn!(error = %e, "failed to record changelog entry");
         }
+        Ok(())
+    }
+
+    /// The timeline a writer that records straight to the timeline, outside any outbox, writes to.
+    ///
+    /// It is `None` when the stack records nothing or holds no timeline. It creates the timeline file when the stack
+    /// holds only the source.
+    fn direct_timeline(&self) -> Result<Option<Arc<Timeline>>> {
+        if self.audit_mode == AuditMode::Unaudited {
+            return Ok(None);
+        }
+        self.timeline_to_record()
     }
 
     /// Evaluates quorum consensus for a single `canonical_id` across all
@@ -1087,7 +1390,7 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(ref timeline) = self.timeline {
+        if let Some(timeline) = self.direct_timeline()? {
             let before = serde_json::to_value(&subgraph.properties).ok();
             let after = target
                 .export_subgraph(canonical_id)
@@ -1414,7 +1717,7 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(ref timeline) = self.timeline {
+        if let Some(timeline) = self.direct_timeline()? {
             let before = serde_json::to_value(&subgraph.properties).ok();
             let after = target
                 .export_subgraph(canonical_id)
@@ -1758,7 +2061,7 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(ref timeline) = self.timeline {
+        if let Some(timeline) = self.direct_timeline()? {
             let before = serde_json::to_value(&subgraph.properties).ok();
             let after = target
                 .export_subgraph(canonical_id)
@@ -3226,7 +3529,7 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(ref timeline) = self.timeline {
+        if let Some(timeline) = self.direct_timeline()? {
             let before = serde_json::to_value(&subgraph.properties).ok();
             let after = target
                 .export_subgraph(canonical_id)
@@ -3352,7 +3655,7 @@ impl LayerStack {
             },
         )?;
 
-        if let Some(ref timeline) = self.timeline {
+        if let Some(timeline) = self.direct_timeline()? {
             let before = serde_json::to_value(&subgraph.properties).ok();
             let after = target
                 .export_subgraph(canonical_id)
@@ -3392,9 +3695,7 @@ impl LayerStack {
     /// Returns the strength that was cleared. A node that carries no decree is a
     /// loud [`Error::NotADecree`]; a missing node is [`Error::NodeNotFound`].
     pub fn clear_decree(&self, canonical_id: &str, layer_id: &str, actor: &str) -> Result<DecreeStrength> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "clear decree")?;
 
         let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
             elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
@@ -3442,7 +3743,7 @@ impl LayerStack {
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
-        );
+        )?;
 
         Ok(strength)
     }
@@ -3463,9 +3764,7 @@ impl LayerStack {
         certified_by: &str,
         reference: Option<&str>,
     ) -> Result<Certification> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "certify")?;
 
         let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
             elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
@@ -3522,7 +3821,7 @@ impl LayerStack {
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
-        );
+        )?;
 
         Ok(Certification {
             certified_by: certified_by.to_owned(),
@@ -3541,9 +3840,7 @@ impl LayerStack {
     /// A fact that carries no certification is a loud [`Error::NotCertified`];
     /// a missing node is [`Error::NodeNotFound`].
     pub fn revoke_certification(&self, canonical_id: &str, layer_id: &str, actor: &str) -> Result<()> {
-        let layer = self.layers.get(layer_id).ok_or_else(|| Error::LayerNotFound {
-            id: layer_id.to_owned(),
-        })?;
+        let layer = self.writable_layer(layer_id, "revoke certification")?;
 
         let subgraph = layer.export_subgraph(canonical_id).map_err(|e| match e {
             elastane_core::Error::InvalidCanonicalId(_) => Error::NodeNotFound {
@@ -3582,7 +3879,7 @@ impl LayerStack {
                     .ok()
                     .and_then(|sg| serde_json::to_value(&sg.properties).ok())
             },
-        );
+        )?;
 
         Ok(())
     }
@@ -6004,7 +6301,7 @@ mod tests {
             filter: None,
         };
 
-        let mut stack = super::LayerStack::new();
+        let mut stack = super::LayerStack::in_memory_audited();
         let layer = elastane_layer::SeparateDbLayer::new_in_memory(
             elastane_core::LayerId::new("test").unwrap(),
             elastane_core::Priority::new(0),

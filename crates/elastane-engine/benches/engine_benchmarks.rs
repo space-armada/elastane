@@ -24,7 +24,7 @@ fn seed_layer(layer: &SeparateDbLayer, prefix: &str, count: usize) {
 }
 
 fn build_stack(layer_count: usize, nodes_per_layer: usize) -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     for i in 0..layer_count {
         let l = layer(&format!("layer_{i}"), i as i32);
         seed_layer(&l, &format!("L{i}"), nodes_per_layer);
@@ -35,7 +35,7 @@ fn build_stack(layer_count: usize, nodes_per_layer: usize) -> LayerStack {
 
 /// Build a stack where every layer has the same canonical_ids (full overlap).
 fn build_overlapping_stack(layer_count: usize, nodes_per_layer: usize) -> LayerStack {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     for i in 0..layer_count {
         let l = layer(&format!("layer_{i}"), i as i32);
         seed_layer(&l, "shared", nodes_per_layer);
@@ -49,7 +49,7 @@ fn build_partial_overlap_stack(layer_count: usize, nodes_per_layer: usize, overl
     let shared_count = (nodes_per_layer as f64 * overlap_ratio) as usize;
     let unique_count = nodes_per_layer - shared_count;
 
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     for i in 0..layer_count {
         let l = layer(&format!("layer_{i}"), i as i32);
         // Shared canonical_ids across layers.
@@ -146,7 +146,7 @@ fn bench_dedup_ratio(c: &mut Criterion) {
 
 fn build_disk_stack(base_dir: &std::path::Path, layer_count: usize, nodes_per_layer: usize) -> LayerStack {
     let mut mgr = DatabaseManager::open(base_dir).unwrap();
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
 
     for i in 0..layer_count {
         let name = format!("layer_{i}");

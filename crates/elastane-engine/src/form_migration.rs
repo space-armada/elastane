@@ -439,7 +439,7 @@ mod tests {
             }
             layer.insert_node("Memory", props).unwrap();
         }
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         stack.add_layer(Box::new(layer));
         stack
     }

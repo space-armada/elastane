@@ -278,6 +278,17 @@ impl Database {
         Ok(())
     }
 
+    /// Indexes a node property so an exact-match lookup does not scan every node.
+    pub fn create_property_index(&self, property: &str) -> grafeo::Result<()> {
+        self.ensure_writable()?;
+        self.inner.create_property_index(property)
+    }
+
+    /// Whether a node property has an index.
+    pub fn has_property_index(&self, property: &str) -> bool {
+        self.inner.has_property_index(property)
+    }
+
     pub fn session(&self) -> DatabaseSession {
         DatabaseSession {
             inner: self.inner.session(),

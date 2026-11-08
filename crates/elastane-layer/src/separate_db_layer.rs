@@ -507,8 +507,11 @@ impl Layer for SeparateDbLayer {
                 _ => 0,
             })
         };
+        // The sentinel and the audit rows are the layer's own bookkeeping, not its data.
         Ok(count("MATCH (n) WHERE n.retired_at IS NULL RETURN count(n)")?
-            .saturating_sub(count("MATCH (n:_ElastaneOutbox) RETURN count(n)")?))
+            .saturating_sub(count("MATCH (n:_ElastaneOutbox) RETURN count(n)")?)
+            .saturating_sub(count("MATCH (n:_ElastaneAuditOnlyOutbox) RETURN count(n)")?)
+            .saturating_sub(count("MATCH (n:_ElastaneMeta) RETURN count(n)")?))
     }
 
     fn insert_node_at(

@@ -199,7 +199,7 @@ mod tests {
     const LAYER: &str = "team";
 
     fn build_stack() -> LayerStack {
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::in_memory_audited();
         let id = LayerId::new(LAYER).unwrap();
         stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(5))));
         stack

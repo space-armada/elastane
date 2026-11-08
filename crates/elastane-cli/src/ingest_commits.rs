@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
@@ -13,7 +12,6 @@ use elastane_protocol::{
     CatchUpQuery, IngestTipDto, IngestionRunMeta, MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest,
     TipAdd, UpsertOutcome,
 };
-use elastane_timeline::Timeline;
 
 use crate::git_tree::run_git;
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
@@ -997,16 +995,9 @@ fn run_local(
         }
     };
 
-    let timeline_db = manager.open_timeline().map_err(|e| CliError::IngestCommits {
-        reason: format!("failed to open timeline: {e}"),
-    })?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| CliError::IngestCommits {
-        reason: format!("failed to load timeline: {e}"),
-    })?;
-    let mut stack = manager.build_layer_stack().map_err(|e| CliError::IngestCommits {
+    let stack = manager.build_layer_stack().map_err(|e| CliError::IngestCommits {
         reason: format!("failed to build layer stack: {e}"),
     })?;
-    stack.set_timeline(Arc::new(timeline));
     if routed_layer.is_some() {
         ingest_route::declare_routed_layer_indexes(&stack, &layer_id);
     }

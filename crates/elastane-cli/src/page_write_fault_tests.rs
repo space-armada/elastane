@@ -630,7 +630,7 @@ fn recover(dir: &Path) -> (DatabaseManager, Fixture) {
     let mut manager = DatabaseManager::open(dir).unwrap();
     let db = manager.open_layer(&LayerId::new(LAYER).unwrap()).unwrap();
     manager.open_layer(&LayerId::new("shared").unwrap()).unwrap();
-    let timeline = Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
+    let timeline = manager.timeline().unwrap();
     let mut stack = LayerStack::new();
     for (name, priority) in [(LAYER, 10), ("shared", 0)] {
         let database = manager.get_layer(&LayerId::new(name).unwrap()).unwrap();

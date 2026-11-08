@@ -159,7 +159,7 @@ fn mention(layer: &dyn Layer, fact: &str, entity: &str) {
 /// relevant ground truth; the remaining `distractor` (weaker-linked) are not — so
 /// a tight per-anchor cap keeps the relevant neighbors and drops the distractors.
 fn build_scenario(shape: &Shape) -> Scenario {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let id = LayerId::new(LAYER).unwrap();
     stack.add_layer(Box::new(SeparateDbLayer::new_in_memory(id, Priority::new(5))));
     let layer = stack.get_layer(LAYER).unwrap();

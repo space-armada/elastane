@@ -25,7 +25,16 @@ pub struct Timeline {
     db: Arc<GrafeoDB>,
     next_id: AtomicU64,
     epoch_map: Mutex<EpochTimestampMap>,
+    // Entry IDs must become visible in the order they are minted, because the feed reads `entry_id > after`. Minting and
+    // inserting under one lock keeps a later ID from committing before an earlier one.
+    write_lock: Mutex<()>,
 }
+
+/// The label of an entry the change feed serves.
+pub const FED_LABEL: &str = "ChangelogEntry";
+
+/// The label of an entry the change feed never serves.
+pub const AUDIT_ONLY_LABEL: &str = "AuditOnlyChangelogEntry";
 
 impl Timeline {
     /// Opens (or creates) a timeline database at the given path.
@@ -33,12 +42,7 @@ impl Timeline {
     /// The path should point to a dedicated timeline file (e.g.,
     /// `{base_dir}/_timeline.db`), separate from any layer database.
     pub fn open(db_path: &Path) -> Result<Self> {
-        let db = Arc::new(elastane_core::open_database(db_path)?);
-        Ok(Self {
-            next_id: AtomicU64::new(next_entry_id(&db)?),
-            db,
-            epoch_map: Mutex::new(EpochTimestampMap::new()),
-        })
+        Self::from_db(Arc::new(elastane_core::open_database(db_path)?))
     }
 
     /// Creates a timeline backed by an in-memory database (for tests).
@@ -46,12 +50,7 @@ impl Timeline {
     /// The database is created with CDC enabled so that epoch tracking
     /// works correctly in test scenarios.
     pub fn in_memory() -> Result<Self> {
-        let db = Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc())?);
-        Ok(Self {
-            next_id: AtomicU64::new(next_entry_id(&db)?),
-            db,
-            epoch_map: Mutex::new(EpochTimestampMap::new()),
-        })
+        Self::from_db(Arc::new(GrafeoDB::with_config(Config::in_memory().with_cdc())?))
     }
 
     /// Creates a new timeline backed by a dedicated database.
@@ -59,10 +58,12 @@ impl Timeline {
     /// The database should be a dedicated timeline instance (e.g., `_timeline.db`),
     /// not shared with any layer database.
     pub fn from_db(db: Arc<GrafeoDB>) -> Result<Self> {
+        ensure_indexes(&db);
         Ok(Self {
             next_id: AtomicU64::new(next_entry_id(&db)?),
             db,
             epoch_map: Mutex::new(EpochTimestampMap::new()),
+            write_lock: Mutex::new(()),
         })
     }
 
@@ -80,16 +81,27 @@ impl Timeline {
         &self.db
     }
 
+    /// Returns the shared handle to the timeline's database.
+    pub fn db_arc(&self) -> Arc<GrafeoDB> {
+        Arc::clone(&self.db)
+    }
+
     pub fn sync_log(&self) -> Result<()> {
         Ok(self.db.sync_log()?)
     }
 
+    /// Whether an entry with this outbox key is in either label.
     pub fn contains_outbox_key(&self, key: &str) -> Result<bool> {
-        let rows = self.db.session().execute_with_params(
-            "MATCH (n:ChangelogEntry {outbox_key: $key}) RETURN n.entry_id LIMIT 1",
-            HashMap::from([("key".into(), Value::String(key.into()))]),
-        )?;
-        Ok(!rows.is_empty())
+        for label in [FED_LABEL, AUDIT_ONLY_LABEL] {
+            let rows = self.db.session().execute_with_params(
+                &format!("MATCH (n:{label} {{outbox_key: $key}}) RETURN n.entry_id LIMIT 1"),
+                HashMap::from([("key".into(), Value::String(key.into()))]),
+            )?;
+            if !rows.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Returns a reference to the epoch-to-timestamp map.
@@ -142,6 +154,45 @@ impl Timeline {
         timestamp: SystemTime,
         outbox_key: Option<String>,
     ) -> Result<ChangelogEntry> {
+        self.record_entry(&ChangelogEntry {
+            outbox_key,
+            id: 0,
+            timestamp,
+            actor: actor.to_string(),
+            layer: layer.clone(),
+            action,
+            entity_kind,
+            entity_id: entity_id.to_string(),
+            before,
+            after,
+            provenance,
+            operator: None,
+            audit_only: false,
+        })
+    }
+
+    /// Stores a complete entry under the label its `audit_only` flag names, and assigns it the next ID.
+    ///
+    /// The entry's own `id` is ignored. The mint and the insert run under one lock.
+    pub fn record_entry(&self, entry: &ChangelogEntry) -> Result<ChangelogEntry> {
+        let ChangelogEntry {
+            outbox_key,
+            timestamp,
+            actor,
+            layer,
+            action,
+            entity_kind,
+            entity_id,
+            before,
+            after,
+            provenance,
+            operator,
+            audit_only,
+            ..
+        } = entry.clone();
+        let actor = actor.as_str();
+        let entity_id = entity_id.as_str();
+        let _serialized = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let timestamp_ms = timestamp
             .duration_since(UNIX_EPOCH)
@@ -306,8 +357,19 @@ impl Timeline {
                 Value::String(key.clone().into()),
             );
         }
+        if let Some(ref o) = operator {
+            let json_str = serde_json::to_string(o)?;
+            add_param(
+                &mut prop_parts,
+                &mut params,
+                &mut param_idx,
+                "operator_json",
+                Value::String(json_str.into()),
+            );
+        }
         let props_str = prop_parts.join(", ");
-        let query = format!("INSERT (:ChangelogEntry {{{props_str}}})");
+        let label = if audit_only { AUDIT_ONLY_LABEL } else { FED_LABEL };
+        let query = format!("INSERT (:{label} {{{props_str}}})");
 
         let session = self.db.session();
         session.execute_with_params(&query, params)?;
@@ -330,6 +392,8 @@ impl Timeline {
             before,
             after,
             provenance,
+            operator,
+            audit_only,
         })
     }
 
@@ -342,13 +406,15 @@ impl Timeline {
         params.insert("p0".to_owned(), Value::Int64(from_ms));
         params.insert("p1".to_owned(), Value::Int64(to_ms));
 
-        let query = format!(
-            "MATCH (n:ChangelogEntry WHERE n.timestamp_ms >= $p0 AND n.timestamp_ms <= $p1) \
-             RETURN {} ORDER BY n.entry_id",
-            RETURN_COLUMNS,
-        );
-
-        self.execute_query(&query, params)
+        self.execute_history(
+            |label| {
+                format!(
+                    "MATCH (n:{label} WHERE n.timestamp_ms >= $p0 AND n.timestamp_ms <= $p1) \
+                     RETURN {RETURN_COLUMNS} ORDER BY n.entry_id"
+                )
+            },
+            params,
+        )
     }
 
     /// Returns all changelog entries for the given layer since the given time.
@@ -359,13 +425,15 @@ impl Timeline {
         params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
         params.insert("p1".to_owned(), Value::Int64(since_ms));
 
-        let query = format!(
-            "MATCH (n:ChangelogEntry WHERE n.layer = $p0 AND n.timestamp_ms >= $p1) \
-             RETURN {} ORDER BY n.entry_id",
-            RETURN_COLUMNS,
-        );
-
-        self.execute_query(&query, params)
+        self.execute_history(
+            |label| {
+                format!(
+                    "MATCH (n:{label} WHERE n.layer = $p0 AND n.timestamp_ms >= $p1) \
+                     RETURN {RETURN_COLUMNS} ORDER BY n.entry_id"
+                )
+            },
+            params,
+        )
     }
 
     /// Returns all changelog entries by the given actor since the given time.
@@ -376,16 +444,20 @@ impl Timeline {
         params.insert("p0".to_owned(), Value::String(actor.into()));
         params.insert("p1".to_owned(), Value::Int64(since_ms));
 
-        let query = format!(
-            "MATCH (n:ChangelogEntry WHERE n.actor = $p0 AND n.timestamp_ms >= $p1) \
-             RETURN {} ORDER BY n.entry_id",
-            RETURN_COLUMNS,
-        );
-
-        self.execute_query(&query, params)
+        self.execute_history(
+            |label| {
+                format!(
+                    "MATCH (n:{label} WHERE n.actor = $p0 AND n.timestamp_ms >= $p1) \
+                     RETURN {RETURN_COLUMNS} ORDER BY n.entry_id"
+                )
+            },
+            params,
+        )
     }
 
     /// Returns all changelog entries for the given layer after the given entry ID.
+    ///
+    /// This is the change feed's range query. It matches fed entries only and never returns an audit-only one.
     pub fn query_layer_after_entry_id(&self, layer: &LayerId, after_id: u64) -> Result<Vec<ChangelogEntry>> {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(layer.as_str().into()));
@@ -437,28 +509,82 @@ impl Timeline {
         let mut params = HashMap::new();
         params.insert("p0".to_owned(), Value::String(entity_id.into()));
 
-        let query = format!(
-            "MATCH (n:ChangelogEntry WHERE n.entity_id = $p0) \
-             RETURN {} ORDER BY n.entry_id",
-            RETURN_COLUMNS,
-        );
-
-        self.execute_query(&query, params)
+        self.execute_history(
+            |label| {
+                format!(
+                    "MATCH (n:{label} WHERE n.entity_id = $p0) \
+                     RETURN {RETURN_COLUMNS} ORDER BY n.entry_id"
+                )
+            },
+            params,
+        )
     }
 
-    /// Executes a query against the timeline database and maps rows to entries.
+    /// Executes a feed query against the fed label alone and maps rows to entries.
     fn execute_query(&self, query: &str, params: HashMap<String, Value>) -> Result<Vec<ChangelogEntry>> {
+        self.execute_labeled(query, params, false)
+    }
+
+    fn execute_labeled(
+        &self,
+        query: &str,
+        params: HashMap<String, Value>,
+        audit_only: bool,
+    ) -> Result<Vec<ChangelogEntry>> {
         let session = self.db.session();
         let result = session.execute_with_params(query, params)?;
 
-        result.rows().iter().map(|row| entry_from_row(row)).collect()
+        result
+            .rows()
+            .iter()
+            .map(|row| {
+                entry_from_row(row).map(|mut entry| {
+                    entry.audit_only = audit_only;
+                    entry
+                })
+            })
+            .collect()
+    }
+
+    /// Runs a history read against both labels and merges the rows in entry-ID order.
+    ///
+    /// The IDs of the two labels can collide only after a rollback to a build that mints from the fed label alone.
+    /// Fed entries sort first on such a tie.
+    fn execute_history(
+        &self,
+        query_for: impl Fn(&str) -> String,
+        params: HashMap<String, Value>,
+    ) -> Result<Vec<ChangelogEntry>> {
+        let mut entries = self.execute_labeled(&query_for(FED_LABEL), params.clone(), false)?;
+        entries.extend(self.execute_labeled(&query_for(AUDIT_ONLY_LABEL), params, true)?);
+        entries.sort_by_key(|entry| (entry.id, entry.audit_only));
+        Ok(entries)
     }
 }
 
 /// Columns returned by all query methods, in fixed order.
 const RETURN_COLUMNS: &str = "n.entry_id, n.timestamp_ms, n.actor, n.layer, n.action, \
                               n.entity_kind, n.entity_id, n.before_json, n.after_json, \
-                              n.action_from_layer, n.action_to_layer, n.provenance_json, n.outbox_key";
+                              n.action_from_layer, n.action_to_layer, n.provenance_json, n.outbox_key, \
+                              n.operator_json";
+
+/// Properties the drain looks entries up by. The index makes an exact-match lookup independent of timeline size.
+const INDEXED_PROPERTIES: [&str; 2] = ["outbox_key", "entity_id"];
+
+/// Creates the lookup indexes when the database is writable.
+///
+/// A read-only or fenced timeline answers the same queries without them, only slower, so it skips quietly. A failure
+/// on a writable timeline is logged.
+fn ensure_indexes(db: &GrafeoDB) {
+    if db.ensure_writable().is_err() {
+        return;
+    }
+    for property in INDEXED_PROPERTIES {
+        if let Err(error) = db.create_property_index(property) {
+            tracing::warn!(%error, property, "could not index the timeline; lookups scan the whole label");
+        }
+    }
+}
 
 /// Converts a `SystemTime` to milliseconds since the Unix epoch.
 fn timestamp_to_ms(t: SystemTime) -> i64 {
@@ -467,19 +593,21 @@ fn timestamp_to_ms(t: SystemTime) -> i64 {
         .as_millis() as i64
 }
 
+/// One past the highest entry ID in either label. Both labels draw from one counter.
 fn next_entry_id(db: &GrafeoDB) -> Result<u64> {
-    let result = db
-        .session()
-        .execute("MATCH (n:ChangelogEntry) RETURN n.entry_id ORDER BY n.entry_id DESC LIMIT 1")?;
-
-    let Some(row) = result.rows().first() else {
-        return Ok(1);
-    };
-
-    match &row[0] {
-        Value::Int64(n) if *n >= 0 => Ok((*n as u64).saturating_add(1)),
-        _ => Ok(1),
+    let mut next = 1;
+    for label in [FED_LABEL, AUDIT_ONLY_LABEL] {
+        let result = db.session().execute(&format!(
+            "MATCH (n:{label}) RETURN n.entry_id ORDER BY n.entry_id DESC LIMIT 1"
+        ))?;
+        if let Some(row) = result.rows().first()
+            && let Value::Int64(n) = &row[0]
+            && *n >= 0
+        {
+            next = next.max((*n as u64).saturating_add(1));
+        }
     }
+    Ok(next)
 }
 
 /// Reconstructs a `ChangeAction` from stored string values.
@@ -548,7 +676,7 @@ fn value_as_str(v: &Value) -> Option<&str> {
 
 /// Number of columns [`RETURN_COLUMNS`] projects. [`entry_from_row`] reads the
 /// row by fixed position, so it verifies this width before indexing.
-const EXPECTED_COLUMN_COUNT: usize = 13;
+const EXPECTED_COLUMN_COUNT: usize = 14;
 
 /// Reconstructs a `ChangelogEntry` from a query result row.
 ///
@@ -598,10 +726,17 @@ fn entry_from_row(row: &[Value]) -> Result<ChangelogEntry> {
         None => None,
     };
 
+    let operator = match value_as_str(&row[13]) {
+        Some(s) => Some(serde_json::from_str(s)?),
+        None => None,
+    };
+
     let action = parse_change_action(action_str, from_layer, to_layer, &layer)?;
     let entity_kind: EntityKind = entity_kind_str.parse()?;
 
     Ok(ChangelogEntry {
+        operator,
+        audit_only: false,
         outbox_key: value_as_str(&row[12]).map(str::to_owned),
         id,
         timestamp,
@@ -1078,5 +1213,163 @@ mod tests {
 
         // After recording, the epoch map should have at least one entry.
         assert!(!tl.epoch_map().lock().unwrap().is_empty());
+    }
+
+    fn audit_only_entry(actor: &str, entity: &str) -> ChangelogEntry {
+        ChangelogEntry {
+            operator: Some(crate::EntryOperator {
+                identity: "ops@example.com".into(),
+                source: crate::OperatorSource::Authenticated,
+            }),
+            audit_only: true,
+            outbox_key: None,
+            id: 0,
+            timestamp: SystemTime::now(),
+            actor: actor.into(),
+            layer: test_layer_id("scratch"),
+            action: ChangeAction::Delete,
+            entity_kind: EntityKind::Node,
+            entity_id: entity.into(),
+            before: None,
+            after: None,
+            provenance: None,
+        }
+    }
+
+    /// Catches an audit-only entry that the feed's reads serve, or that a history read misses. It cannot show how a
+    /// build that predates the label reads the database.
+    #[test]
+    fn an_audit_only_entry_is_in_every_history_read_and_in_no_feed_read() {
+        let tl = Timeline::in_memory().unwrap();
+        let layer = test_layer_id("scratch");
+        tl.record(
+            "alice",
+            &layer,
+            ChangeAction::Create,
+            EntityKind::Node,
+            "n",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let stored = tl
+            .record_entry(&audit_only_entry("system:gc:orphan-scan", "n"))
+            .unwrap();
+        assert_eq!(stored.id, 2, "both labels draw from one counter");
+
+        let epoch = UNIX_EPOCH;
+        let ids = |entries: Vec<ChangelogEntry>| entries.iter().map(|e| (e.id, e.audit_only)).collect::<Vec<_>>();
+        assert_eq!(ids(tl.query_entity("n").unwrap()), vec![(1, false), (2, true)]);
+        assert_eq!(ids(tl.query_layer(&layer, epoch).unwrap()), vec![(1, false), (2, true)]);
+        assert_eq!(
+            ids(tl.query_range(epoch, SystemTime::now()).unwrap()),
+            vec![(1, false), (2, true)]
+        );
+        let by_actor = tl.query_actor("system:gc:orphan-scan", epoch).unwrap();
+        assert_eq!(ids(by_actor.clone()), vec![(2, true)]);
+        assert_eq!(by_actor[0].operator.as_ref().unwrap().identity, "ops@example.com");
+
+        assert_eq!(ids(tl.query_layer_after_entry_id(&layer, 0).unwrap()), vec![(1, false)]);
+        assert!(tl.layer_entry(&layer, 2).unwrap().is_none());
+        assert_eq!(tl.latest_layer_entry_id(&layer).unwrap(), Some(1));
+    }
+
+    /// Catches a counter that seeds from one label, so a reopened timeline reuses an audit-only ID.
+    #[test]
+    fn a_timeline_opened_on_existing_data_continues_past_both_labels() {
+        let first = Timeline::in_memory().unwrap();
+        first
+            .record_entry(&audit_only_entry("system:gc:orphan-scan", "n"))
+            .unwrap();
+
+        let reopened = Timeline::from_db(first.db_arc()).unwrap();
+        let next = reopened
+            .record(
+                "alice",
+                &test_layer_id("scratch"),
+                ChangeAction::Create,
+                EntityKind::Node,
+                "m",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(next.id, 2);
+    }
+
+    /// Catches lookup indexes that exist only for the process that built them, so a reopened timeline would scan the
+    /// whole label again. It cannot show the cost of rebuilding an index that is not persisted.
+    #[test]
+    fn the_lookup_indexes_survive_a_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("_timeline.grafeo");
+        {
+            let timeline = Timeline::open(&path).unwrap();
+            timeline
+                .record_entry(&audit_only_entry("system:gc:orphan-scan", "n"))
+                .unwrap();
+        }
+
+        let raw = elastane_core::open_database(&path).unwrap();
+
+        for property in ["outbox_key", "entity_id"] {
+            assert!(raw.has_property_index(property), "{property} lost its index on reopen");
+        }
+
+        // A build that knows nothing of the indexes opens the file with the same engine and writes through them.
+        raw.execute("INSERT (:ChangelogEntry {entry_id: 99, entity_id: 'older'})")
+            .unwrap();
+        let found = raw
+            .execute("MATCH (n:ChangelogEntry {entity_id: 'older'}) RETURN n.entry_id")
+            .unwrap();
+        assert_eq!(found.rows().len(), 1);
+    }
+
+    /// Catches a mint that is separate from its insert, which lets a later ID become visible before an earlier one.
+    #[test]
+    fn entry_ids_become_visible_in_the_order_they_are_minted() {
+        let tl = Arc::new(Timeline::in_memory().unwrap());
+        let layer = test_layer_id("scratch");
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let tl = Arc::clone(&tl);
+                let layer = layer.clone();
+                std::thread::spawn(move || {
+                    for n in 0..40 {
+                        tl.record(
+                            &format!("writer-{writer}"),
+                            &layer,
+                            ChangeAction::Create,
+                            EntityKind::Node,
+                            &format!("n-{writer}-{n}"),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+
+        let mut polls = 0;
+        while !writers.iter().all(|writer| writer.is_finished()) {
+            let ids: Vec<u64> = tl
+                .query_layer_after_entry_id(&layer, 0)
+                .unwrap()
+                .iter()
+                .map(|e| e.id)
+                .collect();
+            let expected: Vec<u64> = (1..=ids.len() as u64).collect();
+            assert_eq!(ids, expected, "a visible ID has a gap below it after {polls} polls");
+            polls += 1;
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(tl.query_layer_after_entry_id(&layer, 0).unwrap().len(), 160);
     }
 }

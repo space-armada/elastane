@@ -13,6 +13,7 @@
 //! current.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use elastane_core::Database as GrafeoDB;
 use grafeo::Value;
@@ -239,7 +240,7 @@ fn last_certified_snapshot(
 fn recover_layer(
     db: &GrafeoDB,
     layer_id: &LayerId,
-    open_timeline: impl FnOnce() -> Result<Option<Timeline>>,
+    open_timeline: impl FnOnce() -> Result<Option<Arc<Timeline>>>,
 ) -> Result<(u64, u64)> {
     // A retired node has no live history to prove anything with. It stays as is.
     let candidates: Vec<CertifiedNode> = certified_nodes(db)?
@@ -297,7 +298,7 @@ fn recover_layer(
 pub(crate) fn bring_layer_current(
     db: &GrafeoDB,
     layer_id: &LayerId,
-    open_timeline: impl FnOnce() -> Result<Option<Timeline>>,
+    open_timeline: impl FnOnce() -> Result<Option<Arc<Timeline>>>,
 ) -> Result<RuleReport> {
     let mut report = RuleReport::default();
     if read_rule_marker(db)? == Some(FINGERPRINT_RULE_VERSION) {

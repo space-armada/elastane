@@ -58,7 +58,7 @@ fn body(page: usize, section: usize) -> String {
 
 /// Builds a stack of `layers` layers that each hold `PAGES` pages of `sections` live sections.
 fn build_stack(layers: usize, sections: usize) -> (LayerStack, Vec<String>) {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::in_memory_audited();
     let mut ids = Vec::new();
     for l in 0..layers {
         let name = format!("layer{l}");

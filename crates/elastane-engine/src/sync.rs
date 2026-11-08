@@ -17,7 +17,7 @@ use elastane_protocol::{
     AckResponse, CanonicalIdsResponse, LatestEntryResponse, LayerExistsResponse, LayerNodeRequest, LayerRequest,
     LayerTimelineAfterRequest, OptionalSubgraphResponse, RemovedNodeResponse, TimelineEntriesResponse,
 };
-use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind, Timeline};
+use elastane_timeline::{ChangeAction, ChangelogEntry, EntityKind};
 
 use crate::{DatabaseManager, Error, LayerStack, Result};
 
@@ -256,10 +256,10 @@ impl SyncPeer for LocalSyncPeer {
         Ok(self.layer(layer)?.stamp_sync_source(id, source)?)
     }
     fn exact_entry(&mut self, layer: &LayerId, id: u64) -> Result<Option<ChangelogEntry>> {
-        let Some(db) = self.manager.existing_timeline()? else {
+        let Some(timeline) = self.manager.existing_timeline()? else {
             return Ok(None);
         };
-        Ok(Timeline::from_db(db)?.layer_entry(layer, id)?)
+        Ok(timeline.layer_entry(layer, id)?)
     }
     fn cursor_state(&mut self, key: &SyncKey) -> Result<(Option<DatabaseSyncCursor>, Option<SyncCheckpoint>)> {
         Ok((
@@ -299,17 +299,17 @@ impl SyncPeer for LocalSyncPeer {
     }
 
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>> {
-        let Some(db) = self.manager.existing_timeline()? else {
+        let Some(timeline) = self.manager.existing_timeline()? else {
             return Ok(None);
         };
-        Ok(Timeline::from_db(db)?.latest_layer_entry_id(layer)?)
+        Ok(timeline.latest_layer_entry_id(layer)?)
     }
 
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>> {
-        let Some(db) = self.manager.existing_timeline()? else {
+        let Some(timeline) = self.manager.existing_timeline()? else {
             return Ok(Vec::new());
         };
-        Ok(Timeline::from_db(db)?.query_layer_after_entry_id(layer, after_entry_id)?)
+        Ok(timeline.query_layer_after_entry_id(layer, after_entry_id)?)
     }
 
     fn import_subgraph(&mut self, layer: &LayerId, subgraph: &Subgraph, metadata: &ImportMetadata) -> Result<()> {
@@ -1242,6 +1242,8 @@ mod tests {
     impl AdvancingPeer {
         fn entry(id: u64) -> ChangelogEntry {
             ChangelogEntry {
+                operator: None,
+                audit_only: false,
                 outbox_key: None,
                 id,
                 timestamp: UNIX_EPOCH + Duration::from_millis(id * 100),

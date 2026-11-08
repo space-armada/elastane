@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_retire_records_its_own_actor_and_revive_undoes_it() {
-        let (stack, timeline) = stack();
+        let (mut stack, timeline) = stack();
         let id = format!("{PAGE}:intro");
         put(&stack, &id, None);
 
@@ -494,8 +494,9 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].actor, "retire:alice");
         assert!(!entries[0].actor.starts_with("system:gc:"));
+        assert!(!entries[0].audit_only, "an operator retire stays in the change feed");
 
-        assert!(gc::revive_orphan(&stack, LAYER, &id).unwrap());
+        assert!(gc::revive_orphan(&mut stack, LAYER, &id).unwrap());
         assert!(live(&stack, &id));
     }
 

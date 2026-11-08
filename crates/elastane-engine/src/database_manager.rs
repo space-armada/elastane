@@ -15,9 +15,11 @@ use elastane_core::{
 };
 use elastane_layer::SeparateDbLayer;
 
-use crate::LayerStack;
 use crate::error::{Error, Result};
 use crate::storage_migration::{SlugStorage, probe_slug_storage};
+use crate::timeline_source::TimelineSource;
+use crate::write_transaction::{AUDIT_ONLY_OUTBOX_LABEL, OUTBOX_LABEL};
+use crate::{AuditMode, LayerStack};
 
 /// The filename used for the advisory lock within the project database directory.
 const LOCK_FILENAME: &str = ".lock";
@@ -60,7 +62,7 @@ pub struct DatabaseManager {
     fence_group: Arc<elastane_core::FenceGroup>,
     _lock_file: File,
     databases: HashMap<String, Arc<GrafeoDB>>,
-    timeline_db: Option<Arc<GrafeoDB>>,
+    timeline: Arc<TimelineSource>,
     registry: Option<LayerRegistry>,
     hierarchy: Option<TierHierarchy>,
     tier_configs: TierConfigMap,
@@ -145,13 +147,14 @@ impl DatabaseManager {
     /// operation.
     pub fn open(base_dir: &Path) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
+        let fence_group = Arc::new(elastane_core::FenceGroup::default());
 
         Ok(Self {
+            timeline: Arc::new(TimelineSource::new(base_dir.clone(), Arc::clone(&fence_group))),
             base_dir,
             _lock_file: lock_file,
-            fence_group: Arc::new(elastane_core::FenceGroup::default()),
+            fence_group,
             databases: HashMap::new(),
-            timeline_db: None,
             registry: None,
             hierarchy: None,
             tier_configs: TierConfigMap::new(),
@@ -185,13 +188,14 @@ impl DatabaseManager {
         }
 
         let databases = Self::open_registered_layers(&base_dir, &registry)?;
+        let fence_group = Arc::new(elastane_core::FenceGroup::default());
 
         let mut manager = Self {
+            timeline: Arc::new(TimelineSource::new(base_dir.clone(), Arc::clone(&fence_group))),
             base_dir,
             _lock_file: lock_file,
-            fence_group: Arc::new(elastane_core::FenceGroup::default()),
+            fence_group,
             databases,
-            timeline_db: None,
             registry: Some(registry),
             hierarchy: Some(hierarchy),
             tier_configs,
@@ -238,13 +242,14 @@ impl DatabaseManager {
         })?;
 
         let databases = Self::open_registered_layers(&base_dir, &registry)?;
+        let fence_group = Arc::new(elastane_core::FenceGroup::default());
 
         Ok(Self {
+            timeline: Arc::new(TimelineSource::new(base_dir.clone(), Arc::clone(&fence_group))),
             base_dir,
             _lock_file: lock_file,
-            fence_group: Arc::new(elastane_core::FenceGroup::default()),
+            fence_group,
             databases,
-            timeline_db: None,
             registry: Some(registry),
             hierarchy: Some(hierarchy),
             tier_configs,
@@ -267,22 +272,14 @@ impl DatabaseManager {
             if db.fence_cause().is_some() {
                 continue;
             }
-            let report = match crate::certification_rule::bring_layer_current(&db, &layer_id, || {
-                let exists = self.timeline_db.is_some()
-                    || self.base_dir.join(TIMELINE_FILENAME).exists()
-                    || self.base_dir.join(LEGACY_TIMELINE_FILENAME).exists();
-                if !exists {
-                    return Ok(None);
-                }
-                let timeline_db = self.open_timeline()?;
-                Ok(Some(elastane_timeline::Timeline::from_db(timeline_db)?))
-            }) {
-                Ok(report) => report,
-                Err(error) => {
-                    db.fence(format!("startup write failed: {error}"));
-                    continue;
-                }
-            };
+            let report =
+                match crate::certification_rule::bring_layer_current(&db, &layer_id, || self.timeline.existing()) {
+                    Ok(report) => report,
+                    Err(error) => {
+                        db.fence(format!("startup write failed: {error}"));
+                        continue;
+                    }
+                };
             if report.left_stale > 0 || report.recovery_failed {
                 tracing::warn!(
                     layer = %layer_id,
@@ -316,12 +313,14 @@ impl DatabaseManager {
             path: base_dir.display().to_string(),
         })?;
 
+        let fence_group = Arc::new(elastane_core::FenceGroup::default());
+
         Ok(Self {
+            timeline: Arc::new(TimelineSource::new(base_dir.clone(), Arc::clone(&fence_group))),
             base_dir,
             _lock_file: lock_file,
-            fence_group: Arc::new(elastane_core::FenceGroup::default()),
+            fence_group,
             databases: HashMap::new(),
-            timeline_db: None,
             registry: Some(registry),
             hierarchy: Some(hierarchy),
             tier_configs,
@@ -699,12 +698,15 @@ impl DatabaseManager {
             .map_err(|e| Error::Core(e.into()))?
             .rows()
             .len();
-        let outbox = db
-            .session()
-            .execute("MATCH (n:_ElastaneOutbox) RETURN n")
-            .map_err(elastane_core::Error::from)?
-            .rows()
-            .len();
+        let mut outbox = 0;
+        for label in [OUTBOX_LABEL, AUDIT_ONLY_OUTBOX_LABEL] {
+            outbox += db
+                .session()
+                .execute(&format!("MATCH (n:{label}) RETURN n"))
+                .map_err(elastane_core::Error::from)?
+                .rows()
+                .len();
+        }
         let held = db
             .node_count()
             .map_err(|e| Error::Core(e.into()))?
@@ -763,15 +765,45 @@ impl DatabaseManager {
     ///
     /// Each layer's priority is derived from its tier position in the
     /// hierarchy. Requires a registry and hierarchy.
+    ///
+    /// The stack is audited: it carries the manager's timeline source, and every write records its entry. A caller
+    /// that must not record builds through [`build_unaudited_layer_stack`](Self::build_unaudited_layer_stack). A
+    /// caller whose entries the change feed must not serve builds through
+    /// [`build_audit_only_layer_stack`](Self::build_audit_only_layer_stack).
     pub fn build_layer_stack(&self) -> Result<LayerStack> {
+        self.build_stack(AuditMode::Audited, None)
+    }
+
+    /// As [`build_layer_stack`](Self::build_layer_stack), but the stack records audit-only entries. The change feed
+    /// never serves them.
+    pub fn build_audit_only_layer_stack(&self) -> Result<LayerStack> {
+        self.build_stack(AuditMode::AuditOnly, None)
+    }
+
+    /// As [`build_layer_stack`](Self::build_layer_stack), but the stack records nothing. Each caller names this
+    /// constructor to declare an exemption, so review and grep find every one.
+    pub fn build_unaudited_layer_stack(&self) -> Result<LayerStack> {
+        self.build_stack(AuditMode::Unaudited, None)
+    }
+
+    fn build_stack(
+        &self,
+        mode: AuditMode,
+        active: Option<(&ActivationContext, &ProjectActivationConfig)>,
+    ) -> Result<LayerStack> {
         self.connect_fences();
         let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
+        let registrations = match active {
+            Some((activation, project)) => self.resolve_active_layers(activation, project)?.active_layers,
+            None => registry.list_layers()?,
+        };
 
-        let mut stack = LayerStack::new();
+        let mut stack = LayerStack::with_audit_mode(mode);
+        stack.set_timeline_source(Arc::clone(&self.timeline));
         stack.set_tier_configs(self.tier_configs.clone());
 
-        for reg in registry.list_layers()? {
+        for reg in registrations {
             let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
                 Error::Core(elastane_core::Error::TierNotInHierarchy {
                     tier: reg.tier.as_str().to_owned(),
@@ -785,6 +817,7 @@ impl DatabaseManager {
                     id: reg.layer_id.as_str().to_owned(),
                 })?;
 
+            stack.set_layer_seed(reg.layer_id.as_str(), &reg.name, reg.created_at);
             let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
             stack.add_layer_with_tier(Box::new(layer), reg.tier.clone());
         }
@@ -807,36 +840,14 @@ impl DatabaseManager {
 
     /// Builds a [`LayerStack`] containing only the layers active for the given
     /// activation input.
+    ///
+    /// The stack is audited, as for [`build_layer_stack`](Self::build_layer_stack).
     pub fn build_active_layer_stack(
         &self,
         activation: &ActivationContext,
         project: &ProjectActivationConfig,
     ) -> Result<LayerStack> {
-        let hierarchy = self.hierarchy.as_ref().ok_or(Error::RegistryNotLoaded)?;
-        let resolved = self.resolve_active_layers(activation, project)?;
-
-        let mut stack = LayerStack::new();
-        stack.set_tier_configs(self.tier_configs.clone());
-
-        for reg in resolved.active_layers {
-            let priority = hierarchy.priority_of(&reg.tier).ok_or_else(|| {
-                Error::Core(elastane_core::Error::TierNotInHierarchy {
-                    tier: reg.tier.as_str().to_owned(),
-                })
-            })?;
-
-            let db = self
-                .databases
-                .get(reg.layer_id.as_str())
-                .ok_or_else(|| Error::LayerNotRegistered {
-                    id: reg.layer_id.as_str().to_owned(),
-                })?;
-
-            let layer = SeparateDbLayer::from_db(Arc::clone(db), reg.layer_id, priority);
-            stack.add_layer_with_tier(Box::new(layer), reg.tier.clone());
-        }
-
-        Ok(stack)
+        self.build_stack(AuditMode::Audited, Some((activation, project)))
     }
 
     /// Opens a layer database at `{base_dir}/{id}.grafeo` and registers it.
@@ -874,22 +885,30 @@ impl DatabaseManager {
     /// single-file format opens its legacy `_timeline.db` directory. Returns an
     /// error if the database cannot be opened. If the timeline database is
     /// already open, returns the existing instance.
+    ///
+    /// This creates the file when the slug has none. A caller that only reads must use
+    /// [`existing_timeline`](Self::existing_timeline).
     pub fn open_timeline(&mut self) -> Result<Arc<GrafeoDB>> {
         self.connect_fences();
-        if let Some(ref db) = self.timeline_db {
-            return Ok(Arc::clone(db));
-        }
+        Ok(self.timeline.create()?.db_arc())
+    }
 
-        let filename = resolve_db_path(&self.base_dir, TIMELINE_FILENAME, LEGACY_TIMELINE_FILENAME);
-        let db = self.open_db_at(&filename)?;
-        db.attach_fence_group(Arc::clone(&self.fence_group), true);
-        self.timeline_db = Some(Arc::clone(&db));
-        Ok(db)
+    /// The manager's one timeline, created on first use. Every caller gets the same instance, so one counter mints
+    /// every entry ID.
+    pub fn timeline(&self) -> Result<Arc<elastane_timeline::Timeline>> {
+        self.connect_fences();
+        self.timeline.create()
+    }
+
+    /// The manager's timeline when the slug already has one. This never creates the file.
+    pub fn existing_timeline(&self) -> Result<Option<Arc<elastane_timeline::Timeline>>> {
+        self.connect_fences();
+        self.timeline.existing()
     }
 
     /// Returns the timeline database, or `None` if not yet opened.
     pub fn get_timeline(&self) -> Option<Arc<GrafeoDB>> {
-        self.timeline_db.clone()
+        self.timeline.opened().map(|timeline| timeline.db_arc())
     }
 
     /// The bytes the timeline database holds on disk, or `None` when the slug has none yet.
@@ -942,16 +961,17 @@ impl DatabaseManager {
     /// Timeline failure does not undo retirement. Legacy and overwrite callers omit the actor to avoid publishing
     /// a delete beside a replacement live copy.
     pub fn retire_sync_node(&mut self, layer: &LayerId, id: &str, actor: Option<&str>) -> Result<bool> {
-        use elastane_timeline::{ChangeAction, EntityKind, Timeline};
+        use elastane_timeline::{ChangeAction, EntityKind};
 
-        let stack = self.build_layer_stack()?;
+        // Unaudited: the raw removal records nothing itself. The caller's actor, when present, is recorded below.
+        let stack = self.build_unaudited_layer_stack()?;
         let removed = stack
             .get_layer(layer.as_str())
             .ok_or_else(|| Error::LayerNotFound { id: layer.to_string() })?
             .remove_node(id)?;
         if removed && let Some(actor) = actor {
             let recorded = (|| -> Result<()> {
-                Timeline::from_db(self.open_timeline()?)?.record(
+                self.timeline()?.record(
                     actor,
                     layer,
                     ChangeAction::Delete,
@@ -1011,18 +1031,6 @@ impl DatabaseManager {
         let key = format!("cursor:{}", serde_json::to_string(&cursor.key)?);
         registry.set_sync_state(&key, &serde_json::to_string(cursor)?)?;
         Ok(())
-    }
-
-    /// Opens a timeline only if the database already has one.
-    pub fn existing_timeline(&mut self) -> Result<Option<Arc<GrafeoDB>>> {
-        if self.timeline_db.is_some()
-            || self.base_dir.join(TIMELINE_FILENAME).exists()
-            || self.base_dir.join(LEGACY_TIMELINE_FILENAME).exists()
-        {
-            Ok(Some(self.open_timeline()?))
-        } else {
-            Ok(None)
-        }
     }
 
     /// Returns the persisted sync cursor for a source/target pair.
@@ -1096,9 +1104,7 @@ impl DatabaseManager {
     /// exists on disk — backing up must not create an empty timeline in a slug
     /// that never had one.
     fn ensure_timeline_for_backup(&mut self) -> Result<()> {
-        if self.timeline_db.is_none() && self.base_dir.join(TIMELINE_FILENAME).exists() {
-            self.open_timeline()?;
-        }
+        self.timeline.existing()?;
         Ok(())
     }
 
@@ -1112,19 +1118,17 @@ impl DatabaseManager {
         for db in self.databases.values() {
             db.ensure_writable().map_err(elastane_core::Error::from)?;
         }
-        if let Some(db) = &self.timeline_db {
-            db.ensure_writable().map_err(elastane_core::Error::from)?;
+        let timeline = self.timeline.opened();
+        if let Some(timeline) = &timeline {
+            timeline.db().ensure_writable().map_err(elastane_core::Error::from)?;
         }
         let registry = self.registry.as_ref().ok_or(Error::RegistryNotLoaded)?;
         registry.db().ensure_writable().map_err(elastane_core::Error::from)?;
 
         let mut dbs: Vec<(String, &GrafeoDB)> = Vec::new();
         dbs.push((crate::backup::db_name_from_filename(REGISTRY_FILENAME), registry.db()));
-        if let Some(ref timeline) = self.timeline_db {
-            dbs.push((
-                crate::backup::db_name_from_filename(TIMELINE_FILENAME),
-                timeline.as_ref(),
-            ));
+        if let Some(timeline) = &timeline {
+            dbs.push((crate::backup::db_name_from_filename(TIMELINE_FILENAME), timeline.db()));
         }
         for reg in registry.list_layers()? {
             let db = self
@@ -1152,9 +1156,7 @@ impl DatabaseManager {
         for db in self.databases.values() {
             db.attach_fence_group(Arc::clone(&self.fence_group), false);
         }
-        if let Some(db) = &self.timeline_db {
-            db.attach_fence_group(Arc::clone(&self.fence_group), true);
-        }
+        self.timeline.connect_fence();
     }
 
     pub fn fenced_layers(&self) -> Vec<String> {
@@ -1178,14 +1180,14 @@ impl DatabaseManager {
         if crate::pending_outbox_count(&layer)? == 0 {
             return Ok(0);
         }
-        let timeline = elastane_timeline::Timeline::from_db(self.open_timeline()?)?;
+        let timeline = self.timeline()?;
         crate::drain_outbox(&layer, &timeline)
     }
 
     /// Server startup alone drains outboxes; backup and other offline opens never do.
     pub fn drain_page_outboxes(&mut self) -> Result<()> {
         if let Some(timeline) = self.existing_timeline()? {
-            timeline.ensure_writable().map_err(elastane_core::Error::from)?;
+            timeline.db().ensure_writable().map_err(elastane_core::Error::from)?;
         }
         let mut ids: Vec<_> = self.databases.keys().cloned().collect();
         ids.sort();
@@ -1196,7 +1198,8 @@ impl DatabaseManager {
             }
             let layer = SeparateDbLayer::from_db(db, LayerId::new(id)?, elastane_core::Priority::new(0));
             if crate::pending_outbox_count(&layer)? > 0 {
-                self.open_timeline()?
+                self.timeline()?
+                    .db()
                     .ensure_writable()
                     .map_err(elastane_core::Error::from)?;
                 break;
@@ -1382,7 +1385,7 @@ pub fn registry_present(base_dir: &Path) -> bool {
 /// probe in [`ensure_openable_storage_format`] refuses both the legacy and the
 /// both-present states before this is reached, so the legacy fallback here only
 /// ever serves a single-file slug's `.grafeo` container.
-fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> PathBuf {
+pub(crate) fn resolve_db_path(base_dir: &Path, filename: &str, legacy_filename: &str) -> PathBuf {
     let primary = base_dir.join(filename);
     if primary.exists() {
         return primary;
@@ -1567,11 +1570,10 @@ mod tests {
             id.clone(),
             elastane_core::Priority::new(0),
         )));
-        let timeline = manager.open_timeline().unwrap();
-        stack.set_timeline(Arc::new(
-            elastane_timeline::Timeline::from_db(Arc::clone(&timeline)).unwrap(),
-        ));
-        let write = stack.begin_write("pages", 100).unwrap();
+        let timeline = manager.timeline().unwrap();
+        stack.set_timeline(Arc::clone(&timeline));
+        let write = stack.begin_write("pages").unwrap();
+        let write_time = write.write_time();
         write
             .insert_node_at(
                 "pages",
@@ -1581,11 +1583,12 @@ mod tests {
                     ("body".into(), Value::String("readable".into())),
                 ]),
                 "actor",
-                Some(100),
+                Some(write_time),
             )
             .unwrap();
         write.commit().unwrap();
         timeline
+            .db()
             .execute("INSERT (:ChangelogEntry {entry_id: 1, entity_id: 'section', layer: 'pages', action: 'invalid'})")
             .unwrap();
         assert!(manager.drain_page_outboxes().is_ok());
@@ -1603,7 +1606,14 @@ mod tests {
     }
 
     /// A shared layer that holds no data but one committed audit event that no one has copied.
-    fn shared_layer_with_pending_audit() -> (tempfile::TempDir, DatabaseManager, LayerId, Arc<GrafeoDB>) {
+    fn shared_layer_with_pending_audit(
+        audit_only: bool,
+    ) -> (
+        tempfile::TempDir,
+        DatabaseManager,
+        LayerId,
+        Arc<elastane_timeline::Timeline>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
         let org = TierName::new("org").unwrap();
         let user = TierName::new("user").unwrap();
@@ -1614,18 +1624,17 @@ mod tests {
         let db = manager
             .create_layer(&id, "shared", &org, None, &BTreeMap::new())
             .unwrap();
-        let timeline = manager.open_timeline().unwrap();
+        let timeline = manager.timeline().unwrap();
         let mut stack = crate::LayerStack::new();
         stack.add_layer(Box::new(SeparateDbLayer::from_db(
             db,
             id.clone(),
             elastane_core::Priority::new(0),
         )));
-        stack.set_timeline(Arc::new(
-            elastane_timeline::Timeline::from_db(Arc::clone(&timeline)).unwrap(),
-        ));
-        let write = stack.begin_write("shared", 100).unwrap();
-        write.outbox.as_ref().unwrap().record(
+        stack.set_timeline(Arc::clone(&timeline));
+        let write = stack.begin_write("shared").unwrap();
+        write.outbox.as_ref().unwrap().record_as(
+            audit_only,
             write.get_layer("shared").unwrap(),
             "actor",
             elastane_timeline::ChangeAction::Delete,
@@ -1640,26 +1649,38 @@ mod tests {
 
     #[test]
     fn removing_a_shared_layer_copies_its_pending_audit_first() {
-        let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit();
-        manager.remove_shared_layer(&id).unwrap();
-        let entries = elastane_timeline::Timeline::from_db(timeline)
-            .unwrap()
-            .query_entity("gone")
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].actor, "actor");
-        assert!(manager.get_layer(&id).is_none());
+        for audit_only in [false, true] {
+            let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit(audit_only);
+            manager.remove_shared_layer(&id).unwrap();
+            let entries = timeline.query_entity("gone").unwrap();
+            assert_eq!(entries.len(), 1, "audit_only = {audit_only}");
+            assert_eq!(entries[0].actor, "actor");
+            assert_eq!(entries[0].audit_only, audit_only);
+            assert!(manager.get_layer(&id).is_none());
+        }
     }
 
     #[test]
     fn a_shared_layer_is_kept_when_its_pending_audit_cannot_be_copied() {
-        let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit();
-        timeline.fence("timeline sync failed");
-        assert!(manager.remove_shared_layer(&id).is_err());
-        assert!(manager.registry().unwrap().get_layer(&id).unwrap().is_some());
-        let db = manager.get_layer(&id).expect("the handle stays open");
-        let layer = SeparateDbLayer::from_db(db, id, elastane_core::Priority::new(0));
-        assert_eq!(crate::pending_outbox_count(&layer).unwrap(), 1);
+        for audit_only in [false, true] {
+            let (_directory, mut manager, id, timeline) = shared_layer_with_pending_audit(audit_only);
+            timeline.db().fence("timeline sync failed");
+            assert!(manager.remove_shared_layer(&id).is_err());
+            assert!(manager.registry().unwrap().get_layer(&id).unwrap().is_some());
+            let db = manager.get_layer(&id).expect("the handle stays open");
+            let layer = SeparateDbLayer::from_db(db, id, elastane_core::Priority::new(0));
+            assert_eq!(
+                crate::pending_outbox_count(&layer).unwrap(),
+                1,
+                "audit_only = {audit_only}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_layer_with_a_pending_row_still_counts_as_empty_data() {
+        let (_directory, manager, id, _timeline) = shared_layer_with_pending_audit(true);
+        assert!(manager.plan_shared_layer_removal(&id).is_ok());
     }
 
     #[test]

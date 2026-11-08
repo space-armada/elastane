@@ -4,13 +4,13 @@ use std::sync::Arc;
 use grafeo::Value;
 
 use elastane_core::{Layer, LayerId, Priority};
-use elastane_engine::LayerStack;
 use elastane_engine::gc::{
     GC_ORPHAN_SCAN_ACTOR, GC_REVIVE_ACTOR, OrphanCandidate, OrphanScanConfig, OrphanScanResult, apply_orphan_marks,
-    revive_orphan, scan_layer_orphans,
+    revive_orphan, revive_orphans, scan_layer_orphans,
 };
+use elastane_engine::{AuditMode, LayerStack, WRITE_CHUNK_SIZE};
 use elastane_layer::SeparateDbLayer;
-use elastane_timeline::{ChangeAction, Timeline};
+use elastane_timeline::{ChangeAction, EntryOperator, OperatorSource, Timeline};
 
 fn layer(name: &str) -> SeparateDbLayer {
     let id = LayerId::new(name).unwrap();
@@ -21,7 +21,7 @@ fn layer(name: &str) -> SeparateDbLayer {
 /// the pattern used in `tests/layer_stack.rs` for timeline-aware mutation
 /// tests.
 fn stack_with_timeline(layer_name: &str) -> (LayerStack, Arc<Timeline>) {
-    let mut stack = LayerStack::new();
+    let mut stack = LayerStack::with_audit_mode(AuditMode::AuditOnly);
     stack.add_layer(Box::new(layer(layer_name)));
     let timeline = Arc::new(Timeline::in_memory().unwrap());
     stack.set_timeline(Arc::clone(&timeline));
@@ -218,7 +218,7 @@ fn tolerance_window_suppresses_candidates_within_window() {
 
 #[test]
 fn apply_orphan_marks_sets_retired_at_with_gc_actor() {
-    let (stack, timeline) = stack_with_timeline("gc_mark");
+    let (mut stack, timeline) = stack_with_timeline("gc_mark");
     let l = stack.get_layer("gc_mark").unwrap();
 
     let stale_cid = "ingest:doc:docs:guide.md:setup";
@@ -229,11 +229,12 @@ fn apply_orphan_marks_sets_retired_at_with_gc_actor() {
     let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
     assert_eq!(scan.candidates.len(), 1);
 
-    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    let mark = apply_orphan_marks(&mut stack, &scan).unwrap();
     assert_eq!(mark.marked, 1);
     assert_eq!(mark.already_retired, 0);
     assert_eq!(mark.layer_id.as_str(), "gc_mark");
 
+    let l = stack.get_layer("gc_mark").unwrap();
     assert!(
         read_retired_at(l, stale_cid).is_some(),
         "stale node must have retired_at stamped"
@@ -247,6 +248,14 @@ fn apply_orphan_marks_sets_retired_at_with_gc_actor() {
     assert_eq!(entries.len(), 1, "exactly one timeline entry for the marked node");
     assert_eq!(entries[0].action, ChangeAction::Delete);
     assert_eq!(entries[0].actor, GC_ORPHAN_SCAN_ACTOR);
+    assert!(entries[0].audit_only, "a GC mark is audit-only");
+    assert!(
+        timeline
+            .query_layer_after_entry_id(&LayerId::new("gc_mark").unwrap(), 0)
+            .unwrap()
+            .is_empty(),
+        "the change feed never serves a GC mark"
+    );
     assert_eq!(entries[0].entity_id, stale_cid);
 
     assert!(
@@ -255,9 +264,104 @@ fn apply_orphan_marks_sets_retired_at_with_gc_actor() {
     );
 }
 
+/// Catches a pass that marks every node in one transaction, and an entry that does not name who ran the pass. It
+/// cannot show how long a chunk takes. The drain bench does.
+#[test]
+fn a_large_mark_commits_in_bounded_chunks_and_every_entry_names_the_operator() {
+    let (mut stack, timeline) = stack_with_timeline("gc_chunks");
+    stack.set_operator(Some(EntryOperator {
+        identity: "ops@example.com".into(),
+        source: OperatorSource::Authenticated,
+    }));
+    let total = WRITE_CHUNK_SIZE + 1;
+    let ids: Vec<String> = (0..total).map(|i| format!("ingest:doc:docs:f{i}.md:setup")).collect();
+    let l = stack.get_layer("gc_chunks").unwrap();
+    for id in &ids {
+        insert_doc_node(l, id, Some(10));
+    }
+    let scan = OrphanScanResult {
+        layer_id: LayerId::new("gc_chunks").unwrap(),
+        total_live_nodes: total as u64,
+        ingest_doc_node_count: total as u64,
+        candidates: ids
+            .iter()
+            .map(|id| OrphanCandidate {
+                canonical_id: id.clone(),
+                namespace_source_dir: "docs".to_owned(),
+                namespace_relative_path: "x.md".to_owned(),
+                node_last_ingested_at_ms: 10,
+                namespace_high_water_mark_ms: 20,
+            })
+            .collect(),
+        threshold_count_cap: total as u64,
+        would_exceed_threshold: false,
+        presence_candidates: Vec::new(),
+        presence_page_count: 0,
+        presence_refusals: Vec::new(),
+    };
+
+    let mark = apply_orphan_marks(&mut stack, &scan).unwrap();
+
+    assert_eq!(mark.marked, total as u64);
+    let entries = timeline
+        .query_actor(GC_ORPHAN_SCAN_ACTOR, std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(entries.len(), total);
+    assert!(entries.iter().all(|e| e.audit_only));
+    assert!(entries.iter().all(|e| {
+        e.operator
+            .as_ref()
+            .is_some_and(|o| o.identity == "ops@example.com" && o.source == OperatorSource::Authenticated)
+    }));
+    let l = stack.get_layer("gc_chunks").unwrap();
+    let times = l
+        .execute_query("MATCH (n:Memory) RETURN n.retired_at")
+        .unwrap()
+        .rows()
+        .iter()
+        .map(|row| row[0].clone())
+        .collect::<Vec<_>>();
+    let distinct: std::collections::BTreeSet<String> = times.iter().map(|t| format!("{t:?}")).collect();
+    assert_eq!(distinct.len(), 2, "one write time per chunk");
+    assert_eq!(elastane_engine::pending_outbox_count(l).unwrap(), 0);
+}
+
+/// Catches a batch revive that commits all or nothing, or one that fails without saying how far it got.
+#[test]
+fn a_batch_revive_commits_in_chunks_and_a_failed_chunk_stops_the_pass() {
+    let (mut stack, timeline) = stack_with_timeline("gc_revive_batch");
+    let l = stack.get_layer("gc_revive_batch").unwrap();
+    let mut ids: Vec<String> = (0..WRITE_CHUNK_SIZE)
+        .map(|i| format!("ingest:doc:docs:f{i}.md:setup"))
+        .collect();
+    for id in &ids {
+        insert_doc_node(l, id, Some(10));
+        assert!(l.remove_node(id).unwrap());
+    }
+    // The last ID has a live copy beside its retired one, which refuses a revive.
+    let blocked = "ingest:doc:docs:blocked.md:setup".to_owned();
+    insert_doc_node(l, &blocked, Some(10));
+    assert!(l.remove_node(&blocked).unwrap());
+    insert_doc_node(l, &blocked, Some(10));
+    ids.push(blocked);
+
+    let error = revive_orphans(&mut stack, "gc_revive_batch", &ids).unwrap_err();
+
+    assert!(error.to_string().contains("at least 500 of 501 IDs"), "{error}");
+    let revived = timeline.query_actor(GC_REVIVE_ACTOR, std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(revived.len(), WRITE_CHUNK_SIZE, "the first chunk stays committed");
+    assert!(revived.iter().all(|e| e.audit_only));
+
+    let outcomes = revive_orphans(&mut stack, "gc_revive_batch", &ids[..WRITE_CHUNK_SIZE]).unwrap();
+    assert!(
+        outcomes.iter().all(|revived| !revived),
+        "a second pass finds nothing retired"
+    );
+}
+
 #[test]
 fn default_queries_hide_marked_orphans() {
-    let (stack, _timeline) = stack_with_timeline("gc_filter");
+    let (mut stack, _timeline) = stack_with_timeline("gc_filter");
     let l = stack.get_layer("gc_filter").unwrap();
 
     let stale_cid = "ingest:doc:docs:guide.md:setup";
@@ -266,7 +370,8 @@ fn default_queries_hide_marked_orphans() {
     insert_doc_node(l, fresh_cid, Some(20));
 
     let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
-    apply_orphan_marks(&stack, &scan).unwrap();
+    apply_orphan_marks(&mut stack, &scan).unwrap();
+    let l = stack.get_layer("gc_filter").unwrap();
 
     // The existing `retired_at IS NULL` filter — same expression as every
     // federation / ranking / consensus query — must now hide the marked
@@ -281,7 +386,7 @@ fn default_queries_hide_marked_orphans() {
 
 #[test]
 fn apply_orphan_marks_records_no_timeline_entry_for_already_retired_node() {
-    let (stack, timeline) = stack_with_timeline("gc_idempotent");
+    let (mut stack, timeline) = stack_with_timeline("gc_idempotent");
     let l = stack.get_layer("gc_idempotent").unwrap();
 
     let stale_cid = "ingest:doc:docs:guide.md:setup";
@@ -315,7 +420,7 @@ fn apply_orphan_marks_records_no_timeline_entry_for_already_retired_node() {
         presence_refusals: Vec::new(),
     };
 
-    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    let mark = apply_orphan_marks(&mut stack, &scan).unwrap();
     assert_eq!(mark.marked, 0);
     assert_eq!(mark.already_retired, 1);
 
@@ -330,13 +435,13 @@ fn apply_orphan_marks_records_no_timeline_entry_for_already_retired_node() {
 
 #[test]
 fn apply_orphan_marks_is_noop_when_candidates_empty() {
-    let (stack, timeline) = stack_with_timeline("gc_empty_apply");
+    let (mut stack, timeline) = stack_with_timeline("gc_empty_apply");
     let l = stack.get_layer("gc_empty_apply").unwrap();
 
     let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
     assert!(scan.candidates.is_empty());
 
-    let mark = apply_orphan_marks(&stack, &scan).unwrap();
+    let mark = apply_orphan_marks(&mut stack, &scan).unwrap();
     assert_eq!(mark.marked, 0);
     assert_eq!(mark.already_retired, 0);
     assert_eq!(mark.layer_id.as_str(), "gc_empty_apply");
@@ -391,7 +496,7 @@ fn unretire_node_returns_false_for_missing_node() {
 
 #[test]
 fn revive_orphan_records_update_timeline_entry_with_revive_actor() {
-    let (stack, timeline) = stack_with_timeline("gc_revive");
+    let (mut stack, timeline) = stack_with_timeline("gc_revive");
     let l = stack.get_layer("gc_revive").unwrap();
 
     let stale_cid = "ingest:doc:docs:guide.md:setup";
@@ -400,9 +505,10 @@ fn revive_orphan_records_update_timeline_entry_with_revive_actor() {
     insert_doc_node(l, fresh_cid, Some(20));
 
     let scan = scan_layer_orphans(l, &OrphanScanConfig::default()).unwrap();
-    apply_orphan_marks(&stack, &scan).unwrap();
+    apply_orphan_marks(&mut stack, &scan).unwrap();
 
-    let revived = revive_orphan(&stack, "gc_revive", stale_cid).unwrap();
+    let revived = revive_orphan(&mut stack, "gc_revive", stale_cid).unwrap();
+    let l = stack.get_layer("gc_revive").unwrap();
     assert!(revived, "first revive on a soft-marked node must return true");
     assert!(
         read_retired_at(l, stale_cid).is_none(),
@@ -438,12 +544,12 @@ fn upsert_versions(stack: &LayerStack, layer_id: &str, canonical_id: &str, bodie
 
 #[test]
 fn revive_orphan_restores_one_copy_after_several_edits() {
-    let (stack, _timeline) = stack_with_timeline("gc_revive_edits");
+    let (mut stack, _timeline) = stack_with_timeline("gc_revive_edits");
     let cid = "ingest:doc:docs:guide.md:setup";
     upsert_versions(&stack, "gc_revive_edits", cid, &["v1", "v2", "v3"]);
     assert!(stack.remove_node("gc_revive_edits", cid, "test").unwrap());
 
-    assert!(revive_orphan(&stack, "gc_revive_edits", cid).unwrap());
+    assert!(revive_orphan(&mut stack, "gc_revive_edits", cid).unwrap());
 
     let l = stack.get_layer("gc_revive_edits").unwrap();
     assert_eq!(count_live(l, cid), 1, "one live copy, not three");
@@ -459,12 +565,12 @@ fn revive_orphan_restores_one_copy_after_several_edits() {
 
 #[test]
 fn revive_orphan_refuses_when_a_live_copy_exists() {
-    let (stack, timeline) = stack_with_timeline("gc_revive_live");
+    let (mut stack, timeline) = stack_with_timeline("gc_revive_live");
     let cid = "ingest:doc:docs:guide.md:setup";
     upsert_versions(&stack, "gc_revive_live", cid, &["v1", "v2"]);
     let entries_before = timeline.query_entity(cid).unwrap().len();
 
-    let err = revive_orphan(&stack, "gc_revive_live", cid).unwrap_err();
+    let err = revive_orphan(&mut stack, "gc_revive_live", cid).unwrap_err();
 
     assert!(
         matches!(
@@ -483,7 +589,7 @@ fn revive_orphan_refuses_when_a_live_copy_exists() {
 
 #[test]
 fn revive_orphan_refuses_a_tie_on_the_newest_retire_time() {
-    let (stack, timeline) = stack_with_timeline("gc_revive_tie");
+    let (mut stack, timeline) = stack_with_timeline("gc_revive_tie");
     let l = stack.get_layer("gc_revive_tie").unwrap();
     let cid = "ingest:doc:docs:guide.md:setup";
     // Legacy copies: every retired copy carries the one time the old retire stamped on all of them.
@@ -495,7 +601,8 @@ fn revive_orphan_refuses_a_tie_on_the_newest_retire_time() {
         l.insert_node("Memory", props).unwrap();
     }
 
-    let err = revive_orphan(&stack, "gc_revive_tie", cid).unwrap_err();
+    let err = revive_orphan(&mut stack, "gc_revive_tie", cid).unwrap_err();
+    let l = stack.get_layer("gc_revive_tie").unwrap();
 
     assert!(
         matches!(
@@ -515,14 +622,15 @@ fn revive_orphan_refuses_a_tie_on_the_newest_retire_time() {
 
 #[test]
 fn revive_orphan_refuses_a_wiki_page_section_and_names_the_page_restore() {
-    let (stack, timeline) = stack_with_timeline("gc_revive_wiki");
+    let (mut stack, timeline) = stack_with_timeline("gc_revive_wiki");
     let l = stack.get_layer("gc_revive_wiki").unwrap();
     let cid = "wiki:page:notes:intro";
     insert_doc_node(l, cid, Some(10));
     assert!(stack.remove_node("gc_revive_wiki", cid, "test").unwrap());
     let entries_before = timeline.query_entity(cid).unwrap().len();
 
-    let err = revive_orphan(&stack, "gc_revive_wiki", cid).unwrap_err();
+    let err = revive_orphan(&mut stack, "gc_revive_wiki", cid).unwrap_err();
+    let l = stack.get_layer("gc_revive_wiki").unwrap();
 
     assert!(
         matches!(
@@ -557,13 +665,13 @@ fn the_orphan_scan_skips_wiki_page_sections() {
 
 #[test]
 fn revive_orphan_is_noop_on_never_retired_node() {
-    let (stack, timeline) = stack_with_timeline("gc_revive_noop");
+    let (mut stack, timeline) = stack_with_timeline("gc_revive_noop");
     let l = stack.get_layer("gc_revive_noop").unwrap();
 
     let cid = "ingest:doc:docs:guide.md:setup";
     insert_doc_node(l, cid, Some(10));
 
-    let revived = revive_orphan(&stack, "gc_revive_noop", cid).unwrap();
+    let revived = revive_orphan(&mut stack, "gc_revive_noop", cid).unwrap();
     assert!(!revived);
     assert!(
         timeline.query_entity(cid).unwrap().is_empty(),

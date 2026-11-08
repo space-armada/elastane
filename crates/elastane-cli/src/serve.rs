@@ -3952,6 +3952,7 @@ async fn admin_extraction_set(
 /// refusals. `applied` is true when any mark was made.
 async fn admin_gc_scan(
     State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(req): Json<AdminGcScanRequest>,
 ) -> ApiResult<AdminGcScanResponse> {
     if !req.force_sources.is_empty() && !req.presence {
@@ -3961,9 +3962,12 @@ async fn admin_gc_scan(
         ));
     }
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(&resolve_operator_identity(
+        auth_user.as_ref().map(|axum::Extension(u)| u),
+    ))));
     let outcome = elastane_engine::gc::scan_and_mark(
-        &stack,
+        &mut stack,
         manager.registry(),
         req.layer_id.as_str(),
         &elastane_engine::gc::ScanRequest {
@@ -4040,10 +4044,14 @@ async fn admin_gc_scan(
 
 async fn admin_gc_lineage(
     State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(req): Json<AdminGcLineageRequest>,
 ) -> ApiResult<AdminGcLineageResponse> {
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(&resolve_operator_identity(
+        auth_user.as_ref().map(|axum::Extension(u)| u),
+    ))));
     let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -4083,7 +4091,7 @@ async fn admin_gc_lineage(
             .expect("system clock before UNIX epoch")
             .as_millis() as i64;
         let result = elastane_engine::lineage::apply_lineage_edges(
-            &stack,
+            &mut stack,
             &scan,
             elastane_engine::lineage::GC_LINEAGE_ACTOR,
             &elastane_engine::lineage::LineageApplyConfig {
@@ -4135,6 +4143,7 @@ async fn admin_gc_lineage(
 #[tracing::instrument(level = "info", skip_all, name = "admin_gc_lineage_embedding", fields(layer_id = %req.layer_id.as_str(), feature = "lineage-gc"))]
 async fn admin_gc_lineage_embedding(
     State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(req): Json<AdminGcLineageEmbeddingRequest>,
 ) -> ApiResult<AdminGcLineageEmbeddingResponse> {
     let provider = state.embedding_provider.clone().ok_or_else(|| {
@@ -4186,8 +4195,11 @@ async fn admin_gc_lineage_embedding(
     // the stack it builds here, and skips any whose state changed in between.
     let outcome = {
         let manager = lock_manager(&state)?;
-        let stack = manager.build_layer_stack().map_err(map_error)?;
-        elastane_engine::lineage_embedding::apply_embedding_scan(&stack, &scan, req.force, req.dry_run, now_ms)
+        let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+        stack.set_operator(Some(elastane_engine::gc::gc_operator(&resolve_operator_identity(
+            auth_user.as_ref().map(|axum::Extension(u)| u),
+        ))));
+        elastane_engine::lineage_embedding::apply_embedding_scan(&mut stack, &scan, req.force, req.dry_run, now_ms)
             .map_err(map_error)?
     };
 
@@ -4284,11 +4296,10 @@ async fn admin_retire(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let actor = crate::retire_service::retire_actor(&resolve_operator_identity(auth).identity);
 
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = manager.timeline().map_err(map_error)?;
+    stack.set_timeline(timeline);
 
     let target = match &req.target {
         AdminRetireTarget::Page { page_key } => crate::retire_service::RetireTarget::Page(page_key),
@@ -4322,10 +4333,14 @@ async fn admin_retire(
 
 async fn admin_gc_lineage_revert(
     State(state): State<AppState>,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(req): Json<AdminGcLineageRevertRequest>,
 ) -> ApiResult<AdminGcLineageRevertResponse> {
     let manager = lock_manager(&state)?;
-    let stack = manager.build_layer_stack().map_err(map_error)?;
+    let mut stack = manager.build_audit_only_layer_stack().map_err(map_error)?;
+    stack.set_operator(Some(elastane_engine::gc::gc_operator(&resolve_operator_identity(
+        auth_user.as_ref().map(|axum::Extension(u)| u),
+    ))));
     if stack.get_layer(req.layer_id.as_str()).is_none() {
         return Err((
             StatusCode::NOT_FOUND,
@@ -4334,7 +4349,7 @@ async fn admin_gc_lineage_revert(
     }
 
     let result = elastane_engine::lineage::revert_lineage_edges(
-        &stack,
+        &mut stack,
         req.layer_id.as_str(),
         &req.from_canonical_id,
         req.to_canonical_id.as_deref(),
@@ -5468,10 +5483,10 @@ async fn latest_entry_id(
     State(state): State<AppState>,
     Json(request): Json<LayerRequest>,
 ) -> ApiResult<LatestEntryResponse> {
-    let mut manager = lock_manager(&state)?;
-    let latest_entry_id = if let Some(db) = manager.existing_timeline().map_err(map_error)? {
-        Timeline::from_db(db)
-            .and_then(|timeline| timeline.latest_layer_entry_id(&request.layer_id))
+    let manager = lock_manager(&state)?;
+    let latest_entry_id = if let Some(timeline) = manager.existing_timeline().map_err(map_error)? {
+        timeline
+            .latest_layer_entry_id(&request.layer_id)
             .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?
     } else {
         None
@@ -5483,11 +5498,10 @@ async fn timeline_after(
     State(state): State<AppState>,
     Json(request): Json<elastane_protocol::SyncTimelineRequest>,
 ) -> ApiResult<TimelineEntriesResponse> {
-    let mut manager = lock_manager(&state)?;
-    let Some(db) = manager.existing_timeline().map_err(map_error)? else {
+    let manager = lock_manager(&state)?;
+    let Some(timeline) = manager.existing_timeline().map_err(map_error)? else {
         return Ok(Json(TimelineEntriesResponse { entries: Vec::new() }));
     };
-    let timeline = Timeline::from_db(db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
     let entries = if let Some(id) = request.exact_entry_id {
         timeline
             .layer_entry(&request.layer_id, id)
@@ -5599,7 +5613,7 @@ async fn import_subgraph(
         }
     }
 
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
     let layer = stack.get_layer(request.layer_id.as_str()).ok_or_else(|| {
         (
@@ -5618,9 +5632,7 @@ async fn import_subgraph(
 
     // Sync import is an on-write surface too: fire the gated materialization
     // trigger for the imported node.
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline =
-        Arc::new(Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?);
+    let timeline = manager.timeline().map_err(map_error)?;
     let actor = resolve_operator_identity(auth_user.as_ref().map(|axum::Extension(u)| u)).identity;
     trigger_auto_materialize(
         &manager,
@@ -5751,7 +5763,7 @@ async fn internalize(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<InternalizeRequest>,
 ) -> ApiResult<InternalizeResponse> {
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let write_provenance =
@@ -5787,8 +5799,7 @@ async fn internalize(
         }
     }
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
@@ -5802,7 +5813,7 @@ async fn internalize(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
     let result = stack
         .internalize(
@@ -6581,7 +6592,7 @@ async fn memory_add(
         Vec::new()
     };
 
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
 
     // Reuse the layer resolved before scanning rather than re-running the
     // session/fallback logic — the scan and the persist must target the
@@ -6595,11 +6606,9 @@ async fn memory_add(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
-    let timeline = Arc::new(timeline);
     stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
@@ -6869,7 +6878,7 @@ async fn memory_update(
         _ => None,
     };
 
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
 
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
     let copy = resolve_copy(
@@ -6901,9 +6910,8 @@ async fn memory_update(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = manager.timeline().map_err(map_error)?;
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The shared write service decides the decree strength and composes the stored properties.
@@ -6955,7 +6963,7 @@ async fn memory_clear_decree(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<ClearDecreeRequest>,
 ) -> ApiResult<ClearDecreeResponse> {
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -6975,9 +6983,8 @@ async fn memory_clear_decree(
 
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = manager.timeline().map_err(map_error)?;
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The audit actor is always server-derived from the verified identity; the
@@ -7002,7 +7009,7 @@ async fn memory_certify(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<CertifyRequest>,
 ) -> ApiResult<CertifyResponse> {
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let layer_id_str = request.layer_id.as_str().to_owned();
 
     // Certification requires a dedicated certifier grant on the target layer,
@@ -7010,13 +7017,12 @@ async fn memory_certify(
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     // A certification can attach to any fact in any layer, so certify against the
     // full layer stack rather than the session-active subset.
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(certify_provenance);
 
     // The certifier identity is always server-derived from the verified identity.
@@ -7044,17 +7050,16 @@ async fn memory_revoke_certification(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<RevokeCertificationRequest>,
 ) -> ApiResult<RevokeCertificationResponse> {
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let layer_id_str = request.layer_id.as_str().to_owned();
 
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
     let certify_provenance = check_certify_authorization(&state, &manager, &layer_id_str, auth)?;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     let mut stack = manager.build_layer_stack().map_err(map_error)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(certify_provenance);
 
     let actor = resolve_operator_identity(auth).identity;
@@ -7075,7 +7080,7 @@ async fn memory_delete(
     Json(request): Json<MemoryDeleteRequest>,
 ) -> ApiResult<MemoryDeleteResponse> {
     crate::memory_write::refuse_pipeline_owned_id(&request.canonical_id, "memory_delete").map_err(map_ingest_error)?;
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
     let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
 
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
@@ -7096,9 +7101,8 @@ async fn memory_delete(
 
     let write_provenance = check_write_authorization(&state, &headers, &manager, &owning_layer_id, auth)?;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    stack.set_timeline(Arc::new(timeline));
+    let timeline = manager.timeline().map_err(map_error)?;
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     // The audit actor is always server-derived from the verified identity; the
@@ -7120,7 +7124,7 @@ async fn memory_delete_all(
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(request): Json<MemoryDeleteAllRequest>,
 ) -> ApiResult<MemoryDeleteAllResponse> {
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
 
     // Resolve target layer: explicit override or session's writable layer.
     let target_layer_id = if let Some(explicit) = request.layer_id {
@@ -7146,8 +7150,7 @@ async fn memory_delete_all(
     // caller-supplied `request.actor` is never trusted for attribution.
     let actor = resolve_operator_identity(auth).identity;
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
@@ -7161,7 +7164,7 @@ async fn memory_delete_all(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     delete_all_in_layer(&stack, &target_layer_id, &actor, request.dry_run).map(Json)
@@ -7919,10 +7922,9 @@ async fn page_put(
         provision_own_layer(&state, &mut manager, auth)?;
     }
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_put(
@@ -7988,13 +7990,12 @@ async fn page_delete(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
     if explicit {
         require_visible_layer(&visible, layer_id.as_str()).map_err(|r| (StatusCode::NOT_FOUND, r.message()))?;
     }
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_delete(
@@ -8144,10 +8145,9 @@ async fn page_rename(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_rename(
@@ -8210,10 +8210,9 @@ async fn page_restore(
     let actor = resolve_operator_identity(auth).identity;
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_restore(
@@ -8378,10 +8377,9 @@ async fn page_publish(
     }
 
     complete_page_layer_initialization(&state, &mut manager, &layer_id)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
     let (mut stack, visible) = visible_stack(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
     let outcome = commit_page_publish(
@@ -9008,7 +9006,7 @@ async fn memory_add_batch(
     .await
     .map_err(map_ingest_error)?;
 
-    let mut manager = lock_manager(&state)?;
+    let manager = lock_manager(&state)?;
 
     // On a fresh database a dry-run resolves the would-be writable layer without
     // creating it, so the default layer can be absent. A real run created it
@@ -9045,8 +9043,7 @@ async fn memory_add_batch(
         }
     }
 
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     let mut stack = if let Some(sid) = extract_session_id(&headers) {
         let sessions = state
@@ -9060,7 +9057,6 @@ async fn memory_add_batch(
     } else {
         manager.build_layer_stack().map_err(map_error)?
     };
-    let timeline = Arc::new(timeline);
     stack.set_timeline(timeline.clone());
     stack.set_write_provenance(write_provenance);
 
@@ -9148,12 +9144,13 @@ async fn memory_history(
     State(state): State<AppState>,
     Json(request): Json<MemoryHistoryRequest>,
 ) -> ApiResult<MemoryHistoryResponse> {
-    let mut manager = lock_manager(&state)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
-    let entries = timeline
-        .query_entity(&request.canonical_id)
-        .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let manager = lock_manager(&state)?;
+    let entries = match manager.existing_timeline().map_err(map_error)? {
+        Some(timeline) => timeline
+            .query_entity(&request.canonical_id)
+            .map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?,
+        None => Vec::new(),
+    };
     Ok(Json(MemoryHistoryResponse { entries }))
 }
 
@@ -9414,17 +9411,16 @@ async fn memory_summarize(
     };
 
     // Step 3: Retire the originals and insert the summary in one layer transaction (under lock).
-    let mut manager = lock_manager(&state)?;
-    let timeline_db = manager.open_timeline().map_err(map_error)?;
-    let timeline = Timeline::from_db(timeline_db).map_err(|e| map_error(elastane_engine::Error::Timeline(e)))?;
+    let manager = lock_manager(&state)?;
+    let timeline = manager.timeline().map_err(map_error)?;
 
     // The audit actor is always server-derived from the verified identity.
     let actor = resolve_operator_identity(auth).identity;
     let mut stack = build_stack_for_request(&headers, &state, &manager)?;
-    stack.set_timeline(Arc::new(timeline));
+    stack.set_timeline(timeline);
     stack.set_write_provenance(write_provenance);
 
-    let write_time = {
+    {
         let layer = stack.get_layer(layer_id.as_str()).ok_or_else(|| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -9433,10 +9429,10 @@ async fn memory_summarize(
         })?;
         check_layer_not_fenced(layer, layer_id.as_str())?;
         verify_originals_unchanged(layer, &originals)?;
-        layer.next_layer_write_time().map_err(map_core_error)?
-    };
+    }
 
-    let transaction = stack.begin_write(layer_id.as_str(), write_time).map_err(map_error)?;
+    let transaction = stack.begin_write(layer_id.as_str()).map_err(map_error)?;
+    let write_time = transaction.write_time();
     for original in &originals {
         transaction
             .remove_node_at(layer_id.as_str(), &original.canonical_id, &actor, Some(write_time))
@@ -9586,21 +9582,18 @@ fn finish_summarize_write(
             "the summary is live now but may not survive power loss. Do not retry the summarize: {error}"
         )));
     }
-    if let Err(error) = stack.drain_page_outbox(layer_id) {
+    if let Err(error) = stack.drain_after_write(layer_id) {
         tracing::error!(layer = layer_id, error = %error, "summarize is durable; audit outbox remains pending");
         // A fence stops every copy, so only a restart moves the entries. Otherwise the next page write or summarize
         // to the layer, or the next server start, copies them.
-        let when = if stack
-            .get_layer(layer_id)
-            .and_then(elastane_core::Layer::fence_cause)
-            .is_some()
-        {
+        let when = if error.fenced {
             "Stop the server and start it again to copy them"
         } else {
             "They are copied at the next server start, or page write or summarize to this layer"
         };
         return Err(fail(format!(
-            "the summary was written and is durable, but its audit entries remain pending. {when}. Do not retry the summarize: {error}"
+            "the summary was written and is durable, but its audit entries remain pending. {when}. Do not retry the summarize: {}",
+            error.cause
         )));
     }
     Ok(())
@@ -11526,10 +11519,8 @@ mod tests {
     }
 
     fn timeline_insert_node(dir: &Path, layer_id: &str, canonical_id: &str, name: &str, updated_at: Option<i64>) {
-        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
-        let timeline = std::sync::Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-        let mut stack = manager.build_layer_stack().unwrap();
-        stack.set_timeline(timeline);
+        let manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
 
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
@@ -11542,10 +11533,8 @@ mod tests {
 
     fn timeline_insert_memory(dir: &Path, layer_id: &str, canonical_id: &str, body: &str) {
         // The locked hierarchy, since some fixtures lock a different one than `hierarchy()`.
-        let mut manager = DatabaseManager::open_existing(dir).unwrap();
-        let timeline = std::sync::Arc::new(Timeline::from_db(manager.open_timeline().unwrap()).unwrap());
-        let mut stack = manager.build_layer_stack().unwrap();
-        stack.set_timeline(timeline);
+        let manager = DatabaseManager::open_existing(dir).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
 
         let mut props = HashMap::new();
         props.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
@@ -12316,8 +12305,8 @@ mod tests {
         assert_eq!(legacy, serde_json::json!({"cursor": old_cursor}));
         drop(source_server);
         drop(target_server);
-        let mut manager = DatabaseManager::open_existing(target.path()).unwrap();
-        let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+        let manager = DatabaseManager::open_existing(target.path()).unwrap();
+        let timeline = manager.timeline().unwrap();
         let entries = timeline
             .query_layer_after_entry_id(&LayerId::new("shared").unwrap(), 0)
             .unwrap();
@@ -23278,8 +23267,8 @@ mod tests {
         drop(server);
 
         // The timeline records the verified identity under the retire actor, not a GC actor.
-        let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-        let timeline = Timeline::from_db(manager.open_timeline().unwrap()).unwrap();
+        let manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+        let timeline = manager.timeline().unwrap();
         let entries = timeline.query_entity("ingest:doc:docs:guide.md:intro").unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].actor, "retire:ops@test.com");
