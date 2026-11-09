@@ -18,7 +18,7 @@ use elastane_core::{
     COMMIT_CANONICAL_ID_PREFIX, COORDINATE_SOURCE_KEY, DOC_CANONICAL_ID_PREFIX, INGEST_ID_PREFIX, Layer, LayerId,
     PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, derive_commit_source, parse_section_id,
 };
-use elastane_engine::{LayerStack, carries_sync_source, gc};
+use elastane_engine::{LayerStack, gc};
 
 use crate::page_service;
 
@@ -77,8 +77,8 @@ pub(crate) struct RetireReport {
     /// Commits of the source that hold no key yet and would match once the backfill stamps them.
     pub commits_awaiting_backfill: usize,
     /// Commits of the whole layer that derive no source, so no source retire can attribute them: no full SHA, a
-    /// `repository` and SHA that do not rebuild the ID, an unusable or marker-prefixed `repository`, or a synced copy
-    /// whose key is missing or wrong. `retire ids` is the way to remove them.
+    /// `repository` and SHA that do not rebuild the ID, or an unusable or marker-prefixed `repository`. `retire ids`
+    /// is the way to remove them.
     pub commits_unmatched: usize,
 }
 
@@ -332,15 +332,14 @@ enum CommitFate {
     Disagrees,
     /// The commit holds no key, and its own properties derive the source.
     AwaitsBackfill,
-    /// The commit's own properties derive no source, or it is a synced copy the backfill leaves alone.
+    /// The commit's own properties derive no source.
     Unmatched,
 }
 
 /// Decides one commit by the commit-source derivation rule. The stored key is never trusted on its own.
 ///
-/// `properties` holds the node's `canonical_id`, `repository`, `commit_sha` and sync stamps. The rule reads those and
-/// parses no ID. A synced copy matches only when its stored key already equals the derived one, since the backfill
-/// does not stamp or correct a synced copy, and naming the backfill for it would send the operator nowhere.
+/// `properties` holds the node's `canonical_id`, `repository` and `commit_sha`. The rule reads those and parses no ID.
+/// A synced copy follows the same rule as a native commit, since the backfill stamps it too.
 fn commit_fate(properties: &HashMap<String, Value>, stored: Option<&str>, source: &str) -> CommitFate {
     let Ok(Some(derived)) = derive_commit_source(properties) else {
         return CommitFate::Unmatched;
@@ -352,9 +351,6 @@ fn commit_fate(properties: &HashMap<String, Value>, stored: Option<&str>, source
         } else {
             CommitFate::Elsewhere
         };
-    }
-    if carries_sync_source(properties) {
-        return CommitFate::Unmatched;
     }
     match stored {
         Some(held) if held == source || derived == source => CommitFate::Disagrees,
@@ -373,8 +369,7 @@ fn text(value: Option<&Value>) -> Option<&str> {
 fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<SourceSelection, RetireError> {
     let rows = layer.execute_query(&format!(
         "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.{COORDINATE_SOURCE_KEY}, n.repository, \
-         n.commit_sha, n._provenance_sync_source_instance, n._provenance_sync_source_db_id, \
-         n._provenance_sync_source_layer"
+         n.commit_sha"
     ))?;
 
     let mut selection = SourceSelection::of_ids(Vec::new());
@@ -390,13 +385,7 @@ fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<
         if id.starts_with(COMMIT_CANONICAL_ID_PREFIX) {
             let mut properties = HashMap::new();
             properties.insert("canonical_id".to_owned(), Value::String(id.clone()));
-            for (key, index) in [
-                ("repository", 2),
-                ("commit_sha", 3),
-                ("_provenance_sync_source_instance", 4),
-                ("_provenance_sync_source_db_id", 5),
-                ("_provenance_sync_source_layer", 6),
-            ] {
+            for (key, index) in [("repository", 2), ("commit_sha", 3)] {
                 if let Some(value) = row.get(index).filter(|value| !matches!(value, Value::Null)) {
                     properties.insert(key.to_owned(), value.clone());
                 }
@@ -1003,10 +992,10 @@ mod tests {
         }
     }
 
-    /// Catches a retire that matches or backfill-hints a synced copy the backfill leaves alone. A copy with the right
-    /// key retires like a synced doc chunk. A copy without it is reported as unmatched.
+    /// Catches a retire that treats a synced copy differently from a native commit now that the backfill stamps it. A
+    /// copy with the right key retires, a copy without one awaits the backfill, and a wrong key disagrees.
     #[test]
-    fn a_synced_commit_copy_matches_only_on_a_key_it_already_holds() {
+    fn a_synced_commit_copy_follows_the_same_rule_as_a_native_commit() {
         let (mut stack, _) = stack();
         pad(&stack);
         put_web_doc(&stack);
@@ -1020,9 +1009,9 @@ mod tests {
         let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
 
         assert_eq!(report.matched_commits, 1);
-        assert_eq!(report.commits_unmatched, 2);
-        assert_eq!(report.commits_awaiting_backfill, 0);
-        assert_eq!(report.commits_disagreeing, 0);
+        assert_eq!(report.commits_unmatched, 0);
+        assert_eq!(report.commits_awaiting_backfill, 1);
+        assert_eq!(report.commits_disagreeing, 1);
         assert!(!live(&stack, &stamped));
         assert!(live(&stack, &unstamped));
         assert!(live(&stack, &wrong));

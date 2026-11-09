@@ -131,9 +131,10 @@ dedups. `memory import` records one entry for the root node. It is a create, or 
 a live copy.
 
 The commit source backfill records under the fixed actor `backfill:commit-source`. Each source key it sets, corrects or
-removes on a native commit is a fed update. It records nothing for a commit that already holds the key it derives, and it
-leaves a synced copy alone. The marker that records a finished pass is a sentinel write on the layer, and it is exempt
-like the fingerprint rule marker. See [`db backfill-commit-sources`](../reference.md#elastane-db-backfill-commit-sources).
+removes on a native commit is a fed update. On a synced copy it is an audit-only update, which the change feed never
+serves. It records nothing for a commit that already holds the key it derives. The marker that records a finished pass
+is a sentinel write on the layer, and it is exempt like the fingerprint rule marker. See [`db
+backfill-commit-sources`](../reference.md#elastane-db-backfill-commit-sources).
 
 An edge write is recorded as an update to its source node. The entry holds the node's properties, not the edge. Sync
 then exports the node with its current outgoing edges. This covers `MENTIONS`, `RELATES_TO`, provenance links,

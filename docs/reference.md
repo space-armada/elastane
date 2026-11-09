@@ -642,14 +642,14 @@ Give stored commit nodes the `_coord_source` key their own `repository` and
 `commit_sha` derive, so that [`retire source`](#elastane-retire) reaches them.
 Idempotent. It sets a missing key, corrects a wrong one, and removes a key on a
 commit that derives none. A commit that already holds the key it derives is left
-alone. It never trusts a stored key, because a copy stored before the upgrade, or
-by an older build after a rollback, can carry a value no check ever saw.
+alone. It never trusts a stored key, because a copy stored before the upgrade,
+or by an older build after a rollback, can carry a value no check ever saw.
 
 The same backfill runs once per layer when a database opens, before the server
 binds any listener. A marker on the layer records that it ran. This command
 ignores the marker. Run it after a rollback and a roll-forward between builds,
-where the open-time pass sees a current marker and skips the layer. After a clean
-apply it writes this build's marker version.
+where the open-time pass sees a current marker and skips the layer. After a
+clean apply it writes this build's marker version.
 
 ```
 elastane db backfill-commit-sources [NAME] (--layer ID | --all-layers) [--dry-run]
@@ -664,17 +664,19 @@ elastane db backfill-commit-sources [NAME] (--layer ID | --all-layers) [--dry-ru
 
 It runs cold, with no server attached. The report counts, per layer, the commits
 read and the keys set, corrected and removed. It counts the commits that already
-hold the key they derive. It counts the synced copies it skips, and it leaves
-those as they are. It lists the unmatched commits by ID, up to 20. A commit is
-unmatched when no source can be derived for it. The report says which reason
-applies: no full SHA or no usable `repository`, or a `repository` and SHA that do
-not rebuild the ID. Remove an unmatched commit with `retire ids`.
+hold the key they derive. It also counts how many of the changed commits are
+synced copies. A synced copy gets the same key as a native commit, and its
+timeline entry is audit-only, so the change feed never serves it and a two-way
+sync does not echo it back. It lists the unmatched commits by ID, up to 20. A
+commit is unmatched when no source can be derived for it. The report says which
+reason applies: no full SHA or no usable `repository`, or a `repository` and SHA
+that do not rebuild the ID. Remove an unmatched commit with `retire ids`.
 
 Each change is a timeline entry under the actor `backfill:commit-source`. The
 backfill keeps each commit's body, embedding and embedding configuration. It
-re-embeds nothing and leaves the catch-up tips alone. A node that fails is logged
-and named in a summary, and the layer keeps serving. A failure leaves the marker
-unwritten, so the next open tries again, and the command exits non-zero.
+re-embeds nothing and leaves the catch-up tips alone. A node that fails is
+logged and named in a summary, and the layer keeps serving. A failure leaves the
+marker unwritten, so the next open tries again, and the command exits non-zero.
 
 ### elastane db revert-fingerprints
 
@@ -2099,10 +2101,10 @@ A chunk with no source coordinates cannot be attributed to a source. It is not
 retired. The command reports how many there are, and `retire ids` removes them.
 
 A commit (`ingest:commit:`) matches when its stored `_coord_source` is the source
-and also equals the source its own `repository` and `commit_sha` derive. The
-check reads those properties and parses no ID. A forged or stale key therefore
-never matches. The command counts three kinds of commit apart from the matched
-ones:
+and also equals the source its own `repository` and `commit_sha` derive. A synced
+copy follows the same rule as a native commit. The check reads those properties
+and parses no ID. A forged or stale key therefore never matches. The command
+counts three kinds of commit apart from the matched ones:
 
 - A commit whose stored key disagrees with the derived one is not matched. The
   report names `db backfill-commit-sources`, which corrects the key.
@@ -2110,10 +2112,9 @@ ones:
   it. The report counts it and names the same command.
 - A commit that derives no source cannot be attributed to any source. It has no
   full SHA, or its `repository` and SHA do not rebuild its ID, or its
-  `repository` is unusable or starts with a source marker. A synced copy without
-  a matching key falls here too, because the backfill leaves synced copies alone.
-  The report counts these apart from chunks with no coordinates and names
-  `retire ids`. They are never re-normalized or guessed.
+  `repository` is unusable or starts with a source marker. The report counts
+  these apart from chunks with no coordinates and names `retire ids`. They are
+  never re-normalized or guessed.
 
 A commit ingested under an older repo-identity normalization keeps the source it
 was ingested under. A retire of the current source does not reach it. Retire the

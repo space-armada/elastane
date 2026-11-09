@@ -4344,8 +4344,8 @@ impl LayerStack {
     /// whose values no longer rebuild its ID, since the stored node is already written and is not refused here. A node
     /// that is not a commit, or has no live copy, is left alone.
     ///
-    /// A synced copy is left alone too, and this is the one place that says so. A fed write to it would replace the
-    /// origin's own commit over a two-way rule.
+    /// A synced copy is stamped like a native commit, and [`Self::set_server_keys`] files it audit-only. A fed write to
+    /// it would replace the origin's own commit over a two-way rule.
     pub fn stamp_commit_source(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
         let layer = self.writable_layer(layer_id, "stamp commit source")?;
         if layer.node_by_canonical_id(canonical_id)?.is_none() {
@@ -4357,7 +4357,7 @@ impl LayerStack {
 
         let key = elastane_core::COORDINATE_SOURCE_KEY;
         match commit_source_target(&properties)? {
-            CommitSourceTarget::NotACommit | CommitSourceTarget::SyncedCopy => Ok(false),
+            CommitSourceTarget::NotACommit => Ok(false),
             CommitSourceTarget::Source(source) => self.set_server_keys(
                 layer_id,
                 canonical_id,
@@ -4602,8 +4602,6 @@ pub fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
 pub(crate) enum CommitSourceTarget {
     /// The node is not a commit. The rule leaves it alone.
     NotACommit,
-    /// The node is a copy of another database's commit. Until synced copies are stamped audit-only, it is left alone.
-    SyncedCopy,
     /// The node derives this source.
     Source(String),
     /// The node is a commit that derives no source: no full SHA, no usable `repository`, or a marker prefix.
@@ -4615,23 +4613,13 @@ pub(crate) enum CommitSourceTarget {
 
 /// Decides what stamping the stored node `properties` would do. `properties` must carry the node's `canonical_id`.
 pub(crate) fn commit_source_target(properties: &HashMap<String, Value>) -> Result<CommitSourceTarget> {
-    let derived = match commit_source_rule(properties) {
-        Ok(None) => return Ok(CommitSourceTarget::NotACommit),
-        Ok(Some(derived)) => Ok(derived),
-        Err(Error::CommitSourceMismatch(_)) => Err(CommitSourceTarget::Mismatch),
-        Err(other) => return Err(other),
-    };
-
-    // A synced copy is left alone whatever the rule says about it, a mismatch included. A mismatch would otherwise
-    // remove a key that a later build stamped.
-    if carries_sync_source(properties) {
-        return Ok(CommitSourceTarget::SyncedCopy);
+    match commit_source_rule(properties) {
+        Ok(None) => Ok(CommitSourceTarget::NotACommit),
+        Ok(Some(Some(source))) => Ok(CommitSourceTarget::Source(source)),
+        Ok(Some(None)) => Ok(CommitSourceTarget::NoSource),
+        Err(Error::CommitSourceMismatch(_)) => Ok(CommitSourceTarget::Mismatch),
+        Err(other) => Err(other),
     }
-    Ok(match derived {
-        Ok(Some(source)) => CommitSourceTarget::Source(source),
-        Ok(None) => CommitSourceTarget::NoSource,
-        Err(mismatch) => mismatch,
-    })
 }
 
 /// The form an entry is filed in.

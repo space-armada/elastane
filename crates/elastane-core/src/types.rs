@@ -774,7 +774,7 @@ pub const FINGERPRINT_RULE_MARKER: &str = "fingerprint_rule";
 ///
 /// The marker test is equality. A build that finds another version runs the pass again, so a rollback and a
 /// roll-forward re-cover whatever the other build wrote.
-pub const COMMIT_SOURCE_BACKFILL_VERSION: i64 = 1;
+pub const COMMIT_SOURCE_BACKFILL_VERSION: i64 = 2;
 
 /// The sentinel property that records [`COMMIT_SOURCE_BACKFILL_VERSION`]. A layer without it has not been backfilled.
 pub const COMMIT_SOURCE_BACKFILL_MARKER: &str = "commit_source_backfill";

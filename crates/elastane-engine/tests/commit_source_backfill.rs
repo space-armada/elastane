@@ -122,8 +122,35 @@ fn entries(manager: &DatabaseManager, id: &str) -> Vec<(String, ChangeAction)> {
         .collect()
 }
 
-fn synced() -> [(&'static str, Value); 1] {
-    [("_provenance_sync_source_instance", text("origin"))]
+/// The stamps a sync import leaves on a copy, and the timestamps a stamp must not move.
+const SYNC_KEYS: [&str; 6] = [
+    "_provenance_sync_source_instance",
+    "_provenance_sync_source_db_id",
+    "_provenance_sync_source_layer",
+    "_sync_edges_complete",
+    "inserted_at",
+    "updated_at",
+];
+
+fn synced() -> [(&'static str, Value); 6] {
+    [
+        ("_provenance_sync_source_instance", text("origin")),
+        ("_provenance_sync_source_db_id", text("origin-db")),
+        ("_provenance_sync_source_layer", text("alice")),
+        ("_sync_edges_complete", Value::Bool(true)),
+        ("inserted_at", Value::Int64(1_000)),
+        ("updated_at", Value::Int64(2_000)),
+    ]
+}
+
+fn sync_keys_of(db: &GrafeoDB, id: &str) -> Vec<Option<Value>> {
+    SYNC_KEYS.iter().map(|key| read_property(db, id, key)).collect()
+}
+
+/// Whether every timeline entry for the node is audit-only, so the change feed never serves it.
+fn all_audit_only(manager: &DatabaseManager, id: &str) -> bool {
+    let history = manager.timeline().unwrap().query_entity(id).unwrap();
+    !history.is_empty() && history.iter().all(|entry| entry.audit_only)
 }
 
 /// A layer from before the backfill: every kind of stored commit, and no marker.
@@ -258,7 +285,10 @@ fn open_stamps_corrects_and_removes_and_leaves_every_other_node_alone() {
     for id in [&f.unstamped, &f.forged, &f.short_sha, &f.mismatched] {
         assert_eq!(entries(&manager, id), stamped, "{id}");
     }
-    for id in [&f.current, &f.synced_bare, &f.synced_wrong, &f.synced_right, &f.retired] {
+    for id in [&f.synced_bare, &f.synced_wrong] {
+        assert_eq!(entries(&manager, id), stamped, "{id}");
+    }
+    for id in [&f.current, &f.synced_right, &f.retired] {
         assert!(entries(&manager, id).is_empty(), "{id} recorded an entry");
     }
 
@@ -266,27 +296,58 @@ fn open_stamps_corrects_and_removes_and_leaves_every_other_node_alone() {
     assert!(db.fence_cause().is_none());
 }
 
+/// Catches a backfill that skips a stored synced copy, files its stamp fed, or moves the sync stamps. A fed stamp on a
+/// copy would be served to a two-way peer. The copy keeps its content, its sync stamps and its timestamps.
 #[test]
-fn a_stored_synced_copy_is_left_untouched_whatever_key_it_holds() {
+fn a_backfill_stamps_every_stored_synced_copy_audit_only_and_keeps_its_sync_stamps() {
     let f = fixture();
+    let (before, content_before) = {
+        let manager = DatabaseManager::open_existing_unconverted(f.dir.path()).unwrap();
+        let db = manager.get_layer(&alice()).unwrap();
+        let ids = [&f.synced_bare, &f.synced_wrong, &f.synced_right];
+        (ids.map(|id| sync_keys_of(&db, id)), ids.map(|id| content_of(&db, id)))
+    };
+
     let manager = DatabaseManager::open_existing(f.dir.path()).unwrap();
     let db = manager.get_layer(&alice()).unwrap();
 
-    assert_eq!(source_of(&db, &f.synced_bare), None);
+    for id in [&f.synced_bare, &f.synced_wrong, &f.synced_right] {
+        assert_eq!(source_of(&db, id).as_deref(), Some("@repo/github.com/org/d"), "{id}");
+    }
     assert_eq!(
-        source_of(&db, &f.synced_wrong).as_deref(),
-        Some("@repo/github.com/org/other"),
-        "a build that does not stamp copies must not rewrite one"
+        [&f.synced_bare, &f.synced_wrong, &f.synced_right].map(|id| sync_keys_of(&db, id)),
+        before,
+        "sync stamps, inserted_at, updated_at and the edges flag stay as they were"
     );
     assert_eq!(
-        source_of(&db, &f.synced_right).as_deref(),
-        Some("@repo/github.com/org/d"),
-        "a key a later build stamped is not removed by this one"
+        [&f.synced_bare, &f.synced_wrong, &f.synced_right].map(|id| content_of(&db, id)),
+        content_before,
+        "body, embedding and config stay as they were"
     );
-    assert_eq!(
-        read_property(&db, &f.synced_right, "_provenance_sync_source_instance"),
-        Some(text("origin"))
-    );
+    for id in [&f.synced_bare, &f.synced_wrong] {
+        assert!(all_audit_only(&manager, id), "{id} was filed fed");
+    }
+}
+
+/// Catches a marker bump that does not reach a layer the earlier build marked. That build skipped synced copies, so
+/// the layer is marked and still holds a synced copy without the key.
+#[test]
+fn a_layer_marked_by_the_build_that_skipped_synced_copies_runs_the_pass_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = commit_id("github.com/org/d", SHA);
+    {
+        let manager = create(dir.path());
+        let db = manager.get_layer(&alice()).unwrap();
+        insert_commit(&db, &id, "github.com/org/d", SHA, &synced());
+        assert!(write_backfill_marker(&db, Some(1)).unwrap());
+    }
+    assert_ne!(COMMIT_SOURCE_BACKFILL_VERSION, 1);
+
+    let manager = DatabaseManager::open_existing(dir.path()).unwrap();
+    let db = manager.get_layer(&alice()).unwrap();
+
+    assert_eq!(source_of(&db, &id).as_deref(), Some("@repo/github.com/org/d"));
+    assert_eq!(read_backfill_marker(&db).unwrap(), Some(COMMIT_SOURCE_BACKFILL_VERSION));
 }
 
 #[test]
@@ -333,11 +394,14 @@ fn the_preview_counts_each_category_and_names_the_unmatched() {
     let report = preview_layer(&db).unwrap();
 
     assert_eq!(report.scanned, 8, "the retired commit is not read");
-    assert_eq!(report.set, 1);
-    assert_eq!(report.corrected, 1);
+    assert_eq!(report.set, 2, "a plain commit and a synced copy");
+    assert_eq!(report.corrected, 2, "a forged key and a wrong key on a synced copy");
     assert_eq!(report.removed, 2);
-    assert_eq!(report.unchanged, 1);
-    assert_eq!(report.skipped_synced, 3);
+    assert_eq!(
+        report.unchanged, 2,
+        "a native commit and a synced copy that hold their key"
+    );
+    assert_eq!(report.synced_audit_only, 2, "the two synced copies the pass changes");
 
     let mut unmatched: Vec<_> = report
         .unmatched

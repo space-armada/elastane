@@ -7,8 +7,8 @@
 //!
 //! A stored key is never trusted, so the pass reads the commit's own `repository` and `commit_sha` and nothing else.
 //! It parses no ID. Body, embedding and embedding config stay as they are, and so do catch-up tips, which live in the
-//! registry. A synced copy is left untouched. A build that does not stamp synced copies must not remove a key that a
-//! later one did.
+//! registry. A synced copy is stamped like a native commit, and its entry is audit-only, since a fed write to it would
+//! replace the origin's own commit over a two-way rule.
 //!
 //! Each stamp commits with its audit entry, in bounded chunks, before the layer's marker is written. A pass that stops
 //! partway resumes on the next run, since a node that already holds its value changes nothing. The marker is written
@@ -31,7 +31,7 @@ use grafeo::Value;
 use tracing::warn;
 
 use crate::certification_rule::{read_sentinel_marker, write_sentinel_marker};
-use crate::layer_stack::{CommitSourceTarget, WRITE_CHUNK_SIZE, commit_source_target};
+use crate::layer_stack::{CommitSourceTarget, WRITE_CHUNK_SIZE, carries_sync_source, commit_source_target};
 use crate::{Error, LayerStack, Result};
 
 /// The label commit ingest gives its nodes.
@@ -90,6 +90,8 @@ pub struct FailedStamp {
 pub struct PlannedStamp {
     pub canonical_id: String,
     pub kind: StampKind,
+    /// The commit is a copy of another database's commit, so its entry is filed audit-only.
+    pub synced: bool,
 }
 
 /// What a read-only pass over a layer found.
@@ -101,8 +103,6 @@ pub struct LayerScan {
     pub planned: Vec<PlannedStamp>,
     /// Commits that already hold the key they derive, or hold none and derive none.
     pub unchanged: u64,
-    /// Synced copies, which the pass leaves untouched.
-    pub skipped_synced: u64,
     /// Commits that derive no source.
     pub unmatched: Vec<UnmatchedCommit>,
 }
@@ -115,7 +115,8 @@ pub struct BackfillReport {
     pub corrected: u64,
     pub removed: u64,
     pub unchanged: u64,
-    pub skipped_synced: u64,
+    /// Synced copies among the commits changed. Each is filed audit-only, so the change feed never serves it.
+    pub synced_audit_only: u64,
     pub unmatched: Vec<UnmatchedCommit>,
     /// Commits whose stamp failed. A preview has none.
     pub failed: Vec<FailedStamp>,
@@ -141,7 +142,6 @@ impl BackfillReport {
         Self {
             scanned: scan.scanned,
             unchanged: scan.unchanged,
-            skipped_synced: scan.skipped_synced,
             unmatched: scan.unmatched.clone(),
             ..Self::default()
         }
@@ -228,10 +228,6 @@ pub fn scan_layer(db: &GrafeoDB) -> Result<LayerScan> {
 
         let (derived, unmatched) = match commit_source_target(&properties)? {
             CommitSourceTarget::NotACommit => continue,
-            CommitSourceTarget::SyncedCopy => {
-                scan.skipped_synced += 1;
-                continue;
-            }
             CommitSourceTarget::Source(source) => (Some(source), None),
             CommitSourceTarget::NoSource => (None, Some(UnmatchedReason::NotDerivable)),
             CommitSourceTarget::Mismatch => (None, Some(UnmatchedReason::Mismatch)),
@@ -251,7 +247,11 @@ pub fn scan_layer(db: &GrafeoDB) -> Result<LayerScan> {
             (None, None) => None,
         };
         match kind {
-            Some(kind) => scan.planned.push(PlannedStamp { canonical_id, kind }),
+            Some(kind) => scan.planned.push(PlannedStamp {
+                canonical_id,
+                kind,
+                synced: carries_sync_source(&properties),
+            }),
             None => scan.unchanged += 1,
         }
     }
@@ -264,7 +264,7 @@ pub fn preview_layer(db: &GrafeoDB) -> Result<BackfillReport> {
     let mut report = BackfillReport::from_scan(&scan);
     let mut tally = Tally::default();
     for stamp in &scan.planned {
-        tally.add(stamp.kind);
+        tally.add(stamp);
     }
     tally.merge_into(&mut report);
     Ok(report)
@@ -275,11 +275,15 @@ struct Tally {
     set: u64,
     corrected: u64,
     removed: u64,
+    synced: u64,
 }
 
 impl Tally {
-    fn add(&mut self, kind: StampKind) {
-        match kind {
+    fn add(&mut self, stamp: &PlannedStamp) {
+        if stamp.synced {
+            self.synced += 1;
+        }
+        match stamp.kind {
             StampKind::Set => self.set += 1,
             StampKind::Corrected => self.corrected += 1,
             StampKind::Removed => self.removed += 1,
@@ -290,6 +294,7 @@ impl Tally {
         report.set += self.set;
         report.corrected += self.corrected;
         report.removed += self.removed;
+        report.synced_audit_only += self.synced;
     }
 }
 
@@ -299,7 +304,7 @@ fn stamp_chunk(stack: &mut LayerStack, layer_id: &LayerId, stamps: &[PlannedStam
     let mut tally = Tally::default();
     stack.write_in_chunks(layer_id.as_str(), stamps, |write, _write_time, stamp| {
         if write.stamp_commit_source(layer_id.as_str(), &stamp.canonical_id, COMMIT_SOURCE_BACKFILL_ACTOR)? {
-            tally.add(stamp.kind);
+            tally.add(stamp);
         }
         Ok(())
     })?;

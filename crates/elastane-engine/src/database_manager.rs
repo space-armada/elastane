@@ -347,7 +347,7 @@ impl DatabaseManager {
                             set = report.set,
                             corrected = report.corrected,
                             removed = report.removed,
-                            skipped_synced = report.skipped_synced,
+                            synced_audit_only = report.synced_audit_only,
                             unmatched = report.unmatched.len(),
                             marked = report.marked,
                             "commit sources backfilled",

@@ -8718,10 +8718,43 @@ fn raw_unstamped_commit(stack: &LayerStack, properties: HashMap<String, Value>) 
         .unwrap();
 }
 
-/// Catches a resend that rewrites the node, drops its vector, stamps a synced copy, or records an Update for a value
-/// that did not change.
+/// The keys a sync import puts on a copy, plus the timestamps a stamp must leave alone.
+const COPY_KEYS: [&str; 7] = [
+    "_provenance_sync_source_instance",
+    "_provenance_sync_source_db_id",
+    "_provenance_sync_source_layer",
+    "_sync_edges_complete",
+    "inserted_at",
+    "updated_at",
+    "body",
+];
+
+fn synced_commit_properties(repository: &str, sha: &str) -> HashMap<String, Value> {
+    let mut properties = commit_properties(Some(repository), Some(sha), &commit_id(repository, sha));
+    for (key, value) in [
+        ("_provenance_sync_source_instance", Value::String("origin".into())),
+        ("_provenance_sync_source_db_id", Value::String("origin-db".into())),
+        ("_provenance_sync_source_layer", Value::String("alice".into())),
+        ("_sync_edges_complete", Value::Bool(true)),
+        ("inserted_at", Value::Int64(1_000)),
+        ("updated_at", Value::Int64(2_000)),
+    ] {
+        properties.insert(key.to_owned(), value);
+    }
+    properties
+}
+
+fn copy_keys_of(stack: &LayerStack, canonical_id: &str) -> Vec<Option<Value>> {
+    COPY_KEYS
+        .iter()
+        .map(|key| live_property(stack, "private", canonical_id, key))
+        .collect()
+}
+
+/// Catches a resend that rewrites the node, drops its vector, or records an Update for a value that did not change. A
+/// synced copy is stamped too, in the audit-only form, and keeps its sync stamps and timestamps.
 #[test]
-fn a_resend_gains_the_source_without_a_rewrite_and_a_synced_copy_is_skipped() {
+fn a_resend_gains_the_source_without_a_rewrite_and_a_synced_copy_is_stamped_audit_only() {
     let mut stack = build_stack();
     let id = commit_id("a", COMMIT_SHA);
     let mut native = commit_properties(Some("a"), Some(COMMIT_SHA), &id);
@@ -8730,32 +8763,77 @@ fn a_resend_gains_the_source_without_a_rewrite_and_a_synced_copy_is_skipped() {
 
     let synced_sha = "f".repeat(40);
     let synced_id = commit_id("a", &synced_sha);
-    let mut synced = commit_properties(Some("a"), Some(&synced_sha), &synced_id);
-    synced.insert(
-        "_provenance_sync_source_instance".to_owned(),
-        Value::String("origin".into()),
-    );
+    let mut synced = synced_commit_properties("a", &synced_sha);
+    synced.insert("embedding".to_owned(), Value::from(&[0.0_f32, 1.0][..]));
     raw_unstamped_commit(&stack, synced);
 
     let before = live_property(&stack, "private", &id, "embedding");
     assert!(before.is_some());
+    let synced_before = copy_keys_of(&stack, &synced_id);
+    let synced_embedding = live_property(&stack, "private", &synced_id, "embedding");
+    assert!(synced_embedding.is_some());
+
     let write = stack.begin_write("private").unwrap();
     assert!(write.stamp_commit_source("private", &id, "actor").unwrap());
     assert!(
         !write.stamp_commit_source("private", &id, "actor").unwrap(),
         "idempotent"
     );
-    assert!(!write.stamp_commit_source("private", &synced_id, "actor").unwrap());
+    assert!(write.stamp_commit_source("private", &synced_id, "actor").unwrap());
+    assert!(
+        !write.stamp_commit_source("private", &synced_id, "actor").unwrap(),
+        "idempotent on a synced copy"
+    );
     assert!(!write.stamp_commit_source("private", "wiki:page:x:y", "actor").unwrap());
     write.finish().unwrap();
 
     assert_eq!(source_of(&stack, &id), Some(Value::String("@repo/a".into())));
     assert_eq!(live_property(&stack, "private", &id, "embedding"), before);
-    assert_eq!(source_of(&stack, &synced_id), None);
+    assert_eq!(source_of(&stack, &synced_id), Some(Value::String("@repo/a".into())));
+    assert_eq!(
+        live_property(&stack, "private", &synced_id, "embedding"),
+        synced_embedding
+    );
+    assert_eq!(
+        copy_keys_of(&stack, &synced_id),
+        synced_before,
+        "sync stamps and timestamps"
+    );
 
     let timeline = stack_timeline(&stack);
     assert_eq!(actions(&timeline, &id), [ChangeAction::Update]);
-    assert!(actions(&timeline, &synced_id).is_empty());
+    let native_history = timeline.query_entity(&id).unwrap();
+    assert!(!native_history[0].audit_only, "a native commit is stamped fed");
+    let synced_history = timeline.query_entity(&synced_id).unwrap();
+    assert_eq!(synced_history.len(), 1, "{synced_history:?}");
+    assert_eq!(synced_history[0].action, ChangeAction::Update);
+    assert!(synced_history[0].audit_only, "a synced copy is stamped audit-only");
+}
+
+/// Records what the stamp does to a synced copy that already has a fed entry pending in the same transaction. The
+/// entry is filed fed, as the update rule says. The pending entry is served whatever the stamp does, and the copy's key
+/// is the one an import re-derives, so the stamp adds nothing a copier would not already hold.
+#[test]
+fn a_stamp_beside_a_pending_fed_entry_on_a_synced_copy_files_the_fed_form() {
+    let mut stack = build_stack();
+    let sha = "d".repeat(40);
+    let id = commit_id("a", &sha);
+    raw_unstamped_commit(&stack, synced_commit_properties("a", &sha));
+    let timeline = stack_timeline(&stack);
+
+    in_transaction(&mut stack, "private", |write| {
+        assert!(
+            write
+                .set_caller_properties("private", &id, &[("note", Value::String("edited".into()))], "alice")
+                .unwrap()
+        );
+        assert!(write.stamp_commit_source("private", &id, "backfill").unwrap());
+    });
+
+    let history = timeline.query_entity(&id).unwrap();
+    let flags: Vec<bool> = history.iter().map(|entry| entry.audit_only).collect();
+    assert_eq!(flags, [false, false], "{history:?}");
+    assert_eq!(source_of(&stack, &id), Some(Value::String("@repo/a".into())));
 }
 
 /// Catches a stamp that leaves a stored key the node does not derive.

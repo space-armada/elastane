@@ -111,9 +111,10 @@ fn print_layer(layer_id: &LayerId, report: &BackfillReport, dry_run: bool) {
         report.unchanged
     );
     println!(
-        "  {} synced cop{} skipped, left as they are",
-        report.skipped_synced,
-        if report.skipped_synced == 1 { "y" } else { "ies" }
+        "  {} of those {} synced cop{}, filed audit-only",
+        report.synced_audit_only,
+        if dry_run { "would be" } else { "were" },
+        if report.synced_audit_only == 1 { "y" } else { "ies" }
     );
 
     println!(

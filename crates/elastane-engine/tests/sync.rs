@@ -2039,6 +2039,150 @@ fn a_stamp_on_a_native_commit_does_not_turn_it_into_a_copy_over_a_two_way_pair()
     );
 }
 
+const COPY_STAMP_KEYS: [&str; 6] = [
+    "_provenance_sync_source_instance",
+    "_provenance_sync_source_db_id",
+    "_provenance_sync_source_layer",
+    "_sync_edges_complete",
+    "inserted_at",
+    "updated_at",
+];
+
+/// Catches a stamp on a stored synced copy that the change feed serves. B holds a copy of A's commit from before the
+/// copy rule existed, so it has no source key. The stamp is the audit-only form. If it were fed, the reverse rule would
+/// export B's copy and, under `SourceWins`, replace A's own commit with it, and A's commit would carry B's sync stamps.
+#[test]
+fn a_stamp_on_a_stored_synced_copy_does_not_echo_back_over_a_two_way_pair() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    init_db(a.path(), "alice");
+    init_db(b.path(), "shared");
+    raw_commit(a.path(), "alice", "a", "a", Some("@repo/a"));
+    let reverse = |mode| route(b.path(), "shared", a.path(), "alice", "b-to-a", mode);
+    sync_local_layers(&reverse(SyncMode::Full)).unwrap();
+
+    with_layer(b.path(), "shared", |layer| {
+        let mut props = HashMap::from([
+            (
+                "canonical_id".to_owned(),
+                Value::String(format!("ingest:commit:a:{SYNC_COMMIT_SHA}").into()),
+            ),
+            ("repository".to_owned(), Value::String("a".into())),
+            ("commit_sha".to_owned(), Value::String(SYNC_COMMIT_SHA.into())),
+            ("body".to_owned(), Value::String("a commit".into())),
+            ("_sync_edges_complete".to_owned(), Value::Bool(true)),
+            ("inserted_at".to_owned(), Value::Int64(1_000)),
+            ("updated_at".to_owned(), Value::Int64(2_000)),
+        ]);
+        for (key, value) in [
+            ("_provenance_sync_source_instance", "a-instance"),
+            ("_provenance_sync_source_db_id", "a-db"),
+            ("_provenance_sync_source_layer", "alice"),
+        ] {
+            props.insert(key.to_owned(), Value::String(value.into()));
+        }
+        layer.insert_node("Memory", props).unwrap();
+    });
+    assert_eq!(commit_property(b.path(), "shared", "a", "_coord_source"), None);
+    let before: Vec<_> = COPY_STAMP_KEYS
+        .iter()
+        .map(|key| commit_property(b.path(), "shared", "a", key))
+        .collect();
+
+    with_timeline_stack(b.path(), "shared", |tx| {
+        assert!(
+            tx.stamp_commit_source("shared", &format!("ingest:commit:a:{SYNC_COMMIT_SHA}"), "backfill")
+                .unwrap()
+        );
+    });
+
+    assert_eq!(
+        commit_property(b.path(), "shared", "a", "_coord_source"),
+        Some(Value::String("@repo/a".into()))
+    );
+    let after: Vec<_> = COPY_STAMP_KEYS
+        .iter()
+        .map(|key| commit_property(b.path(), "shared", "a", key))
+        .collect();
+    assert_eq!(after, before, "sync stamps, inserted_at, updated_at and the edges flag");
+
+    let back = sync_local_layers(&reverse(SyncMode::Incremental)).unwrap();
+
+    assert_eq!(back.scanned, 0, "B's feed serves nothing for the stamped copy");
+    assert_eq!(back.imported, 0);
+    assert_eq!(
+        commit_property(a.path(), "alice", "a", "_provenance_sync_source_instance"),
+        None,
+        "A's commit is still native"
+    );
+    let b_manager = DatabaseManager::open_existing(b.path()).unwrap();
+    let timeline = b_manager.existing_timeline().unwrap().expect("B recorded the stamp");
+    let history = timeline
+        .query_entity(&format!("ingest:commit:a:{SYNC_COMMIT_SHA}"))
+        .unwrap();
+    assert_eq!(history.len(), 1, "{history:?}");
+    assert!(history[0].audit_only, "{history:?}");
+}
+
+/// Records what the reverse rule serves when a caller edits a stored synced copy and the copy is stamped in the same
+/// transaction. The stamp is filed fed beside the edit's pending fed entry. The edit is served either way, and the stamp
+/// adds no key to the origin that the copy rule would not derive there.
+#[test]
+fn a_stamp_beside_a_caller_edit_of_a_synced_copy_adds_nothing_the_reverse_rule_would_not_serve() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    init_db(a.path(), "alice");
+    init_db(b.path(), "shared");
+    raw_commit(a.path(), "alice", "a", "a", Some("@repo/a"));
+    let reverse = |mode| route(b.path(), "shared", a.path(), "alice", "b-to-a", mode);
+    sync_local_layers(&reverse(SyncMode::Full)).unwrap();
+
+    let id = format!("ingest:commit:a:{SYNC_COMMIT_SHA}");
+    with_layer(b.path(), "shared", |layer| {
+        let mut props = HashMap::from([
+            ("canonical_id".to_owned(), Value::String(id.as_str().into())),
+            ("repository".to_owned(), Value::String("a".into())),
+            ("commit_sha".to_owned(), Value::String(SYNC_COMMIT_SHA.into())),
+            ("body".to_owned(), Value::String("a commit".into())),
+        ]);
+        props.insert(
+            "_provenance_sync_source_instance".to_owned(),
+            Value::String("a-instance".into()),
+        );
+        layer.insert_node("Memory", props).unwrap();
+    });
+
+    with_timeline_stack(b.path(), "shared", |tx| {
+        assert!(
+            tx.set_caller_properties("shared", &id, &[("note", Value::String("edited".into()))], "bob")
+                .unwrap()
+        );
+        assert!(tx.stamp_commit_source("shared", &id, "backfill").unwrap());
+    });
+    let back = sync_local_layers(&reverse(SyncMode::Incremental)).unwrap();
+
+    assert_eq!(back.imported, 1, "the edit is served, as it is without the stamp");
+    assert_eq!(
+        commit_property(a.path(), "alice", "a", "_coord_source"),
+        Some(Value::String("@repo/a".into())),
+        "the origin holds the key its own properties derive"
+    );
+    assert_eq!(
+        commit_property(a.path(), "alice", "a", "note"),
+        Some(Value::String("edited".into()))
+    );
+
+    let b_manager = DatabaseManager::open_existing(b.path()).unwrap();
+    let timeline = b_manager.existing_timeline().unwrap().expect("B recorded the edit");
+    let flags: Vec<bool> = timeline
+        .query_entity(&id)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.audit_only)
+        .collect();
+    assert_eq!(flags, [false, false], "the edit and the stamp are both fed");
+}
+
 /// Catches a sync that stores a forged source on a copy, or hides the drop. The copy arrives, is stored without the
 /// key, and the report counts it.
 #[test]

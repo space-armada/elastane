@@ -585,7 +585,9 @@ Commits stored before the key existed gain it from a backfill. It runs once per
 layer when a database opens, before the server binds any listener, gated by a
 marker on the layer. `elastane db backfill-commit-sources` runs it on demand. It
 sets a missing key, corrects a wrong one, and removes a key that the commit does
-not derive. It leaves a synced copy alone. See
+not derive. A synced copy gets the same key as a native commit. Its timeline
+entry is audit-only, so the change feed never serves it and a two-way sync does
+not echo the stamp back. See
 [`db backfill-commit-sources`](../reference.md#elastane-db-backfill-commit-sources).
 
 The CLI sends the coordinates on each batch item, outside `metadata`. The server
@@ -922,9 +924,8 @@ for both. It counts commits that derive no source apart from chunks with no
 coordinates, and names `retire ids` for them. A commit ingested under an older
 repo-identity normalization retires under its old source, since its ID and
 `repository` came from that identity. The same holds for a renamed origin: the
-old source's commits retire with the old source's pages. The backfill leaves
-synced commit copies alone. A synced copy matches only when it already holds the
-key it derives. One with no key or a wrong key is counted as unmatched.
+old source's commits retire with the old source's pages. A synced commit copy
+follows the same rule as a native commit.
 
 ## Hooks and cron
 
