@@ -62,11 +62,16 @@ pub struct RuleReport {
 
 /// Reads the rule the layer's marker records, or `None` when it has none.
 pub fn read_rule_marker(db: &GrafeoDB) -> Result<Option<i64>> {
+    read_sentinel_marker(db, FINGERPRINT_RULE_MARKER)
+}
+
+/// Reads the integer a sentinel property records, or `None` when the layer has none.
+///
+/// `marker` is spliced into the query, so it must be one of the marker constants.
+pub(crate) fn read_sentinel_marker(db: &GrafeoDB, marker: &str) -> Result<Option<i64>> {
     let result = db
         .session()
-        .execute(&format!(
-            "MATCH (n:{SENTINEL_LABEL}) RETURN n.{FINGERPRINT_RULE_MARKER}"
-        ))
+        .execute(&format!("MATCH (n:{SENTINEL_LABEL}) RETURN n.{marker}"))
         .map_err(elastane_core::Error::from)?;
     Ok(result.rows().first().and_then(|row| match row.first() {
         Some(Value::Int64(n)) => Some(*n),
@@ -82,6 +87,14 @@ pub fn read_rule_marker(db: &GrafeoDB) -> Result<Option<i64>> {
 /// This is an exempt derived write. A rule marker is internal state on the sentinel, and it records no timeline entry.
 /// It runs on the raw database handle because the manager opens no stack until every layer is at the current rule.
 pub fn write_rule_marker(db: &GrafeoDB, version: Option<i64>) -> Result<bool> {
+    write_sentinel_marker(db, FINGERPRINT_RULE_MARKER, version)
+}
+
+/// Records `version` under the sentinel property `marker`, or clears it for `None`.
+///
+/// Returns `false` when the layer has no sentinel. `marker` is spliced into the query, so it must be one of the marker
+/// constants.
+pub(crate) fn write_sentinel_marker(db: &GrafeoDB, marker: &str, version: Option<i64>) -> Result<bool> {
     let session = db.session();
     let probe = session
         .execute(&format!("MATCH (n:{SENTINEL_LABEL}) RETURN n.layer_id"))
@@ -94,17 +107,12 @@ pub fn write_rule_marker(db: &GrafeoDB, version: Option<i64>) -> Result<bool> {
             let mut params = HashMap::new();
             params.insert("v".to_owned(), Value::Int64(version));
             session
-                .execute_with_params(
-                    &format!("MATCH (n:{SENTINEL_LABEL}) SET n.{FINGERPRINT_RULE_MARKER} = $v"),
-                    params,
-                )
+                .execute_with_params(&format!("MATCH (n:{SENTINEL_LABEL}) SET n.{marker} = $v"), params)
                 .map_err(elastane_core::Error::from)?;
         }
         None => {
             session
-                .execute(&format!(
-                    "MATCH (n:{SENTINEL_LABEL}) REMOVE n.{FINGERPRINT_RULE_MARKER}"
-                ))
+                .execute(&format!("MATCH (n:{SENTINEL_LABEL}) REMOVE n.{marker}"))
                 .map_err(elastane_core::Error::from)?;
         }
     }

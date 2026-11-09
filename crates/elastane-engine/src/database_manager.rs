@@ -9,9 +9,9 @@ use fs2::FileExt;
 use grafeo::Value;
 
 use elastane_core::{
-    ActivationContext, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, LayerId, LayerRegistration, LayerRegistry,
-    ProjectActivationConfig, ResolvedActivation, SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName,
-    resolve_activation,
+    ActivationContext, COMMIT_SOURCE_BACKFILL_MARKER, COMMIT_SOURCE_BACKFILL_VERSION, FINGERPRINT_RULE_MARKER,
+    FINGERPRINT_RULE_VERSION, LayerId, LayerRegistration, LayerRegistry, ProjectActivationConfig, ResolvedActivation,
+    SyncCursor, TierConfig, TierConfigMap, TierHierarchy, TierName, resolve_activation,
 };
 use elastane_layer::SeparateDbLayer;
 
@@ -210,6 +210,7 @@ impl DatabaseManager {
             tier_configs,
         };
         manager.bring_layers_to_current_fingerprint_rule()?;
+        manager.backfill_commit_sources();
         Ok(manager)
     }
 
@@ -230,17 +231,24 @@ impl DatabaseManager {
     /// Each layer whose marker does not record the current certification
     /// fingerprint rule is converted before this returns. Layer databases are
     /// only ever opened read-write, so there is no read-only open to spare.
+    ///
+    /// Each layer whose marker does not record this build's commit-source
+    /// backfill is backfilled too. That runs here, before any caller can serve a
+    /// request, and never under a request handler's lock.
     pub fn open_existing(base_dir: &Path) -> Result<Self> {
         let mut manager = Self::open_existing_unconverted(base_dir)?;
         manager.bring_layers_to_current_fingerprint_rule()?;
+        manager.backfill_commit_sources();
         Ok(manager)
     }
 
     /// Opens like [`open_existing`](Self::open_existing) but leaves
-    /// certification fingerprints as they are.
+    /// certification fingerprints and commit sources as they are.
     ///
-    /// Only the command that restores the earlier fingerprint rule calls this.
-    /// Any other caller would find its work undone by the next ordinary open.
+    /// Only the commands that restore the earlier fingerprint rule or run the
+    /// commit-source backfill by hand call this. Any other caller would find
+    /// its work undone by the next ordinary open, or would run the backfill
+    /// before the command could preview it.
     pub fn open_existing_unconverted(base_dir: &Path) -> Result<Self> {
         let (base_dir, lock_file) = Self::acquire_lock(base_dir)?;
 
@@ -305,6 +313,57 @@ impl DatabaseManager {
             }
         }
         Ok(())
+    }
+
+    /// Gives each open layer's stored commits the source their own properties derive.
+    ///
+    /// Runs once per layer, recorded by a marker on the layer's sentinel that holds the backfill version. A build that
+    /// finds another version runs the pass again. Each stamp commits before the marker is written, so a pass that
+    /// stops partway resumes.
+    ///
+    /// A failure never fences a layer and never fails the open. A missed stamp costs only coverage, which the source
+    /// retire reports. The pass logs each failed node and a summary that names the count and the first IDs, leaves
+    /// the marker unwritten, and the next open retries.
+    ///
+    /// A fenced layer is skipped. A layer with nothing to stamp opens no stack and creates no timeline.
+    fn backfill_commit_sources(&mut self) {
+        self.connect_fences();
+        let mut layer_ids: Vec<String> = self.databases.keys().cloned().collect();
+        layer_ids.sort();
+        for id in layer_ids {
+            let Ok(layer_id) = LayerId::new(&id) else {
+                continue;
+            };
+            let db = Arc::clone(&self.databases[&id]);
+            if db.fence_cause().is_some() {
+                continue;
+            }
+            match crate::commit_source_backfill::bring_layer_current(&db, &layer_id, || self.build_layer_stack()) {
+                Ok(Some(report)) => {
+                    crate::commit_source_backfill::warn_when_incomplete(&layer_id, &report);
+                    if report.changed() > 0 || !report.unmatched.is_empty() {
+                        tracing::info!(
+                            layer = %layer_id,
+                            set = report.set,
+                            corrected = report.corrected,
+                            removed = report.removed,
+                            skipped_synced = report.skipped_synced,
+                            unmatched = report.unmatched.len(),
+                            marked = report.marked,
+                            "commit sources backfilled",
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        layer = %layer_id,
+                        %error,
+                        "commit source backfill failed and the layer is unmarked, so the next open retries it",
+                    );
+                }
+            }
+        }
     }
 
     /// Acquires the project advisory lock and opens the registry for a
@@ -1341,14 +1400,15 @@ impl DatabaseManager {
         params.insert("lid".to_owned(), Value::String(layer_id.as_str().into()));
         params.insert("lname".to_owned(), Value::String(layer_name.into()));
         params.insert("cat".to_owned(), Value::Int64(created_at));
-        // A new layer holds no fingerprints from the earlier rule.
+        // A new layer holds no fingerprints from the earlier rule, and no commits that lack their source.
         params.insert("rule".to_owned(), Value::Int64(FINGERPRINT_RULE_VERSION));
+        params.insert("backfill".to_owned(), Value::Int64(COMMIT_SOURCE_BACKFILL_VERSION));
 
         session
             .execute_with_params(
                 &format!(
                     "INSERT (:{SENTINEL_LABEL} {{layer_id: $lid, layer_name: $lname, created_at: $cat, \
-                     {FINGERPRINT_RULE_MARKER}: $rule}})"
+                     {FINGERPRINT_RULE_MARKER}: $rule, {COMMIT_SOURCE_BACKFILL_MARKER}: $backfill}})"
                 ),
                 params,
             )

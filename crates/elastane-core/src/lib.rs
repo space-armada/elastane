@@ -90,11 +90,12 @@ pub use server_keys::{
 pub use templates::StarterTemplate;
 pub use types::{
     AgreementGroup, CERTIFICATION_CERTIFIED_AT, CERTIFICATION_CERTIFIED_BY, CERTIFICATION_FINGERPRINT,
-    CERTIFICATION_RECOVERY_ACTOR, CERTIFICATION_REF, CERTIFICATION_SOURCE_INSTANCE, CascadeMaterializationResult,
-    Certification, ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig,
-    ConsensusDecision, CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy,
-    ExpansionRequest, FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, GraphExpansionConfig, HitClassification,
-    HitExplain, ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
+    CERTIFICATION_RECOVERY_ACTOR, CERTIFICATION_REF, CERTIFICATION_SOURCE_INSTANCE, COMMIT_SOURCE_BACKFILL_ACTOR,
+    COMMIT_SOURCE_BACKFILL_MARKER, COMMIT_SOURCE_BACKFILL_VERSION, CascadeMaterializationResult, Certification,
+    ConflictPolicy, ConflictReport, ConflictResolver, ConsensusCandidate, ConsensusConfig, ConsensusDecision,
+    CrossLayerFusionExplain, DecreeStrength, DiversityPolicy, ExpansionExplain, ExpansionPolicy, ExpansionRequest,
+    FINGERPRINT_RULE_MARKER, FINGERPRINT_RULE_VERSION, GraphExpansionConfig, HitClassification, HitExplain,
+    ImportMetadata, ImportResult, LayerId, LayerRegistration, LayeredEntity, LayeredQueryResult,
     MaterializationStrategy, PerLayerFusion, PerLayerFusionExplain, Priority, Provenance, RankedHit, RankingPolicy,
     RematerializationOutcome, SearchHit, SearchRequest, Subgraph, SubgraphEdge, SyncCursor, SyncEdgeCompletion,
     SyncMetadata, TextQuery, TierConfig, TierConfigMap, TierHierarchy, TierName, VectorQuery, certification_from,

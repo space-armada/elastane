@@ -354,6 +354,10 @@ spec:
           envFrom:
             - secretRef:
                 name: elastane-providers
+          startupProbe:
+            httpGet: { path: /healthz, port: 9110 }
+            periodSeconds: 10
+            failureThreshold: 60
           readinessProbe:
             httpGet: { path: /readyz, port: 9110 }
           livenessProbe:
@@ -420,6 +424,21 @@ binds a routable interface (`0.0.0.0:9110`) so the kubelet can reach it on
 the Pod IP. `readinessProbe` `/readyz` reflects a runtime database read, so a
 database that goes unhealthy pulls the Pod from rotation; `livenessProbe`
 `/healthz` is process-only, restarting only a genuinely stuck process.
+
+**Startup.** The server opens the database before it binds any listener,
+including the health listener. An upgrade can rewrite stored data during that
+open, once per layer. A layer with many stored commits can take minutes the
+first time. The listener is not up yet, so a liveness probe would fail and the
+kubelet would restart the Pod mid-pass. It would do so again on every restart.
+The `startupProbe` holds the liveness and readiness probes off until the health
+listener answers. It allows ten minutes here, from a period of ten seconds and
+sixty failures. Raise `failureThreshold` for a database with hundreds of
+thousands of commits.
+
+Each stored change commits before the pass records that the layer is done, so
+a restart resumes where the pass stopped instead of starting over. The pass
+logs a summary at `INFO` when it finishes and a `WARN` naming the nodes it
+could not update when it does not.
 
 ---
 

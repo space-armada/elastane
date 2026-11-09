@@ -461,10 +461,6 @@ pub(crate) async fn run_server(
 ) -> Result<(), String> {
     // Before any bind, so a visible listener implies a live signal handler.
     let shutdown = Shutdown::install()?;
-    let listener = tokio::net::TcpListener::bind(&bind)
-        .await
-        .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
-    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
     // RAII guard for the OTLP pipeline. Bound *before* `axum::serve` so its
     // `Drop` runs after the server future returns, while the tokio runtime
     // (owned by `cmd_serve`) is still live.
@@ -472,7 +468,14 @@ pub(crate) async fn run_server(
         Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
         None => None,
     };
+    // The router opens the database, which runs the open-time passes. No listener binds before it returns, so a
+    // probe or a client never reaches a server that is still rewriting stored data. A bad bind address surfaces
+    // after the open, not before it.
     let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .map_err(|e| format!("failed to bind `{bind}`: {e}"))?;
+    let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
     // Bind the dedicated health listener before `axum::serve` so a bad
     // `--health-bind` aborts startup rather than failing later.
     let health_task = spawn_health_listener(health_bind.as_deref(), manager, shutdown.clone()).await?;
@@ -506,18 +509,20 @@ pub(crate) async fn run_server_unix(
     // Before any bind, so a visible socket implies a live signal handler.
     let shutdown = Shutdown::install()?;
     let sock_path = db_dir.join(".elastane.sock");
+    // See `run_server` for why the OTLP guard binds here.
+    let _otlp_guard = match otlp_endpoint.as_deref() {
+        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
+        None => None,
+    };
+    // See `run_server` for why no listener binds before the router opens the database. The stale socket stays until
+    // the open holds the database lock, so a second server cannot delete a live server's socket.
+    let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // Remove stale socket file if one exists from a previous run.
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)
         .map_err(|e| format!("failed to bind `{}`: {e}", sock_path.display()))?;
     // The metrics listener is always a TCP bind, even when the data plane runs on a Unix socket.
     let metrics_layer = install_metrics_listener(metrics_bind.as_deref())?;
-    // See `run_server` for why the OTLP guard binds here.
-    let _otlp_guard = match otlp_endpoint.as_deref() {
-        Some(endpoint) => Some(crate::otlp::install(endpoint, otlp_sample_rate)?),
-        None => None,
-    };
-    let (app, manager) = router(db_dir, backup_dir, insecure, bearer_header).await?;
     // The health listener is always a TCP bind, even when the data plane runs
     // on a Unix socket. Bound before `axum::serve` so a bad bind aborts startup.
     let health_task = spawn_health_listener(health_bind.as_deref(), manager, shutdown.clone()).await?;
@@ -22590,6 +22595,102 @@ mod tests {
         let manager = Arc::new(Mutex::new(DatabaseManager::open(dir.path()).unwrap()));
         let result = spawn_health_listener(None, manager, Shutdown::inert()).await.unwrap();
         assert!(result.is_none(), "no --health-bind means no health listener");
+    }
+
+    /// Catches a server that binds its socket before the open-time passes have run, so a probe or a client reaches a
+    /// server that is still rewriting stored data. It cannot prove the order on a regression that is faster than the
+    /// poll, so the fixture is large enough for the pass to outlast it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_unix_socket_binds_only_after_the_open_time_backfill_has_run() {
+        use std::os::unix::fs::FileTypeExt;
+
+        const COMMITS: usize = 300;
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join(".elastane.sock");
+        let layer = LayerId::new("alice").unwrap();
+        {
+            let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
+            manager
+                .create_layer(
+                    &layer,
+                    "Alice",
+                    &TierName::new("user").unwrap(),
+                    None,
+                    &BTreeMap::from([("handle".to_owned(), "alice".to_owned())]),
+                )
+                .unwrap();
+            let db = manager.get_layer(&layer).unwrap();
+            for n in 0..COMMITS {
+                let sha = format!("{n:040x}");
+                db.session()
+                    .execute_with_params(
+                        "INSERT (:Memory {canonical_id: $id, repository: 'github.com/org/a', commit_sha: $sha})",
+                        HashMap::from([
+                            (
+                                "id".to_owned(),
+                                Value::String(format!("ingest:commit:github.com/org/a:{sha}").into()),
+                            ),
+                            ("sha".to_owned(), Value::String(sha.into())),
+                        ]),
+                    )
+                    .unwrap();
+            }
+            assert!(elastane_engine::commit_source_backfill::write_backfill_marker(&db, None).unwrap());
+        }
+
+        // A stale file stays where it is until the open has finished. A listener would replace it.
+        std::fs::write(&sock_path, b"stale").unwrap();
+        let server = tokio::spawn(run_server_unix(
+            dir.path().to_path_buf(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            let bound = std::fs::symlink_metadata(&sock_path)
+                .map(|meta| meta.file_type().is_socket())
+                .unwrap_or(false);
+            if bound {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never bound its socket"
+            );
+            assert!(!server.is_finished(), "the server stopped before it bound its socket");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(
+            dir.path().join("_timeline.grafeo").exists(),
+            "the socket was visible before the backfill recorded its entries"
+        );
+
+        server.abort();
+        let _ = server.await;
+        let started = std::time::Instant::now();
+        let manager = loop {
+            match DatabaseManager::open_existing_unconverted(dir.path()) {
+                Ok(manager) => break manager,
+                Err(error) => {
+                    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{error}");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let preview =
+            elastane_engine::commit_source_backfill::preview_layer(&manager.get_layer(&layer).unwrap()).unwrap();
+        assert_eq!(
+            preview.changed(),
+            0,
+            "every commit was stamped before the socket appeared"
+        );
+        assert_eq!(preview.unchanged, COMMITS as u64);
     }
 
     fn store_test_token(dir: &Path) -> String {

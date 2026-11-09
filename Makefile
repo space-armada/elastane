@@ -1,4 +1,4 @@
-.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust bench-page-writes bench-outbox-drain wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process test-page-writes update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
+.PHONY: build build-rust build-cli-no-connectors build-ui bench-rust bench-page-writes bench-outbox-drain bench-commit-source-backfill wiki-eval fmt fmt-rust fmt-check lint lint-rust lint-ui lint-tracing fix fix-rust test test-rust test-ui test-e2e test-select test-engine-error test-cli-compile-fail test-cli-compile-fail-overwrite test-cli-multi-process test-page-writes update-wiki-schema install-nextest install-cargo-sweep clean clean-dry-run clean-incremental clean-stale disk-usage help
 
 # Where cargo writes build output. Honors CARGO_TARGET_DIR when it is exported.
 CARGO_TARGET_DIR ?= target
@@ -128,6 +128,9 @@ bench-page-writes: ## Time a page-sized layer write as many commits and as one t
 
 bench-outbox-drain: ## Time the drain of one outbox chunk against timelines of growing size (ignored test; not part of make test)
 	cargo test -p elastane-engine --release --test outbox_drain_bench -- --ignored --nocapture
+
+bench-commit-source-backfill: ## Time the commit-source backfill that runs when a database opens (ignored test; not part of make test)
+	cargo test -p elastane-engine --release --test commit_source_backfill_bench -- --ignored --nocapture
 
 wiki-eval: ## Run the wiki retrieval evaluation dev report (fake mode)
 	cargo bench -p elastane-e2e --bench wiki_eval

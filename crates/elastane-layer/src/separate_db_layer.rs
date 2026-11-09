@@ -478,7 +478,7 @@ impl Layer for SeparateDbLayer {
         let mut params = HashMap::new();
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
         let result = self.execute_query_with_params(
-            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL RETURN n",
+            "MATCH (n) WHERE n.canonical_id = $cid AND n.retired_at IS NULL RETURN n",
             params,
         )?;
         if result.is_empty() { Ok(None) } else { Ok(Some(result)) }
@@ -766,7 +766,7 @@ impl Layer for SeparateDbLayer {
         params.insert("cid".to_owned(), Value::String(canonical_id.into()));
 
         let node_result = self.execute_query_with_params(
-            "MATCH (n {canonical_id: $cid}) WHERE n.retired_at IS NULL \
+            "MATCH (n) WHERE n.canonical_id = $cid AND n.retired_at IS NULL \
              RETURN labels(n), properties(n)",
             params.clone(),
         )?;
@@ -795,8 +795,8 @@ impl Layer for SeparateDbLayer {
         }
 
         let edge_result = self.execute_query_with_params(
-            "MATCH (n {canonical_id: $cid})-[r]->(t) \
-             WHERE n.retired_at IS NULL AND t.retired_at IS NULL \
+            "MATCH (n)-[r]->(t) \
+             WHERE n.canonical_id = $cid AND n.retired_at IS NULL AND t.retired_at IS NULL \
              RETURN t.canonical_id, type(r), properties(r)",
             params,
         )?;

@@ -769,6 +769,19 @@ pub const FINGERPRINT_RULE_VERSION: i64 = 2;
 /// without it still holds fingerprints from the earlier rule.
 pub const FINGERPRINT_RULE_MARKER: &str = "fingerprint_rule";
 
+/// The commit-source backfill the engine runs today. A layer's metadata sentinel records it once every live commit in
+/// the layer has been brought to the source its own properties derive.
+///
+/// The marker test is equality. A build that finds another version runs the pass again, so a rollback and a
+/// roll-forward re-cover whatever the other build wrote.
+pub const COMMIT_SOURCE_BACKFILL_VERSION: i64 = 1;
+
+/// The sentinel property that records [`COMMIT_SOURCE_BACKFILL_VERSION`]. A layer without it has not been backfilled.
+pub const COMMIT_SOURCE_BACKFILL_MARKER: &str = "commit_source_backfill";
+
+/// The actor on timeline entries the commit-source backfill writes.
+pub const COMMIT_SOURCE_BACKFILL_ACTOR: &str = "backfill:commit-source";
+
 /// The actor on the timeline entry that records a recovered certification.
 pub const CERTIFICATION_RECOVERY_ACTOR: &str = "system:certification:recover";
 

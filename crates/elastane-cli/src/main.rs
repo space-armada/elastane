@@ -5,6 +5,7 @@
 #![allow(clippy::result_large_err)]
 
 mod backup_cmd;
+mod commit_source_cmd;
 mod connect;
 mod connector_config;
 mod connectors;
@@ -864,6 +865,30 @@ enum DbAction {
         /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
         #[arg(default_value = "default")]
         name: String,
+
+        /// Preview what would change without modifying nodes.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+
+    /// Give stored commits the source key their own properties derive, so a
+    /// source retire reaches them. Runs cold (no server attached).
+    ///
+    /// The same backfill runs once per layer when a database opens. This
+    /// command ignores that marker, so run it after a rollback and a
+    /// roll-forward between builds. Use `--dry-run` to see the counts first.
+    BackfillCommitSources {
+        /// Database slug name (resolves to ~/.local/share/elastane/dbs/<name>/).
+        #[arg(default_value = "default")]
+        name: String,
+
+        /// Backfill a single layer by ID (mutually exclusive with --all-layers).
+        #[arg(long, conflicts_with = "all_layers", required_unless_present = "all_layers")]
+        layer: Option<String>,
+
+        /// Backfill every registered layer in sequence.
+        #[arg(long, default_value_t = false)]
+        all_layers: bool,
 
         /// Preview what would change without modifying nodes.
         #[arg(long, default_value_t = false)]
@@ -1860,6 +1885,12 @@ fn run(cli: Cli) -> CliResult<()> {
                 Ok(())
             }
             DbAction::MigrateMetadata { name, dry_run } => cmd_db_migrate_metadata(&name, dry_run),
+            DbAction::BackfillCommitSources {
+                name,
+                layer,
+                all_layers,
+                dry_run,
+            } => commit_source_cmd::run_backfill_commit_sources(&name, layer.as_deref(), all_layers, dry_run),
             DbAction::RevertFingerprints { name } => fingerprint_cmd::run_revert_fingerprints(&name),
             DbAction::MigrateStorage {
                 name,

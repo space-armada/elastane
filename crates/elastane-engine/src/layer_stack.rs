@@ -4353,27 +4353,21 @@ impl LayerStack {
         }
 
         let mut properties = layer.export_subgraph(canonical_id)?.properties;
-        if carries_sync_source(&properties) {
-            return Ok(false);
-        }
         properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
 
-        let derived = match commit_source_rule(&properties) {
-            Ok(None) => return Ok(false),
-            Ok(Some(derived)) => derived,
-            Err(Error::CommitSourceMismatch(_)) => None,
-            Err(other) => return Err(other),
-        };
         let key = elastane_core::COORDINATE_SOURCE_KEY;
-        match derived {
-            Some(source) => self.set_server_keys(
+        match commit_source_target(&properties)? {
+            CommitSourceTarget::NotACommit | CommitSourceTarget::SyncedCopy => Ok(false),
+            CommitSourceTarget::Source(source) => self.set_server_keys(
                 layer_id,
                 canonical_id,
                 &[(key, Value::String(source.into()))],
                 &[],
                 actor,
             ),
-            None => self.set_server_keys(layer_id, canonical_id, &[], &[key], actor),
+            CommitSourceTarget::NoSource | CommitSourceTarget::Mismatch => {
+                self.set_server_keys(layer_id, canonical_id, &[], &[key], actor)
+            }
         }
     }
 
@@ -4596,10 +4590,48 @@ const SYNC_SOURCE_KEYS: &[&str] = &[
 ];
 
 /// Whether a node carries any sync source stamp, which makes it a copy of another database's node.
-fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
+pub(crate) fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
     SYNC_SOURCE_KEYS
         .iter()
         .any(|key| properties.get(*key).is_some_and(|value| !matches!(value, Value::Null)))
+}
+
+/// What stamping a stored node would do. The one place that decides it, so the stamp and the backfill's preview cannot
+/// drift.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CommitSourceTarget {
+    /// The node is not a commit. The rule leaves it alone.
+    NotACommit,
+    /// The node is a copy of another database's commit. Until synced copies are stamped audit-only, it is left alone.
+    SyncedCopy,
+    /// The node derives this source.
+    Source(String),
+    /// The node is a commit that derives no source: no full SHA, no usable `repository`, or a marker prefix.
+    NoSource,
+    /// The node is a full-SHA commit whose values do not rebuild its ID. A stored node is never refused, so it derives
+    /// nothing and its key goes.
+    Mismatch,
+}
+
+/// Decides what stamping the stored node `properties` would do. `properties` must carry the node's `canonical_id`.
+pub(crate) fn commit_source_target(properties: &HashMap<String, Value>) -> Result<CommitSourceTarget> {
+    let derived = match commit_source_rule(properties) {
+        Ok(None) => return Ok(CommitSourceTarget::NotACommit),
+        Ok(Some(derived)) => Ok(derived),
+        Err(Error::CommitSourceMismatch(_)) => Err(CommitSourceTarget::Mismatch),
+        Err(other) => return Err(other),
+    };
+
+    // A synced copy is left alone whatever the rule says about it, a mismatch included. A mismatch would otherwise
+    // remove a key that a later build stamped.
+    if carries_sync_source(properties) {
+        return Ok(CommitSourceTarget::SyncedCopy);
+    }
+    Ok(match derived {
+        Ok(Some(source)) => CommitSourceTarget::Source(source),
+        Ok(None) => CommitSourceTarget::NoSource,
+        Err(mismatch) => mismatch,
+    })
 }
 
 /// The form an entry is filed in.
@@ -4670,7 +4702,7 @@ fn write_live_keys<'a>(
     if !assignments.is_empty() {
         layer.execute_query_with_params(
             &format!(
-                "MATCH (n {{canonical_id: $cid}}) WHERE n.retired_at IS NULL SET {}",
+                "MATCH (n) WHERE n.canonical_id = $cid AND n.retired_at IS NULL SET {}",
                 assignments.join(", ")
             ),
             params.clone(),
@@ -4683,7 +4715,7 @@ fn write_live_keys<'a>(
         let removals: Vec<String> = remove.iter().map(|key| format!("n.{key}")).collect();
         layer.execute_query_with_params(
             &format!(
-                "MATCH (n {{canonical_id: $cid}}) WHERE n.retired_at IS NULL REMOVE {}",
+                "MATCH (n) WHERE n.canonical_id = $cid AND n.retired_at IS NULL REMOVE {}",
                 removals.join(", ")
             ),
             HashMap::from([("cid".to_owned(), Value::String(canonical_id.into()))]),
