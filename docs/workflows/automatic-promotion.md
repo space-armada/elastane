@@ -86,6 +86,9 @@ elastane db materialize trigger fact-abc123 --trigger-layer user:alice
 `status` and `dry-run` inspect without writing. `trigger` performs the promotion.
 All three work whether or not automatic promotion is on.
 
+When an automatic promotion discards a carried commit source key, the server logs
+a warning that names the target layer and the count.
+
 ## Document sections are never promoted
 
 Consensus compares one node at a time. A document is a set of sections, so

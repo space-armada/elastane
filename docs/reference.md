@@ -991,6 +991,12 @@ again after a copy was removed is not flagged. It is local-only and deletes noth
 Remove the copies by other means. `--json` prints an array with one object per copy, holding
 `layer`, `canonical_id`, `signals` and `materialized_from`.
 
+A promoted commit can arrive with a source key that its repository and SHA do
+not give. The target layer does not keep such a key. The manual `trigger` prints
+a line under the tier when it discarded one or more keys. It prints nothing when
+the count is zero. Automatic materialization logs a warning that names the
+target layer and the count.
+
 `config get` and `config set` control automatic promotion per tier. It is off by
 default. A `set` applies immediately to a running `elastane serve`; no restart is
 needed, and facts already materialized are untouched. See
