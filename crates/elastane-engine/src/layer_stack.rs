@@ -666,11 +666,16 @@ impl LayerStack {
     ///
     /// `None` stamps the current time. A caller that writes several copies as one operation passes one time to each
     /// call.
+    ///
+    /// A node whose ID starts with `ingest:commit:` is stamped with the `_coord_source` its own `repository` and
+    /// `commit_sha` derive, after a re-mint check against its ID. A full-SHA commit that fails the check is refused with
+    /// [`Error::CommitSourceMismatch`]. The same rule runs in [`Self::upsert_node_at`] and
+    /// [`Self::predict_upsert_outcome`].
     pub fn insert_node_at(
         &self,
         layer_id: &str,
         label: &str,
-        properties: HashMap<String, Value>,
+        mut properties: HashMap<String, Value>,
         actor: &str,
         write_time: Option<i64>,
     ) -> Result<String> {
@@ -696,6 +701,8 @@ impl LayerStack {
                 target_layer: layer_id.to_owned(),
             });
         }
+
+        apply_commit_source(&mut properties)?;
 
         let inserted = layer.insert_node_at(label, properties, write_time)?;
         self.record_timeline_entry(actor, layer.id(), ChangeAction::Create, &inserted, None, || {
@@ -778,7 +785,7 @@ impl LayerStack {
         &self,
         layer_id: &str,
         label: &str,
-        properties: HashMap<String, Value>,
+        mut properties: HashMap<String, Value>,
         non_diffable: &[&str],
         actor: &str,
         write_time: Option<i64>,
@@ -801,6 +808,8 @@ impl LayerStack {
                 target_layer: layer_id.to_owned(),
             });
         }
+
+        apply_commit_source(&mut properties)?;
 
         if layer.node_by_canonical_id(&canonical_id)?.is_none() {
             let inserted = layer.insert_node_at(label, properties, write_time)?;
@@ -885,6 +894,8 @@ impl LayerStack {
                 )));
             }
         };
+
+        check_commit_source(properties)?;
 
         if layer.node_by_canonical_id(&canonical_id)?.is_none() {
             return Ok((canonical_id, UpsertOutcome::Created));
@@ -4325,6 +4336,47 @@ impl LayerStack {
         self.update_live_keys(layer_id, canonical_id, set, remove, actor, "set server keys", true)
     }
 
+    /// Brings a stored commit's `_coord_source` to the value its own properties derive, through
+    /// [`Self::set_server_keys`], and returns whether anything changed.
+    ///
+    /// This serves a resend that left the commit unchanged, so its body and embedding stay as they are. The value comes
+    /// from the stored node, never from the caller. A commit that derives no source loses a stored key, and so does one
+    /// whose values no longer rebuild its ID, since the stored node is already written and is not refused here. A node
+    /// that is not a commit, or has no live copy, is left alone.
+    ///
+    /// A synced copy is left alone too, and this is the one place that says so. A fed write to it would replace the
+    /// origin's own commit over a two-way rule.
+    pub fn stamp_commit_source(&self, layer_id: &str, canonical_id: &str, actor: &str) -> Result<bool> {
+        let layer = self.writable_layer(layer_id, "stamp commit source")?;
+        if layer.node_by_canonical_id(canonical_id)?.is_none() {
+            return Ok(false);
+        }
+
+        let mut properties = layer.export_subgraph(canonical_id)?.properties;
+        if carries_sync_source(&properties) {
+            return Ok(false);
+        }
+        properties.insert("canonical_id".to_owned(), Value::String(canonical_id.into()));
+
+        let derived = match commit_source_rule(&properties) {
+            Ok(None) => return Ok(false),
+            Ok(Some(derived)) => derived,
+            Err(Error::CommitSourceMismatch(_)) => None,
+            Err(other) => return Err(other),
+        };
+        let key = elastane_core::COORDINATE_SOURCE_KEY;
+        match derived {
+            Some(source) => self.set_server_keys(
+                layer_id,
+                canonical_id,
+                &[(key, Value::String(source.into()))],
+                &[],
+                actor,
+            ),
+            None => self.set_server_keys(layer_id, canonical_id, &[], &[key], actor),
+        }
+    }
+
     /// Sets caller-level properties on the live copy of a node, and records an Update only when a value changes.
     ///
     /// A key the server writes is refused, since each of those has a method of its own.
@@ -4505,12 +4557,7 @@ impl LayerStack {
         let before = serde_json::to_value(&current.properties).ok();
         write_live_keys(layer.as_ref(), canonical_id, changed.into_iter(), &dropped)?;
 
-        let synced = SYNC_SOURCE_KEYS.iter().any(|key| {
-            current
-                .properties
-                .get(*key)
-                .is_some_and(|value| !matches!(value, Value::Null))
-        });
+        let synced = carries_sync_source(&current.properties);
         let after = || {
             layer
                 .export_subgraph(canonical_id)
@@ -4547,6 +4594,13 @@ const SYNC_SOURCE_KEYS: &[&str] = &[
     "_provenance_sync_source_db_id",
     "_provenance_sync_source_layer",
 ];
+
+/// Whether a node carries any sync source stamp, which makes it a copy of another database's node.
+fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
+    SYNC_SOURCE_KEYS
+        .iter()
+        .any(|key| properties.get(*key).is_some_and(|value| !matches!(value, Value::Null)))
+}
 
 /// The form an entry is filed in.
 #[derive(Clone, Copy)]
@@ -4648,6 +4702,47 @@ struct ConsensusGroup {
     best_layer_id: String,
 }
 
+/// What the commit-source rule says about a map that creates or replaces a node.
+///
+/// `None` is a node that is not a commit, which the rule leaves alone. `Some(None)` is a commit that derives no source.
+fn commit_source_rule(properties: &HashMap<String, Value>) -> Result<Option<Option<String>>> {
+    let is_commit = matches!(
+        properties.get("canonical_id"),
+        Some(Value::String(id)) if id.starts_with(elastane_core::COMMIT_CANONICAL_ID_PREFIX)
+    );
+    if !is_commit {
+        return Ok(None);
+    }
+    elastane_core::derive_commit_source(properties)
+        .map(Some)
+        .map_err(Error::CommitSourceMismatch)
+}
+
+/// Sets `_coord_source` on a commit's new properties to the value they derive, or removes it when they derive none.
+///
+/// A key the caller's map carried forward from the stored node never survives unchecked. A commit whose full-SHA
+/// `repository` and `commit_sha` do not rebuild its ID is refused.
+fn apply_commit_source(properties: &mut HashMap<String, Value>) -> Result<()> {
+    match commit_source_rule(properties)? {
+        None => {}
+        Some(Some(source)) => {
+            properties.insert(
+                elastane_core::COORDINATE_SOURCE_KEY.to_owned(),
+                Value::String(source.into()),
+            );
+        }
+        Some(None) => {
+            properties.remove(elastane_core::COORDINATE_SOURCE_KEY);
+        }
+    }
+    Ok(())
+}
+
+/// Refuses the commit a write of `properties` would refuse, and writes nothing.
+fn check_commit_source(properties: &HashMap<String, Value>) -> Result<()> {
+    commit_source_rule(properties).map(|_| ())
+}
+
 /// Returns `true` when `existing` and `incoming` are equal after dropping
 /// `canonical_id`, every never-carried key and every key in `non_diffable` from each side.
 ///
@@ -4659,13 +4754,21 @@ struct ConsensusGroup {
 ///
 /// An upsert uses it to tell `Unchanged` from `Updated`. A caller that reads the live node itself, for example to skip
 /// an embedding for a write that will change nothing, uses it to reach the same answer.
+///
+/// `_coord_source` is never diffed, whatever the caller lists. The stack derives it for a commit, so a resend that
+/// differs only in that key must read as unchanged, or every resend of an unstamped commit would rewrite the node and
+/// risk its vector. The key lands through [`LayerStack::set_server_keys`] instead.
 pub fn diff_properties_match(
     existing: &HashMap<String, Value>,
     incoming: &HashMap<String, Value>,
     non_diffable: &[&str],
 ) -> bool {
-    let is_excluded =
-        |key: &str| key == "canonical_id" || NEVER_CARRIED_KEYS.contains(&key) || non_diffable.contains(&key);
+    let is_excluded = |key: &str| {
+        key == "canonical_id"
+            || key == elastane_core::COORDINATE_SOURCE_KEY
+            || NEVER_CARRIED_KEYS.contains(&key)
+            || non_diffable.contains(&key)
+    };
 
     let filtered_existing: HashMap<&str, &Value> = existing
         .iter()

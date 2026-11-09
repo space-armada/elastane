@@ -748,6 +748,38 @@ mod tests {
         assert!(live(&stack, "notes:a"), "a plain memory is never part of a source");
     }
 
+    /// Catches a source retire that leaves a repo's commits live. The commits are written through the stack, so each
+    /// carries the source its repo's doc chunks carry.
+    #[test]
+    #[ignore = "a source retire skips commit nodes until the retire matches them on their source"]
+    fn a_source_retire_of_a_repo_retires_its_commits() {
+        let (mut stack, _) = stack();
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let commit = |repository: &str| -> (String, HashMap<String, Value>) {
+            let id = format!("ingest:commit:{repository}:{sha}");
+            let props = HashMap::from([
+                ("canonical_id".to_owned(), s(&id)),
+                ("body".to_owned(), s("a commit")),
+                ("commit_sha".to_owned(), s(sha)),
+                ("repository".to_owned(), s(repository)),
+            ]);
+            (id, props)
+        };
+        let (web_id, web) = commit("github.com/org/web");
+        let (api_id, api) = commit("github.com/org/api");
+        let write = stack.begin_write(LAYER).unwrap();
+        write.insert_node(LAYER, "Memory", web, "ingest-commits").unwrap();
+        write.insert_node(LAYER, "Memory", api, "ingest-commits").unwrap();
+        write.finish().unwrap();
+        put(&stack, "ingest:doc:@repo/github.com/org/web:p.md:intro", Some(SOURCE));
+
+        do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+
+        assert!(!live(&stack, "ingest:doc:@repo/github.com/org/web:p.md:intro"));
+        assert!(!live(&stack, &web_id), "the repo's commit retires with its docs");
+        assert!(live(&stack, &api_id), "another repo's commit stays");
+    }
+
     #[test]
     fn a_source_retire_over_the_layer_cap_needs_force() {
         let (mut stack, _) = stack();

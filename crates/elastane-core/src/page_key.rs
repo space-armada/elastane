@@ -13,6 +13,7 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::id_prefix::COMMIT_CANONICAL_ID_PREFIX;
 use crate::page_slug::slug_segment;
 
 /// Static prefix shared by every ingested document canonical ID.
@@ -269,6 +270,50 @@ pub fn assemble_doc_canonical_id(
     )))
 }
 
+/// Maximum byte length of an assembled commit canonical ID.
+pub const COMMIT_CANONICAL_ID_BYTE_CAP: usize = 2048;
+
+/// Maximum byte length of a repo identity, the part of a commit ID that names the repository.
+pub const REPO_NAME_BYTE_CAP: usize = 256;
+
+/// Mint `ingest:commit:{repo_identity}:{commit_sha}` and check the total byte length against
+/// [`COMMIT_CANONICAL_ID_BYTE_CAP`].
+///
+/// This is the one commit-ID mint. Commit ingest builds an ID with it, and the layer stack re-mints with it to check
+/// that a commit's `repository` and `commit_sha` rebuild the ID the commit is stored under. On over-cap, the error
+/// names the component or components responsible, with their byte counts.
+pub fn mint_commit_canonical_id(repo_identity: &str, commit_sha: &str) -> Result<String, PageKeyError> {
+    let id = format!("{COMMIT_CANONICAL_ID_PREFIX}{repo_identity}:{commit_sha}");
+    if id.len() <= COMMIT_CANONICAL_ID_BYTE_CAP {
+        return Ok(id);
+    }
+
+    // Fixed overhead: the prefix and the `:` between the repo identity and the SHA.
+    let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1;
+    let budget = COMMIT_CANONICAL_ID_BYTE_CAP.saturating_sub(fixed);
+    let mut offenders: Vec<String> = Vec::new();
+    if repo_identity.len() > REPO_NAME_BYTE_CAP {
+        offenders.push(format!("repo_identity is {} bytes", repo_identity.len()));
+    }
+    if commit_sha.len() > 64 {
+        offenders.push(format!("commit_sha is {} bytes", commit_sha.len()));
+    }
+    if offenders.is_empty() {
+        offenders.push(format!(
+            "combined repo_identity ({} bytes) + commit_sha ({} bytes) exceed budget of {} bytes",
+            repo_identity.len(),
+            commit_sha.len(),
+            budget
+        ));
+    }
+    Err(PageKeyError::new(format!(
+        "canonical ID is {} bytes, exceeds {}-byte cap: {}",
+        id.len(),
+        COMMIT_CANONICAL_ID_BYTE_CAP,
+        offenders.join("; ")
+    )))
+}
+
 /// Mint the page key of an `ingest:doc:` page: `ingest:doc:{seg_a}:{seg_b}`.
 ///
 /// This is the key [`parse_section_id`] reads back from a section ID, with no anchor. Both keying segments pass the
@@ -438,6 +483,41 @@ mod tests {
 
     fn mint(a: &str, b: &str, anchor: &str, total: usize, content: &str) -> String {
         assemble_doc_canonical_id(a, "source_dir", b, "relative_path", anchor, total, content).unwrap()
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn a_commit_id_is_the_prefix_the_identity_and_the_sha() {
+        assert_eq!(
+            mint_commit_canonical_id("github.com/foo/bar", SHA).unwrap(),
+            format!("ingest:commit:github.com/foo/bar:{SHA}")
+        );
+    }
+
+    #[test]
+    fn a_commit_id_at_the_cap_mints_and_one_byte_over_does_not() {
+        let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1 + SHA.len();
+        let at_cap = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP - fixed);
+        assert_eq!(
+            mint_commit_canonical_id(&at_cap, SHA).unwrap().len(),
+            COMMIT_CANONICAL_ID_BYTE_CAP
+        );
+
+        let over = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP - fixed + 1);
+        let error = mint_commit_canonical_id(&over, SHA).unwrap_err();
+        assert!(error.reason().contains("2048"), "{}", error.reason());
+    }
+
+    #[test]
+    fn an_over_cap_commit_id_names_the_component_that_caused_it() {
+        let long_identity = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
+        let error = mint_commit_canonical_id(&long_identity, SHA).unwrap_err();
+        assert!(error.reason().contains("repo_identity is"), "{}", error.reason());
+
+        let long_sha = "a".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
+        let error = mint_commit_canonical_id("github.com/foo/bar", &long_sha).unwrap_err();
+        assert!(error.reason().contains("commit_sha is"), "{}", error.reason());
     }
 
     #[test]

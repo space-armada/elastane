@@ -105,6 +105,9 @@ pub struct SyncReport {
     pub deleted: usize,
     pub edges_imported: usize,
     pub dropped_edges: Vec<(String, String)>,
+    /// Commit copies whose carried `_coord_source` the run did not keep, because it was dropped or replaced by the value
+    /// the copy's own properties derive. A remote target does not report its count, so it is not in this one.
+    pub discarded_commit_sources: usize,
     /// Page-owned nodes the run left alone because the source copy holds a binding decree. The target's copy is
     /// untouched. See [`PAGE_DECREE_SKIP_REMEDY`].
     pub page_decrees_skipped: Vec<String>,
@@ -228,13 +231,15 @@ trait SyncPeer {
     fn export_optional_subgraph(&mut self, layer: &LayerId, canonical_id: &str) -> Result<Option<Subgraph>>;
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
+    /// Imports the nodes and returns how many commit copies discarded a carried source, by dropping or replacing it. A
+    /// peer that cannot tell returns 0.
     fn import_nodes(
         &mut self,
         layer: &LayerId,
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         actor: &str,
-    ) -> Result<()>;
+    ) -> Result<usize>;
     fn complete_edges(
         &mut self,
         layer: &LayerId,
@@ -367,7 +372,7 @@ impl SyncPeer for LocalSyncPeer {
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         actor: &str,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         // The source may hold an earlier-rule fingerprint. Convert each subgraph as received, before the layer
         // rewrites anything. The client skips a refused node before it gets here. A caller that did not is refused,
         // not trusted. Every node is checked before the first write, so a refusal leaves the layer as it was.
@@ -386,6 +391,7 @@ impl SyncPeer for LocalSyncPeer {
             prepared.push((subgraph, import.overwrite));
         }
 
+        let mut discarded_commit_sources = 0;
         self.stack.write_in_chunks_of(
             self.chunk_size,
             layer.as_str(),
@@ -394,10 +400,12 @@ impl SyncPeer for LocalSyncPeer {
                 if *overwrite {
                     transaction.remove_node(layer.as_str(), &subgraph.canonical_id, actor)?;
                 }
-                transaction.import_sync_copy(layer.as_str(), subgraph, metadata, true, actor)?;
+                let imported = transaction.import_sync_copy(layer.as_str(), subgraph, metadata, true, actor)?;
+                discarded_commit_sources += imported.discarded_commit_sources;
                 Ok(())
             },
-        )
+        )?;
+        Ok(discarded_commit_sources)
     }
 
     fn complete_edges(
@@ -650,7 +658,7 @@ impl SyncPeer for RemoteSyncPeer {
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         _: &str,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         for import in imports {
             if import.overwrite {
                 let _: RemovedNodeResponse = self.post(
@@ -671,7 +679,8 @@ impl SyncPeer for RemoteSyncPeer {
                 },
             )?;
         }
-        Ok(())
+        // The import response carries no count, so a remote target's drops go unreported here.
+        Ok(0)
     }
 
     fn complete_edges(
@@ -1156,7 +1165,7 @@ fn import_candidates(
             overwrite: candidate.overwrite_target,
         })
         .collect();
-    target.import_nodes(target_layer, &imports, write.metadata, write.actor)?;
+    report.discarded_commit_sources += target.import_nodes(target_layer, &imports, write.metadata, write.actor)?;
     report.overwritten += candidates.iter().filter(|c| c.overwrite_target).count();
     report.imported += candidates.len();
 
@@ -1429,8 +1438,8 @@ mod tests {
         fn query_layer_after_entry_id(&mut self, _: &LayerId, after: u64) -> Result<Vec<ChangelogEntry>> {
             Ok(self.entries.iter().filter(|e| e.id > after).cloned().collect())
         }
-        fn import_nodes(&mut self, _: &LayerId, _: &[NodeImport<'_>], _: &ImportMetadata, _: &str) -> Result<()> {
-            Ok(())
+        fn import_nodes(&mut self, _: &LayerId, _: &[NodeImport<'_>], _: &ImportMetadata, _: &str) -> Result<usize> {
+            Ok(0)
         }
         fn complete_edges(
             &mut self,

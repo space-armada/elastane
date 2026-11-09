@@ -1962,6 +1962,100 @@ fn a_two_way_pair_under_source_wins_does_not_echo_an_import_back() {
     );
 }
 
+const SYNC_COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn raw_commit(dir: &std::path::Path, layer_id: &str, repository: &str, id_repository: &str, carried: Option<&str>) {
+    with_layer(dir, layer_id, |layer| {
+        let mut props = HashMap::from([
+            (
+                "canonical_id".to_owned(),
+                Value::String(format!("ingest:commit:{id_repository}:{SYNC_COMMIT_SHA}").into()),
+            ),
+            ("repository".to_owned(), Value::String(repository.into())),
+            ("commit_sha".to_owned(), Value::String(SYNC_COMMIT_SHA.into())),
+            ("body".to_owned(), Value::String("a commit".into())),
+        ]);
+        if let Some(carried) = carried {
+            props.insert("_coord_source".to_owned(), Value::String(carried.into()));
+        }
+        layer.insert_node("Memory", props).unwrap();
+    });
+}
+
+fn commit_property(dir: &std::path::Path, layer_id: &str, repository: &str, key: &str) -> Option<Value> {
+    let mut found = None;
+    with_layer(dir, layer_id, |layer| {
+        found = layer
+            .export_subgraph(&format!("ingest:commit:{repository}:{SYNC_COMMIT_SHA}"))
+            .unwrap()
+            .properties
+            .get(key)
+            .cloned();
+    });
+    found
+}
+
+/// Catches a stamp that turns an origin's native commit into a copy. A stamp on the origin is a fed Update. The target
+/// imports it, and its own stamp is audit-only. If the target's write were fed, the reverse rule would send the
+/// target's copy back over the origin's commit under `SourceWins`, and the origin's commit would carry the target's
+/// sync stamps.
+#[test]
+fn a_stamp_on_a_native_commit_does_not_turn_it_into_a_copy_over_a_two_way_pair() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    init_db(a.path(), "alice");
+    init_db(b.path(), "shared");
+    raw_commit(a.path(), "alice", "a", "a", None);
+    let forward = |mode| route(a.path(), "alice", b.path(), "shared", "a-to-b", mode);
+    let reverse = |mode| route(b.path(), "shared", a.path(), "alice", "b-to-a", mode);
+
+    sync_local_layers(&reverse(SyncMode::Full)).unwrap();
+    assert_eq!(sync_local_layers(&forward(SyncMode::Full)).unwrap().imported, 1);
+    assert_eq!(
+        commit_property(b.path(), "shared", "a", "_coord_source"),
+        Some(Value::String("@repo/a".into())),
+        "a copy of an unstamped origin gains the source on arrival"
+    );
+
+    with_timeline_stack(a.path(), "alice", |tx| {
+        assert!(
+            tx.stamp_commit_source("alice", &format!("ingest:commit:a:{SYNC_COMMIT_SHA}"), "alice")
+                .unwrap()
+        );
+    });
+    assert_eq!(sync_local_layers(&forward(SyncMode::Incremental)).unwrap().imported, 1);
+
+    let back = sync_local_layers(&reverse(SyncMode::Incremental)).unwrap();
+
+    assert_eq!(back.scanned, 0, "B's feed serves nothing for the imported commit");
+    assert_eq!(
+        commit_property(a.path(), "alice", "a", "_coord_source"),
+        Some(Value::String("@repo/a".into()))
+    );
+    assert_eq!(
+        commit_property(a.path(), "alice", "a", "_provenance_sync_source_instance"),
+        None,
+        "A's commit is still native"
+    );
+}
+
+/// Catches a sync that stores a forged source on a copy, or hides the drop. The copy arrives, is stored without the
+/// key, and the report counts it.
+#[test]
+fn a_synced_commit_copy_drops_a_carried_source_its_values_do_not_derive_and_counts_it() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    init_db(a.path(), "alice");
+    init_db(b.path(), "shared");
+    raw_commit(a.path(), "alice", "other", "a", Some("@repo/other"));
+
+    let report = sync_local_layers(&route(a.path(), "alice", b.path(), "shared", "a-to-b", SyncMode::Full)).unwrap();
+
+    assert_eq!(report.imported, 1);
+    assert_eq!(report.discarded_commit_sources, 1);
+    assert_eq!(commit_property(b.path(), "shared", "a", "_coord_source"), None);
+}
+
 /// Catches a fork check that lands on an audit-only entry, or a cursor that names one. The source holds an audit-only
 /// entry between two fed ones, so the cursor's checkpoint sits beside it. A rule that has not run yet checks the
 /// shared watermark against the source's timeline before it writes. It cannot show the duplicate IDs an older build

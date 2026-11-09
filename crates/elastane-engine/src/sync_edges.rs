@@ -273,7 +273,10 @@ pub(crate) fn import_sync_subgraph(
         }
     }
     let at = layer.next_write_time(&subgraph.canonical_id, None)?;
-    let mut properties = elastane_core::build_import_properties(subgraph, metadata);
+    let elastane_core::ImportProperties {
+        mut properties,
+        discarded_commit_source,
+    } = elastane_core::build_import_properties(subgraph, metadata);
     properties.insert("inserted_at".into(), Value::Int64(at));
     let mut params = HashMap::new();
     let node_properties = property_parts(&properties, "node", &mut params);
@@ -332,5 +335,6 @@ pub(crate) fn import_sync_subgraph(
         canonical_id: subgraph.canonical_id.clone(),
         edges_imported: 0,
         dropped_edges: Vec::new(),
+        discarded_commit_sources: usize::from(discarded_commit_source),
     })
 }

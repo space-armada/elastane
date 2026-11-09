@@ -1100,7 +1100,10 @@ impl Layer for SeparateDbLayer {
     }
 
     fn import_subgraph(&self, subgraph: &Subgraph, metadata: &ImportMetadata) -> elastane_core::Result<ImportResult> {
-        let props = elastane_core::build_import_properties(subgraph, metadata);
+        let elastane_core::ImportProperties {
+            properties: props,
+            discarded_commit_source,
+        } = elastane_core::build_import_properties(subgraph, metadata);
         let write_time = self.next_write_time(&subgraph.canonical_id, None)?;
         self.insert_node_at(&subgraph.label, props, Some(write_time))?;
 
@@ -1125,6 +1128,7 @@ impl Layer for SeparateDbLayer {
             canonical_id: subgraph.canonical_id.clone(),
             edges_imported,
             dropped_edges,
+            discarded_commit_sources: usize::from(discarded_commit_source),
         })
     }
 }

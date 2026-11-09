@@ -6,6 +6,7 @@
 
 mod activation;
 pub mod auth;
+mod commit_source;
 mod context;
 mod database;
 mod database_open;
@@ -37,6 +38,10 @@ pub use auth::{
     engine_autonomous_user, generate_token, hash_token, now_epoch_secs, reject_reserved_user_value, resolve_credential,
     resolve_identity_selectors, resolve_local_layer_actor, resolve_operator_identity,
 };
+pub use commit_source::{
+    CommitSourceMismatch, CoordinateValueFault, MAX_COORDINATE_BYTES, RebuiltCommitId, check_coordinate_value,
+    derive_commit_source,
+};
 pub use context::{ContextPath, ContextTree};
 pub use database::{Database, DatabaseSession, FenceGroup};
 pub use database_open::{open_database, open_database_or_fenced, open_database_read_only, spill_dir_for};
@@ -51,11 +56,11 @@ pub use json_value::json_to_grafeo;
 pub use layer::{ContentSynthesizer, Layer, NodeInstance, NodeMatch, now_epoch_millis};
 pub use metadata_filter::{FilterCondition, MetadataFilter};
 pub use page_key::{
-    DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, DOC_CORPUS_MARKER, DOC_REPO_MARKER, PageKeyError,
-    PageNamespace, ROOT_SECTION_ANCHOR, SUB_CHUNK_HASH_LEN, SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP,
-    assemble_doc_canonical_id, assemble_wiki_section_id, is_scoped_first_segment, mint_doc_page_key,
-    mint_wiki_page_key, normalize_relative_path, page_key_of, parse_section_id, salted_sub_chunk_hash,
-    strip_sub_chunk_suffix, sub_chunk_hash, wiki_section_anchor,
+    COMMIT_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_BYTE_CAP, DOC_CANONICAL_ID_PREFIX, DOC_CORPUS_MARKER,
+    DOC_REPO_MARKER, PageKeyError, PageNamespace, REPO_NAME_BYTE_CAP, ROOT_SECTION_ANCHOR, SUB_CHUNK_HASH_LEN,
+    SectionId, WIKI_PAGE_ID_PREFIX, WIKI_SLUG_BYTE_CAP, assemble_doc_canonical_id, assemble_wiki_section_id,
+    is_scoped_first_segment, mint_commit_canonical_id, mint_doc_page_key, mint_wiki_page_key, normalize_relative_path,
+    page_key_of, parse_section_id, salted_sub_chunk_hash, strip_sub_chunk_suffix, sub_chunk_hash, wiki_section_anchor,
 };
 pub use page_slug::{UNICODE_TABLE_VERSIONS, UnicodeTableVersions, slug_segment};
 pub use policy::{
@@ -98,5 +103,6 @@ pub use types::{
 };
 
 pub use import_properties::{
-    PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER, build_import_properties,
+    ImportProperties, PROVENANCE_PUBLISHED_AT, PROVENANCE_PUBLISHED_BY, PROVENANCE_PUBLISHED_FROM_LAYER,
+    build_import_properties,
 };

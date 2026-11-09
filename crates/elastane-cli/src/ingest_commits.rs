@@ -16,7 +16,7 @@ use elastane_protocol::{
 use crate::git_tree::run_git;
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, TargetReport};
 use crate::instance;
-use crate::repo_identity::{REPO_NAME_BYTE_CAP, find_repo_identity};
+use crate::repo_identity::find_repo_identity;
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
 
@@ -34,16 +34,6 @@ const RECORD_SEP: char = '\x01';
 const SKIP_PATTERNS: &[&str] = &[r"(?i)^fix typo", r"(?i)^wip\b", r"(?i)^formatting\b", r"(?i)^lint\b"];
 
 const IGNORE_GLOBS: &[&str] = &["*.lock", ".gitignore"];
-
-// ---------------------------------------------------------------------------
-// Commit canonical ID caps
-// ---------------------------------------------------------------------------
-
-/// Static prefix shared by every commit canonical ID.
-const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
-
-/// Maximum byte length of an assembled commit canonical ID.
-const COMMIT_CANONICAL_ID_BYTE_CAP: usize = 2048;
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -477,41 +467,11 @@ fn resolve_repo_identity(repo_path: &Path, repo_name_override: Option<&str>) -> 
     }
 }
 
-/// Construct `ingest:commit:{repo_identity}:{commit_sha}` and validate the
-/// total byte length against the 2048-byte cap. On over-cap, the error names
-/// the component(s) responsible together with their byte counts so an operator
-/// can see which input pushed the construction past the limit.
+/// Construct `ingest:commit:{repo_identity}:{commit_sha}` with the one commit-ID mint in `elastane-core`. The layer
+/// stack re-mints with the same function to check the commit it is asked to store.
 fn build_commit_canonical_id(repo_identity: &str, commit_sha: &str) -> CliResult<String> {
-    let id = format!("{COMMIT_CANONICAL_ID_PREFIX}{repo_identity}:{commit_sha}");
-    if id.len() <= COMMIT_CANONICAL_ID_BYTE_CAP {
-        return Ok(id);
-    }
-
-    // Fixed overhead: prefix + the `:` separator between repo_identity and sha.
-    let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1;
-    let budget = COMMIT_CANONICAL_ID_BYTE_CAP.saturating_sub(fixed);
-    let mut offenders: Vec<String> = Vec::new();
-    if repo_identity.len() > REPO_NAME_BYTE_CAP {
-        offenders.push(format!("repo_identity is {} bytes", repo_identity.len()));
-    }
-    if commit_sha.len() > 64 {
-        offenders.push(format!("commit_sha is {} bytes", commit_sha.len()));
-    }
-    if offenders.is_empty() {
-        offenders.push(format!(
-            "combined repo_identity ({} bytes) + commit_sha ({} bytes) exceed budget of {} bytes",
-            repo_identity.len(),
-            commit_sha.len(),
-            budget
-        ));
-    }
-    Err(CliError::IngestCommits {
-        reason: format!(
-            "canonical ID is {} bytes, exceeds {}-byte cap: {}",
-            id.len(),
-            COMMIT_CANONICAL_ID_BYTE_CAP,
-            offenders.join("; ")
-        ),
+    elastane_core::mint_commit_canonical_id(repo_identity, commit_sha).map_err(|e| CliError::IngestCommits {
+        reason: e.reason().to_owned(),
     })
 }
 
@@ -1058,10 +1018,13 @@ fn run_local(
                     already_ingested += 1;
                     " (skipped — already ingested)"
                 }
-                // Both refusals come from checks that run before the insert touches the layer, so the
+                // These refusals come from checks that run before the insert touches the layer, so the
                 // transaction holds nothing of this commit. Any other error may follow a partial write, and
                 // the chunk's transaction is dropped to roll it back.
-                Err(e @ elastane_engine::Error::DecreeBlocksWrite { .. }) => {
+                Err(
+                    e @ (elastane_engine::Error::DecreeBlocksWrite { .. }
+                    | elastane_engine::Error::CommitSourceMismatch(_)),
+                ) => {
                     errors.push(format!("{}: {e}", &commit.sha[..7]));
                     " (error)"
                 }
@@ -2027,31 +1990,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_id_accepts_at_cap_boundary() {
+    fn canonical_id_over_the_cap_is_an_ingest_error() {
         let sha = "0123456789abcdef0123456789abcdef01234567";
-        let fixed = COMMIT_CANONICAL_ID_PREFIX.len() + 1 + sha.len();
-        let identity = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP - fixed);
-        let id = build_commit_canonical_id(&identity, sha).unwrap();
-        assert_eq!(id.len(), COMMIT_CANONICAL_ID_BYTE_CAP);
-    }
-
-    #[test]
-    fn canonical_id_rejects_over_cap_repo_identity() {
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let identity = "x".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
-        let err = build_commit_canonical_id(&identity, sha).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("repo_identity"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
-    }
-
-    #[test]
-    fn canonical_id_rejects_over_cap_commit_sha() {
-        let sha = "a".repeat(COMMIT_CANONICAL_ID_BYTE_CAP);
-        let err = build_commit_canonical_id("github.com/foo/bar", &sha).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("commit_sha"), "got: {msg}");
-        assert!(msg.contains("2048"), "got: {msg}");
+        let err = build_commit_canonical_id(&"x".repeat(2048), sha).unwrap_err();
+        assert!(matches!(&err, CliError::IngestCommits { reason } if reason.contains("repo_identity")));
     }
 
     #[test]

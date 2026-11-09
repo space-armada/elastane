@@ -1554,6 +1554,9 @@ pub struct ImportResult {
     /// Edges dropped because their target canonical IDs were not found in the
     /// destination layer. Each entry is `(target_canonical_id, edge_type)`.
     pub dropped_edges: Vec<(String, String)>,
+    /// How many commit copies arrived carrying a `_coord_source` that the copy did not keep, because it was dropped or
+    /// replaced by the value the copy's own properties derive. It is 0 or 1 for one node.
+    pub discarded_commit_sources: usize,
 }
 
 /// A single result row from a federated query, annotated with its source layer.

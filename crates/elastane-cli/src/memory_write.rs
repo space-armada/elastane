@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use elastane_core::{
-    DecreeStrength, RESERVED_CANONICAL_ID_PREFIXES, ServerKeyClass, has_reserved_id_prefix, json_to_grafeo,
-    server_key_class,
+    DecreeStrength, MAX_COORDINATE_BYTES, RESERVED_CANONICAL_ID_PREFIXES, ServerKeyClass, has_reserved_id_prefix,
+    json_to_grafeo, server_key_class,
 };
 use elastane_engine::UpsertOutcome;
 use elastane_layer::AGREEMENT_PROVENANCE_KEYS;
@@ -230,9 +230,6 @@ pub(crate) struct BatchItemPlan {
     pub coordinates: HashMap<String, Value>,
 }
 
-/// The most bytes a coordinate may take. A path is bounded by a doc ID, which caps at 2048 bytes.
-const MAX_COORDINATE_BYTES: usize = 2048;
-
 /// Checks an item's source coordinates against its ID and returns the server keys they become.
 ///
 /// Coordinates belong on a document chunk, whose ID starts with `ingest:doc:`. A doc source must be a repo or corpus
@@ -250,13 +247,16 @@ fn plan_coordinates(
     };
     let bad = |reason: &str| IngestError::Invalid(format!("`coordinates` {reason}"));
     for (name, value) in [("source", c.source.as_str()), ("path", c.path.as_str())] {
-        if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-            return Err(bad(&format!(
-                "`{name}` must not be empty, padded with whitespace, or hold control characters"
-            )));
-        }
-        if value.len() > MAX_COORDINATE_BYTES {
-            return Err(bad(&format!("`{name}` is over the {MAX_COORDINATE_BYTES} byte cap")));
+        match elastane_core::check_coordinate_value(value) {
+            Ok(()) => {}
+            Err(elastane_core::CoordinateValueFault::Malformed) => {
+                return Err(bad(&format!(
+                    "`{name}` must not be empty, padded with whitespace, or hold control characters"
+                )));
+            }
+            Err(elastane_core::CoordinateValueFault::TooLong) => {
+                return Err(bad(&format!("`{name}` is over the {MAX_COORDINATE_BYTES} byte cap")));
+            }
         }
     }
     let Some(rest) = canonical_id.strip_prefix(elastane_core::DOC_CANONICAL_ID_PREFIX) else {

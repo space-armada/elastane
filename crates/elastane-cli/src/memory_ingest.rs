@@ -247,6 +247,20 @@ pub(crate) async fn prepare_batch(
         }
     }
 
+    // Refuse a commit whose full-SHA values do not rebuild its ID, before any embedding call.
+    //
+    // The check runs after redaction, on the values the stack will see. The stack runs the same rule at write time,
+    // which comes too late to save the embedding.
+    //
+    // An item the scan rejected is skipped, so the reject policy still lets the other items through.
+    for (i, outcome) in item_outcomes.iter().enumerate() {
+        if matches!(outcome, DocumentScanOutcome::Reject { .. }) {
+            continue;
+        }
+        check_commit_source(&plans[i], &metadata_hits[i])
+            .map_err(|reason| IngestError::Invalid(format!("item[{i}]: {reason}")))?;
+    }
+
     // Find the items that would change nothing, so they are not embedded. Only a real run with a provider pays for
     // embeddings, so only that run reads the live nodes.
     let mut unchanged: HashSet<usize> = HashSet::new();
@@ -332,6 +346,32 @@ pub(crate) async fn prepare_batch(
         unchanged,
         carried,
     })
+}
+
+/// Applies the stack's commit-source rule to one item's stored values, and returns the refusal when it fails.
+///
+/// The values are the ones the write stores, after redaction. When the metadata scan found a secret in the item, the
+/// item's own `canonical_id` is left out of the refusal. The scan never rewrites an ID, so the ID may hold the bytes
+/// that redaction took out of `repository`, and an error must not repeat them.
+fn check_commit_source(plan: &BatchItemPlan, metadata_hits: &[PersistedScanHit]) -> Result<(), String> {
+    let mut stored: HashMap<String, grafeo::Value> = HashMap::new();
+    stored.insert(
+        "canonical_id".to_owned(),
+        grafeo::Value::String(plan.canonical_id.clone().into()),
+    );
+    for key in ["repository", "commit_sha"] {
+        if let Some(value) = plan.caller_keys.get(key) {
+            stored.insert(key.to_owned(), value.clone());
+        }
+    }
+
+    match elastane_core::derive_commit_source(&stored) {
+        Ok(_) => Ok(()),
+        Err(mismatch) => {
+            let canonical_id = metadata_hits.is_empty().then_some(plan.canonical_id.as_str());
+            Err(mismatch.describe(canonical_id))
+        }
+    }
 }
 
 /// The property map a write stores for one item, before the server-written keys the live node carries forward.
@@ -789,6 +829,10 @@ fn touch_unchanged(
             .collect()
     };
     transaction.set_server_keys(layer_id.as_str(), canonical_id, &set, &dropped, actor)?;
+
+    // A commit names no coordinates. Its source comes from its own stored properties, so a resend of a commit that
+    // predates the stamp gains it without a rewrite.
+    transaction.stamp_commit_source(layer_id.as_str(), canonical_id, actor)?;
     Ok(())
 }
 
@@ -2348,6 +2392,205 @@ mod tests {
         let props = exported(dir.path(), "ingest:doc:redacted");
         assert!(!format!("{:?}", props["tags"]).contains(SYNTHETIC_AKIA_KEY));
         assert_eq!(props["secret_scan_action"], grafeo::Value::String("redacted".into()));
+    }
+
+    // ── commit source ────────────────────────────────────────────────
+
+    const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn commit_item(canonical_id: &str, repository: &str, sha: &str) -> MemoryAddRequest {
+        item_with(
+            canonical_id,
+            "a commit",
+            serde_json::json!({"repository": repository, "commit_sha": sha}),
+        )
+    }
+
+    fn prepare_err(
+        items: Vec<MemoryAddRequest>,
+        policy: SecretScanPolicy,
+        provider: &Arc<dyn EmbeddingProvider>,
+        dry_run: bool,
+    ) -> IngestError {
+        let layer = LayerId::new(LAYER).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        match rt.block_on(prepare_batch(
+            items,
+            &[],
+            policy,
+            64,
+            &layer,
+            Some(provider),
+            None,
+            None,
+            dry_run,
+        )) {
+            Ok(_) => panic!("expected the batch to be refused"),
+            Err(e) => e,
+        }
+    }
+
+    /// Catches an add-batch that embeds, or writes, a commit the stack would refuse. The refusal names the item and
+    /// both IDs, a dry run predicts it, and the provider is never called.
+    #[test]
+    fn a_batch_with_a_commit_that_does_not_rebuild_its_id_is_refused_before_embedding() {
+        let provider = CountingProvider::new();
+        let dyn_provider: Arc<dyn EmbeddingProvider> = provider.clone();
+        let id = format!("ingest:commit:web:{COMMIT_SHA}");
+        for dry_run in [false, true] {
+            let items = vec![doc_item("ingest:doc:ok", "fine"), commit_item(&id, "api", COMMIT_SHA)];
+            let error = prepare_err(items, SecretScanPolicy::default(), &dyn_provider, dry_run);
+            assert!(matches!(error, IngestError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.starts_with("item[1]: "), "{message}");
+            assert!(message.contains(&id), "{message}");
+            assert!(
+                message.contains(&format!("ingest:commit:api:{COMMIT_SHA}")),
+                "{message}"
+            );
+        }
+        assert_eq!(provider.texts(), 0);
+    }
+
+    /// Catches a refusal that repeats the bytes a redaction took out. The fixture's ID holds the same secret as its
+    /// `repository`, which the scan rewrites. The ID is not scanned, so the stored values no longer rebuild it.
+    #[test]
+    fn a_commit_whose_repository_is_redacted_is_refused_without_repeating_the_secret() {
+        let provider = CountingProvider::new();
+        let dyn_provider: Arc<dyn EmbeddingProvider> = provider.clone();
+        let repository = format!("build {SYNTHETIC_AKIA_KEY}");
+        let id = format!("ingest:commit:{repository}:{COMMIT_SHA}");
+
+        let error = prepare_err(
+            vec![commit_item(&id, &repository, COMMIT_SHA)],
+            SecretScanPolicy::Redact,
+            &dyn_provider,
+            false,
+        );
+
+        let message = error.to_string();
+        assert!(message.starts_with("item[0]: "), "{message}");
+        assert!(message.contains("rebuild"), "{message}");
+        assert!(message.contains("REDACTED"), "{message}");
+        assert!(!message.contains(SYNTHETIC_AKIA_KEY), "{message}");
+        assert_eq!(provider.texts(), 0);
+    }
+
+    /// Catches a commit check that fails the batch for an item the scan already rejected. Under the reject policy, the
+    /// other items still land.
+    #[test]
+    fn a_scan_rejected_commit_is_skipped_by_the_check_and_the_rest_of_the_batch_proceeds() {
+        let layer = LayerId::new(LAYER).unwrap();
+        let repository = format!("build {SYNTHETIC_AKIA_KEY}");
+        let rejected = commit_item(&format!("ingest:commit:other:{COMMIT_SHA}"), &repository, COMMIT_SHA);
+        let good_sha = "f".repeat(40);
+        let good = commit_item(&format!("ingest:commit:web:{good_sha}"), "web", &good_sha);
+
+        let prepared = prepare_with(vec![rejected, good], &layer, SecretScanPolicy::Reject).unwrap();
+
+        assert!(matches!(prepared.outcomes[0], DocumentScanOutcome::Reject { .. }));
+        assert!(!matches!(prepared.outcomes[1], DocumentScanOutcome::Reject { .. }));
+    }
+
+    /// Catches an add-batch that writes a commit without its source, or a caller key that sets the source itself.
+    #[test]
+    fn an_added_commit_is_stamped_and_caller_metadata_cannot_set_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let id = format!("ingest:commit:github.com/org/web:{COMMIT_SHA}");
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![commit_item(&id, "github.com/org/web", COMMIT_SHA)],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000,
+        );
+        assert_eq!(
+            exported(dir.path(), &id)["_coord_source"],
+            grafeo::Value::String("@repo/github.com/org/web".into())
+        );
+
+        let mut forged = commit_item(&id, "github.com/org/web", COMMIT_SHA);
+        forged
+            .metadata
+            .as_mut()
+            .unwrap()
+            .insert("_coord_source".to_owned(), serde_json::json!("@repo/other"));
+        let error = prepare_with(vec![forged], &layer_id, SecretScanPolicy::default())
+            .err()
+            .expect("a caller key may not set the source");
+        assert!(error.to_string().contains("_coord_source"), "{error}");
+    }
+
+    /// Catches a single add that lets a caller name a commit ID, which the batch path alone may do.
+    #[test]
+    fn a_single_add_refuses_a_commit_canonical_id() {
+        let request = MemoryAddRequest {
+            content: "a commit".to_owned(),
+            canonical_id: Some(format!("ingest:commit:web:{COMMIT_SHA}")),
+            layer_id: None,
+            actor: "tester".to_owned(),
+            memory_type: None,
+            metadata: None,
+            infer: Some(false),
+            decree_strength: None,
+            write_revision: None,
+            coordinates: None,
+        };
+        let error = crate::memory_write::validate_single_add(&request).unwrap_err();
+        assert!(matches!(error, IngestError::Invalid(_)), "{error}");
+    }
+
+    /// Catches a resend that rewrites a commit stored before the stamp, which would drop its vector, or one that
+    /// never gains the key. The resend is Unchanged and the stored vector stays.
+    #[test]
+    fn a_resent_unstamped_commit_gains_its_source_and_keeps_its_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let id = format!("ingest:commit:web:{COMMIT_SHA}");
+        let vector = grafeo::Value::from(&[0.5_f32, 0.5, 0.5][..]);
+        {
+            let mut manager = open_manager(dir.path());
+            let stack = build_stack(&mut manager);
+            let item = commit_item(&id, "web", COMMIT_SHA);
+            let prepared = prepare_with(vec![item], &layer_id, SecretScanPolicy::default()).unwrap();
+            let mut properties = item_properties(
+                &prepared.items[0],
+                &prepared.outcomes[0],
+                &prepared.plans[0],
+                &prepared.metadata_hits[0],
+                SecretScanPolicy::default(),
+                None,
+                None,
+                Some(1_000),
+                None,
+            );
+            properties.insert("embedding".to_owned(), vector.clone());
+            stack
+                .get_layer(LAYER)
+                .unwrap()
+                .insert_node("Memory", properties)
+                .unwrap();
+        }
+        assert!(!exported(dir.path(), &id).contains_key("_coord_source"));
+
+        let results = persist(
+            dir.path(),
+            &layer_id,
+            vec![commit_item(&id, "web", COMMIT_SHA)],
+            &run_meta(),
+            &local_operator(),
+            false,
+            2_000,
+        );
+
+        assert_eq!(results.len(), 1);
+        let stored = exported(dir.path(), &id);
+        assert_eq!(stored["_coord_source"], grafeo::Value::String("@repo/web".into()));
+        assert_eq!(stored["embedding"], vector);
     }
 
     // ── link entries ─────────────────────────────────────────────────

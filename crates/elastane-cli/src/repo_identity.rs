@@ -13,7 +13,7 @@ use crate::ingest_route::RunKind;
 use crate::{CliError, CliResult};
 
 /// Maximum byte length accepted for `--repo-name`.
-pub(crate) const REPO_NAME_BYTE_CAP: usize = 256;
+pub(crate) const REPO_NAME_BYTE_CAP: usize = elastane_core::REPO_NAME_BYTE_CAP;
 
 /// Maximum byte length accepted for an auto-derived normalized origin.
 const NORMALIZED_ORIGIN_BYTE_CAP: usize = 512;

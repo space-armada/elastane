@@ -8331,3 +8331,453 @@ fn set_server_keys_files_the_audit_only_form_for_a_synced_copy_and_the_fed_form_
     assert_eq!(history[1].action, ChangeAction::Update);
     assert!(history[1].audit_only);
 }
+
+// ── Commit source stamp ────────────────────────────────────────────────────
+
+const COMMIT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn commit_id(repository: &str, sha: &str) -> String {
+    format!("ingest:commit:{repository}:{sha}")
+}
+
+fn commit_properties(repository: Option<&str>, sha: Option<&str>, canonical_id: &str) -> HashMap<String, Value> {
+    let mut properties = memory_properties(canonical_id);
+    if let Some(repository) = repository {
+        properties.insert("repository".to_owned(), Value::String(repository.into()));
+    }
+    if let Some(sha) = sha {
+        properties.insert("commit_sha".to_owned(), Value::String(sha.into()));
+    }
+    properties
+}
+
+fn source_of(stack: &LayerStack, canonical_id: &str) -> Option<Value> {
+    live_property(stack, "private", canonical_id, "_coord_source")
+}
+
+/// The write paths that create a node from new properties. Each one must stamp, refuse and predict alike.
+#[derive(Clone, Copy, Debug)]
+enum WritePath {
+    Insert,
+    UpsertCreate,
+    TransactionInsert,
+    TransactionUpsert,
+}
+
+const WRITE_PATHS: [WritePath; 4] = [
+    WritePath::Insert,
+    WritePath::UpsertCreate,
+    WritePath::TransactionInsert,
+    WritePath::TransactionUpsert,
+];
+
+/// A stack the path can write on. A write outside a transaction needs an unaudited stack.
+fn stack_for(path: WritePath) -> LayerStack {
+    match path {
+        WritePath::Insert | WritePath::UpsertCreate => build_unaudited_stack(),
+        WritePath::TransactionInsert | WritePath::TransactionUpsert => build_stack(),
+    }
+}
+
+fn write_on(
+    stack: &mut LayerStack,
+    path: WritePath,
+    properties: HashMap<String, Value>,
+) -> Result<(), Box<elastane_engine::Error>> {
+    match path {
+        WritePath::Insert => stack
+            .insert_node("private", "Memory", properties, "actor")
+            .map(|_| ())
+            .map_err(Box::new),
+        WritePath::UpsertCreate => stack
+            .upsert_node("private", "Memory", properties, &[], "actor")
+            .map(|_| ())
+            .map_err(Box::new),
+        WritePath::TransactionInsert => {
+            let write = stack.begin_write("private").unwrap();
+            write.insert_node("private", "Memory", properties, "actor")?;
+            write.finish().unwrap();
+            Ok(())
+        }
+        WritePath::TransactionUpsert => {
+            let write = stack.begin_write("private").unwrap();
+            write.upsert_node("private", "Memory", properties, &[], "actor")?;
+            write.finish().unwrap();
+            Ok(())
+        }
+    }
+}
+
+/// Catches a write path that creates a commit without its source, which a source retire would then miss.
+#[test]
+fn every_create_path_stamps_a_commit_whose_values_rebuild_its_id() {
+    for path in WRITE_PATHS {
+        let mut stack = stack_for(path);
+        let id = commit_id("github.com/org/web", COMMIT_SHA);
+        let properties = commit_properties(Some("github.com/org/web"), Some(COMMIT_SHA), &id);
+        write_on(&mut stack, path, properties).unwrap();
+        assert_eq!(
+            source_of(&stack, &id),
+            Some(Value::String("@repo/github.com/org/web".into())),
+            "{path:?}"
+        );
+    }
+}
+
+/// Catches a write path that lets a caller label one repo's commit as another's. The refusal names both IDs and the
+/// node is not written.
+#[test]
+fn every_write_path_refuses_a_full_sha_commit_that_does_not_rebuild_its_id() {
+    for path in WRITE_PATHS {
+        let mut stack = stack_for(path);
+        let id = commit_id("github.com/org/web", COMMIT_SHA);
+        let properties = commit_properties(Some("github.com/org/api"), Some(COMMIT_SHA), &id);
+        let error = *write_on(&mut stack, path, properties).unwrap_err();
+        assert!(
+            matches!(error, elastane_engine::Error::CommitSourceMismatch(_)),
+            "{path:?}: {error}"
+        );
+        let text = error.to_string();
+        assert!(text.contains(&id), "{path:?}: {text}");
+        assert!(
+            text.contains(&commit_id("github.com/org/api", COMMIT_SHA)),
+            "{path:?}: {text}"
+        );
+        assert!(
+            stack
+                .get_layer("private")
+                .unwrap()
+                .node_by_canonical_id(&id)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// Catches a stamp on a commit the rule cannot vouch for, and a refusal of a write that works today.
+#[test]
+fn a_commit_the_rule_cannot_vouch_for_writes_without_a_source() {
+    let upper = COMMIT_SHA.to_uppercase();
+    let cases: Vec<(&str, HashMap<String, Value>)> = vec![
+        (
+            "short sha",
+            commit_properties(Some("a"), Some("abc1234"), &commit_id("a", "abc1234")),
+        ),
+        (
+            "uppercase sha",
+            commit_properties(Some("a"), Some(&upper), &commit_id("a", &upper)),
+        ),
+        (
+            "sha holding a colon",
+            commit_properties(Some("a"), Some("b:c"), &commit_id("a:b", "c")),
+        ),
+        (
+            "no repository",
+            commit_properties(None, Some(COMMIT_SHA), &commit_id("a", COMMIT_SHA)),
+        ),
+        (
+            "no sha",
+            commit_properties(Some("a"), None, &commit_id("a", COMMIT_SHA)),
+        ),
+        (
+            "padded repository",
+            commit_properties(Some(" a"), Some(COMMIT_SHA), &commit_id(" a", COMMIT_SHA)),
+        ),
+        (
+            "repo marker",
+            commit_properties(Some("@repo/a"), Some(COMMIT_SHA), &commit_id("@repo/a", COMMIT_SHA)),
+        ),
+        (
+            "corpus marker",
+            commit_properties(Some("@corpus/a"), Some(COMMIT_SHA), &commit_id("@corpus/a", COMMIT_SHA)),
+        ),
+    ];
+    for (name, properties) in cases {
+        let mut stack = build_unaudited_stack();
+        let id = match properties.get("canonical_id") {
+            Some(Value::String(id)) => id.to_string(),
+            _ => unreachable!(),
+        };
+        write_on(&mut stack, WritePath::Insert, properties).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(source_of(&stack, &id), None, "{name}");
+    }
+}
+
+/// Catches a forged key that rides a rewrite. The stack sets the derived value, or removes a key it does not derive.
+#[test]
+fn a_write_replaces_a_carried_source_with_the_derived_one_or_removes_it() {
+    let stack = build_unaudited_stack();
+    let id = commit_id("a", COMMIT_SHA);
+    let mut properties = commit_properties(Some("a"), Some(COMMIT_SHA), &id);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/forged".into()));
+    stack.insert_node("private", "Memory", properties, "actor").unwrap();
+    assert_eq!(source_of(&stack, &id), Some(Value::String("@repo/a".into())));
+
+    let short_id = commit_id("a", "abc1234");
+    let mut properties = commit_properties(Some("a"), Some("abc1234"), &short_id);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/forged".into()));
+    stack.insert_node("private", "Memory", properties, "actor").unwrap();
+    assert_eq!(source_of(&stack, &short_id), None);
+}
+
+fn upsert_changed(
+    stack: &mut LayerStack,
+    transactional: bool,
+    properties: HashMap<String, Value>,
+) -> Result<elastane_engine::UpsertOutcome, Box<elastane_engine::Error>> {
+    let mut properties = properties;
+    properties.insert("name".to_owned(), Value::String("changed".into()));
+    if transactional {
+        let write = stack.begin_write("private").unwrap();
+        let (_, outcome) = write.upsert_node("private", "Memory", properties, &[], "actor")?;
+        write.finish().unwrap();
+        Ok(outcome)
+    } else {
+        let (_, outcome) = stack.upsert_node("private", "Memory", properties, &[], "actor")?;
+        Ok(outcome)
+    }
+}
+
+fn raw_forged_commit(stack: &LayerStack, id: &str, repository: &str, sha: &str) {
+    let mut properties = commit_properties(Some(repository), Some(sha), id);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/forged".into()));
+    raw_unstamped_commit(stack, properties);
+}
+
+/// Catches the replace branch of an upsert, direct and in a transaction, that carries a stored forged source over to
+/// the new copy, or that writes a commit the create paths would refuse.
+#[test]
+fn an_upsert_that_replaces_a_commit_restamps_it_or_refuses_it_on_both_paths() {
+    for transactional in [false, true] {
+        let mut stack = if transactional {
+            build_stack()
+        } else {
+            build_unaudited_stack()
+        };
+
+        let id = commit_id("a", COMMIT_SHA);
+        raw_forged_commit(&stack, &id, "a", COMMIT_SHA);
+        let outcome = upsert_changed(
+            &mut stack,
+            transactional,
+            commit_properties(Some("a"), Some(COMMIT_SHA), &id),
+        );
+        assert_eq!(outcome.unwrap(), elastane_engine::UpsertOutcome::Updated);
+        assert_eq!(
+            source_of(&stack, &id),
+            Some(Value::String("@repo/a".into())),
+            "{transactional}"
+        );
+
+        let short_id = commit_id("a", "abc1234");
+        raw_forged_commit(&stack, &short_id, "a", "abc1234");
+        let outcome = upsert_changed(
+            &mut stack,
+            transactional,
+            commit_properties(Some("a"), Some("abc1234"), &short_id),
+        );
+        assert_eq!(outcome.unwrap(), elastane_engine::UpsertOutcome::Updated);
+        assert_eq!(source_of(&stack, &short_id), None, "{transactional}");
+
+        let web_id = commit_id("web", COMMIT_SHA);
+        raw_forged_commit(&stack, &web_id, "web", COMMIT_SHA);
+        let error = *upsert_changed(
+            &mut stack,
+            transactional,
+            commit_properties(Some("api"), Some(COMMIT_SHA), &web_id),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, elastane_engine::Error::CommitSourceMismatch(_)),
+            "{error}"
+        );
+        assert_eq!(
+            live_property(&stack, "private", &web_id, "name"),
+            Some(Value::String("fact".into())),
+            "a refused replace leaves the stored commit as it was"
+        );
+    }
+}
+
+/// The three copies of one origin commit that the copy rule treats differently, as raw nodes in `private`.
+fn raw_copy_origins(stack: &LayerStack) -> [(String, &'static str); 3] {
+    let stamped = commit_id("a", COMMIT_SHA);
+    let mut properties = commit_properties(Some("a"), Some(COMMIT_SHA), &stamped);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/a".into()));
+    raw_unstamped_commit(stack, properties);
+
+    let unstamped_sha = "d".repeat(40);
+    let unstamped = commit_id("a", &unstamped_sha);
+    raw_unstamped_commit(stack, commit_properties(Some("a"), Some(&unstamped_sha), &unstamped));
+
+    let forged_sha = "c".repeat(40);
+    let forged = commit_id("a", &forged_sha);
+    let mut properties = commit_properties(Some("b"), Some(&forged_sha), &forged);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/b".into()));
+    raw_unstamped_commit(stack, properties);
+
+    [
+        (stamped, "stamped origin"),
+        (unstamped, "unstamped origin"),
+        (forged, "forged value on a copy that derives nothing"),
+    ]
+}
+
+fn copied_source(stack: &LayerStack, id: &str) -> Option<Value> {
+    live_property(stack, "shared", id, "_coord_source")
+}
+
+/// Catches a promote that carries its origin's source as it found it. A stamped origin gives the same value, an
+/// unstamped origin gains one, and a forged value is dropped and counted. No copy is refused.
+#[test]
+fn promote_re_derives_the_source_of_a_commit_copy_and_counts_what_it_discards() {
+    let mut stack = build_stack();
+    let [stamped, unstamped, forged] = raw_copy_origins(&stack).map(|(id, _)| id);
+
+    let kept = stack.promote(&stamped, "private", "shared", "alice").unwrap();
+    assert_eq!(copied_source(&stack, &stamped), Some(Value::String("@repo/a".into())));
+    assert_eq!(kept.discarded_commit_sources, 0);
+
+    let gained = stack.promote(&unstamped, "private", "shared", "alice").unwrap();
+    assert_eq!(copied_source(&stack, &unstamped), Some(Value::String("@repo/a".into())));
+    assert_eq!(gained.discarded_commit_sources, 0);
+
+    let dropped = stack.promote(&forged, "private", "shared", "alice").unwrap();
+    assert_eq!(copied_source(&stack, &forged), None);
+    assert_eq!(dropped.discarded_commit_sources, 1);
+}
+
+/// Catches an import, which `/memory/import` and sync-style copies share, that stores a carried source unchecked. A
+/// source the copy derives differently is replaced and counted.
+#[test]
+fn import_re_derives_the_source_of_a_commit_copy_and_counts_what_it_discards() {
+    let mut stack = build_stack();
+    let [stamped, unstamped, forged] = raw_copy_origins(&stack).map(|(id, _)| id);
+    let replaced_sha = "b".repeat(40);
+    let replaced = commit_id("a", &replaced_sha);
+    let mut properties = commit_properties(Some("a"), Some(&replaced_sha), &replaced);
+    properties.insert("_coord_source".to_owned(), Value::String("@repo/other".into()));
+    raw_unstamped_commit(&stack, properties);
+
+    let results = in_transaction(&mut stack, "shared", |write| {
+        [&stamped, &unstamped, &forged, &replaced].map(|id| {
+            let subgraph = write.get_layer("private").unwrap().export_subgraph(id).unwrap();
+            write
+                .import_subgraph_recorded("shared", &subgraph, &elastane_core::ImportMetadata::empty(), "alice")
+                .unwrap()
+        })
+    });
+
+    let counts: Vec<usize> = results.iter().map(|r| r.discarded_commit_sources).collect();
+    assert_eq!(counts, [0, 0, 1, 1]);
+    assert_eq!(copied_source(&stack, &stamped), Some(Value::String("@repo/a".into())));
+    assert_eq!(copied_source(&stack, &unstamped), Some(Value::String("@repo/a".into())));
+    assert_eq!(copied_source(&stack, &forged), None);
+    assert_eq!(copied_source(&stack, &replaced), Some(Value::String("@repo/a".into())));
+}
+
+/// Catches a dry run that predicts a write the real run would refuse.
+#[test]
+fn the_dry_run_predicts_the_refusal_and_the_outcome_of_the_real_write() {
+    let stack = build_unaudited_stack();
+    let id = commit_id("a", COMMIT_SHA);
+    let bad = commit_properties(Some("b"), Some(COMMIT_SHA), &id);
+    let error = stack.predict_upsert_outcome("private", &bad, &[]).unwrap_err();
+    assert!(
+        matches!(error, elastane_engine::Error::CommitSourceMismatch(_)),
+        "{error}"
+    );
+
+    let good = commit_properties(Some("a"), Some(COMMIT_SHA), &id);
+    let (_, predicted) = stack.predict_upsert_outcome("private", &good, &[]).unwrap();
+    let (_, written) = stack
+        .upsert_node("private", "Memory", good.clone(), &[], "actor")
+        .unwrap();
+    assert_eq!(predicted, written);
+
+    let (_, predicted) = stack.predict_upsert_outcome("private", &good, &[]).unwrap();
+    assert_eq!(predicted, elastane_engine::UpsertOutcome::Unchanged);
+}
+
+/// Catches a diff that reads a missing `_coord_source` as a content change, which would rewrite every resent commit
+/// and risk its vector.
+#[test]
+fn a_resend_that_differs_only_in_the_source_is_unchanged_on_every_caller() {
+    let existing = commit_properties(Some("a"), Some(COMMIT_SHA), &commit_id("a", COMMIT_SHA));
+    let mut incoming = existing.clone();
+    incoming.insert("_coord_source".to_owned(), Value::String("@repo/a".into()));
+    assert!(elastane_engine::diff_properties_match(&existing, &incoming, &[]));
+    assert!(elastane_engine::diff_properties_match(&incoming, &existing, &[]));
+}
+
+fn raw_unstamped_commit(stack: &LayerStack, properties: HashMap<String, Value>) {
+    stack
+        .get_layer("private")
+        .unwrap()
+        .insert_node("Memory", properties)
+        .unwrap();
+}
+
+/// Catches a resend that rewrites the node, drops its vector, stamps a synced copy, or records an Update for a value
+/// that did not change.
+#[test]
+fn a_resend_gains_the_source_without_a_rewrite_and_a_synced_copy_is_skipped() {
+    let mut stack = build_stack();
+    let id = commit_id("a", COMMIT_SHA);
+    let mut native = commit_properties(Some("a"), Some(COMMIT_SHA), &id);
+    native.insert("embedding".to_owned(), Value::from(&[1.0_f32, 0.0][..]));
+    raw_unstamped_commit(&stack, native);
+
+    let synced_sha = "f".repeat(40);
+    let synced_id = commit_id("a", &synced_sha);
+    let mut synced = commit_properties(Some("a"), Some(&synced_sha), &synced_id);
+    synced.insert(
+        "_provenance_sync_source_instance".to_owned(),
+        Value::String("origin".into()),
+    );
+    raw_unstamped_commit(&stack, synced);
+
+    let before = live_property(&stack, "private", &id, "embedding");
+    assert!(before.is_some());
+    let write = stack.begin_write("private").unwrap();
+    assert!(write.stamp_commit_source("private", &id, "actor").unwrap());
+    assert!(
+        !write.stamp_commit_source("private", &id, "actor").unwrap(),
+        "idempotent"
+    );
+    assert!(!write.stamp_commit_source("private", &synced_id, "actor").unwrap());
+    assert!(!write.stamp_commit_source("private", "wiki:page:x:y", "actor").unwrap());
+    write.finish().unwrap();
+
+    assert_eq!(source_of(&stack, &id), Some(Value::String("@repo/a".into())));
+    assert_eq!(live_property(&stack, "private", &id, "embedding"), before);
+    assert_eq!(source_of(&stack, &synced_id), None);
+
+    let timeline = stack_timeline(&stack);
+    assert_eq!(actions(&timeline, &id), [ChangeAction::Update]);
+    assert!(actions(&timeline, &synced_id).is_empty());
+}
+
+/// Catches a stamp that leaves a stored key the node does not derive.
+#[test]
+fn stamping_a_stored_commit_corrects_or_removes_a_key_its_values_do_not_derive() {
+    let mut stack = build_stack();
+    let id = commit_id("a", COMMIT_SHA);
+    let mut wrong = commit_properties(Some("a"), Some(COMMIT_SHA), &id);
+    wrong.insert("_coord_source".to_owned(), Value::String("@repo/forged".into()));
+    raw_unstamped_commit(&stack, wrong);
+
+    let other_sha = "e".repeat(40);
+    let mismatched = commit_id("a", &other_sha);
+    let mut forged = commit_properties(Some("b"), Some(&other_sha), &mismatched);
+    forged.insert("_coord_source".to_owned(), Value::String("@repo/b".into()));
+    raw_unstamped_commit(&stack, forged);
+
+    let write = stack.begin_write("private").unwrap();
+    assert!(write.stamp_commit_source("private", &id, "actor").unwrap());
+    assert!(write.stamp_commit_source("private", &mismatched, "actor").unwrap());
+    write.finish().unwrap();
+
+    assert_eq!(source_of(&stack, &id), Some(Value::String("@repo/a".into())));
+    assert_eq!(source_of(&stack, &mismatched), None);
+}

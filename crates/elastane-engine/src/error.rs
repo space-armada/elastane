@@ -457,6 +457,11 @@ pub enum Error {
         target_layer: String,
     },
 
+    /// A commit write was refused because the commit's `repository` and `commit_sha` do not rebuild the ID it is
+    /// stored under. A stamp copied from `repository` would then label the commit as another repo's.
+    #[error("write refused: {0}")]
+    CommitSourceMismatch(elastane_core::CommitSourceMismatch),
+
     /// An internalization was refused because the source copy is a binding decree
     /// and the target layer is lower authority. No contradicting copy is created.
     #[error(
