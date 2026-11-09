@@ -106,8 +106,11 @@ pub struct SyncReport {
     pub edges_imported: usize,
     pub dropped_edges: Vec<(String, String)>,
     /// Commit copies whose carried `_coord_source` the run did not keep, because it was dropped or replaced by the value
-    /// the copy's own properties derive. A remote target does not report its count, so it is not in this one.
+    /// the copy's own properties derive. A remote target that did not report its count adds nothing here.
     pub discarded_commit_sources: usize,
+    /// Whether a remote target imported nodes without reporting its count, which makes the count above a floor. An
+    /// older server reports none.
+    pub discarded_commit_sources_unreported: bool,
     /// Page-owned nodes the run left alone because the source copy holds a binding decree. The target's copy is
     /// untouched. See [`PAGE_DECREE_SKIP_REMEDY`].
     pub page_decrees_skipped: Vec<String>,
@@ -232,14 +235,14 @@ trait SyncPeer {
     fn latest_layer_entry_id(&mut self, layer: &LayerId) -> Result<Option<u64>>;
     fn query_layer_after_entry_id(&mut self, layer: &LayerId, after_entry_id: u64) -> Result<Vec<ChangelogEntry>>;
     /// Imports the nodes and returns how many commit copies discarded a carried source, by dropping or replacing it. A
-    /// peer that cannot tell returns 0.
+    /// peer that cannot tell returns `None`, which is not the same as zero.
     fn import_nodes(
         &mut self,
         layer: &LayerId,
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         actor: &str,
-    ) -> Result<usize>;
+    ) -> Result<Option<usize>>;
     fn complete_edges(
         &mut self,
         layer: &LayerId,
@@ -372,7 +375,7 @@ impl SyncPeer for LocalSyncPeer {
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         actor: &str,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
         // The source may hold an earlier-rule fingerprint. Convert each subgraph as received, before the layer
         // rewrites anything. The client skips a refused node before it gets here. A caller that did not is refused,
         // not trusted. Every node is checked before the first write, so a refusal leaves the layer as it was.
@@ -405,7 +408,7 @@ impl SyncPeer for LocalSyncPeer {
                 Ok(())
             },
         )?;
-        Ok(discarded_commit_sources)
+        Ok(Some(discarded_commit_sources))
     }
 
     fn complete_edges(
@@ -658,7 +661,9 @@ impl SyncPeer for RemoteSyncPeer {
         imports: &[NodeImport<'_>],
         metadata: &ImportMetadata,
         _: &str,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
+        // One reply without the count makes the whole total unknown. A partial sum would read as a real count.
+        let mut discarded = Some(0);
         for import in imports {
             if import.overwrite {
                 let _: RemovedNodeResponse = self.post(
@@ -669,7 +674,7 @@ impl SyncPeer for RemoteSyncPeer {
                     },
                 )?;
             }
-            let _: AckResponse = self.post(
+            let reply: elastane_protocol::SyncImportResponse = self.post(
                 "sync/import-subgraph",
                 &elastane_protocol::SyncImportRequest {
                     layer_id: layer.clone(),
@@ -678,9 +683,11 @@ impl SyncPeer for RemoteSyncPeer {
                     copy_incoming_edges: true,
                 },
             )?;
+            discarded = discarded
+                .zip(reply.discarded_commit_sources)
+                .map(|(total, count)| total + count);
         }
-        // The import response carries no count, so a remote target's drops go unreported here.
-        Ok(0)
+        Ok(discarded)
     }
 
     fn complete_edges(
@@ -1165,7 +1172,10 @@ fn import_candidates(
             overwrite: candidate.overwrite_target,
         })
         .collect();
-    report.discarded_commit_sources += target.import_nodes(target_layer, &imports, write.metadata, write.actor)?;
+    match target.import_nodes(target_layer, &imports, write.metadata, write.actor)? {
+        Some(discarded) => report.discarded_commit_sources += discarded,
+        None => report.discarded_commit_sources_unreported = true,
+    }
     report.overwritten += candidates.iter().filter(|c| c.overwrite_target).count();
     report.imported += candidates.len();
 
@@ -1438,8 +1448,14 @@ mod tests {
         fn query_layer_after_entry_id(&mut self, _: &LayerId, after: u64) -> Result<Vec<ChangelogEntry>> {
             Ok(self.entries.iter().filter(|e| e.id > after).cloned().collect())
         }
-        fn import_nodes(&mut self, _: &LayerId, _: &[NodeImport<'_>], _: &ImportMetadata, _: &str) -> Result<usize> {
-            Ok(0)
+        fn import_nodes(
+            &mut self,
+            _: &LayerId,
+            _: &[NodeImport<'_>],
+            _: &ImportMetadata,
+            _: &str,
+        ) -> Result<Option<usize>> {
+            Ok(Some(0))
         }
         fn complete_edges(
             &mut self,
@@ -1608,5 +1624,81 @@ mod tests {
         let cursor = target.cursor.unwrap();
         assert_eq!(cursor.last_entry_id, 1);
         assert_eq!(cursor.last_timestamp_ms, 100);
+    }
+
+    /// Serves `replies` to consecutive POSTs on a loopback port and returns its base URL. The server stands in for an
+    /// external peer, whose reply shape is the contract under test.
+    fn serve_replies(replies: Vec<&'static str>) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut received = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let body_start = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0, "the client closed before it finished its request headers");
+                    received.extend_from_slice(&buffer[..read]);
+                    if let Some(at) = received.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break at + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&received[..body_start]).to_lowercase();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                while received.len() < body_start + length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0, "the client closed before it finished its request body");
+                    received.extend_from_slice(&buffer[..read]);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        base
+    }
+
+    fn one_import(subgraph: &Subgraph) -> Vec<NodeImport<'_>> {
+        vec![NodeImport {
+            subgraph,
+            overwrite: false,
+        }]
+    }
+
+    /// Catches a remote target whose count is lost or invented. A reply with the count adds it up. A reply from a server
+    /// that predates the count makes the total unknown, never zero.
+    #[test]
+    fn a_remote_target_reports_the_count_it_was_sent_and_none_when_the_server_predates_it() {
+        let subgraph = Subgraph {
+            canonical_id: "n-1".into(),
+            label: "Concept".into(),
+            properties: HashMap::new(),
+            edges: Vec::new(),
+        };
+        let layer = LayerId::new("shared").unwrap();
+        let metadata = sync_import_metadata("source", LayerId::new("alice").unwrap(), Some("rule".into()));
+
+        let base = serve_replies(vec![r#"{"ok":true,"discarded_commit_sources":2}"#]);
+        let mut peer = RemoteSyncPeer::new(&base, None).unwrap();
+        let counted = peer
+            .import_nodes(&layer, &one_import(&subgraph), &metadata, "sync:rule")
+            .unwrap();
+        assert_eq!(counted, Some(2));
+
+        let base = serve_replies(vec![r#"{"ok":true}"#]);
+        let mut peer = RemoteSyncPeer::new(&base, None).unwrap();
+        let old = peer
+            .import_nodes(&layer, &one_import(&subgraph), &metadata, "sync:rule")
+            .unwrap();
+        assert_eq!(old, None);
     }
 }

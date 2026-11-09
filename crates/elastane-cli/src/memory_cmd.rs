@@ -1921,9 +1921,19 @@ async fn cmd_import(
         OutputFormat::Table => {
             println!("ID:    {}", response.canonical_id);
             println!("Layer: {}", response.layer_id.as_str());
+            println!(
+                "Commit source keys discarded: {}",
+                discarded_count_text(response.discarded_commit_sources)
+            );
         }
     }
     Ok(())
+}
+
+/// The count of discarded commit source keys as the operator reads it. A server that predates the count sends none,
+/// and that is not zero.
+fn discarded_count_text(count: Option<usize>) -> String {
+    count.map_or_else(|| "not reported".to_owned(), |count| count.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,6 +2014,15 @@ mod tests {
 
     use super::*;
     use crate::{Cli, Command};
+
+    /// Catches an import summary that prints an absent count as zero, which would tell the operator that an older
+    /// server dropped nothing.
+    #[test]
+    fn a_missing_discard_count_reads_as_not_reported_and_never_as_zero() {
+        assert_eq!(discarded_count_text(None), "not reported");
+        assert_eq!(discarded_count_text(Some(0)), "0");
+        assert_eq!(discarded_count_text(Some(3)), "3");
+    }
 
     fn memory_action(args: &[&str]) -> MemoryAction {
         let mut argv = vec!["elastane", "memory"];

@@ -149,8 +149,9 @@ pub(crate) fn announce_earlier_identities(source: &str, earlier: &[String]) {
         eprintln!(
             "note: this history was ingested before as `{old}`, and `{source}` is new in this layer. Nothing was \
              retired, and the pages of `{old}` stay live. If that source was renamed, retire its old pages with \
-             `elastane retire source --layer <layer> '{old}'` on the database's host. A source retire never matches \
-             commit nodes (`ingest:commit:`). Retire those with `elastane retire ids`"
+             `elastane retire source --layer <layer> '{old}'` on the database's host. That retires the commits \
+             (`ingest:commit:`) whose stored source is `{old}`, with the pages. A commit with no source key yet needs \
+             `elastane db backfill-commit-sources` first. A commit that derives no source needs `elastane retire ids`"
         );
     }
 }

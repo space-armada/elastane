@@ -287,6 +287,34 @@ fn a_chunk_without_coordinates_keeps_its_page_live() {
     );
 }
 
+/// Catches a presence scan that groups a commit by its source key. A commit has no page key, so it must never become
+/// a page the listings judged absent, nor make a refusal, even when its source names a listed one.
+#[test]
+fn a_commit_carrying_a_source_never_enters_the_presence_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = corpus_with_one_deletion(dir.path());
+    {
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+        let mut props = HashMap::new();
+        props.insert(
+            "canonical_id".to_owned(),
+            Value::String(format!("ingest:commit:{CORPUS}:{}", "0".repeat(40)).into()),
+        );
+        props.insert("_coord_source".to_owned(), Value::String(CORPUS.into()));
+        props.insert("last_ingested_at".to_owned(), Value::Int64(10));
+        layer.insert_node_at("Memory", props, Some(10)).unwrap();
+    }
+
+    let result = scan(&manager, &[]);
+
+    assert_eq!(flagged_paths(&result), vec!["a.md".to_string()]);
+    assert_eq!(result.presence_page_count, 1);
+    assert_eq!(result.presence_candidates.len(), 2, "only the dropped page's chunks");
+    assert!(result.presence_refusals.is_empty());
+    assert!(result.candidates.is_empty());
+}
+
 #[test]
 fn a_synced_copy_is_never_flagged() {
     let dir = tempfile::tempdir().unwrap();

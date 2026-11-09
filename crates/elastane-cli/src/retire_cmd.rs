@@ -80,11 +80,14 @@ pub(crate) enum RetireAction {
         ids: Vec<String>,
     },
 
-    /// Retire every ingested chunk of one source in a layer. Local only.
+    /// Retire every ingested chunk and every commit of one source in a layer. Local only.
     ///
     /// The source is named as `--force-source` names it: `@repo/github.com/org/web`, `@corpus/wiki` or
     /// `confluence:ENG`. Previews unless `--confirm` is passed. A source that is more than a tenth of the layer needs
-    /// `--force`. Chunks with no source coordinates and `ingest:commit:` nodes are not retired. Retire them by ID.
+    /// `--force`. Chunks with no source coordinates are not retired. A commit retires only when its stored source
+    /// matches the one its own repository and SHA give. A commit under an older repository normalization retires under
+    /// its old source. Commits with no key or a wrong one are counted, and `elastane db backfill-commit-sources`
+    /// fixes them. Commits that derive no source are counted too. Retire them by ID.
     Source {
         /// Database directory path (local escape hatch; conflicts with --instance).
         #[arg(long, conflicts_with = "instance")]
@@ -271,8 +274,11 @@ async fn retire_remote(
         matched_ids: response.matched_ids,
         retired: response.retired_count as u64,
         already_retired: response.already_retired_count as u64,
+        matched_commits: 0,
         without_coordinates: 0,
-        commit_nodes: 0,
+        commits_disagreeing: 0,
+        commits_awaiting_backfill: 0,
+        commits_unmatched: 0,
     };
     print_report(&described, &report, &response.actor);
     Ok(())
@@ -288,15 +294,24 @@ fn describe(target: &RetireTarget<'_>) -> String {
 
 fn print_report(described: &str, report: &RetireReport, actor: &str) {
     let layer = report.layer_id.as_str();
+    let split = if report.matched_commits > 0 {
+        format!(
+            " ({} doc chunk(s) and {} commit(s))",
+            report.matched_chunks(),
+            report.matched_commits
+        )
+    } else {
+        String::new()
+    };
     if report.applied {
         println!(
-            "Layer {layer}: retired {} node(s) of {described} as {actor}, {} already retired.",
+            "Layer {layer}: retired {} node(s) of {described}{split} as {actor}, {} already retired.",
             report.retired, report.already_retired
         );
         println!("{}", UNDO_HINT.replace("<layer>", layer));
     } else {
         println!(
-            "Layer {layer}: would retire {} node(s) of {described}. Pass --confirm to retire.",
+            "Layer {layer}: would retire {} node(s) of {described}{split}. Pass --confirm to retire.",
             report.matched_ids.len()
         );
         for id in report.matched_ids.iter().take(PREVIEW_LIST_BOUND) {
@@ -313,11 +328,33 @@ fn print_report(described: &str, report: &RetireReport, actor: &str) {
             report.without_coordinates
         );
     }
-    if report.commit_nodes > 0 {
+    if report.commits_disagreeing > 0 {
         println!(
-            "{} `ingest:commit:` node(s) in layer {layer} are never matched by a source retire. Retire them by ID with \
-             `elastane retire ids`.",
-            report.commit_nodes
+            "{} commit(s) of this source in layer {layer} store a source key that their own repository and SHA do not \
+             give, so a source retire did not match them. Run `elastane db backfill-commit-sources` on the database's \
+             host to correct the key, then retire again.",
+            report.commits_disagreeing
+        );
+    }
+    if report.commits_awaiting_backfill > 0 {
+        println!(
+            "{} commit(s) of this source in layer {layer} hold no source key yet, so a source retire did not match \
+             them. Run `elastane db backfill-commit-sources` on the database's host to stamp them, then retire again.",
+            report.commits_awaiting_backfill
+        );
+    }
+    if report.commits_unmatched > 0 {
+        println!(
+            "{} `ingest:commit:` node(s) in layer {layer} derive no source, so no source retire can attribute them. \
+             They have no full SHA, or their repository and SHA do not rebuild their ID, or their repository is \
+             unusable, or they are synced copies without a matching key. Retire them by ID with `elastane retire ids`.",
+            report.commits_unmatched
+        );
+    }
+    if report.matched_commits > 0 {
+        println!(
+            "A commit retires under the source its own repository gave when it was ingested. A commit ingested under \
+             an older repository normalization retires under that old source, not under this one."
         );
     }
 }

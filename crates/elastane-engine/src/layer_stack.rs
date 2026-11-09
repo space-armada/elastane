@@ -4590,7 +4590,7 @@ const SYNC_SOURCE_KEYS: &[&str] = &[
 ];
 
 /// Whether a node carries any sync source stamp, which makes it a copy of another database's node.
-pub(crate) fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
+pub fn carries_sync_source(properties: &HashMap<String, Value>) -> bool {
     SYNC_SOURCE_KEYS
         .iter()
         .any(|key| properties.get(*key).is_some_and(|value| !matches!(value, Value::Null)))

@@ -11,7 +11,8 @@ pub const PAGE_ID_PREFIX: &str = "page:";
 /// Static prefix of ingested nodes.
 pub const INGEST_ID_PREFIX: &str = "ingest:";
 
-/// Static prefix of commit nodes. A source retire leaves them alone: commit ingest records no source coordinates.
+/// Static prefix of commit nodes. The layer stack stamps each with the source its own `repository` gives, and a source
+/// retire matches commits on that stamp.
 pub const COMMIT_CANONICAL_ID_PREFIX: &str = "ingest:commit:";
 
 /// The ID prefixes a caller may not choose through the `canonical_id` field.

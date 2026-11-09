@@ -5523,7 +5523,7 @@ async fn import_subgraph(
     headers: HeaderMap,
     auth_user: Option<axum::Extension<AuthenticatedUser>>,
     Json(mut request): Json<elastane_protocol::SyncImportRequest>,
-) -> ApiResult<AckResponse> {
+) -> ApiResult<elastane_protocol::SyncImportResponse> {
     // Authorize and load any allowlist records before scanning, so the
     // manager lock does not span the (potentially off-thread) scan loop.
     // Allowlist records are pulled even when the scan is disabled is
@@ -5625,7 +5625,7 @@ async fn import_subgraph(
         ));
     }
     let transaction = stack.begin_write(request.layer_id.as_str()).map_err(map_error)?;
-    transaction
+    let imported = transaction
         .import_sync_copy(
             request.layer_id.as_str(),
             &request.subgraph,
@@ -5646,7 +5646,10 @@ async fn import_subgraph(
         request.subgraph.canonical_id.as_str(),
         &actor,
     );
-    Ok(Json(AckResponse { ok: true }))
+    Ok(Json(elastane_protocol::SyncImportResponse {
+        ok: true,
+        discarded_commit_sources: Some(imported.discarded_commit_sources),
+    }))
 }
 
 async fn insert_edge(
@@ -9711,12 +9714,16 @@ async fn memory_import(
 
     let canonical_id = request.subgraph.canonical_id.clone();
     let transaction = stack.begin_write(layer_id.as_str()).map_err(map_error)?;
-    transaction
+    let imported = transaction
         .import_subgraph_recorded(layer_id.as_str(), &request.subgraph, &ImportMetadata::empty(), &actor)
         .map_err(map_error)?;
     transaction.finish().map_err(map_error)?;
 
-    Ok(Json(MemoryImportResponse { canonical_id, layer_id }))
+    Ok(Json(MemoryImportResponse {
+        canonical_id,
+        layer_id,
+        discarded_commit_sources: Some(imported.discarded_commit_sources),
+    }))
 }
 
 /// Persists extracted entities/relations and links facts to entities.

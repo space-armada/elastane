@@ -4211,7 +4211,8 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             deleted: usize,
             edges_imported: usize,
             dropped_edges: Vec<DroppedEdge<'a>>,
-            discarded_commit_sources: usize,
+            /// Null when the target did not report the count, which is not the same as zero.
+            discarded_commit_sources: Option<usize>,
             dry_run: bool,
             removal_cap: Option<usize>,
             exceeds_removal_cap: bool,
@@ -4242,7 +4243,8 @@ fn cmd_sync(options: &SyncOptions, json: bool, run: SyncRunOptions) -> CliResult
             deleted: report.deleted,
             edges_imported: report.edges_imported,
             dropped_edges,
-            discarded_commit_sources: report.discarded_commit_sources,
+            discarded_commit_sources: (!report.discarded_commit_sources_unreported)
+                .then_some(report.discarded_commit_sources),
             dry_run: report.dry_run,
             removal_cap: report.removal_cap,
             exceeds_removal_cap: report.exceeds_removal_cap,
@@ -4310,7 +4312,12 @@ fn print_sync_changes(prefix: &str, report: &elastane_engine::SyncReport) {
 /// Says how many commit copies did not keep the source they arrived with. The target derives a commit's source from the
 /// copy's own repository and SHA, so a carried value that disagrees is dropped or replaced.
 fn print_discarded_commit_sources(prefix: &str, report: &elastane_engine::SyncReport) {
-    if report.discarded_commit_sources > 0 {
+    if report.discarded_commit_sources_unreported {
+        println!(
+            "{prefix}Commit copies that arrived with a source the target did not keep: not reported. The target server \
+             predates the count."
+        );
+    } else if report.discarded_commit_sources > 0 {
         println!(
             "{prefix}{} commit copy(ies) arrived with a source their own repository and SHA do not give, and the target did not keep it.",
             report.discarded_commit_sources

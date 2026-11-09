@@ -130,6 +130,11 @@ internalize, materialize and rematerialize, crossref, enrich-docs, the duplicate
 dedups. `memory import` records one entry for the root node. It is a create, or an update when the layer already holds
 a live copy.
 
+The commit source backfill records under the fixed actor `backfill:commit-source`. Each source key it sets, corrects or
+removes on a native commit is a fed update. It records nothing for a commit that already holds the key it derives, and it
+leaves a synced copy alone. The marker that records a finished pass is a sentinel write on the layer, and it is exempt
+like the fingerprint rule marker. See [`db backfill-commit-sources`](../reference.md#elastane-db-backfill-commit-sources).
+
 An edge write is recorded as an update to its source node. The entry holds the node's properties, not the edge. Sync
 then exports the node with its current outgoing edges. This covers `MENTIONS`, `RELATES_TO`, provenance links,
 crossref references and the re-anchoring of edges in a merge. A write that changes no edge records nothing.
@@ -150,8 +155,8 @@ These writes are not recorded.
 - The keys the server recomputes: `last_ingested_at`, `embedding_config_id` and the `secret_scan_*` keys. The ingest
   touch of `last_ingested_at` goes through a method that refuses any other key.
 - Vector values. `db reembed`, resolution embeddings and the embedding config stamp write on an unaudited stack.
-- Certification fingerprint rewrites and rule markers. Fingerprint conversion runs on the raw database handle when a
-  database opens.
+- Certification fingerprint rewrites and rule markers, and the commit source backfill's marker. Fingerprint conversion
+  runs on the raw database handle when a database opens.
 - An edge rewrite whose source has no live copy. A merge re-anchors the edges of facts that an operator has already
   retired, and nothing a reader or a sync target sees changes. A reader that bypasses the retired filter, such as a
   provenance trace, sees the rewrite and finds no entry for it.

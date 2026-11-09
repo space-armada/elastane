@@ -10,13 +10,15 @@
 //! Wiki pages are not retired here. `page_delete` removes a whole wiki page with version checks, and `db gc revive`
 //! refuses wiki pages, so a retire would leave no undo.
 
+use std::collections::HashMap;
+
 use grafeo::Value;
 
 use elastane_core::{
     COMMIT_CANONICAL_ID_PREFIX, COORDINATE_SOURCE_KEY, DOC_CANONICAL_ID_PREFIX, INGEST_ID_PREFIX, Layer, LayerId,
-    PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, parse_section_id,
+    PAGE_ID_PREFIX, PageNamespace, WIKI_PAGE_ID_PREFIX, derive_commit_source, parse_section_id,
 };
-use elastane_engine::{LayerStack, gc};
+use elastane_engine::{LayerStack, carries_sync_source, gc};
 
 use crate::page_service;
 
@@ -42,7 +44,7 @@ pub(crate) enum RetireTarget<'a> {
     Page(&'a str),
     /// Single ingested nodes, by canonical ID.
     Ids(&'a [String]),
-    /// Every ingested chunk of one source, by the printed form `--force-source` takes.
+    /// Every ingested chunk and every commit of one source, by the printed form `--force-source` takes.
     Source(&'a str),
 }
 
@@ -60,16 +62,31 @@ pub(crate) struct RetireOptions {
 pub(crate) struct RetireReport {
     pub layer_id: LayerId,
     pub applied: bool,
-    /// The live nodes the target names, sorted.
+    /// The live nodes the target names, sorted. A source retire lists doc chunks and commits together.
     pub matched_ids: Vec<String>,
+    /// How many of `matched_ids` are `ingest:commit:` nodes. Only a source retire matches any.
+    pub matched_commits: usize,
     pub retired: u64,
     pub already_retired: u64,
     /// Ingested document nodes of the layer that carry no source coordinates. A source retire cannot attribute them.
     /// Only a source retire counts them.
     pub without_coordinates: usize,
-    /// `ingest:commit:` nodes of the layer. A source retire never matches them, whatever they carry, because commit
-    /// ingest writes no source coordinates. Only a source retire counts them.
-    pub commit_nodes: usize,
+    /// Commits of the source whose stored `_coord_source` is not the one their own properties derive. The retire does
+    /// not match them. `elastane db backfill-commit-sources` corrects the key.
+    pub commits_disagreeing: usize,
+    /// Commits of the source that hold no key yet and would match once the backfill stamps them.
+    pub commits_awaiting_backfill: usize,
+    /// Commits of the whole layer that derive no source, so no source retire can attribute them: no full SHA, a
+    /// `repository` and SHA that do not rebuild the ID, an unusable or marker-prefixed `repository`, or a synced copy
+    /// whose key is missing or wrong. `retire ids` is the way to remove them.
+    pub commits_unmatched: usize,
+}
+
+impl RetireReport {
+    /// The doc chunks `matched_ids` holds.
+    pub(crate) fn matched_chunks(&self) -> usize {
+        self.matched_ids.len() - self.matched_commits
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,48 +154,32 @@ pub(crate) fn retire(
         )));
     }
 
-    let (matched_ids, without_coordinates, commit_nodes) = match target {
-        RetireTarget::Page(page_key) => (select_page(layer, layer_id, page_key)?, 0, 0),
-        RetireTarget::Ids(ids) => (select_ids(layer, layer_id, ids)?, 0, 0),
+    let selection = match target {
+        RetireTarget::Page(page_key) => SourceSelection::of_ids(select_page(layer, layer_id, page_key)?),
+        RetireTarget::Ids(ids) => SourceSelection::of_ids(select_ids(layer, layer_id, ids)?),
         RetireTarget::Source(source) => {
             let selection = select_source(layer, layer_id, source)?;
             check_layer_cap(layer, layer_id, source, selection.matched.len(), options.force)?;
-            (selection.matched, selection.without_coordinates, selection.commit_nodes)
+            selection
         }
     };
 
     if let Some(cap) = options.node_cap
-        && matched_ids.len() > cap
+        && selection.matched.len() > cap
     {
         return Err(RetireError::OverCap(format!(
             "the target names {} live nodes in layer `{}`, over the cap of {cap} per call. Retire fewer IDs per call",
-            matched_ids.len(),
+            selection.matched.len(),
             layer_id.as_str()
         )));
     }
 
     if !options.apply {
-        return Ok(RetireReport {
-            layer_id: layer_id.clone(),
-            applied: false,
-            matched_ids,
-            retired: 0,
-            already_retired: 0,
-            without_coordinates,
-            commit_nodes,
-        });
+        return Ok(selection.into_report(layer_id, false, 0, 0));
     }
 
-    let mark = gc::retire_nodes(stack, layer_id, &matched_ids, actor).map_err(|error| retire_failure(&error))?;
-    Ok(RetireReport {
-        layer_id: layer_id.clone(),
-        applied: true,
-        matched_ids,
-        retired: mark.marked,
-        already_retired: mark.already_retired,
-        without_coordinates,
-        commit_nodes,
-    })
+    let mark = gc::retire_nodes(stack, layer_id, &selection.matched, actor).map_err(|error| retire_failure(&error))?;
+    Ok(selection.into_report(layer_id, true, mark.marked, mark.already_retired))
 }
 
 /// A retire failure as the operator reads it. A retire that stopped partway left some nodes retired, and `db gc revive`
@@ -279,24 +280,104 @@ fn select_ids(layer: &dyn Layer, layer_id: &LayerId, ids: &[String]) -> Result<V
     Ok(unique)
 }
 
-/// What a source retire found in a layer.
+/// What a retire found in a layer. Only a source retire fills the counts.
 struct SourceSelection {
-    /// The live ingested document chunks whose `_coord_source` is the source, sorted.
+    /// The live nodes to retire, sorted: the doc chunks whose `_coord_source` is the source, and the commits whose
+    /// stored key is the source and also the one their own properties derive.
     matched: Vec<String>,
+    matched_commits: usize,
     /// Document chunks that carry no source coordinates.
     without_coordinates: usize,
-    /// `ingest:commit:` nodes. They are never matched, so they are counted apart.
-    commit_nodes: usize,
+    commits_disagreeing: usize,
+    commits_awaiting_backfill: usize,
+    commits_unmatched: usize,
+}
+
+impl SourceSelection {
+    fn of_ids(matched: Vec<String>) -> Self {
+        Self {
+            matched,
+            matched_commits: 0,
+            without_coordinates: 0,
+            commits_disagreeing: 0,
+            commits_awaiting_backfill: 0,
+            commits_unmatched: 0,
+        }
+    }
+
+    fn into_report(self, layer_id: &LayerId, applied: bool, retired: u64, already_retired: u64) -> RetireReport {
+        RetireReport {
+            layer_id: layer_id.clone(),
+            applied,
+            matched_ids: self.matched,
+            matched_commits: self.matched_commits,
+            retired,
+            already_retired,
+            without_coordinates: self.without_coordinates,
+            commits_disagreeing: self.commits_disagreeing,
+            commits_awaiting_backfill: self.commits_awaiting_backfill,
+            commits_unmatched: self.commits_unmatched,
+        }
+    }
+}
+
+/// What a source retire does with one commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitFate {
+    /// The stored key is the source, and the commit's own properties derive it too.
+    Matches,
+    /// The commit belongs to another source, or is not this source's concern.
+    Elsewhere,
+    /// The stored key differs from the derived one, and one of the two is the source.
+    Disagrees,
+    /// The commit holds no key, and its own properties derive the source.
+    AwaitsBackfill,
+    /// The commit's own properties derive no source, or it is a synced copy the backfill leaves alone.
+    Unmatched,
+}
+
+/// Decides one commit by the commit-source derivation rule. The stored key is never trusted on its own.
+///
+/// `properties` holds the node's `canonical_id`, `repository`, `commit_sha` and sync stamps. The rule reads those and
+/// parses no ID. A synced copy matches only when its stored key already equals the derived one, since the backfill
+/// does not stamp or correct a synced copy, and naming the backfill for it would send the operator nowhere.
+fn commit_fate(properties: &HashMap<String, Value>, stored: Option<&str>, source: &str) -> CommitFate {
+    let Ok(Some(derived)) = derive_commit_source(properties) else {
+        return CommitFate::Unmatched;
+    };
+
+    if stored == Some(derived.as_str()) {
+        return if derived == source {
+            CommitFate::Matches
+        } else {
+            CommitFate::Elsewhere
+        };
+    }
+    if carries_sync_source(properties) {
+        return CommitFate::Unmatched;
+    }
+    match stored {
+        Some(held) if held == source || derived == source => CommitFate::Disagrees,
+        None if derived == source => CommitFate::AwaitsBackfill,
+        _ => CommitFate::Elsewhere,
+    }
+}
+
+fn text(value: Option<&Value>) -> Option<&str> {
+    match value {
+        Some(Value::String(text)) => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<SourceSelection, RetireError> {
     let rows = layer.execute_query(&format!(
-        "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.{COORDINATE_SOURCE_KEY}"
+        "MATCH (n:Memory) WHERE n.retired_at IS NULL RETURN n.canonical_id, n.{COORDINATE_SOURCE_KEY}, n.repository, \
+         n.commit_sha, n._provenance_sync_source_instance, n._provenance_sync_source_db_id, \
+         n._provenance_sync_source_layer"
     ))?;
 
-    let mut matched = Vec::new();
-    let mut without_coordinates = 0;
-    let mut commit_nodes = 0;
+    let mut selection = SourceSelection::of_ids(Vec::new());
     let mut sources_seen = std::collections::BTreeSet::new();
     for row in rows.rows() {
         let Some(Value::String(id)) = row.first() else {
@@ -305,39 +386,68 @@ fn select_source(layer: &dyn Layer, layer_id: &LayerId, source: &str) -> Result<
         if !id.starts_with(INGEST_ID_PREFIX) {
             continue;
         }
+
         if id.starts_with(COMMIT_CANONICAL_ID_PREFIX) {
-            commit_nodes += 1;
+            let mut properties = HashMap::new();
+            properties.insert("canonical_id".to_owned(), Value::String(id.clone()));
+            for (key, index) in [
+                ("repository", 2),
+                ("commit_sha", 3),
+                ("_provenance_sync_source_instance", 4),
+                ("_provenance_sync_source_db_id", 5),
+                ("_provenance_sync_source_layer", 6),
+            ] {
+                if let Some(value) = row.get(index).filter(|value| !matches!(value, Value::Null)) {
+                    properties.insert(key.to_owned(), value.clone());
+                }
+            }
+            match commit_fate(&properties, text(row.get(1)), source) {
+                CommitFate::Matches => {
+                    selection.matched.push(id.to_string());
+                    selection.matched_commits += 1;
+                }
+                CommitFate::Elsewhere => {}
+                CommitFate::Disagrees => selection.commits_disagreeing += 1,
+                CommitFate::AwaitsBackfill => selection.commits_awaiting_backfill += 1,
+                CommitFate::Unmatched => selection.commits_unmatched += 1,
+            }
             continue;
         }
+
         match row.get(1) {
             Some(Value::String(found)) => {
                 sources_seen.insert(found.to_string());
                 if found.as_str() == source {
-                    matched.push(id.to_string());
+                    selection.matched.push(id.to_string());
                 }
             }
-            _ => without_coordinates += 1,
+            _ => selection.without_coordinates += 1,
         }
     }
 
-    if matched.is_empty() {
+    if selection.matched.is_empty() {
         let known: Vec<String> = sources_seen.iter().take(20).map(|s| format!("`{s}`")).collect();
         let hint = if known.is_empty() {
             "No ingested chunk in the layer carries source coordinates.".to_owned()
         } else {
             format!("Sources in the layer: {}.", known.join(", "))
         };
+        let pending = selection.commits_awaiting_backfill + selection.commits_disagreeing;
+        let backfill = if pending > 0 {
+            format!(
+                " {pending} commit(s) of the source hold no key, or one that their own repository and SHA do not give. \
+                 Run `elastane db backfill-commit-sources` on the database's host, then retry."
+            )
+        } else {
+            String::new()
+        };
         return Err(RetireError::NothingToRetire(format!(
-            "layer `{}` holds no live ingested chunk of source `{source}`. {hint}",
+            "layer `{}` holds no live ingested chunk or commit of source `{source}`. {hint}{backfill}",
             layer_id.as_str()
         )));
     }
-    matched.sort();
-    Ok(SourceSelection {
-        matched,
-        without_coordinates,
-        commit_nodes,
-    })
+    selection.matched.sort();
+    Ok(selection)
 }
 
 /// Holds a source retire to GC's layer cap. A source that is most of a layer needs `force`.
@@ -710,8 +820,73 @@ mod tests {
         assert_eq!(ok.retired, 4);
     }
 
+    const WEB: &str = "github.com/org/web";
+    const API: &str = "github.com/org/api";
+
+    fn sha(n: u32) -> String {
+        format!("{n:040x}")
+    }
+
+    fn commit_id(repository: &str, sha: &str) -> String {
+        format!("ingest:commit:{repository}:{sha}")
+    }
+
+    /// Writes a commit through the stack, so the stack stamps it the way commit ingest does.
+    fn put_commit(stack: &mut LayerStack, repository: &str, sha: &str) -> String {
+        let id = commit_id(repository, sha);
+        let props = HashMap::from([
+            ("canonical_id".to_owned(), s(&id)),
+            ("body".to_owned(), s("a commit")),
+            ("commit_sha".to_owned(), s(sha)),
+            ("repository".to_owned(), s(repository)),
+        ]);
+        let write = stack.begin_write(LAYER).unwrap();
+        write.insert_node(LAYER, "Memory", props, "ingest-commits").unwrap();
+        write.finish().unwrap();
+        id
+    }
+
+    /// Writes a commit straight into the layer, bypassing the stamp. It carries exactly the keys given, which is how an
+    /// old build, a rollback or a forged copy leaves one.
+    fn put_raw_commit(
+        stack: &LayerStack,
+        id: &str,
+        repository: Option<&str>,
+        commit_sha: Option<&str>,
+        stored_source: Option<&str>,
+        synced: bool,
+    ) {
+        let mut props: HashMap<String, Value> = HashMap::new();
+        props.insert("canonical_id".into(), s(id));
+        props.insert("body".into(), s("a commit"));
+        for (key, value) in [
+            ("repository", repository),
+            ("commit_sha", commit_sha),
+            (COORDINATE_SOURCE_KEY, stored_source),
+        ] {
+            if let Some(value) = value {
+                props.insert(key.into(), s(value));
+            }
+        }
+        if synced {
+            props.insert("_provenance_sync_source_instance".into(), s("local://origin"));
+        }
+        stack.get_layer(LAYER).unwrap().insert_node("Memory", props).unwrap();
+    }
+
+    /// Keeps a few retired nodes under the layer cap, which is a tenth of the live nodes.
+    fn pad(stack: &LayerStack) {
+        for n in 0..100 {
+            put(stack, &format!("notes:pad{n}"), None);
+        }
+    }
+
+    fn put_web_doc(stack: &LayerStack) {
+        put(stack, "ingest:doc:@repo/github.com/org/web:p.md:intro", Some(SOURCE));
+    }
+
     #[test]
-    fn a_source_retire_matches_by_coordinates_and_counts_chunks_without_them() {
+    fn a_source_retire_matches_by_coordinates_and_counts_what_it_cannot_attribute() {
         let (mut stack, _) = stack();
         for n in 0..3 {
             put(
@@ -727,22 +902,26 @@ mod tests {
         );
         put(&stack, "ingest:doc:legacy:p.md:intro", None);
         put(&stack, "notes:a", Some(SOURCE));
-        put(&stack, "ingest:commit:repo:abc123", None);
-        put(&stack, "ingest:commit:repo:def456", Some(SOURCE));
-        for n in 0..20 {
-            put(&stack, &format!("notes:filler{n}"), None);
-        }
+        let web_commit = put_commit(&mut stack, WEB, &sha(1));
+        let api_commit = put_commit(&mut stack, API, &sha(2));
+        put_raw_commit(&stack, "ingest:commit:repo:abc123", None, None, None, false);
+        pad(&stack);
 
         let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
 
-        assert_eq!(report.retired, 3);
+        assert_eq!(report.retired, 4, "three doc chunks and the repo's commit");
+        assert_eq!(report.matched_commits, 1);
+        assert_eq!(report.matched_chunks(), 3);
         assert_eq!(report.without_coordinates, 1);
-        assert_eq!(report.commit_nodes, 2, "commit nodes are counted apart");
-        assert!(live(&stack, "ingest:commit:repo:abc123"));
-        assert!(
-            live(&stack, "ingest:commit:repo:def456"),
-            "a commit node is never matched, whatever it carries"
+        assert_eq!(
+            report.commits_unmatched, 1,
+            "a commit with no SHA is counted apart from chunks with no coordinates"
         );
+        assert_eq!(report.commits_disagreeing, 0);
+        assert_eq!(report.commits_awaiting_backfill, 0);
+        assert!(!live(&stack, &web_commit));
+        assert!(live(&stack, &api_commit), "another repo's commit stays");
+        assert!(live(&stack, "ingest:commit:repo:abc123"));
         assert!(live(&stack, "ingest:doc:@repo/github.com/org/api:p.md:intro"));
         assert!(live(&stack, "ingest:doc:legacy:p.md:intro"));
         assert!(live(&stack, "notes:a"), "a plain memory is never part of a source");
@@ -751,33 +930,182 @@ mod tests {
     /// Catches a source retire that leaves a repo's commits live. The commits are written through the stack, so each
     /// carries the source its repo's doc chunks carry.
     #[test]
-    #[ignore = "a source retire skips commit nodes until the retire matches them on their source"]
     fn a_source_retire_of_a_repo_retires_its_commits() {
         let (mut stack, _) = stack();
-        let sha = "0123456789abcdef0123456789abcdef01234567";
-        let commit = |repository: &str| -> (String, HashMap<String, Value>) {
-            let id = format!("ingest:commit:{repository}:{sha}");
-            let props = HashMap::from([
-                ("canonical_id".to_owned(), s(&id)),
-                ("body".to_owned(), s("a commit")),
-                ("commit_sha".to_owned(), s(sha)),
-                ("repository".to_owned(), s(repository)),
-            ]);
-            (id, props)
-        };
-        let (web_id, web) = commit("github.com/org/web");
-        let (api_id, api) = commit("github.com/org/api");
-        let write = stack.begin_write(LAYER).unwrap();
-        write.insert_node(LAYER, "Memory", web, "ingest-commits").unwrap();
-        write.insert_node(LAYER, "Memory", api, "ingest-commits").unwrap();
-        write.finish().unwrap();
-        put(&stack, "ingest:doc:@repo/github.com/org/web:p.md:intro", Some(SOURCE));
+        pad(&stack);
+        let web_id = put_commit(&mut stack, WEB, &sha(1));
+        let api_id = put_commit(&mut stack, API, &sha(1));
+        put_web_doc(&stack);
 
         do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
 
         assert!(!live(&stack, "ingest:doc:@repo/github.com/org/web:p.md:intro"));
         assert!(!live(&stack, &web_id), "the repo's commit retires with its docs");
         assert!(live(&stack, &api_id), "another repo's commit stays");
+    }
+
+    /// Catches a retire that trusts a stored key. A forged key names this source on another repo's commit, and a stale
+    /// key names another source on this repo's commit. Neither matches. An unstamped commit that would match is counted
+    /// and the report names the backfill.
+    #[test]
+    fn a_forged_or_stale_key_never_matches_and_is_counted_apart_from_an_unstamped_commit() {
+        let (mut stack, _) = stack();
+        pad(&stack);
+        put_web_doc(&stack);
+        let forged = commit_id(API, &sha(1));
+        put_raw_commit(&stack, &forged, Some(API), Some(&sha(1)), Some(SOURCE), false);
+        let stale = commit_id(WEB, &sha(2));
+        put_raw_commit(
+            &stack,
+            &stale,
+            Some(WEB),
+            Some(&sha(2)),
+            Some("@repo/github.com/org/old"),
+            false,
+        );
+        let unstamped = commit_id(WEB, &sha(3));
+        put_raw_commit(&stack, &unstamped, Some(WEB), Some(&sha(3)), None, false);
+
+        let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+
+        assert_eq!(report.matched_commits, 0);
+        assert_eq!(report.commits_disagreeing, 2, "the forged key and the stale key");
+        assert_eq!(report.commits_awaiting_backfill, 1);
+        assert_eq!(report.commits_unmatched, 0);
+        for id in [&forged, &stale, &unstamped] {
+            assert!(live(&stack, id), "{id}");
+        }
+    }
+
+    /// Catches a retire that matches a commit the derivation rule gives no source, or counts it as a chunk without coordinates.
+    #[test]
+    fn a_commit_that_derives_no_source_is_unmatched_whatever_it_stores() {
+        let (mut stack, _) = stack();
+        pad(&stack);
+        put_web_doc(&stack);
+        let short = commit_id(WEB, "abc1234");
+        put_raw_commit(&stack, &short, Some(WEB), Some("abc1234"), Some(SOURCE), false);
+        let rebuilt_wrong = commit_id(API, &sha(1));
+        put_raw_commit(&stack, &rebuilt_wrong, Some(WEB), Some(&sha(1)), Some(SOURCE), false);
+        let marker = commit_id("@repo/x", &sha(2));
+        put_raw_commit(&stack, &marker, Some("@repo/x"), Some(&sha(2)), Some(SOURCE), false);
+        let no_repository = commit_id(WEB, &sha(3));
+        put_raw_commit(&stack, &no_repository, None, Some(&sha(3)), Some(SOURCE), false);
+
+        let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+
+        assert_eq!(report.matched_commits, 0);
+        assert_eq!(report.commits_unmatched, 4);
+        assert_eq!(report.commits_disagreeing, 0);
+        assert_eq!(report.without_coordinates, 0);
+        for id in [&short, &rebuilt_wrong, &marker, &no_repository] {
+            assert!(live(&stack, id), "{id}");
+        }
+    }
+
+    /// Catches a retire that matches or backfill-hints a synced copy the backfill leaves alone. A copy with the right
+    /// key retires like a synced doc chunk. A copy without it is reported as unmatched.
+    #[test]
+    fn a_synced_commit_copy_matches_only_on_a_key_it_already_holds() {
+        let (mut stack, _) = stack();
+        pad(&stack);
+        put_web_doc(&stack);
+        let stamped = commit_id(WEB, &sha(1));
+        put_raw_commit(&stack, &stamped, Some(WEB), Some(&sha(1)), Some(SOURCE), true);
+        let unstamped = commit_id(WEB, &sha(2));
+        put_raw_commit(&stack, &unstamped, Some(WEB), Some(&sha(2)), None, true);
+        let wrong = commit_id(WEB, &sha(3));
+        put_raw_commit(&stack, &wrong, Some(WEB), Some(&sha(3)), Some(API), true);
+
+        let report = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+
+        assert_eq!(report.matched_commits, 1);
+        assert_eq!(report.commits_unmatched, 2);
+        assert_eq!(report.commits_awaiting_backfill, 0);
+        assert_eq!(report.commits_disagreeing, 0);
+        assert!(!live(&stack, &stamped));
+        assert!(live(&stack, &unstamped));
+        assert!(live(&stack, &wrong));
+    }
+
+    /// A commit ingested under an older origin normalization passes the re-mint check, so it derives its old source
+    /// and retires under that one. The current source never reaches it.
+    #[test]
+    fn a_commit_under_an_older_normalization_retires_under_its_old_source() {
+        let (mut stack, _) = stack();
+        pad(&stack);
+        let old_repository = "github.com/org/web-old";
+        let old_source = "@repo/github.com/org/web-old";
+        let old = put_commit(&mut stack, old_repository, &sha(1));
+        put_web_doc(&stack);
+
+        let current = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+        assert_eq!(current.matched_commits, 0);
+        assert!(live(&stack, &old), "the current source does not reach the old one");
+
+        put(
+            &stack,
+            "ingest:doc:@repo/github.com/org/web-old:p.md:intro",
+            Some(old_source),
+        );
+        let under_old = do_retire(&mut stack, RetireTarget::Source(old_source), &apply()).unwrap();
+        assert_eq!(under_old.matched_commits, 1);
+        assert!(!live(&stack, &old));
+    }
+
+    #[test]
+    fn a_source_retire_preview_and_apply_count_chunks_and_commits_apart() {
+        let (mut stack, _) = stack();
+        pad(&stack);
+        put_web_doc(&stack);
+        put(&stack, "ingest:doc:@repo/github.com/org/web:q.md:intro", Some(SOURCE));
+        let first = put_commit(&mut stack, WEB, &sha(1));
+        let second = put_commit(&mut stack, WEB, &sha(2));
+
+        let previewed = do_retire(&mut stack, RetireTarget::Source(SOURCE), &preview()).unwrap();
+
+        assert!(!previewed.applied);
+        assert_eq!(previewed.matched_ids.len(), 4);
+        assert_eq!(previewed.matched_commits, 2);
+        assert_eq!(previewed.matched_chunks(), 2);
+        assert_eq!(previewed.retired, 0);
+        assert!(live(&stack, &first) && live(&stack, &second));
+
+        let applied = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap();
+
+        assert!(applied.applied);
+        assert_eq!(applied.retired, 4);
+        assert_eq!(applied.matched_commits, 2);
+        assert_eq!(applied.matched_chunks(), 2);
+        assert!(!live(&stack, &first) && !live(&stack, &second));
+    }
+
+    /// Catches a layer cap that counts doc chunks and lets a source of commits retire most of a layer unforced.
+    #[test]
+    fn the_layer_cap_counts_commits_with_chunks() {
+        let (mut stack, _) = stack();
+        for n in 0..3 {
+            put_commit(&mut stack, WEB, &sha(n));
+        }
+        for n in 0..7 {
+            put(&stack, &format!("notes:filler{n}"), None);
+        }
+
+        let err = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap_err();
+
+        assert!(matches!(err, RetireError::OverCap(_)), "{err:?}");
+        assert!(err.message().contains("3 of 10"), "{err}");
+    }
+
+    #[test]
+    fn a_source_with_only_unstamped_commits_matches_nothing_and_names_the_backfill() {
+        let (mut stack, _) = stack();
+        put_raw_commit(&stack, &commit_id(WEB, &sha(1)), Some(WEB), Some(&sha(1)), None, false);
+
+        let err = do_retire(&mut stack, RetireTarget::Source(SOURCE), &apply()).unwrap_err();
+
+        assert!(matches!(err, RetireError::NothingToRetire(_)), "{err:?}");
+        assert!(err.message().contains("db backfill-commit-sources"), "{err}");
     }
 
     #[test]

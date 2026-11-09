@@ -23,8 +23,9 @@ pub const SYNC_EDGES_COMPLETE: &str = "_sync_edges_complete";
 /// live span runs from `inserted_at` to `retired_at`.
 pub const NEVER_CARRIED_KEYS: &[&str] = &["retired_at", "inserted_at", SYNC_EDGES_COMPLETE];
 
-/// The source identity a document chunk belongs to. A doc chunk holds the first segment of its repo or corpus ID. A
-/// connector chunk holds `{source_system}:{source_collection}`.
+/// The source identity a node belongs to. A doc chunk holds the first segment of its repo or corpus ID. A connector chunk
+/// holds `{source_system}:{source_collection}`. A commit node holds `@repo/{repository}`, which the layer stack derives
+/// from the commit's own properties and never takes from a caller.
 pub const COORDINATE_SOURCE_KEY: &str = "_coord_source";
 
 /// The chunk's path within its source. A doc chunk holds the source-relative path. A connector chunk holds the page ID.
@@ -38,6 +39,9 @@ pub const COORDINATE_BASE_URL_KEY: &str = "_coord_base_url";
 /// The client names the coordinates and the server writes them, so a caller cannot set them as metadata. They are left
 /// out of the unchanged-content diff and refreshed in place on every send, as the ingestion stamp is. A write that
 /// names none carries the stored values.
+///
+/// A commit node carries only the source key. The client names none for it. The stack derives it, so a commit has no
+/// path or base URL in a source.
 pub const COORDINATE_KEYS: &[&str] = &[COORDINATE_SOURCE_KEY, COORDINATE_PATH_KEY, COORDINATE_BASE_URL_KEY];
 
 /// The version of the coordinate format. A skip record or a connector state written under an older version is read as

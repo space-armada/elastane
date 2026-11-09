@@ -309,6 +309,10 @@ ingest:commit:{repo_identity}:{commit_sha}
 
 Example: `ingest:commit:github.com/foo/bar:abc123…`.
 
+A commit node also stores `repository` and `commit_sha`, and carries its source in
+`_coord_source`. See [Source coordinates](#source-coordinates). The stack writes
+that key from `repository`. It never reads it back out of the ID.
+
 ### Why determinism matters
 
 Two consequences fall out of using deterministic IDs:
@@ -554,6 +558,36 @@ keys:
 - `_coord_base_url` is a connector's base URL, with the scheme and host in
   lowercase and no trailing slash. A doc chunk has none.
 
+A commit node carries `_coord_source` only. It holds `@repo/{repository}`, the
+same value the doc chunks of that repo hold, so one key names a repo's docs and
+its commits. A commit has no path in a source and no base URL, so it carries
+neither of the other two keys. Presence and deletion detection stay with doc
+chunks. They group chunks by page key, and a commit ID forms no page, so a commit
+never enters that scan.
+
+The client names the coordinates of a doc chunk. Nobody names a commit's. The
+layer stack derives it on every write that creates or replaces a commit node. It
+needs a full SHA in `commit_sha`, which holds no `:`. It then rebuilds the ID from
+the node's own `repository` and `commit_sha` with the one commit-ID mint. The
+write is refused unless the result equals the node's ID, and the refusal names
+both values. Otherwise a caller could label one repo's commit as another's. The
+check ties the key to the ID without parsing it. A commit with no full SHA, no
+`repository`, an unusable `repository`, or one that starts with `@repo/` or
+`@corpus/` is stored without the key, and the write succeeds.
+
+A copy of a commit never carries the key unchecked. Sync, `memory import`,
+promote and the other cross-layer copies derive the key again from the copy's own
+properties. They drop a carried value that does not derive, and the copy report
+counts each key it dropped or replaced. A copy of a stamped origin therefore gets
+the value its origin holds, and a copy of an unstamped origin gets one on arrival.
+
+Commits stored before the key existed gain it from a backfill. It runs once per
+layer when a database opens, before the server binds any listener, gated by a
+marker on the layer. `elastane db backfill-commit-sources` runs it on demand. It
+sets a missing key, corrects a wrong one, and removes a key that the commit does
+not derive. It leaves a synced copy alone. See
+[`db backfill-commit-sources`](../reference.md#elastane-db-backfill-commit-sources).
+
 The CLI sends the coordinates on each batch item, outside `metadata`. The server
 checks them against the item's ID and writes them. A caller cannot set them as
 metadata, and a single `memory add` refuses them.
@@ -740,8 +774,8 @@ since it shares its upstream's history. The run retires nothing.
 An operator removes ingested content with `elastane retire`. The memory tools
 refuse every `ingest:` ID, so `memory delete` no longer does it. `retire page`
 removes every live section of one page. `retire ids` removes single nodes, such
-as an `ingest:commit:` node. `retire source` removes every chunk of one source in
-a layer, found by the source coordinates each chunk carries. See
+as an `ingest:commit:` node. `retire source` removes every chunk and every commit
+of one source in a layer, found by the `_coord_source` each carries. See
 [`retire`](../reference.md#elastane-retire) for the caps and the undo.
 
 ## Stale and deleted source pages
@@ -877,9 +911,20 @@ A fork prints it too. A renamed corpus prints nothing. Retire the old source
 with `elastane retire source --layer ID SOURCE`, on the database's host. It
 previews first, and `db gc revive` undoes it. A chunk written before source
 coordinates existed carries none, so a source retire skips it and reports the
-count. A commit node (`ingest:commit:`) is never matched by a source retire,
-because commit ingest records no source coordinates. Retire those nodes by ID
-with `retire ids`.
+count.
+
+A source retire also retires the repo's commit nodes (`ingest:commit:`). It
+applies the derivation rule to each commit again, so a commit matches only when
+its stored key equals the source its own `repository` and `commit_sha` derive. A
+forged or stale key never matches. The report counts commits whose key disagrees
+and commits that have no key yet, and names `elastane db backfill-commit-sources`
+for both. It counts commits that derive no source apart from chunks with no
+coordinates, and names `retire ids` for them. A commit ingested under an older
+repo-identity normalization retires under its old source, since its ID and
+`repository` came from that identity. The same holds for a renamed origin: the
+old source's commits retire with the old source's pages. The backfill leaves
+synced commit copies alone. A synced copy matches only when it already holds the
+key it derives. One with no key or a wrong key is counted as unmatched.
 
 ## Hooks and cron
 
