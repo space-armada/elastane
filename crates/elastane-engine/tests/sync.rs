@@ -2125,8 +2125,8 @@ fn a_stamp_on_a_stored_synced_copy_does_not_echo_back_over_a_two_way_pair() {
 }
 
 /// Records what the reverse rule serves when a caller edits a stored synced copy and the copy is stamped in the same
-/// transaction. The stamp is filed fed beside the edit's pending fed entry. The edit is served either way, and the stamp
-/// adds no key to the origin that the copy rule would not derive there.
+/// transaction. The stamp is filed fed beside the edit's pending fed entry. The edit is served either way, and the
+/// stamp adds no key to the origin that the copy rule would not derive there.
 #[test]
 fn a_stamp_beside_a_caller_edit_of_a_synced_copy_adds_nothing_the_reverse_rule_would_not_serve() {
     let a = tempfile::tempdir().unwrap();

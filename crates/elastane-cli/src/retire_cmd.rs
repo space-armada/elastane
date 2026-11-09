@@ -347,7 +347,7 @@ fn print_report(described: &str, report: &RetireReport, actor: &str) {
         println!(
             "{} `ingest:commit:` node(s) in layer {layer} derive no source, so no source retire can attribute them. \
              They have no full SHA, or their repository and SHA do not rebuild their ID, or their repository is \
-             unusable, or they are synced copies without a matching key. Retire them by ID with `elastane retire ids`.",
+             unusable. Retire them by ID with `elastane retire ids`.",
             report.commits_unmatched
         );
     }

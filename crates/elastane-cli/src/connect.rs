@@ -2468,11 +2468,12 @@ async fn handle_elastane_internalize(
         "content": [{
             "type": "text",
             "text": format!(
-                "Internalized {} into layer {} (edges: {}, dropped: {})",
+                "Internalized {} into layer {} (edges: {}, dropped: {}, commit source keys discarded: {})",
                 response.canonical_id,
                 target_layer_id,
                 response.edges_imported,
                 response.dropped_edges.len(),
+                crate::memory_cmd::discarded_count_text(response.discarded_commit_sources),
             )
         }]
     }))

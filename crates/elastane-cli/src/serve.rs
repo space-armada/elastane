@@ -5134,7 +5134,24 @@ fn run_auto_materialize(
 
     let mut stack = manager.build_layer_stack()?;
     stack.set_context_tree(tree);
-    stack.auto_materialize_on_write(canonical_id, layer_id.as_str(), actor, None)?;
+    let outcome = stack.auto_materialize_on_write(canonical_id, layer_id.as_str(), actor, None)?;
+
+    // No response carries this write's materialization, so a dropped commit key would otherwise leave no signal.
+    for (decision, import) in outcome.iter().flat_map(|result| result.tiers.iter()) {
+        if import.discarded_commit_sources > 0 {
+            let target = stack
+                .resolve_materialization_target(canonical_id, &decision.agreeing_layers)
+                .map_or_else(|_| layer_id.as_str().to_owned(), |target| target.as_str().to_owned());
+            warn!(
+                layer = %target,
+                trigger_layer = %layer_id.as_str(),
+                canonical_id,
+                discarded_commit_sources = import.discarded_commit_sources,
+                "automatic consensus materialization replaced or dropped a carried commit source key",
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -5876,6 +5893,7 @@ async fn internalize(
         canonical_id: result.canonical_id,
         edges_imported: result.edges_imported,
         dropped_edges: result.dropped_edges,
+        discarded_commit_sources: Some(result.discarded_commit_sources),
     }))
 }
 
@@ -12137,6 +12155,51 @@ mod tests {
             let node = layer.node_by_canonical_id("fact-1").unwrap();
             assert!(node.is_some());
         });
+    }
+
+    /// Catches an internalize reply that hides a replaced commit source key, and one that reports a key it kept. The
+    /// operator has no other signal, since the copy itself succeeds.
+    #[test]
+    fn internalize_via_http_reports_the_commit_source_keys_it_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        init_two_layer_db(dir.path());
+        let sha = "a".repeat(40);
+        let commit_id = format!("ingest:commit:github.com/org/a:{sha}");
+        with_layer(dir.path(), "shared", |layer| {
+            let props = HashMap::from([
+                ("canonical_id".to_owned(), Value::String(commit_id.clone().into())),
+                ("repository".to_owned(), Value::String("github.com/org/a".into())),
+                ("commit_sha".to_owned(), Value::String(sha.clone().into())),
+                (
+                    "_coord_source".to_owned(),
+                    Value::String("@repo/github.com/org/other".into()),
+                ),
+            ]);
+            layer.insert_node("Memory", props).unwrap();
+            insert_node(layer, "fact-plain", "no commit here", None);
+        });
+
+        let server = spawn_server(dir.path().to_path_buf());
+        let client = reqwest::blocking::Client::new();
+        let mut counts = Vec::new();
+        for id in [commit_id.as_str(), "fact-plain"] {
+            let resp = client
+                .post(format!("{}/internalize", server.base_url))
+                .json(&serde_json::json!({
+                    "canonical_id": id,
+                    "source_layer_id": "shared",
+                    "target_layer_id": "alice",
+                    "actor": "alice",
+                    "text_override": null
+                }))
+                .send()
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let body: serde_json::Value = resp.json().unwrap();
+            counts.push(body["discarded_commit_sources"].clone());
+        }
+
+        assert_eq!(counts, [serde_json::json!(1), serde_json::json!(0)]);
     }
 
     #[test]
@@ -22614,36 +22677,7 @@ mod tests {
         const COMMITS: usize = 300;
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join(".elastane.sock");
-        let layer = LayerId::new("alice").unwrap();
-        {
-            let mut manager = DatabaseManager::open_with_registry(dir.path(), hierarchy()).unwrap();
-            manager
-                .create_layer(
-                    &layer,
-                    "Alice",
-                    &TierName::new("user").unwrap(),
-                    None,
-                    &BTreeMap::from([("handle".to_owned(), "alice".to_owned())]),
-                )
-                .unwrap();
-            let db = manager.get_layer(&layer).unwrap();
-            for n in 0..COMMITS {
-                let sha = format!("{n:040x}");
-                db.session()
-                    .execute_with_params(
-                        "INSERT (:Memory {canonical_id: $id, repository: 'github.com/org/a', commit_sha: $sha})",
-                        HashMap::from([
-                            (
-                                "id".to_owned(),
-                                Value::String(format!("ingest:commit:github.com/org/a:{sha}").into()),
-                            ),
-                            ("sha".to_owned(), Value::String(sha.into())),
-                        ]),
-                    )
-                    .unwrap();
-            }
-            assert!(elastane_engine::commit_source_backfill::write_backfill_marker(&db, None).unwrap());
-        }
+        let layer = seed_unstamped_commits(dir.path(), COMMITS);
 
         // A stale file stays where it is until the open has finished. A listener would replace it.
         std::fs::write(&sock_path, b"stale").unwrap();
@@ -22698,6 +22732,76 @@ mod tests {
             "every commit was stamped before the socket appeared"
         );
         assert_eq!(preview.unchanged, COMMITS as u64);
+    }
+
+    /// Catches the TCP server binding before the open-time backfill. An address that cannot bind fails the server, and
+    /// the failure must come after the open, so the stamps are already on disk. It proves the order without a port, and
+    /// it cannot prove that a good address binds late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tcp_server_fails_a_bad_bind_only_after_the_open_time_backfill_has_run() {
+        const COMMITS: usize = 5;
+        let dir = tempfile::tempdir().unwrap();
+        let layer = seed_unstamped_commits(dir.path(), COMMITS);
+
+        let error = run_server(
+            dir.path().to_path_buf(),
+            "not an address".to_owned(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.contains("failed to bind"), "{error}");
+        assert!(
+            dir.path().join("_timeline.grafeo").exists(),
+            "the bind failed before the backfill recorded its entries"
+        );
+        let manager = DatabaseManager::open_existing_unconverted(dir.path()).unwrap();
+        let preview =
+            elastane_engine::commit_source_backfill::preview_layer(&manager.get_layer(&layer).unwrap()).unwrap();
+        assert_eq!(preview.changed(), 0, "every commit was stamped before the bind failed");
+        assert_eq!(preview.unchanged, COMMITS as u64);
+    }
+
+    /// Builds a layer of commits that carry no source key and leaves its backfill marker unset, so the next open has
+    /// to stamp them.
+    fn seed_unstamped_commits(dir: &Path, commits: usize) -> LayerId {
+        let layer = LayerId::new("alice").unwrap();
+        let mut manager = DatabaseManager::open_with_registry(dir, hierarchy()).unwrap();
+        manager
+            .create_layer(
+                &layer,
+                "Alice",
+                &TierName::new("user").unwrap(),
+                None,
+                &BTreeMap::from([("handle".to_owned(), "alice".to_owned())]),
+            )
+            .unwrap();
+        let db = manager.get_layer(&layer).unwrap();
+        for n in 0..commits {
+            let sha = format!("{n:040x}");
+            db.session()
+                .execute_with_params(
+                    "INSERT (:Memory {canonical_id: $id, repository: 'github.com/org/a', commit_sha: $sha})",
+                    HashMap::from([
+                        (
+                            "id".to_owned(),
+                            Value::String(format!("ingest:commit:github.com/org/a:{sha}").into()),
+                        ),
+                        ("sha".to_owned(), Value::String(sha.into())),
+                    ]),
+                )
+                .unwrap();
+        }
+        assert!(elastane_engine::commit_source_backfill::write_backfill_marker(&db, None).unwrap());
+
+        layer
     }
 
     fn store_test_token(dir: &Path) -> String {

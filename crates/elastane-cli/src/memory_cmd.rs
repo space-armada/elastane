@@ -1673,6 +1673,10 @@ async fn cmd_internalize(
         OutputFormat::Table => {
             println!("ID:             {}", response.canonical_id);
             println!("Edges imported: {}", response.edges_imported);
+            println!(
+                "Commit source keys discarded: {}",
+                discarded_count_text(response.discarded_commit_sources)
+            );
             if !response.dropped_edges.is_empty() {
                 println!("Dropped edges:");
                 for (src, tgt) in &response.dropped_edges {
@@ -1932,7 +1936,7 @@ async fn cmd_import(
 
 /// The count of discarded commit source keys as the operator reads it. A server that predates the count sends none,
 /// and that is not zero.
-fn discarded_count_text(count: Option<usize>) -> String {
+pub(crate) fn discarded_count_text(count: Option<usize>) -> String {
     count.map_or_else(|| "not reported".to_owned(), |count| count.to_string())
 }
 

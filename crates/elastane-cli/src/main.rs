@@ -3813,6 +3813,13 @@ fn cmd_materialize_trigger(name: &str, canonical_id: &str, trigger_layer: &str, 
                     import.edges_imported,
                     if import.edges_imported == 1 { "" } else { "s" },
                 );
+                if import.discarded_commit_sources > 0 {
+                    println!(
+                        "    {} commit copy(ies) arrived with a source their own repository and SHA do not give, and \
+                         the target did not keep it.",
+                        import.discarded_commit_sources
+                    );
+                }
             }
             Ok(())
         }

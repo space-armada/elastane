@@ -1937,6 +1937,13 @@ A section of a page is refused: an ID that starts with `ingest:doc:`,
 `wiki:page:` or `page:`. One copied section would make a version of its page that
 wins over the full page in the target layer. The error names what to do instead.
 
+An internalized `ingest:commit:` node does not keep the `_coord_source` it carries.
+The server derives the key from the node's own `repository` and `commit_sha`. The
+table output shows `Commit source keys discarded`, which is `1` when the copy
+dropped or replaced a carried key and `0` otherwise. It reads `not reported`
+against a server that predates the count. The JSON output omits the field in that
+case.
+
 #### memory add-batch
 
 Bulk-add memories from stdin (a JSON array or JSONL stream). The defaults

@@ -185,6 +185,10 @@ pub struct InternalizeResponse {
     pub canonical_id: String,
     pub edges_imported: usize,
     pub dropped_edges: Vec<(String, String)>,
+    /// Whether the internalize dropped or replaced a carried commit `_coord_source`: 1 for a commit that did, 0 for any
+    /// copy that did not. A server built before the field omits it, and a client then shows the count as not reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discarded_commit_sources: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5114,6 +5118,44 @@ mod tests {
 
         let zero: SyncImportResponse = serde_json::from_str(r#"{"ok":true,"discarded_commit_sources":0}"#).unwrap();
         assert_eq!(zero.discarded_commit_sources, Some(0));
+    }
+
+    /// Catches a new client that reads an old server's internalize reply as a failure or as a count of zero, and a
+    /// new server whose reply an old client refuses. It cannot prove the server fills the count.
+    #[test]
+    fn an_internalize_reply_carries_the_discard_count_only_when_reported() {
+        #[derive(Deserialize)]
+        struct OldInternalize {
+            canonical_id: String,
+            edges_imported: usize,
+            dropped_edges: Vec<(String, String)>,
+        }
+
+        let old: InternalizeResponse =
+            serde_json::from_str(r#"{"canonical_id":"notes:a","edges_imported":2,"dropped_edges":[]}"#).unwrap();
+        assert_eq!(old.discarded_commit_sources, None);
+
+        let reported = serde_json::to_string(&InternalizeResponse {
+            canonical_id: "notes:a".to_owned(),
+            edges_imported: 2,
+            dropped_edges: Vec::new(),
+            discarded_commit_sources: Some(1),
+        })
+        .unwrap();
+        assert!(reported.contains(r#""discarded_commit_sources":1"#));
+        let seen_by_old: OldInternalize = serde_json::from_str(&reported).unwrap();
+        assert_eq!(seen_by_old.canonical_id, "notes:a");
+        assert_eq!(seen_by_old.edges_imported, 2);
+        assert!(seen_by_old.dropped_edges.is_empty());
+
+        let unreported = serde_json::to_string(&InternalizeResponse {
+            canonical_id: "notes:a".to_owned(),
+            edges_imported: 2,
+            dropped_edges: Vec::new(),
+            discarded_commit_sources: None,
+        })
+        .unwrap();
+        assert!(!unreported.contains("discarded_commit_sources"));
     }
 
     /// Catches a new server whose reply an old client refuses. The old client's reply types are `ok` alone and the

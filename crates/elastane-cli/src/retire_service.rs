@@ -966,7 +966,8 @@ mod tests {
         }
     }
 
-    /// Catches a retire that matches a commit the derivation rule gives no source, or counts it as a chunk without coordinates.
+    /// Catches a retire that matches a commit the derivation rule gives no source, or counts it as a chunk without
+    /// coordinates.
     #[test]
     fn a_commit_that_derives_no_source_is_unmatched_whatever_it_stores() {
         let (mut stack, _) = stack();

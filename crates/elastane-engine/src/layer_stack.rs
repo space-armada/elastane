@@ -668,8 +668,8 @@ impl LayerStack {
     /// call.
     ///
     /// A node whose ID starts with `ingest:commit:` is stamped with the `_coord_source` its own `repository` and
-    /// `commit_sha` derive, after a re-mint check against its ID. A full-SHA commit that fails the check is refused with
-    /// [`Error::CommitSourceMismatch`]. The same rule runs in [`Self::upsert_node_at`] and
+    /// `commit_sha` derive, after a re-mint check against its ID. A full-SHA commit that fails the check is refused
+    /// with [`Error::CommitSourceMismatch`]. The same rule runs in [`Self::upsert_node_at`] and
     /// [`Self::predict_upsert_outcome`].
     pub fn insert_node_at(
         &self,
