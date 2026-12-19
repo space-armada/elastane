@@ -193,7 +193,8 @@ Two flags matter for CI:
 - **`--repo-name NAME`** for a clone with no `origin` remote. The repo
   identity comes from `origin`. Without one, `ingest-commits` fails and a
   shared-tier `ingest-docs` run fails. Pass the same value to both commands
-  and on every machine, so IDs match.
+  and on every machine, so IDs match. Deletion detection needs the same
+  name: a run with no repo identity or corpus name records no listing.
 
 Each invocation mints a single run UUID and rides it on every batch the
 run produces. The server creates one `IngestionRun` node per
@@ -246,6 +247,19 @@ used `--branch` or `--target-tier` shows it in `elastane ingest-runs`.
   contain the layer's last tip. A shallow clone that cannot fails with
   `fetch-depth: 0` and `git fetch --unshallow` as the fix. Only a server
   that predates routing leaves state in the client's cache file.
+- **Deletion detection in CI.** A complete `ingest-docs` run sends a
+  listing of the files it saw, and a later `db gc scan` flags the pages whose
+  files left the repo's history. The listing needs a named source, so set
+  `--repo-name` where there is no `origin`, or name the corpus in
+  `.elastane.toml`. A shallow clone records no listing, and the run warns.
+  Fix it with `fetch-depth: 0` or `git fetch --unshallow`. A detached run
+  also records none without `--branch`. A runner that cannot see the
+  database runs the scan through `POST /admin/gc/scan` with the admin token,
+  and the request must set `presence: true`. `force_sources` without it
+  returns 400. The fields are in
+  [reference.md](../reference.md#elastane-db-gc-scan). A renamed repo or corpus keeps
+  its old pages live until the operator retires them. See
+  [architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
 - **`secret detected: …` errors.** The server runs the secret scanner
   before the pre-embed batch call; under the default `reject` policy,
   hits fail per-item and the rest of the batch proceeds. Triage the hit

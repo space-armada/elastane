@@ -553,6 +553,84 @@ fn sync_imports_all_source_only_nodes() {
 }
 
 #[test]
+fn sync_never_copies_the_listing_state_of_a_layer_registration() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    init_db(source.path(), "alice");
+    init_db(target.path(), "shared");
+    with_layer(source.path(), "alice", |layer| {
+        insert_node(layer, "go-1", "golang", Some(100));
+    });
+
+    // The source layer's registration holds a finished listing and a pending run.
+    {
+        let manager = DatabaseManager::open_existing(source.path()).unwrap();
+        let registry = manager.registry().unwrap();
+        let alice = LayerId::new("alice").unwrap();
+        for run in ["done", "pending"] {
+            registry.start_pending_run(&alice, run, "alice", 1).unwrap();
+            registry
+                .store_listing_page(
+                    &alice,
+                    run,
+                    "alice",
+                    0,
+                    &[elastane_core::ListingEntryRow {
+                        path: "docs/a.md".to_owned(),
+                        tracked: Some(true),
+                    }],
+                )
+                .unwrap();
+        }
+        registry
+            .complete_listing(
+                &alice,
+                elastane_core::ListingHead {
+                    run_uuid: "done".to_owned(),
+                    principal: "alice".to_owned(),
+                    kind: "doc".to_owned(),
+                    source: "@repo/x".to_owned(),
+                    scope: String::new(),
+                    revision: None,
+                    base_url: None,
+                    pages: 1,
+                    entries: 1,
+                    started_at_ms: 0,
+                    completed_at_ms: 0,
+                    extra: serde_json::Map::new(),
+                },
+                2,
+            )
+            .unwrap();
+        assert!(registry.holds_listing_state(&alice).unwrap());
+    }
+
+    let report = sync_local_layers(&SyncOptions {
+        source_db_dir: source.path().to_path_buf(),
+        source_layer: LayerId::new("alice").unwrap(),
+        target_db_dir: target.path().to_path_buf(),
+        target_layer: LayerId::new("shared").unwrap(),
+        rule_id: None,
+        conflict: SyncConflictStrategy::SourceWins,
+        mode: SyncMode::Full,
+    })
+    .unwrap();
+    assert_eq!(report.imported, 1, "the content syncs");
+
+    // Neither layer's registration in the target database holds any, and the layer holds no node for them.
+    let manager = DatabaseManager::open_existing(target.path()).unwrap();
+    let registry = manager.registry().unwrap();
+    for layer in ["alice", "shared"] {
+        let layer = LayerId::new(layer).unwrap();
+        assert!(!registry.holds_listing_state(&layer).unwrap(), "{layer}");
+    }
+    let stack = manager.build_layer_stack().unwrap();
+    let shared = stack.get_layer("shared").unwrap();
+    let canonical_ids = shared.list_canonical_ids().unwrap();
+    assert_eq!(canonical_ids, ["go-1"], "only the content crossed");
+}
+
+#[test]
 fn sync_converts_an_earlier_rule_certification_fingerprint() {
     let source = tempfile::tempdir().unwrap();
     let target = tempfile::tempdir().unwrap();

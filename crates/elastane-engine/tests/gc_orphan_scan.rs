@@ -209,6 +209,7 @@ fn tolerance_window_suppresses_candidates_within_window() {
         &OrphanScanConfig {
             tolerance_ms: 10,
             threshold_fraction: 0.10,
+            ..OrphanScanConfig::default()
         },
     )
     .unwrap();
@@ -309,6 +310,9 @@ fn apply_orphan_marks_records_no_timeline_entry_for_already_retired_node() {
         }],
         threshold_count_cap: 1,
         would_exceed_threshold: false,
+        presence_candidates: Vec::new(),
+        presence_page_count: 0,
+        presence_refusals: Vec::new(),
     };
 
     let mark = apply_orphan_marks(&stack, &scan).unwrap();

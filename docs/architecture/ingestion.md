@@ -379,6 +379,17 @@ as metadata and never key the canonical ID.
 
 The alias set is fixed in code; there is no per-corpus override table yet.
 
+### Avoiding move churn
+
+A page that has no frontmatter page ID is keyed by its path. Moving or renaming
+the file mints a new ID, so the old page stays live until
+[deletion detection](#deletion-detection) flags it. A moved page also loses its
+link to the old page unless a lineage pass finds it.
+
+A frontmatter page ID avoids this. The ID form keys on the page ID and not on
+the path, so a moved file keeps its identity, and its chunks update in place.
+Add a stable `id` to pages that you expect to move or rename.
+
 ### Resolving `source_system`
 
 The ID form's canonical ID is `ingest:doc:{source_system}:{source_page_id}:...`,
@@ -521,6 +532,47 @@ The point of the provenance link is operational: when something goes wrong
 that the run touched, so the standard memory tooling can locate and revert
 just those nodes.
 
+## Source coordinates
+
+A chunk's ID does not always say where its page came from. A page-ID chunk's ID
+names its source system and its page ID, and neither names the repo. So every
+chunk of a named source also carries its coordinates, as three server-written
+keys:
+
+- `_coord_source` is the source. For a doc chunk it is the first segment of the
+  repo or corpus ID, such as `@repo/github.com/org/web` or `@corpus/wiki`. For a
+  connector chunk it is `{source_system}:{source_collection}`.
+- `_coord_path` is the chunk's path within the source. For a doc chunk it is
+  relative to the git toplevel (repo) or the corpus root. For a connector chunk
+  it is the page ID.
+- `_coord_base_url` is a connector's base URL, with the scheme and host in
+  lowercase and no trailing slash. A doc chunk has none.
+
+The CLI sends the coordinates on each batch item, outside `metadata`. The server
+checks them against the item's ID and writes them. A caller cannot set them as
+metadata, and a single `memory add` refuses them.
+
+The coordinates stay out of the unchanged-content diff. A chunk whose content is
+the same keeps its node, and the send refreshes its coordinates in place as it
+refreshes `last_ingested_at`. A re-send therefore never re-embeds. A moved
+page-ID file keeps its ID and takes its new path.
+
+A corpus has a fixed root only when the ingested directory's own
+`.elastane.toml` sets `source_system`, and no `.elastane.toml` above it sets one
+too. The lookup above reads only `source_system`, and it never chooses the
+instance or the selectors. A corpus named only with `--source-system`, named by
+two files, or with an unreadable file above it carries no coordinates, and the
+run says so. A legacy-form source (a repo with no
+identity and no `--repo-name`, or a directory with no corpus name) carries none
+either.
+
+The coordinate format has a version. A skip entry and a connector's sync state
+record the version they were written under. One written before coordinates
+existed, or under an older version, counts as changed. The next run sends those
+pages once, so they gain the coordinates. A server that does not write
+coordinates says so in its route answer, and the CLI then sends none and reads
+no missing version as a change.
+
 ## Catch-up state
 
 `--catch-up` mode remembers what the target layer already holds. The records
@@ -531,7 +583,10 @@ belong to the layer's registration, in the database's registry:
   a secret scan rejected stays on its tip's known-missing list and is sent
   again on every later run.
 - `ingest-docs` records the content hash of each file whose chunks all
-  landed, so the next catch-up walk skips unchanged files.
+  landed, so the next catch-up walk skips unchanged files. It also records the
+  coordinate version the file's chunks were sent with (see
+  [Source coordinates](#source-coordinates)). A file with no version, or an
+  older one, counts as changed and is sent again once.
 
 Local runs read and write the local registry. Remote runs ask the server,
 which writes the records after the batch lands. Deleting the layer deletes
@@ -550,6 +605,136 @@ instances keep separate cursors. In every mode the server's deterministic-ID
 upsert dedup stays the correctness guarantee. The records only avoid
 re-sending, and re-embedding, unchanged items on every run.
 
+## Source listings
+
+A run that lists its whole source records what it saw. The listing is the one
+signal that tells a deleted page from an unchanged one, since a catch-up run
+sends only what changed.
+
+Three kinds of run record one: `ingest-docs` over a repo or a corpus with a
+fixed root, and `ingest-wiki` for MediaWiki and Confluence (every run of
+either, in both modes), and `ingest-wiki --from-json` when the payload declares
+`listing_complete`. Each follows the same steps:
+
+1. The pre-flight answer says whether the target takes listings. A run against
+   a server that does not ingests as before, records no listing, and warns once
+   that deletion detection is off for that server.
+2. Before the run walks its source, it stamps a pending-run record keyed by
+   its run UUID. The target uses its own clock and records the principal. A
+   dry run stamps nothing. A pending record that is still there after seven
+   days is dropped, so a run that died part-way leaves nothing.
+3. After its last batch, or with no batch at all, the run sends the listing in
+   pages. Entries have set semantics, so a page sent again replaces itself. The
+   last page carries the completion marker, and the target stamps the run
+   complete then. Another principal's pages are refused, and so is a source in
+   the legacy form.
+
+A run that changed nothing still sends its listing, since a deletion usually
+changes nothing the run would write. It writes no item, so it creates no run
+node.
+
+What a listing holds:
+
+- **The source.** `@repo/{identity}` or `@corpus/{name}` for documents, and
+  `{source_system}:{source_collection}` for a connector. A source in the legacy
+  form (a directory basename) names no source, so it records no listing. The
+  run's summary says to pass `--repo-name` or to name the corpus in
+  `.elastane.toml`.
+- **The scope.** The source-relative directory the run walked, such as `docs`,
+  with no trailing slash. It is empty for the source's root, and for a
+  connector.
+- **The entries.** The source-relative path of each file, or the page ID of each
+  connector page. A file that was listed but not written still counts as
+  present: a secret-rejected file, a file the run could not read, and a
+  connector page whose body could no longer be fetched. A run reports the files
+  it could not read.
+- **For git, the commit and the tracked flag.** The listing records the commit
+  `HEAD` named, and each entry records whether git tracked the file at that
+  commit. A file that git does not track is listed as present.
+
+A walk that hit an error records no listing, since it may have missed files. A
+walk that finds no markdown files records none either: an empty or missing
+directory is more often a wrong path than a deletion. A connector listing whose
+end is ambiguous fails the run. MediaWiki ends a listing only when the response
+has no `continue` and does have `batchcomplete`. Confluence ends one only when
+the response has no `_links.next`, and a `next` link without a cursor is an error.
+
+The listing belongs to the layer's registration, with the catch-up state. It is
+never a graph node, sync never copies it, and deleting the layer deletes it.
+
+### Listing history
+
+A source keeps several listings, not the latest one alone. A listing either
+*protects* the pages it lists, or is kept only as *history*. A page that any
+protecting listing covering its path lists as present is never a candidate for
+deletion detection.
+
+For a git repo, a listing belongs to a **lineage**: the normalized URL of the
+remote that `HEAD`'s branch tracks (`origin` when it tracks none), and the
+branch. The branch comes from `HEAD` or from `--branch`.
+
+- A shallow clone records no listing, and nor does a detached `HEAD` without
+  `--branch`. The run warns and names `git fetch --unshallow` or `--branch`. So
+  does a checkout with no commit.
+- A new listing releases an entry of its own lineage only when its commit
+  descends from that entry's commit. A listing that does not descend becomes a
+  second entry. Run order never decides. A run at the entry's own commit takes
+  over only when it lists every file the entry listed. A second checkout of one
+  commit with a file deleted and not committed is not a successor, so the clean
+  checkout's entry keeps protecting the page.
+- A listing on the default branch (`[ingest].default_branch` in
+  `.elastane.toml`) also releases an entry of another branch of the same remote
+  that it descends from. That is a merge. A branch-off never releases the
+  default branch's entry, and nothing but a descendant of that lineage releases
+  it.
+- A newer listing overrides an older entry under its own scope. A `docs` listing
+  that descends from a toplevel entry overrides it under `docs` only. A toplevel
+  listing that descends from a `docs` entry releases it.
+- A scope keeps at most 16 protecting entries. A listing past that is still
+  recorded, and deletion detection flags nothing in the scope until
+  `db gc listings drop` removes one. Nothing evicts a protecting entry.
+- A released listing stays as history, up to eight per scope for git, so later
+  runs can see which files an earlier commit tracked.
+
+At run start the target returns the retained listings that bear on the run. The
+client tests each one with `git merge-base --is-ancestor` and sends the ones that
+are equal to or ancestors of `HEAD`. A commit the checkout lacks counts as not an
+ancestor.
+
+A listing judges a path **absent** only when the path is missing from the
+listing, and an ancestor listing recorded it as tracked by git. So the path
+existed in the run's own history and is gone. A file that only another branch
+has was never in an ancestor, so it is never judged. That covers diverged
+worktrees on one database, unpushed commits on an old base, and a rerun of an old
+commit. An untracked file is never judged either. A file that git tracks but a
+sparse checkout (or a skip-worktree bit) keeps out of the working tree is listed
+as present. A checkout with an empty index, as after `git clone --no-checkout`,
+records no listing.
+
+Judgments are kept per scope and path, apart from the listings, with the start
+time of the run that made them. A later listing that lists the path clears the
+record.
+
+When a scope's directory leaves `HEAD`'s tree, as when `docs` is renamed to
+`documentation`, the run closes it out. A scope that has an entry for the
+lineage, whose entry is an ancestor, gets an empty listing at `HEAD`, and the
+same rule judges its paths.
+
+A corpus or a connector source has one timeline per scope. The latest listing is
+the protecting entry, and it judges the paths the listing before it had and it
+lacks. A newer nested scope overrides an older entry under its scope.
+
+On the first run of a git source in a layer, the run checks whether its history
+was ingested before under another source. When `HEAD` descends from the last
+listed commit of another source, the run prints a note. The note says nothing
+was retired, that source's pages stay live, and that if it was renamed they
+still need retiring. A fork prints the same note, since it shares its
+upstream's history. The run retires nothing.
+
+There is no source-wide retire yet. Today a page's chunks are removed one at a
+time with `memory delete`, which takes one canonical ID (and `--layer` for a
+shared layer).
+
 ## Stale and deleted source pages
 
 A wiki sync must cope with pages that are edited, moved, and deleted. Edits and
@@ -560,9 +745,13 @@ Catch-up ingestion never auto-retires a node. In catch-up mode only changed
 files are re-sent, so a page that is simply absent from a run is
 indistinguishable from one that is unchanged and therefore not re-sent. Acting
 on that absence would silently retire live pages, so catch-up has no
-"this page was deleted" signal at all.
+"this page was deleted" signal at all. A [source listing](#source-listings)
+records what a complete run saw. Recording one retires nothing. A page that
+left its source is flagged by the [presence check](#deletion-detection) of
+`db gc scan`.
 
-Deletion surfaces only through a **full-sweep orphan scan**, which is sound
+A section dropped from a page that is still there surfaces through a
+**full-sweep orphan scan**, which is sound
 precisely because a full sweep touches every live page in one run. The scan
 groups nodes by their canonical-ID namespace (the two keying fields) and
 applies a per-namespace high-water mark on `last_ingested_at`: a node is an
@@ -584,12 +773,97 @@ Operators drive this with `elastane db gc <name> scan` (scoped with `--layer`
 or `--all-layers`, previewed with `--dry-run`, forced past the cap with
 `--force`); `elastane db gc <name> revive` clears an orphan soft-mark.
 
+Two further passes link a retired page to its replacement with a `SUPERSEDES`
+edge. `db gc lineage` matches within a namespace. `db gc lineage-embedding`
+matches across namespaces by embedding similarity, which covers a moved file.
+Both open the database directly. The embedding pass needs the database's
+embedding config, and the admin endpoint for it writes its edges under the
+server's database lock.
+
+### Deletion detection
+
+The high-water mark cannot see a whole page that left its source, because the
+page is alone in its namespace. The same scan therefore runs a **presence
+check** over the [source listings](#source-listings) the layer holds. A page is
+flagged only when all of these hold:
+
+- A listing judged its path absent and left an absence record.
+- No protecting listing that covers its path lists it. Presence on any lineage
+  or nested scope wins, and at least one protecting listing must cover the path.
+- Every live chunk of the page was inserted before the start of the run that
+  made the latest absence record. A page written while that listing was being
+  taken is spared.
+- No full protecting set covers its path.
+
+The check works on whole pages. It groups chunks by page key, and a page whose
+chunks disagree about their source, or that has a chunk with no source
+coordinates, is left alone. It skips chunks that sync copied in, and reads no
+listing state but its own layer's.
+
+The check has its own cap, per source and counted in pages: the larger of 3 and
+10% of the source's live pages. The layer cap above gates only the high-water
+mark. A source past its cap is refused, and `--force-source` names it. A
+refusal never stops the run: the scan goes on to the next source and layer, and
+a real run exits non-zero at the end. A dry run prints the refusals it would
+make and exits zero. Every limit and every ambiguity ends in a page left live,
+and none in a live page flagged.
+
+Absence records stay when GC marks a page. A revived page is flagged again by
+the next scan until a listing lists it again.
+
 The scan reads `ingest:doc:` nodes only. A page that an agent wrote
 (`wiki:page:`) is never an orphan, because the page tools retire what a new
 version drops in the same call. Enrichment skips those sections as well, so no
 fact is extracted from an agent-written page. `revive` refuses a `wiki:page:` ID:
 reviving one section builds a version of the page that never existed, so a page
 is restored as a whole with the `page_restore` tool.
+
+#### Using deletion detection
+
+- **Name the source.** Detection needs a named source. For a git checkout that
+  is the `origin` remote or `--repo-name`. For a directory outside git it is a
+  corpus name, set as `source_system` in the directory's own `.elastane.toml`.
+  A corpus named only by `--source-system`, or by two `.elastane.toml` files,
+  has no fixed root and records no listing. A source in the legacy form (the
+  directory basename) records no listing, and its run summary says so.
+- **Keep the checkout deep.** A shallow clone records no listing. `git fetch
+  --unshallow` fixes that, or a full-depth CI checkout (`fetch-depth: 0`). A
+  detached `HEAD` records none without `--branch`. A checkout with no commit,
+  or with an empty index as after `git clone --no-checkout`, records none.
+  A sparse checkout is fine: the files git tracks but the checkout leaves out
+  count as present.
+- **Release old branches.** A listing from another branch keeps protecting
+  the pages it lists. Set `default_branch` in `.elastane.toml` so that a
+  default-branch run releases the branches it merged. A run reads only the one
+  `.elastane.toml` nearest the ingested directory, so a nested file must repeat
+  it. For an abandoned or force-pushed branch, run `db gc listings list` to
+  find the listing's run ID, then `db gc listings drop` with it. A full
+  protecting set stops all flagging in its scope until one is dropped.
+- **Dry run first.** `db gc scan --dry-run` lists the pages a real run would
+  flag and the sources it would refuse. It exits zero even when it would
+  refuse. A source whose flagged pages exceed its cap is refused as a whole.
+  After reading the dry run, `--force-source` lifts the refusal for that
+  source. Bare `--force` does not.
+- **Undo with revive.** `db gc revive` clears a flag. The next scan flags the
+  page again while the source's listings still omit it.
+- **Connector sources.** A Confluence page that the token can no longer see is
+  absent from the listing, and so it is flagged. The connector cannot tell lost
+  access from a deletion, and a restricted page that stayed searchable would
+  leak. When access returns, the next run lists the page again and fetches it
+  back. A page that is listed but cannot be fetched still counts as present.
+- **Remote operators.** `POST /admin/gc/scan` runs the check only when the
+  request sets `presence: true`. A client that does not set it flags the
+  high-water candidates only. `force_sources` without `presence: true` returns
+  400. See [`db gc scan`](../reference.md#elastane-db-gc-scan) for the request
+  and response fields.
+
+A renamed source is not retired. If a repo gets a new `origin` or `--repo-name`,
+or a corpus gets a new name, the first run under the new name keys every page
+afresh. The old source's pages stay live until the operator retires them. A git
+run prints a note when its history was ingested before under another identity.
+A fork prints it too. A renamed corpus prints nothing. There is no
+source-wide retire yet. Today `memory delete` removes one chunk by canonical ID,
+with `--layer` for a shared layer.
 
 ## Hooks and cron
 

@@ -56,7 +56,8 @@ as left behind.
    its `#hash` suffix, so a split section links to its new sub-chunk.
 
 See [architecture/ingestion.md](../architecture/ingestion.md#stale-and-deleted-source-pages) for how the scan picks its
-candidates.
+candidates. The same scan also flags whole pages whose files left the source. A dry run lists both kinds. See
+[deletion detection](../architecture/ingestion.md#using-deletion-detection).
 
 No migration tool is needed. The ingest path leaves no node that the scan cannot find, and lineage can link them.
 

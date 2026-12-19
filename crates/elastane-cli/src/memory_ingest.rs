@@ -14,7 +14,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use elastane_core::{AllowlistRecord, INGESTION_STAMP_KEYS, LayerId, OperatorIdentity, OperatorIdentitySource};
+use elastane_core::{
+    AllowlistRecord, COORDINATE_KEYS, INGESTION_STAMP_KEYS, LayerId, OperatorIdentity, OperatorIdentitySource,
+};
 use elastane_engine::{LayerStack, UpsertOutcome};
 use elastane_inference::{EmbedKind, EmbeddingProvider};
 use elastane_protocol::{
@@ -138,9 +140,17 @@ pub(crate) fn read_live_nodes(
         .collect()
 }
 
-/// The keys a re-ingest of the same content leaves alone: the ingestion stamp, and the vector.
+/// The keys a re-ingest of the same content leaves alone: the ingestion stamp, the source coordinates, and the vector.
+///
+/// The coordinates are refreshed in place on every send, so a chunk that gained them or whose file moved is unchanged
+/// content. A send of it never re-embeds.
 fn non_diffable_keys() -> Vec<&'static str> {
-    INGESTION_STAMP_KEYS.iter().copied().chain(["embedding"]).collect()
+    INGESTION_STAMP_KEYS
+        .iter()
+        .chain(COORDINATE_KEYS)
+        .copied()
+        .chain(["embedding"])
+        .collect()
 }
 
 /// Step one (no database lock): validate every item, scan each against the
@@ -361,6 +371,12 @@ fn item_properties(
     if let Some(vector) = carried {
         properties.insert("embedding".to_owned(), vector);
     }
+    // The item's coordinates replace the stored ones that the write carried, so a moved file takes its new path. An
+    // item that names none keeps the stored ones.
+    if !plan.coordinates.is_empty() {
+        properties.retain(|key, _| !COORDINATE_KEYS.contains(&key.as_str()));
+        properties.extend(plan.coordinates.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
     properties
 }
 
@@ -560,8 +576,32 @@ pub(crate) fn persist_batch(
             let mut params = HashMap::new();
             params.insert("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()));
             params.insert("now".to_owned(), grafeo::Value::Int64(now_ms));
-            touch_layer
-                .execute_query_with_params("MATCH (n {canonical_id: $cid}) SET n.last_ingested_at = $now", params)?;
+            // The coordinates are outside the content diff, so a chunk that only gained or changed them is `Unchanged`
+            // and is refreshed here. A coordinate the item does not name is left as it is.
+            let mut set = "SET n.last_ingested_at = $now".to_owned();
+            for (n, key) in COORDINATE_KEYS.iter().enumerate() {
+                if let Some(value) = plan.coordinates.get(*key) {
+                    params.insert(format!("c{n}"), value.clone());
+                    set.push_str(&format!(", n.{key} = $c{n}"));
+                }
+            }
+            let cid_params = HashMap::from([("cid".to_owned(), grafeo::Value::String(returned_cid.clone().into()))]);
+            touch_layer.execute_query_with_params(&format!("MATCH (n {{canonical_id: $cid}}) {set}"), params)?;
+            // An item that names coordinates names the whole set, as the changed path writes it. One it leaves out is
+            // dropped, so a node whose source changed form keeps no base URL of the old one.
+            if !plan.coordinates.is_empty() {
+                let dropped: Vec<String> = COORDINATE_KEYS
+                    .iter()
+                    .filter(|key| !plan.coordinates.contains_key(**key))
+                    .map(|key| format!("n.{key}"))
+                    .collect();
+                if !dropped.is_empty() {
+                    touch_layer.execute_query_with_params(
+                        &format!("MATCH (n {{canonical_id: $cid}}) REMOVE {}", dropped.join(", ")),
+                        cid_params,
+                    )?;
+                }
+            }
         }
 
         // Tally this item's upsert outcome into the layer's run report.
@@ -776,6 +816,7 @@ mod tests {
             infer: Some(false),
             decree_strength: None,
             write_revision: None,
+            coordinates: None,
         }
     }
 
@@ -956,6 +997,224 @@ mod tests {
                 "chunk {cid} should link to the ingestion run"
             );
         }
+    }
+
+    // ── source coordinates ──────────────────────────────────────────
+
+    fn doc_item_at(canonical_id: &str, body: &str, source: &str, path: &str) -> MemoryAddRequest {
+        MemoryAddRequest {
+            coordinates: Some(elastane_protocol::SourceCoordinates {
+                source: source.to_string(),
+                path: path.to_string(),
+                base_url: None,
+            }),
+            ..doc_item(canonical_id, body)
+        }
+    }
+
+    fn stored(dir: &Path, cid: &str, key: &str) -> Option<String> {
+        let manager = open_manager(dir);
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer(LAYER).unwrap();
+        match layer.export_subgraph(cid).unwrap().properties.get(key) {
+            Some(grafeo::Value::String(value)) => Some(value.to_string()),
+            _ => None,
+        }
+    }
+
+    // A chunk that was stored before coordinates existed is unchanged content. A send of it gains the coordinates in
+    // place, and a moved file takes its new path in place, both without a rewrite or a new embedding.
+    #[test]
+    fn coordinates_are_refreshed_in_place_on_an_unchanged_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        // A page-ID chunk keeps its ID when its file moves, so the path is the only thing that changes.
+        let cid = "ingest:doc:wiki:P-1:intro";
+        let source = "@repo/github.com/o/r";
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "intro body")],
+            &meta,
+            &operator,
+            false,
+            1_000_000,
+        );
+        assert_eq!(stored(dir.path(), cid, "_coord_path"), None, "an old chunk has none");
+
+        let gained = persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "intro body", source, "docs/a.md")],
+            &meta,
+            &operator,
+            false,
+            2_000_000,
+        );
+        assert!(gained[0].rejection.is_none());
+        assert_eq!(stored(dir.path(), cid, "_coord_source").as_deref(), Some(source));
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("docs/a.md"));
+
+        // The file moved. The chunk is the same content under the same ID, so only the path changes.
+        let report_run = IngestionRunMeta {
+            run_uuid: "00000000-0000-0000-0000-000000000002".to_string(),
+            ..run_meta()
+        };
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "intro body", source, "guides/a.md")],
+            &report_run,
+            &operator,
+            false,
+            3_000_000,
+        );
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("guides/a.md"));
+        let report = read_run_report(dir.path(), &ingestion_run_canonical_id(&report_run.run_uuid, &layer_id)).unwrap();
+        assert_eq!(
+            (report.created, report.updated, report.unchanged),
+            (0, 0, 1),
+            "moving the file is not a content change"
+        );
+
+        // A dry run over the new coordinates predicts no change, so nothing is re-embedded.
+        let dry = persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "intro body", source, "elsewhere/a.md")],
+            &meta,
+            &operator,
+            true,
+            4_000_000,
+        );
+        assert_eq!(dry[0].upsert_outcome, Some(UpsertOutcome::Unchanged));
+    }
+
+    // A changed chunk takes the item's coordinates, and a write that names none keeps the stored ones.
+    #[test]
+    fn a_changed_chunk_takes_the_new_coordinates_and_a_send_without_any_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let meta = run_meta();
+        let operator = local_operator();
+        let cid = "ingest:doc:wiki:P-2:intro";
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "v1", "@corpus/wiki", "a.md")],
+            &meta,
+            &operator,
+            false,
+            1_000_000,
+        );
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "v2", "@corpus/wiki", "sub/a.md")],
+            &meta,
+            &operator,
+            false,
+            2_000_000,
+        );
+        assert_eq!(stored(dir.path(), cid, "body").as_deref(), Some("v2"));
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("sub/a.md"));
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item(cid, "v3")],
+            &meta,
+            &operator,
+            false,
+            3_000_000,
+        );
+        assert_eq!(stored(dir.path(), cid, "body").as_deref(), Some("v3"));
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("sub/a.md"));
+        assert_eq!(
+            stored(dir.path(), cid, "_coord_source").as_deref(),
+            Some("@corpus/wiki")
+        );
+    }
+
+    // A connector chunk also carries the normalized base URL.
+    #[test]
+    fn a_connector_chunk_carries_its_base_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:confluence:12345:intro";
+        let item = MemoryAddRequest {
+            coordinates: Some(elastane_protocol::SourceCoordinates {
+                source: "confluence:ENG".to_string(),
+                path: "12345".to_string(),
+                base_url: Some("https://wiki.example.com".to_string()),
+            }),
+            ..doc_item(cid, "body")
+        };
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![item],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000_000,
+        );
+        assert_eq!(
+            stored(dir.path(), cid, "_coord_source").as_deref(),
+            Some("confluence:ENG")
+        );
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("12345"));
+        assert_eq!(
+            stored(dir.path(), cid, "_coord_base_url").as_deref(),
+            Some("https://wiki.example.com")
+        );
+    }
+
+    // One page-ID can be written by a connector and by a document run that names the same source system. An unchanged
+    // chunk takes the whole set of the item that last wrote it, so it keeps no base URL of the form it left.
+    #[test]
+    fn an_unchanged_chunk_takes_the_whole_coordinate_set_of_the_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer_id = create_layer(dir.path());
+        let cid = "ingest:doc:wiki:P-1:intro";
+        let connector = MemoryAddRequest {
+            coordinates: Some(elastane_protocol::SourceCoordinates {
+                source: "wiki:ENG".to_string(),
+                path: "P-1".to_string(),
+                base_url: Some("https://wiki.example.com".to_string()),
+            }),
+            ..doc_item(cid, "body")
+        };
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![connector],
+            &run_meta(),
+            &local_operator(),
+            false,
+            1_000_000,
+        );
+        assert!(stored(dir.path(), cid, "_coord_base_url").is_some());
+
+        persist(
+            dir.path(),
+            &layer_id,
+            vec![doc_item_at(cid, "body", "@corpus/wiki", "a.md")],
+            &run_meta(),
+            &local_operator(),
+            false,
+            2_000_000,
+        );
+        assert_eq!(
+            stored(dir.path(), cid, "_coord_source").as_deref(),
+            Some("@corpus/wiki")
+        );
+        assert_eq!(stored(dir.path(), cid, "_coord_path").as_deref(), Some("a.md"));
+        assert_eq!(stored(dir.path(), cid, "_coord_base_url"), None);
     }
 
     // ── ingestion-run report ────────────────────────────────────────

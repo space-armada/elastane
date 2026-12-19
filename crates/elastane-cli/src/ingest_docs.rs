@@ -14,21 +14,24 @@ use elastane_core::auth::{resolve_local_layer_actor, resolve_operator_identity};
 use elastane_core::{LayerId, mint_doc_page_key};
 use elastane_engine::{DatabaseManager, EnsuredLayer, LayerStack};
 use elastane_protocol::{
-    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, IngestionRunMeta,
-    MemoryAddBatchRequest, MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, UpsertOutcome,
+    CatchUpQuery, DocFileDone, DocPageKey, FormMigrationReport, FormMigrationRequest, GitLineageDto, IngestionRunMeta,
+    ListingEntry, ListingHistoryDto, ListingHistoryQuery, ListingSourceKind, MemoryAddBatchRequest,
+    MemoryAddBatchResponse, MemoryAddRequest, MemoryAddResponse, MigratedFile, SourceCoordinates, UpsertOutcome,
 };
 use elastane_secret_scanner::SecretScanPolicy;
 use elastane_timeline::Timeline;
 
+use crate::git_lineage;
 use crate::git_tree::{self, UncommittedFile};
+use crate::ingest_listing::{self, ListingPayload, ListingReport, PlannedListing};
 use crate::ingest_route::{self, RemoteRoute, RouteFlags, RunKind, RunSetup, TargetReport};
 use crate::instance;
 use crate::page_links;
-use crate::project_config;
+use crate::project_config::{self, CorpusRoot};
 use crate::repo_identity::{self, CORPUS_MARKER, REPO_MARKER};
 use crate::source_document::{
     HEADING_PATH_LIST_KEY, SourceChunk, SourceDocument, SourceSection, assign_canonical_ids, chunk_metadata_with_alias,
-    frontmatter_passthrough, path_alias, resolve_frontmatter_identity,
+    doc_coordinates, frontmatter_passthrough, path_alias, resolve_frontmatter_identity,
 };
 use crate::transport::{self, ResolvedInstance, Transport, destroy_session, post_json};
 use crate::{CliError, CliResult};
@@ -596,6 +599,19 @@ struct DocKeying {
     path_root: PathBuf,
     /// The `--directory`. The legacy page's path is measured from it, whatever the form.
     directory: PathBuf,
+    /// Where the corpus's root lies. Only a corpus-form run reads it.
+    corpus_root: CorpusRoot,
+}
+
+/// Whether a run's source has a root that its files' paths can be measured from.
+///
+/// A source with a fixed root gives each file one source-relative path whatever `--directory` was. Chunks of such a
+/// source carry coordinates, and a run over it can record a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SourceRoot {
+    Fixed,
+    /// The source has no fixed root. The reason says what to change.
+    Unrooted(String),
 }
 
 impl DocKeying {
@@ -606,6 +622,7 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: directory.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
         }
     }
 
@@ -616,6 +633,7 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: toplevel.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
         }
     }
 
@@ -626,6 +644,54 @@ impl DocKeying {
             legacy_dir: legacy_dir.to_string(),
             path_root: directory.to_path_buf(),
             directory: directory.to_path_buf(),
+            corpus_root: CorpusRoot::Directory,
+        }
+    }
+
+    /// The same keying with the corpus root the config files give. Only a corpus-form run reads it.
+    fn rooted_at(mut self, corpus_root: CorpusRoot) -> Self {
+        self.corpus_root = corpus_root;
+        self
+    }
+
+    /// Whether the source has a fixed root.
+    ///
+    /// A repo's root is its git toplevel. A corpus's is the directory whose `.elastane.toml` names it, and a corpus named
+    /// only on the command line, or by two files, has none. A legacy-form source names no source at all.
+    fn source_root(&self) -> SourceRoot {
+        match self.form {
+            DocIdForm::Repo => SourceRoot::Fixed,
+            DocIdForm::Corpus => match self.corpus_root.unrooted_reason() {
+                None => SourceRoot::Fixed,
+                Some(reason) => SourceRoot::Unrooted(reason),
+            },
+            DocIdForm::Legacy => SourceRoot::Unrooted(
+                "it has no repo identity or corpus name. Pass `--repo-name`, or name the corpus in `.elastane.toml`"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Whether this run's chunks carry source coordinates, and its skip entries the coordinate version.
+    fn records_coordinates(&self) -> bool {
+        self.source_root() == SourceRoot::Fixed
+    }
+
+    /// The coordinates of a file, given its source-relative path, or `None` when the source has no fixed root.
+    fn coordinates(&self, source_relative_path: &str) -> Option<SourceCoordinates> {
+        self.records_coordinates()
+            .then(|| doc_coordinates(&self.first_segment, source_relative_path))
+    }
+
+    /// A note for the user when a named corpus has no fixed root, so its chunks carry no coordinates and a run over it
+    /// can record no listing. A legacy-form run needs no note, since it names no source.
+    fn unrooted_corpus_note(&self) -> Option<String> {
+        match (&self.form, self.source_root()) {
+            (DocIdForm::Corpus, SourceRoot::Unrooted(reason)) => Some(format!(
+                "note: corpus `{}` records no source coordinates and no deletion listing, because {reason}",
+                self.first_segment.trim_start_matches(CORPUS_MARKER)
+            )),
+            _ => None,
         }
     }
 
@@ -870,6 +936,9 @@ fn build_source_document(
 
     // `source_dir` holds the first segment of the path form, which is what the doc IDs and the skip key start with.
     // The collection stays the plain directory name.
+    // The coordinates name the source and the file's path from its root, which a page-ID file has too, since its ID
+    // carries neither.
+    let coordinates = keying.coordinates(&relative_path_str);
     let mut doc = SourceDocument {
         source_system: resolved_system,
         source_collection: keying.legacy_dir.clone(),
@@ -878,6 +947,7 @@ fn build_source_document(
         title: identity.title,
         source_dir: keying.first_segment.clone(),
         relative_path: relative_path_str,
+        coordinates,
         updated_at: None,
         revision_id: None,
         content_hash: content_hash.to_string(),
@@ -1027,6 +1097,7 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites
                     infer: Some(false),
                     decree_strength: None,
                     write_revision: None,
+                    coordinates: doc.coordinates.clone(),
                 });
             }
         }
@@ -1038,17 +1109,39 @@ pub(crate) fn source_documents_to_items(prepared: &[SourceDocument], scans_cites
 // Document discovery and sorting
 // ---------------------------------------------------------------------------
 
+/// What a directory walk found: the files, and the errors the walk hit on the way.
+#[derive(Debug, Default)]
+struct Discovery {
+    files: Vec<PathBuf>,
+    /// One text per directory or entry the walk could not read. A walk that hit one may have missed files.
+    errors: Vec<String>,
+}
+
 /// Recursively find markdown files matching a glob pattern.
-fn discover_documents(directory: &Path, pattern: &str) -> CliResult<Vec<PathBuf>> {
+///
+/// An entry the walk cannot read is not a file that is gone, so it is reported. The caller records no deletion listing
+/// from a walk that hit one.
+fn discover_documents(directory: &Path, pattern: &str) -> CliResult<Discovery> {
     let full_pattern = directory.join(pattern).display().to_string();
-    let paths: Vec<PathBuf> = glob::glob(&full_pattern)
-        .map_err(|e| CliError::IngestDocs {
-            reason: format!("invalid glob pattern `{full_pattern}`: {e}"),
-        })?
-        .filter_map(|entry| entry.ok())
-        .filter(|p| p.is_file())
-        .collect();
-    Ok(paths)
+    let mut found = Discovery::default();
+    for entry in glob::glob(&full_pattern).map_err(|e| CliError::IngestDocs {
+        reason: format!("invalid glob pattern `{full_pattern}`: {e}"),
+    })? {
+        match entry {
+            Ok(path) => {
+                // A symlink that points nowhere, or at a target the run cannot reach, is not a file to `is_file`. It
+                // is still a path the source holds, so it joins the walk and is reported as unreadable when the run
+                // reads it. Leaving it out would make a page ingested earlier look deleted.
+                if path.is_file() || fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    found.files.push(path);
+                }
+            }
+            Err(error) => found
+                .errors
+                .push(format!("{}: {}", error.path().display(), error.error())),
+        }
+    }
+    Ok(found)
 }
 
 /// Parse a date string from frontmatter (YYYY-MM-DD) to a sortable timestamp.
@@ -1176,6 +1269,9 @@ enum SkipSet {
         /// Doc key, then relative path, then the alias form the file was chunked with. `None` when the target does not
         /// record forms, so the form of an entry is not compared.
         forms: Option<BTreeMap<String, BTreeMap<String, String>>>,
+        /// Doc key, then relative path, then the coordinate version the file was sent with. `None` when the target
+        /// does not record versions, so a missing version is not a change.
+        coordinate_versions: Option<BTreeMap<String, BTreeMap<String, u32>>>,
     },
 }
 
@@ -1185,17 +1281,42 @@ impl SkipSet {
         Self::Held {
             hashes: BTreeMap::new(),
             forms: None,
+            coordinate_versions: None,
         }
     }
 
     /// The target's entries as the server or the local registry served them.
     ///
     /// With `forms_recorded`, the target records the alias form of each page-ID file, and an entry without one is read
-    /// as a different form.
-    fn held(state: &elastane_protocol::CatchUpState, forms_recorded: bool) -> Self {
+    /// as a different form. With `versions_recorded`, it records the coordinate version of each file, and an entry
+    /// without one or with an older one is read as changed.
+    fn held(state: &elastane_protocol::CatchUpState, forms_recorded: bool, versions_recorded: bool) -> Self {
         Self::Held {
             hashes: state.doc_skip.clone(),
             forms: forms_recorded.then(|| state.doc_skip_forms.clone()),
+            coordinate_versions: versions_recorded.then(|| state.doc_skip_coordinate_versions.clone()),
+        }
+    }
+
+    /// Whether a file's entry was sent with the current coordinate version, or the target does not say.
+    ///
+    /// A file written before coordinates existed has no version, and one written under an older format has a lower
+    /// one. Either is sent again once, so it gains the current coordinates. The server skips unchanged files before
+    /// they reach it, so without this the backlog would never gain them.
+    fn has_current_coordinates(&self, key: &str, relative_path: &str) -> bool {
+        match self {
+            Self::Client(_)
+            | Self::Held {
+                coordinate_versions: None,
+                ..
+            } => true,
+            Self::Held {
+                coordinate_versions: Some(versions),
+                ..
+            } => versions
+                .get(key)
+                .and_then(|held| held.get(relative_path))
+                .is_some_and(|version| *version >= elastane_core::COORDINATE_SCHEMA_VERSION),
         }
     }
 
@@ -1320,12 +1441,16 @@ struct Scan {
     changed: Vec<(PathBuf, String, String)>,
     /// Every file the run read, changed or not, with the pages that name it.
     listing: Vec<MigratedFile>,
+    /// The files the run could not read. They are not in `listing`, since it needs their content, and the deletion
+    /// listing counts them as present.
+    unreadable: Vec<PathBuf>,
 }
 
 /// Filter files to only those whose content hash differs from what the run already holds, and list them all.
 ///
 /// A page-ID file also counts as changed when its entry holds a different alias form than this run mints, since its
-/// chunks carry the old one.
+/// chunks carry the old one. A file of a source with a fixed root counts as changed too when its entry was sent with an
+/// older coordinate version, or with none, so its chunks gain the coordinates.
 ///
 /// With `head` set, a file's content is its committed content, and a file that is not in it is skipped.
 fn filter_changed(
@@ -1338,6 +1463,7 @@ fn filter_changed(
     let mut scan = Scan {
         changed: Vec::new(),
         listing: Vec::new(),
+        unreadable: Vec::new(),
     };
     for path in files {
         let content = match head {
@@ -1345,6 +1471,7 @@ fn filter_changed(
             None => fs::read_to_string(path).ok(),
         };
         let Some(content) = content else {
+            scan.unreadable.push(path.clone());
             continue;
         };
         let hash = hash_content(&content);
@@ -1353,7 +1480,8 @@ fn filter_changed(
         scan.listing.push(migrated_file(keying, path, source_system, &content));
         let is_page_id = source_system.is_some() && content_has_page_id(&content);
         let current = skip.hash_of(&key, &rel) == Some(hash.as_str())
-            && (!is_page_id || skip.has_form(&key, &rel, &keying.first_segment));
+            && (!is_page_id || skip.has_form(&key, &rel, &keying.first_segment))
+            && (!keying.records_coordinates() || skip.has_current_coordinates(&key, &rel));
         if !current {
             scan.changed.push((path.clone(), content, hash));
         }
@@ -1392,6 +1520,9 @@ struct HeadDocs {
     /// The committed markdown files, keyed by `directory.join(relative path)`. That is the path form the working-tree
     /// read produces, so both forms derive the same document IDs and skip keys.
     contents: BTreeMap<PathBuf, String>,
+    /// The committed markdown files that are not UTF-8, keyed as `contents` is. They are not ingested, and the
+    /// deletion listing counts them as present.
+    unreadable: Vec<PathBuf>,
     /// The markdown files under the directory that the commit does not hold as they are on disk.
     uncommitted: Vec<UncommittedFile>,
 }
@@ -1430,16 +1561,21 @@ fn open_head_docs(setup: &RunSetup, directory: &Path, identity_target: bool) -> 
     let oids: Vec<String> = entries.iter().map(|entry| entry.oid.clone()).collect();
     let blobs = git_tree::read_blobs(toplevel, &oids)?;
     let mut contents = BTreeMap::new();
+    let mut unreadable = Vec::new();
     for (entry, blob) in entries.iter().zip(blobs) {
         // A file that is not UTF-8 is skipped, as the working-tree read skips one it cannot read.
-        if let Ok(text) = String::from_utf8(blob) {
-            contents.insert(directory.join(&entry.path), text);
+        match String::from_utf8(blob) {
+            Ok(text) => {
+                contents.insert(directory.join(&entry.path), text);
+            }
+            Err(_) => unreadable.push(directory.join(&entry.path)),
         }
     }
     let uncommitted = git_tree::uncommitted_markdown(toplevel, dir_rel)?;
     Ok(Some(HeadDocs {
         sha,
         contents,
+        unreadable,
         uncommitted,
     }))
 }
@@ -1473,7 +1609,7 @@ fn announce_head_read(head: Option<&HeadDocs>, json: bool) {
 /// falling back to `"local"`. The first write creates this layer (and locks the
 /// tier hierarchy); a later write resolves the same layer. `create_if_missing`
 /// is `false` for dry-run, which resolves and reports without side effects.
-fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -> CliResult<EnsuredLayer> {
+pub(crate) fn ensure_target_layer(manager: &mut DatabaseManager, create_if_missing: bool) -> CliResult<EnsuredLayer> {
     let identity_tier = manager
         .hierarchy()
         .ok_or_else(|| CliError::IngestDocs {
@@ -1594,6 +1730,11 @@ pub(crate) fn run(
         None => RepoIdentity::Unknown("the directory is outside git".to_string()),
     };
 
+    // The corpus root decides whether a corpus's chunks can carry source-relative paths. It is the nearest
+    // `.elastane.toml` that sets the corpus name, and it only serves coordinates and listings. Every other setting still
+    // comes from the file `plan_run` picked.
+    let corpus_root = project_config::find_corpus_root(&directory);
+
     // The target layer's registration holds the skip entries of the keys this run may write under. The query goes out
     // before the route resolves, so it names the keys of every form the run might mint.
     let catch_up_query = CatchUpQuery {
@@ -1627,12 +1768,45 @@ pub(crate) fn run(
                 resolved_source_system.as_deref(),
                 true,
                 shared_tier(identity_target, target),
-            )?;
+            )?
+            .rooted_at(corpus_root);
+            announce_unrooted_corpus(&keying, json);
+
+            // A run over a named source with a fixed root records a listing of what it walks. The pending-run record is
+            // stamped before the walk, so a file written after this moment is newer than the listing. A dry run
+            // records nothing.
+            let mut unlisted = if dry_run { None } else { unlisted_reason(&keying) };
+            let mut wants_listing = !dry_run && unlisted.is_none();
+            let mut git_run: Option<GitRun> = None;
+            if wants_listing {
+                match prepare_git(&keying, &setup, &directory)? {
+                    GitPrep::Skip(reason) => {
+                        warn_no_git_listing(&reason);
+                        unlisted = Some(ListingReport::skipped(reason).announced());
+                        wants_listing = false;
+                    }
+                    GitPrep::NotGit => {
+                        ingest_listing::start_local(RunKind::Docs, &db_dir, routed_layer, &run_uuid, json, None)?;
+                    }
+                    GitPrep::Lineage { query, lineage } => {
+                        let history = ingest_listing::start_local(
+                            RunKind::Docs,
+                            &db_dir,
+                            routed_layer,
+                            &run_uuid,
+                            json,
+                            Some(query),
+                        )?;
+                        git_run = Some(GitRun::begin(lineage, history, &keying, &setup)?);
+                    }
+                }
+            }
 
             // A resolved local route keeps its skip entries in the local registry.
             let held = route.as_ref().map(|route| &route.catch_up);
             // A local registry always records the alias form of a page-ID file.
-            let skip = skip_set(mode, held, true, &state_path);
+            // It records the coordinate version too.
+            let skip = skip_set(mode, held, true, true, &state_path);
             let inputs = DocInputs {
                 keying: &keying,
                 source_system: resolved_source_system.as_deref(),
@@ -1653,10 +1827,30 @@ pub(crate) fn run(
                         resolved_source_system.as_deref(),
                         dry_run,
                     )?;
+                    // A run that changed nothing still says what it saw. That is the usual deletion case.
+                    let listing_report = match (wants_listing, doc_walk_of(&empty)) {
+                        (true, Some(walk)) => {
+                            let planned =
+                                doc_listing(&keying, &setup, &directory, head.as_ref(), walk, git_run.as_ref())?;
+                            if let PlannedListing::Send(payload, _) = &planned {
+                                ingest_listing::complete_local(
+                                    RunKind::Docs,
+                                    &db_dir,
+                                    routed_layer,
+                                    &run_uuid,
+                                    payload,
+                                )?;
+                            }
+                            Some(ListingReport::of(&planned))
+                        }
+                        (true, None) => Some(ListingReport::skipped(no_files_reason(no_files_errors(&empty)))),
+                        (false, _) => unlisted.clone(),
+                    };
                     let extras = Extras {
                         target,
                         uncommitted,
                         migration: migration.as_ref(),
+                        listing: listing_report.as_ref(),
                     };
                     return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
                 }
@@ -1673,6 +1867,7 @@ pub(crate) fn run(
                     target,
                     uncommitted,
                     migration: migration.as_ref(),
+                    listing: None,
                 };
                 report_dry_run(&ready, extras, json)?;
                 // Preview the layer the real run would write to or create. A routed layer already exists.
@@ -1693,6 +1888,18 @@ pub(crate) fn run(
                 }
                 return Ok(());
             }
+            let planned = if wants_listing {
+                Some(doc_listing(
+                    &keying,
+                    &setup,
+                    &directory,
+                    head.as_ref(),
+                    &ready.walk,
+                    git_run.as_ref(),
+                )?)
+            } else {
+                None
+            };
             run_local(
                 &db_dir,
                 &ready.prepared,
@@ -1703,6 +1910,8 @@ pub(crate) fn run(
                 uncommitted,
                 routed_layer,
                 target,
+                planned.as_ref(),
+                unlisted.as_ref(),
                 infer,
                 json,
             )
@@ -1744,14 +1953,69 @@ pub(crate) fn run(
                     resolved_source_system.as_deref(),
                     route.repo_scoped_doc_ids && route.server_holds_state(),
                     shared_tier(route.identity_target, route.target.as_ref()),
-                )?;
+                )?
+                .rooted_at(corpus_root);
+                announce_unrooted_corpus(&keying, json);
+
+                // A run over a named source with a fixed root records a listing, if the server takes one. The run is
+                // stamped before the walk, so a file written after this moment is newer than the listing. A dry run
+                // records nothing. Against a server that cannot, the run ingests as before and says so once.
+                let mut unlisted = if dry_run { None } else { unlisted_reason(&keying) };
+                let mut wants_listing = !dry_run && unlisted.is_none();
+                let takes = if keying.form == DocIdForm::Repo {
+                    route.takes_git_listings()
+                } else {
+                    route.takes_listings()
+                };
+                if wants_listing && !takes {
+                    ingest_listing::warn_server_without_listings();
+                    unlisted = Some(ListingReport::skipped("the server does not take source listings").announced());
+                    wants_listing = false;
+                }
+                let mut git_run: Option<GitRun> = None;
+                if wants_listing {
+                    match prepare_git(&keying, &setup, &directory)? {
+                        GitPrep::Skip(reason) => {
+                            warn_no_git_listing(&reason);
+                            unlisted = Some(ListingReport::skipped(reason).announced());
+                            wants_listing = false;
+                        }
+                        GitPrep::NotGit => {
+                            runtime.block_on(ingest_listing::start_remote(
+                                RunKind::Docs,
+                                &transport,
+                                session_id.as_deref(),
+                                &route,
+                                &ingestion_run.run_uuid,
+                                None,
+                            ))?;
+                        }
+                        GitPrep::Lineage { query, lineage } => {
+                            let history = runtime.block_on(ingest_listing::start_remote(
+                                RunKind::Docs,
+                                &transport,
+                                session_id.as_deref(),
+                                &route,
+                                &ingestion_run.run_uuid,
+                                Some(query),
+                            ))?;
+                            git_run = Some(GitRun::begin(lineage, history, &keying, &setup)?);
+                        }
+                    }
+                }
 
                 // A server that resolved the route holds the skip entries. One that predates routing holds none, so
                 // the run keeps its client file and never touches the server's records.
                 let held = route
                     .server_holds_state()
                     .then(|| route.catch_up.clone().unwrap_or_default());
-                let skip = skip_set(mode, held.as_ref(), route.retires_identity_forms, &state_path);
+                let skip = skip_set(
+                    mode,
+                    held.as_ref(),
+                    route.retires_identity_forms,
+                    route.source_coordinates,
+                    &state_path,
+                );
                 let inputs = DocInputs {
                     keying: &keying,
                     source_system: resolved_source_system.as_deref(),
@@ -1773,10 +2037,31 @@ pub(crate) fn run(
                             resolved_source_system.as_deref(),
                             dry_run,
                         ))?;
+                        // A run that changed nothing still says what it saw. That is the usual deletion case.
+                        let listing_report = match (wants_listing, doc_walk_of(&empty)) {
+                            (true, Some(walk)) => {
+                                let planned =
+                                    doc_listing(&keying, &setup, &directory, head.as_ref(), walk, git_run.as_ref())?;
+                                if let PlannedListing::Send(payload, _) = &planned {
+                                    runtime.block_on(ingest_listing::complete_remote(
+                                        RunKind::Docs,
+                                        &transport,
+                                        session_id.as_deref(),
+                                        &route,
+                                        &ingestion_run.run_uuid,
+                                        payload,
+                                    ))?;
+                                }
+                                Some(ListingReport::of(&planned))
+                            }
+                            (true, None) => Some(ListingReport::skipped(no_files_reason(no_files_errors(&empty)))),
+                            (false, _) => unlisted.clone(),
+                        };
                         let extras = Extras {
                             target: route.target.as_ref(),
                             uncommitted,
                             migration: migration.as_ref(),
+                            listing: listing_report.as_ref(),
                         };
                         return report_empty_selection(&empty, &directory, mode, extras, dry_run, json);
                     }
@@ -1795,9 +2080,22 @@ pub(crate) fn run(
                         target: route.target.as_ref(),
                         uncommitted,
                         migration: migration.as_ref(),
+                        listing: None,
                     };
                     return report_dry_run(&ready, extras, json);
                 }
+                let planned = if wants_listing {
+                    Some(doc_listing(
+                        &keying,
+                        &setup,
+                        &directory,
+                        head.as_ref(),
+                        &ready.walk,
+                        git_run.as_ref(),
+                    )?)
+                } else {
+                    None
+                };
                 runtime.block_on(run_remote(
                     &transport,
                     session_id.as_deref(),
@@ -1811,6 +2109,8 @@ pub(crate) fn run(
                     &state_path,
                     ready.files_skipped,
                     uncommitted,
+                    planned.as_ref(),
+                    unlisted.as_ref(),
                     json,
                 ))
             })();
@@ -1828,17 +2128,19 @@ pub(crate) fn run(
 /// A bulk run skips nothing. A catch-up run skips what the target holds, which is the server's or the local registry's
 /// skip entries once the route resolved. Against a server that predates routing it is the client file.
 ///
-/// `forms_recorded` says the target records the alias form of a page-ID file's entry.
+/// `forms_recorded` says the target records the alias form of a page-ID file's entry. `versions_recorded` says it
+/// records the coordinate version of an entry.
 fn skip_set(
     mode: IngestMode,
     held: Option<&elastane_protocol::CatchUpState>,
     forms_recorded: bool,
+    versions_recorded: bool,
     state_path: &Path,
 ) -> SkipSet {
     match (mode, held) {
         (IngestMode::Bulk, Some(_)) => SkipSet::held_empty(),
         (IngestMode::Bulk, None) => SkipSet::Client(DocState::default()),
-        (IngestMode::CatchUp, Some(state)) => SkipSet::held(state, forms_recorded),
+        (IngestMode::CatchUp, Some(state)) => SkipSet::held(state, forms_recorded, versions_recorded),
         (IngestMode::CatchUp, None) => SkipSet::Client(load_doc_state(state_path)),
     }
 }
@@ -1857,13 +2159,19 @@ struct DocInputs<'a> {
 
 /// The documents a run ingests, or why it ingests none.
 enum DocSelection {
-    /// The directory holds no markdown files.
-    NoFiles,
+    /// The directory holds no markdown files. A run that finds none records no deletion listing, since an empty or
+    /// missing directory is more often a wrong path than a deletion.
+    NoFiles {
+        /// The errors the walk hit. They are reported with the reason no listing was recorded.
+        walk_errors: Vec<String>,
+    },
     /// Every file is up to date.
     NothingChanged {
         files_skipped: usize,
         /// Every file the run read, for the form migration.
         listing: Vec<MigratedFile>,
+        /// Every file the walk found, for the deletion listing.
+        walk: DeletionWalk,
     },
     Ready(ReadyDocs),
 }
@@ -1872,11 +2180,39 @@ impl DocSelection {
     /// The files the form migration covers, whatever the selection.
     fn listing(&self) -> &[MigratedFile] {
         match self {
-            Self::NoFiles => &[],
+            Self::NoFiles { .. } => &[],
             Self::NothingChanged { listing, .. } => listing,
             Self::Ready(ready) => &ready.listing,
         }
     }
+}
+
+/// What a selection walked, or `None` when the walk found no files.
+fn doc_walk_of(selection: &DocSelection) -> Option<&DeletionWalk> {
+    match selection {
+        DocSelection::NothingChanged { walk, .. } => Some(walk),
+        DocSelection::Ready(ready) => Some(&ready.walk),
+        DocSelection::NoFiles { .. } => None,
+    }
+}
+
+/// The errors the walk hit when it found no files.
+fn no_files_errors(selection: &DocSelection) -> &[String] {
+    match selection {
+        DocSelection::NoFiles { walk_errors } => walk_errors,
+        _ => &[],
+    }
+}
+
+/// What a directory walk saw of the source, for the deletion listing.
+#[derive(Debug, Clone, Default)]
+struct DeletionWalk {
+    /// Every file the walk found, readable or not, as the walk produced the path.
+    files: Vec<PathBuf>,
+    /// The files among them that could not be read. They are still present.
+    unreadable: Vec<PathBuf>,
+    /// The errors the walk hit. A walk that hit one may have missed files, so it makes the listing incomplete.
+    errors: Vec<String>,
 }
 
 struct ReadyDocs {
@@ -1888,6 +2224,8 @@ struct ReadyDocs {
     total_chunks: usize,
     /// Every file the run read, changed or skipped, for the form migration.
     listing: Vec<MigratedFile>,
+    /// Every file the walk found, for the deletion listing.
+    walk: DeletionWalk,
 }
 
 /// Discovers the documents, applies the catch-up skip set, and builds the source documents.
@@ -1902,13 +2240,32 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     } = *inputs;
 
     let head_contents = head.map(|head| &head.contents);
-    let mut all_files = match head_contents {
-        Some(contents) => contents.keys().cloned().collect(),
-        None => discover_documents(&keying.directory, "**/*.md")?,
+    let (mut all_files, mut walk) = match head {
+        Some(head) => (
+            head.contents.keys().cloned().collect::<Vec<_>>(),
+            DeletionWalk {
+                files: head.unreadable.clone(),
+                unreadable: head.unreadable.clone(),
+                errors: Vec::new(),
+            },
+        ),
+        None => {
+            let found = discover_documents(&keying.directory, "**/*.md")?;
+            (
+                found.files,
+                DeletionWalk {
+                    errors: found.errors,
+                    ..DeletionWalk::default()
+                },
+            )
+        }
     };
-    if all_files.is_empty() {
-        return Ok(DocSelection::NoFiles);
+    if all_files.is_empty() && walk.files.is_empty() {
+        return Ok(DocSelection::NoFiles {
+            walk_errors: walk.errors,
+        });
     }
+    walk.files.extend(all_files.iter().cloned());
 
     sort_by_date(&mut all_files, head_contents);
 
@@ -1920,13 +2277,19 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
     let Scan {
         changed: to_process,
         listing,
+        unreadable,
     } = filter_changed(&all_files, keying, skip, source_system, head_contents);
+    walk.unreadable.extend(unreadable);
 
     let files_skipped = all_files.len() - to_process.len();
     let total = to_process.len();
 
     if to_process.is_empty() {
-        return Ok(DocSelection::NothingChanged { files_skipped, listing });
+        return Ok(DocSelection::NothingChanged {
+            files_skipped,
+            listing,
+            walk,
+        });
     }
 
     let mut prepared: Vec<SourceDocument> = Vec::new();
@@ -1965,20 +2328,267 @@ fn select_documents(inputs: &DocInputs<'_>) -> CliResult<DocSelection> {
         files_skipped,
         total_chunks,
         listing,
+        walk,
     }))
 }
 
-/// What a run prints besides its counts: the target, the files it left out, and the form migration.
+/// What a run prints besides its counts: the target, the files it left out, the form migration, and the listing.
 #[derive(Clone, Copy, Default)]
 struct Extras<'a> {
     target: Option<&'a TargetReport>,
     uncommitted: &'a [UncommittedFile],
     migration: Option<&'a FormMigrationReport>,
+    /// What the run did about its deletion listing. `None` for a dry run, which records none.
+    listing: Option<&'a ListingReport>,
+}
+
+/// The source-relative directory a run walked, with `/` separators and no trailing slash. It is empty for the source's
+/// root.
+fn listing_scope(keying: &DocKeying, directory: &Path) -> Option<String> {
+    let relative = directory.strip_prefix(&keying.path_root).ok()?.to_str()?;
+    Some(relative.replace('\\', "/").trim_matches('/').to_string())
+}
+
+/// Turns what a run walked into the listing it sends, or the reason it sends none.
+///
+/// Every file the walk found is listed, whether the run read it or not. For a git source each entry records whether
+/// git tracked the file at HEAD, and the listing records HEAD. A walk that hit errors may have missed files, so it
+/// makes no listing.
+fn doc_listing(
+    keying: &DocKeying,
+    setup: &RunSetup,
+    directory: &Path,
+    head: Option<&HeadDocs>,
+    walk: &DeletionWalk,
+    git: Option<&GitRun>,
+) -> CliResult<PlannedListing> {
+    if let Some(first) = walk.errors.first() {
+        return Ok(PlannedListing::Skip(format!(
+            "the directory walk hit {} error(s), the first being {first}",
+            walk.errors.len()
+        )));
+    }
+    let Some(scope) = listing_scope(keying, directory) else {
+        return Ok(PlannedListing::Skip(format!(
+            "`{}` is not inside the source root `{}`",
+            directory.display(),
+            keying.path_root.display()
+        )));
+    };
+    let (revision, tracked) = match setup.toplevel.as_deref() {
+        Some(toplevel) => {
+            let sha = match head {
+                Some(head) => Some(head.sha.clone()),
+                None => git_tree::resolve_head_commit(toplevel)?,
+            };
+            // A checkout with no commit tracks nothing at HEAD.
+            let tracked: std::collections::BTreeSet<String> = match &sha {
+                Some(sha) => git_tree::list_markdown(toplevel, sha, &scope)?
+                    .into_iter()
+                    .map(|entry| {
+                        if scope.is_empty() {
+                            entry.path
+                        } else {
+                            format!("{scope}/{}", entry.path)
+                        }
+                    })
+                    .collect(),
+                None => std::collections::BTreeSet::new(),
+            };
+            (sha, Some(tracked))
+        }
+        None => (None, None),
+    };
+    // A git repo's listing reports its lineage and the history it tested against this checkout.
+    let git_facts = match (git, setup.toplevel.as_deref(), revision.as_deref()) {
+        (Some(git), Some(toplevel), Some(revision)) => Some(git_lineage::facts_for(
+            toplevel,
+            revision,
+            &scope,
+            &git.lineage,
+            &git.history,
+        )?),
+        _ => None,
+    };
+    let relative = |path: &Path| keying.relative_path(path).display().to_string().replace('\\', "/");
+    let mut entries: Vec<ListingEntry> = walk
+        .files
+        .iter()
+        .map(|path| {
+            let path = relative(path);
+            ListingEntry {
+                tracked: tracked.as_ref().map(|set| set.contains(&path)),
+                path,
+            }
+        })
+        .collect();
+    // A working-tree walk cannot see a tracked file that a sparse checkout, or a skip-worktree bit, keeps out of the
+    // tree. That file is present in the checkout's commit, so it is listed as present and tracked. Only a file git
+    // removed from the index or the tree counts as deleted.
+    if head.is_none()
+        && keying.form == DocIdForm::Repo
+        && let Some(toplevel) = setup.toplevel.as_deref()
+    {
+        let walked: HashSet<String> = entries.iter().map(|entry| entry.path.clone()).collect();
+        for path in git_tree::skip_worktree_markdown(toplevel, &scope)? {
+            if elastane_core::path_under(&scope, &path) && !walked.contains(&path) {
+                entries.push(ListingEntry {
+                    tracked: tracked.as_ref().map(|set| set.contains(&path)),
+                    path,
+                });
+            }
+        }
+    }
+    Ok(PlannedListing::Send(
+        Box::new(ListingPayload {
+            kind: ListingSourceKind::Doc,
+            source: keying.first_segment.clone(),
+            scope,
+            revision,
+            base_url: None,
+            entries,
+            git: git_facts,
+            default_branch: setup.default_branch.clone(),
+        }),
+        walk.unreadable.iter().map(|path| relative(path)).collect(),
+    ))
+}
+
+/// Why a run records no listing when the walk found no files.
+fn no_files_reason(walk_errors: &[String]) -> String {
+    match walk_errors.first() {
+        Some(first) => format!(
+            "the directory walk found no markdown files and hit {} error(s), the first being {first}",
+            walk_errors.len()
+        ),
+        None => "the walk found no markdown files, which is more often a wrong path than a deletion".to_string(),
+    }
+}
+
+/// Why a run over this keying cannot record a listing, or `None` when it can.
+fn unlisted_reason(keying: &DocKeying) -> Option<ListingReport> {
+    match keying.source_root() {
+        SourceRoot::Fixed => None,
+        SourceRoot::Unrooted(reason) => {
+            let report = ListingReport::skipped(format!("the source has no fixed root, because {reason}"));
+            // A named corpus already got a note that says so.
+            Some(if keying.form == DocIdForm::Corpus {
+                report.announced()
+            } else {
+                report
+            })
+        }
+    }
+}
+
+/// What a run knows about git before it starts its listing.
+enum GitPrep {
+    /// The source is not a git repo, so its listing follows one timeline.
+    NotGit,
+    /// A git repo run that records no listing, for this reason.
+    Skip(String),
+    /// A git repo run: what to ask the server for, and the lineage it belongs to.
+    Lineage {
+        query: ListingHistoryQuery,
+        lineage: GitLineageDto,
+    },
+}
+
+/// The lineage of a git repo run and the history the server returned for it.
+struct GitRun {
+    lineage: GitLineageDto,
+    history: ListingHistoryDto,
+}
+
+/// Decides, before the run starts its listing, whether it is a git repo run and which lineage it belongs to.
+///
+/// A shallow clone and a detached HEAD with no `--branch` record no listing. A checkout with no commit has no revision
+/// to list.
+fn prepare_git(keying: &DocKeying, setup: &RunSetup, directory: &Path) -> CliResult<GitPrep> {
+    let Some(toplevel) = setup.toplevel.as_deref().filter(|_| keying.form == DocIdForm::Repo) else {
+        return Ok(GitPrep::NotGit);
+    };
+    let Some(scope) = listing_scope(keying, directory) else {
+        return Ok(GitPrep::Skip(format!(
+            "`{}` is not inside the source root `{}`",
+            directory.display(),
+            keying.path_root.display()
+        )));
+    };
+    if git_tree::resolve_head_commit(toplevel)?.is_none() {
+        return Ok(GitPrep::Skip("the repository has no commit yet".to_string()));
+    }
+    // A `--no-checkout` clone has an empty index, so every tracked file is missing from the working tree. Nothing in the
+    // tree can tell a deletion from a file that was never checked out.
+    if git_tree::index_is_empty(toplevel)? {
+        return Ok(GitPrep::Skip(
+            "nothing is checked out here (the index is empty, as after `git clone --no-checkout`), so the working tree \
+             cannot show which tracked files were deleted"
+                .to_string(),
+        ));
+    }
+    Ok(match git_lineage::plan_lineage(toplevel, &setup.source)? {
+        Ok(lineage) => GitPrep::Lineage {
+            query: ListingHistoryQuery {
+                source: keying.first_segment.clone(),
+                scope,
+                lineage: lineage.clone(),
+            },
+            lineage,
+        },
+        Err(reason) => GitPrep::Skip(reason),
+    })
+}
+
+/// Tells the user, on stderr, that a git run records no listing, and why.
+fn warn_no_git_listing(reason: &str) {
+    eprintln!("warning: deletion detection is off for this run, because {reason}");
+}
+
+impl GitRun {
+    /// Joins the lineage to the history the server answered with, and tells the user when this is the first run of the
+    /// source in the layer and its history was ingested before under another identity.
+    fn begin(
+        lineage: GitLineageDto,
+        history: Option<ListingHistoryDto>,
+        keying: &DocKeying,
+        setup: &RunSetup,
+    ) -> CliResult<Self> {
+        let history = history.unwrap_or_default();
+        if let Some(toplevel) = setup.toplevel.as_deref()
+            && !history.rename_candidates.is_empty()
+            && let Some(revision) = git_tree::resolve_head_commit(toplevel)?
+        {
+            let earlier = git_lineage::earlier_identities(toplevel, &revision, &history);
+            git_lineage::announce_earlier_identities(&keying.first_segment, &earlier);
+        }
+        Ok(Self { lineage, history })
+    }
+}
+
+/// Tells the user, in text mode, what the run did about its deletion listing.
+fn announce_listing(listing: Option<&ListingReport>, json: bool) {
+    if json {
+        return;
+    }
+    if let Some(listing) = listing {
+        listing.announce();
+    }
 }
 
 /// The shared tier a run writes, when its target is not the principal's own layer.
 fn shared_tier(identity_target: bool, target: Option<&TargetReport>) -> Option<&str> {
     (!identity_target).then(|| target.map_or("shared", |target| target.tier.as_str()))
+}
+
+/// Tells the user, in text mode, that a named corpus has no fixed root.
+fn announce_unrooted_corpus(keying: &DocKeying, json: bool) {
+    if json {
+        return;
+    }
+    if let Some(note) = keying.unrooted_corpus_note() {
+        println!("{note}");
+    }
 }
 
 /// Tells the user what the form migration found or did, in text mode.
@@ -2014,11 +2624,12 @@ fn report_empty_selection(
     json: bool,
 ) -> CliResult<()> {
     match selection {
-        DocSelection::NoFiles => {
+        DocSelection::NoFiles { .. } => {
             if json {
                 emit_run_json_local(0, 0, 0, 0, &[], extras)?;
             } else {
                 println!("No markdown files found in {}.", directory.display());
+                announce_listing(extras.listing, json);
             }
         }
         DocSelection::NothingChanged { files_skipped, .. } => {
@@ -2035,6 +2646,7 @@ fn report_empty_selection(
                     files_skipped
                 );
                 announce_migration(extras.migration, dry_run, json);
+                announce_listing(extras.listing, json);
             }
         }
         DocSelection::Ready(_) => {}
@@ -2068,6 +2680,8 @@ struct IngestDocsOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2084,6 +2698,8 @@ struct IngestDocsRemoteOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2111,6 +2727,8 @@ struct IngestDocsEnrichedOutput<'a> {
     uncommitted_not_ingested: &'a [UncommittedFile],
     #[serde(skip_serializing_if = "Option::is_none")]
     form_migration: Option<&'a FormMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<&'a ListingReport>,
     errors: &'a [String],
 }
 
@@ -2137,6 +2755,7 @@ fn emit_run_json_local_enriched(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2164,6 +2783,7 @@ fn emit_run_json_local(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2193,6 +2813,7 @@ fn emit_run_json_remote(
         target: extras.target,
         uncommitted_not_ingested: extras.uncommitted,
         form_migration: extras.migration,
+        listing: extras.listing,
         errors,
     };
     println!(
@@ -2384,6 +3005,8 @@ fn run_local(
     uncommitted: &[UncommittedFile],
     routed_layer: Option<&LayerId>,
     target: Option<&TargetReport>,
+    planned_listing: Option<&PlannedListing>,
+    unlisted: Option<&ListingReport>,
     infer: bool,
     json: bool,
 ) -> CliResult<()> {
@@ -2424,10 +3047,27 @@ fn run_local(
             .map_err(|e| CliError::IngestDocs { reason: e.to_string() })?,
         )
     };
+    // Record what the run saw of its source. The run's content has landed, so the listing is last.
+    let listing_report = match planned_listing {
+        Some(planned) => {
+            if let PlannedListing::Send(payload, _) = planned {
+                ingest_listing::complete_in_registry(
+                    RunKind::Docs,
+                    registry,
+                    &layer_id,
+                    &ingestion_run.run_uuid,
+                    payload,
+                )?;
+            }
+            Some(ListingReport::of(planned))
+        }
+        None => unlisted.cloned(),
+    };
     let extras = Extras {
         target,
         uncommitted,
         migration: migration.as_ref(),
+        listing: listing_report.as_ref(),
     };
 
     // Inline enrichment runs the same local-only extraction pass `db enrich-docs`
@@ -2478,6 +3118,7 @@ fn run_local(
             processed, chunk_count, already_ingested, files_skipped
         );
         announce_migration(extras.migration, false, json);
+        announce_listing(extras.listing, json);
         if let Some(counts) = &enrich {
             println!(
                 "Enriched {} chunk(s): minted {} new fact(s), anchored {} DERIVED_FROM edge(s).",
@@ -2560,6 +3201,9 @@ fn chunk_total(doc: &SourceDocument) -> usize {
 ///
 /// With `with_forms`, a page-ID file also names the first segment of the path-form key its chunks were minted with,
 /// which the target records beside the hash. A target that does not record it must not be sent the field.
+///
+/// A file whose chunks carry coordinates also names the coordinate version. A target that does not record it must not be
+/// sent the field either.
 fn doc_file_entries(docs: &[&SourceDocument], with_forms: bool) -> Vec<DocFileDone> {
     let mut first_item = 0usize;
     let mut entries = Vec::new();
@@ -2574,6 +3218,11 @@ fn doc_file_entries(docs: &[&SourceDocument], with_forms: bool) -> Vec<DocFileDo
                 first_item,
                 item_count,
                 alias_form: (with_forms && doc.source_page_id.is_some()).then(|| doc.source_dir.clone()),
+                // The chunks carry coordinates, so the target may record that this file gained them.
+                coordinate_version: doc
+                    .coordinates
+                    .is_some()
+                    .then_some(elastane_core::COORDINATE_SCHEMA_VERSION),
             });
         }
         first_item += item_count;
@@ -2733,7 +3382,7 @@ pub(crate) async fn persist_documents_remote(
     }
 
     let keep_files_whole = record_files && route.server_holds_state();
-    for batch in plan_doc_batches(
+    for mut batch in plan_doc_batches(
         prepared,
         REMOTE_BATCH_SIZE,
         REMOTE_BATCH_MAX_BYTES,
@@ -2741,6 +3390,15 @@ pub(crate) async fn persist_documents_remote(
         route.scans_cites,
         route.retires_identity_forms,
     ) {
+        // A server that does not write coordinates would refuse the field, so it never sees one.
+        if !route.source_coordinates {
+            for item in &mut batch.items {
+                item.coordinates = None;
+            }
+            for file in &mut batch.files {
+                file.coordinate_version = None;
+            }
+        }
         let request = MemoryAddBatchRequest {
             items: batch.items,
             ingestion_run: Some(ingestion_run.clone()),
@@ -2913,6 +3571,8 @@ async fn run_remote(
     state_path: &Path,
     files_skipped: usize,
     uncommitted: &[UncommittedFile],
+    planned_listing: Option<&PlannedListing>,
+    unlisted: Option<&ListingReport>,
     json: bool,
 ) -> CliResult<()> {
     let RemotePersistResult {
@@ -2957,10 +3617,29 @@ async fn run_remote(
         false,
     )
     .await?;
+    // Record what the run saw of its source. The run's content has landed, so the listing is last.
+    let listing_report = match planned_listing {
+        Some(planned) => {
+            if let PlannedListing::Send(payload, _) = planned {
+                ingest_listing::complete_remote(
+                    RunKind::Docs,
+                    transport,
+                    session_id,
+                    route,
+                    &ingestion_run.run_uuid,
+                    payload,
+                )
+                .await?;
+            }
+            Some(ListingReport::of(planned))
+        }
+        None => unlisted.cloned(),
+    };
     let extras = Extras {
         target: route.target.as_ref(),
         uncommitted,
         migration: migration.as_ref(),
+        listing: listing_report.as_ref(),
     };
 
     if json {
@@ -2979,6 +3658,7 @@ async fn run_remote(
             total_files, chunk_count, already_ingested, files_skipped, sub_batches_sent
         );
         announce_migration(extras.migration, false, json);
+        announce_listing(extras.listing, json);
     }
 
     Ok(())
@@ -3356,6 +4036,30 @@ mod tests {
         SkipSet::Held {
             hashes: map,
             forms: None,
+            coordinate_versions: None,
+        }
+    }
+
+    /// Entries from a target that records coordinate versions: `(key, path, hash, version)`.
+    fn held_with_versions(entries: &[(&str, &str, &str, Option<u32>)]) -> SkipSet {
+        let mut hashes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut versions: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+        for (key, path, hash, version) in entries {
+            hashes
+                .entry(key.to_string())
+                .or_default()
+                .insert(path.to_string(), hash.to_string());
+            if let Some(version) = version {
+                versions
+                    .entry(key.to_string())
+                    .or_default()
+                    .insert(path.to_string(), *version);
+            }
+        }
+        SkipSet::Held {
+            hashes,
+            forms: None,
+            coordinate_versions: Some(versions),
         }
     }
 
@@ -3378,6 +4082,7 @@ mod tests {
         SkipSet::Held {
             hashes,
             forms: Some(forms),
+            coordinate_versions: None,
         }
     }
 
@@ -3608,7 +4313,121 @@ mod tests {
         fs::write(dir.path().join("sub/nested.md"), "# Nested").unwrap();
 
         let found = discover_documents(dir.path(), "**/*.md").unwrap();
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.files.len(), 2);
+        assert!(found.errors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_reports_a_directory_it_cannot_walk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("readme.md"), "# Hello").unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.md"), "# Hidden").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = fs::read_dir(&locked).is_ok();
+
+        let found = discover_documents(dir.path(), "**/*.md").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        if readable_anyway {
+            return; // The test runs as a user the permission does not bind.
+        }
+        assert_eq!(found.files.len(), 1, "the readable file is still found");
+        assert_eq!(found.errors.len(), 1, "the walk says it could not read a directory");
+        assert!(found.errors[0].contains("locked"), "{:?}", found.errors);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_markdown_symlink_that_points_nowhere_is_found_and_scanned_as_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("good.md"), "# Good\n\nbody").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("missing-target.md"), dir.path().join("dangling.md")).unwrap();
+
+        let found = discover_documents(dir.path(), "**/*.md").unwrap();
+        assert_eq!(found.files.len(), 2, "the dangling link is a path the source holds");
+        assert!(found.errors.is_empty());
+
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let scan = filter_changed(&found.files, &keying, &SkipSet::held_empty(), None, None);
+        assert_eq!(scan.unreadable, [dir.path().join("dangling.md")]);
+    }
+
+    fn corpus_setup(dir: &Path) -> RunSetup {
+        RunSetup {
+            source: elastane_protocol::RouteSourceDto::NotAGitSource,
+            toplevel: None,
+            config_path: dir.join(".elastane.toml"),
+            instance_config: dir.join(".elastane.toml"),
+            default_branch: None,
+            write_target: BTreeMap::new(),
+            directory: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_scanned_as_unreadable_and_listed_as_present() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("good.md"), "# Good\n\nbody").unwrap();
+        // Not UTF-8, so the run cannot read it as text.
+        fs::write(dir.path().join("bad.md"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let files = vec![dir.path().join("bad.md"), dir.path().join("good.md")];
+        let scan = filter_changed(&files, &keying, &SkipSet::held_empty(), None, None);
+        assert_eq!(scan.changed.len(), 1);
+        assert_eq!(scan.unreadable, [dir.path().join("bad.md")]);
+
+        let walk = DeletionWalk {
+            files: files.clone(),
+            unreadable: scan.unreadable,
+            errors: Vec::new(),
+        };
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk, None).unwrap();
+        let PlannedListing::Send(payload, unreadable) = planned else {
+            panic!("a clean walk sends a listing");
+        };
+        assert_eq!(payload.source, "@corpus/wiki");
+        assert_eq!(payload.scope, "");
+        assert_eq!(payload.revision, None);
+        let paths: Vec<&str> = payload.entries.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, ["bad.md", "good.md"], "the unreadable file is present");
+        assert!(
+            payload.entries.iter().all(|entry| entry.tracked.is_none()),
+            "a corpus is not git"
+        );
+        assert_eq!(unreadable, ["bad.md"]);
+    }
+
+    #[test]
+    fn a_walk_that_hit_an_error_sends_no_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let keying = DocKeying::corpus("wiki", "wiki", dir.path());
+        let walk = DeletionWalk {
+            files: vec![dir.path().join("a.md")],
+            unreadable: Vec::new(),
+            errors: vec!["sub: permission denied".to_string()],
+        };
+        let planned = doc_listing(&keying, &corpus_setup(dir.path()), dir.path(), None, &walk, None).unwrap();
+        let PlannedListing::Skip(reason) = planned else {
+            panic!("a walk with an error is incomplete");
+        };
+        assert!(reason.contains("permission denied"), "{reason}");
+        assert!(no_files_reason(&[]).contains("wrong path"));
+    }
+
+    #[test]
+    fn a_legacy_form_run_and_an_unrooted_corpus_record_no_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = DocKeying::legacy("docs", dir.path());
+        let report = unlisted_reason(&legacy).expect("a legacy run records no listing");
+        assert!(report.reason.as_deref().unwrap().contains("--repo-name"), "{report:?}");
+        assert!(!report.announced_elsewhere);
+
+        let corpus = DocKeying::corpus("wiki", "wiki", dir.path());
+        assert!(unlisted_reason(&corpus).is_none(), "a rooted corpus records one");
     }
 
     // ── sort_by_date ────────────────────────────────────────────────
@@ -4545,6 +5364,177 @@ mod tests {
             assert_eq!(key, first_segment);
             assert_eq!(doc_skip_key_for_content(&keying, Some("wiki"), GUIDE), first_segment);
         }
+    }
+
+    // ── source coordinates ──────────────────────────────────────────
+
+    fn coords(doc: &SourceDocument) -> Option<(&str, &str)> {
+        doc.coordinates.as_ref().map(|c| (c.source.as_str(), c.path.as_str()))
+    }
+
+    #[test]
+    fn a_repo_chunk_carries_the_repo_and_the_toplevel_relative_path_whatever_directory_was_passed() {
+        let from_docs = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        let from_root = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/docs/guide.md",
+            GUIDE,
+        );
+        assert_eq!(coords(&from_docs), Some(("@repo/github.com/o/web", "docs/guide.md")));
+        assert_eq!(coords(&from_docs), coords(&from_root));
+        assert_eq!(from_docs.coordinates.as_ref().unwrap().base_url, None);
+    }
+
+    #[test]
+    fn a_page_id_chunk_joins_its_source_through_the_coordinates() {
+        let content = "---\npage_id: P-1\n---\n# Guide\n\nbody\n";
+        let from_docs = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web/docs"),
+            "/work/web/docs/guide.md",
+            content,
+        );
+        let from_root = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/docs/guide.md",
+            content,
+        );
+        // Its ID names the source system and the page ID, and neither names the repo.
+        assert_eq!(first_id(&from_docs), "ingest:doc:wiki:P-1:guide");
+        assert_eq!(coords(&from_docs), Some(("@repo/github.com/o/web", "docs/guide.md")));
+        assert_eq!(coords(&from_docs), coords(&from_root));
+
+        // A moved file keeps its ID and takes the new path.
+        let moved = doc_in(
+            &repo_keying("github.com/o/web", "/work/web", "/work/web"),
+            "/work/web/guides/guide.md",
+            content,
+        );
+        assert_eq!(first_id(&moved), first_id(&from_docs));
+        assert_eq!(coords(&moved), Some(("@repo/github.com/o/web", "guides/guide.md")));
+    }
+
+    #[test]
+    fn a_rooted_corpus_chunk_carries_the_corpus_and_the_root_relative_path() {
+        let keying = DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Directory);
+        let doc = doc_in(&keying, "/notes/sub/a.md", GUIDE);
+        assert_eq!(coords(&doc), Some(("@corpus/wiki", "sub/a.md")));
+        assert_eq!(keying.unrooted_corpus_note(), None);
+    }
+
+    #[test]
+    fn a_corpus_without_a_fixed_root_and_a_legacy_source_carry_no_coordinates() {
+        let named_on_the_command_line =
+            DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Unnamed);
+        let doc = doc_in(&named_on_the_command_line, "/notes/a.md", GUIDE);
+        assert_eq!(coords(&doc), None);
+        assert!(!named_on_the_command_line.records_coordinates());
+        let note = named_on_the_command_line.unrooted_corpus_note().unwrap();
+        assert!(
+            note.contains("corpus `wiki`") && note.contains(".elastane.toml"),
+            "{note}"
+        );
+
+        let nested = DocKeying::corpus("wiki", "notes", Path::new("/notes")).rooted_at(CorpusRoot::Nested {
+            ancestor: PathBuf::from("/.elastane.toml"),
+        });
+        assert_eq!(coords(&doc_in(&nested, "/notes/a.md", GUIDE)), None);
+        assert!(nested.unrooted_corpus_note().unwrap().contains("/.elastane.toml"));
+
+        // A legacy-form source names no source, and its summary stays as it was.
+        let legacy = DocKeying::legacy("docs", Path::new("/work/docs"));
+        assert_eq!(coords(&doc_in(&legacy, "/work/docs/a.md", GUIDE)), None);
+        assert!(matches!(legacy.source_root(), SourceRoot::Unrooted(_)));
+        assert_eq!(legacy.unrooted_corpus_note(), None);
+    }
+
+    #[test]
+    fn every_chunk_of_a_document_carries_its_coordinates_and_its_file_entry_names_the_version() {
+        let keying = repo_keying("github.com/o/web", "/work/web", "/work/web/docs");
+        let doc = doc_in(&keying, "/work/web/docs/guide.md", "# One\n\na\n\n# Two\n\nb\n");
+        let items = source_documents_to_items(std::slice::from_ref(&doc), false);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            let carried = item.coordinates.as_ref().unwrap();
+            assert_eq!(carried.source, "@repo/github.com/o/web");
+            assert_eq!(carried.path, "docs/guide.md");
+            // They ride outside the metadata a caller may set.
+            assert!(
+                item.metadata
+                    .as_ref()
+                    .unwrap()
+                    .keys()
+                    .all(|key| !elastane_core::COORDINATE_KEYS.contains(&key.as_str())),
+                "the coordinates must not be metadata"
+            );
+        }
+        let files = doc_file_entries(&[&doc], true);
+        assert_eq!(
+            files[0].coordinate_version,
+            Some(elastane_core::COORDINATE_SCHEMA_VERSION)
+        );
+
+        let legacy = doc_in(
+            &DocKeying::legacy("docs", Path::new("/work/docs")),
+            "/work/docs/a.md",
+            GUIDE,
+        );
+        assert!(
+            source_documents_to_items(std::slice::from_ref(&legacy), false)[0]
+                .coordinates
+                .is_none()
+        );
+        assert_eq!(doc_file_entries(&[&legacy], true)[0].coordinate_version, None);
+    }
+
+    #[test]
+    fn a_file_is_changed_until_its_entry_holds_the_current_coordinate_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let plain = docs.join("plain.md");
+        fs::write(&plain, GUIDE).unwrap();
+        let hash = hash_content(GUIDE);
+        let repo = DocKeying::repo("github.com/o/web", "docs", dir.path(), &docs);
+        let key = "@repo/github.com/o/web";
+        let changed = |keying: &DocKeying, skip: &SkipSet| {
+            !filter_changed(std::slice::from_ref(&plain), keying, skip, None, None)
+                .changed
+                .is_empty()
+        };
+        let current = elastane_core::COORDINATE_SCHEMA_VERSION;
+
+        // The entry was sent with this version.
+        assert!(!changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, Some(current))])
+        ));
+        // The entry predates coordinates, so the unchanged file is sent again once.
+        assert!(changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, None)])
+        ));
+        // The entry was sent under an older format.
+        assert!(changed(
+            &repo,
+            &held_with_versions(&[(key, "docs/plain.md", &hash, Some(current - 1))])
+        ));
+        // A target that records no versions would otherwise be sent every file on every run.
+        assert!(!changed(&repo, &held(&[(key, "docs/plain.md", &hash)])));
+        // A source whose chunks carry no coordinates has nothing to gain from a second send.
+        let legacy = DocKeying::legacy("docs", &docs);
+        assert!(!changed(
+            &legacy,
+            &held_with_versions(&[("docs", "plain.md", &hash, None)])
+        ));
+        let unrooted = DocKeying::corpus("wiki", "docs", &docs).rooted_at(CorpusRoot::Unnamed);
+        assert!(!changed(
+            &unrooted,
+            &held_with_versions(&[("@corpus/wiki", "plain.md", &hash, None)])
+        ));
     }
 
     fn setup_for(toplevel: Option<&str>) -> RunSetup {

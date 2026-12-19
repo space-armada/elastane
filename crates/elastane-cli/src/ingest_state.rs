@@ -36,7 +36,7 @@ const MAX_CLAIMED_BYTES: usize = 1024 * 1024;
 /// by this as well as by count.
 pub(crate) const MAX_MIGRATION_FILE_BYTES: usize = 512 * 1024;
 /// The body limit the server's JSON extractor applies to a route that sets none, such as `/memory/add-batch`.
-const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const JSON_BODY_LIMIT: usize = 2 * 1024 * 1024;
 // A request at both caps must fit the body limit, with room for the batch's other fields.
 const _: () = assert!(MAX_CLAIMED_BYTES + MAX_MIGRATION_FILE_BYTES + 256 * 1024 <= JSON_BODY_LIMIT);
 
@@ -101,9 +101,11 @@ pub(crate) fn load_catch_up(
     };
     let mut doc_skip = std::collections::BTreeMap::new();
     let mut doc_skip_forms = std::collections::BTreeMap::new();
+    let mut doc_skip_coordinate_versions = std::collections::BTreeMap::new();
     for (key, entries) in held {
         let mut hashes = std::collections::BTreeMap::new();
         let mut forms = std::collections::BTreeMap::new();
+        let mut versions = std::collections::BTreeMap::new();
         for (relative_path, entry) in entries {
             if !live.serves(key, &relative_path, entry.form.is_some()) {
                 continue;
@@ -111,10 +113,16 @@ pub(crate) fn load_catch_up(
             if let Some(form) = entry.form {
                 forms.insert(relative_path.clone(), form);
             }
+            if let Some(version) = entry.coordinate_version {
+                versions.insert(relative_path.clone(), version);
+            }
             hashes.insert(relative_path, entry.hash);
         }
         if !forms.is_empty() {
             doc_skip_forms.insert(key.clone(), forms);
+        }
+        if !versions.is_empty() {
+            doc_skip_coordinate_versions.insert(key.clone(), versions);
         }
         doc_skip.insert(key.clone(), hashes);
     }
@@ -122,6 +130,7 @@ pub(crate) fn load_catch_up(
         tips,
         doc_skip,
         doc_skip_forms,
+        doc_skip_coordinate_versions,
     })
 }
 
@@ -195,6 +204,15 @@ pub(crate) fn check_request(
             return Err(IngestError::Invalid(format!(
                 "doc file `{}` has an empty alias form or one over {MAX_FIELD_BYTES} bytes",
                 file.relative_path.chars().take(64).collect::<String>()
+            )));
+        }
+        if let Some(version) = file.coordinate_version
+            && (version == 0 || version > elastane_core::COORDINATE_SCHEMA_VERSION)
+        {
+            return Err(IngestError::Invalid(format!(
+                "doc file `{}` names coordinate version {version}, and this server speaks versions 1 to {}",
+                file.relative_path.chars().take(64).collect::<String>(),
+                elastane_core::COORDINATE_SCHEMA_VERSION
             )));
         }
         // A file with no chunks gets no entry. Sending it again costs nothing.
@@ -307,7 +325,8 @@ fn doc_id_prefix(key: &str) -> String {
 ///
 /// Without it, a principal who may write the layer could name another file's items, or a path the items do not carry,
 /// and the server would record a hash for content it never wrote. Every item in a range must declare an ID under the
-/// file's key, carry the file's path as `source_file`, and take no layer other than `default_layer`. The caller runs it
+/// file's key, carry the file's path as `source_file`, and take no layer other than `default_layer`. When the file names
+/// a coordinate version, each item must also carry coordinates. The caller runs it
 /// after [`check_request`] and before any write.
 pub(crate) fn check_doc_file_items(
     doc_files: &[DocFileDone],
@@ -326,9 +345,12 @@ pub(crate) fn check_doc_file_items(
                 .and_then(|metadata| metadata.get("source_file"))
                 .and_then(serde_json::Value::as_str);
             let own_layer = item.layer_id.as_ref().is_none_or(|layer| layer == default_layer);
+            // A version records that the file's chunks gained coordinates, so each chunk must have sent them.
+            let lacks_coordinates = file.coordinate_version.is_some() && item.coordinates.is_none();
             if !declared_id(item).is_some_and(|id| id.starts_with(&prefix))
                 || source_file != Some(file.relative_path.as_str())
                 || !own_layer
+                || lacks_coordinates
             {
                 return Err(IngestError::Invalid(format!(
                     "the items named for doc file `{}` are not all that file's chunks on layer `{default_layer}`",
@@ -445,6 +467,7 @@ pub(crate) fn record(
             entry: DocSkipEntry {
                 hash: file.content_hash.clone(),
                 form: file.alias_form.clone(),
+                coordinate_version: file.coordinate_version,
             },
         })
         .collect();
@@ -493,6 +516,7 @@ mod tests {
             first_item: first,
             item_count: count,
             alias_form: None,
+            coordinate_version: None,
         }
     }
 
@@ -564,6 +588,72 @@ mod tests {
 
         let held = registry.load_doc_skip(&layer, "docs").unwrap();
         assert_eq!(held["a.md"].form.as_deref(), Some("@repo/github.com/o/r"));
+    }
+
+    #[test]
+    fn a_skip_entry_records_the_coordinate_version_and_a_catch_up_serves_it() {
+        let (registry, layer) = registry_with_layer();
+        let current = elastane_core::COORDINATE_SCHEMA_VERSION;
+        let files = [
+            DocFileDone {
+                coordinate_version: Some(current),
+                ..done("docs", "new.md", 0, 1)
+            },
+            done("docs", "old.md", 1, 1),
+        ];
+        record(&registry, &layer, None, &files, &[landed(), landed()]).unwrap();
+        let live = LiveDocFiles::new(
+            HashSet::from([
+                ("docs".to_string(), "new.md".to_string()),
+                ("docs".to_string(), "old.md".to_string()),
+            ]),
+            HashSet::new(),
+        );
+
+        let state = load_catch_up(&registry, &layer, &query(&["docs"]), || Ok(live)).unwrap();
+
+        assert_eq!(state.doc_skip["docs"].len(), 2);
+        assert_eq!(state.doc_skip_coordinate_versions["docs"]["new.md"], current);
+        assert!(
+            !state.doc_skip_coordinate_versions["docs"].contains_key("old.md"),
+            "an entry written before coordinates existed has no version"
+        );
+    }
+
+    #[test]
+    fn a_coordinate_version_must_be_one_this_server_speaks_and_every_chunk_must_carry_coordinates() {
+        let current = elastane_core::COORDINATE_SCHEMA_VERSION;
+        let with_version = |version| DocFileDone {
+            coordinate_version: Some(version),
+            ..done("docs", "a.md", 0, 1)
+        };
+        assert!(check_request(None, &[with_version(current)], None, 1, true, None).is_ok());
+        for bad in [0, current + 1] {
+            assert!(matches!(
+                check_request(None, &[with_version(bad)], None, 1, true, None),
+                Err(IngestError::Invalid(_))
+            ));
+        }
+
+        let layer = LayerId::new("alice").unwrap();
+        let files = [with_version(current)];
+        let bare = [chunk("ingest:doc:docs:a.md:intro", "a.md", None)];
+        assert!(
+            matches!(
+                check_doc_file_items(&files, &bare, &layer),
+                Err(IngestError::Invalid(_))
+            ),
+            "a version over chunks that carry none would record a backfill that never happened"
+        );
+        let carrying = [MemoryAddRequest {
+            coordinates: Some(elastane_protocol::SourceCoordinates {
+                source: "docs".to_string(),
+                path: "a.md".to_string(),
+                base_url: None,
+            }),
+            ..chunk("ingest:doc:docs:a.md:intro", "a.md", None)
+        }];
+        assert!(check_doc_file_items(&files, &carrying, &layer).is_ok());
     }
 
     #[test]
@@ -643,6 +733,7 @@ mod tests {
             infer: None,
             decree_strength: None,
             write_revision: None,
+            coordinates: None,
         }
     }
 

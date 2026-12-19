@@ -3759,6 +3759,8 @@ fn is_consensus_system_property(key: &str) -> bool {
         // Excluding it keeps consensus inert to certification: a certified fact
         // and an uncertified sibling with the same content still agree.
         || key.starts_with("_certification_")
+        // Coordinates place a chunk in its source. A moved file changes them without changing what the fact says.
+        || elastane_core::COORDINATE_KEYS.contains(&key)
 }
 
 /// Returns `true` when `new` differs from `existing` in a property consensus

@@ -7,9 +7,10 @@
 //! mirroring the doc-ingest skip-unchanged model. State lives under
 //! `$XDG_CACHE_HOME/elastane/state/{instance-key}/wiki-{connector}-{collection}.json`,
 //! reusing the remote-ingestion state location/helper, so it is re-derivable:
-//! losing it falls back to a full re-list that is idempotent under the
-//! deterministic page-ID identity — a cost trade against a rate-limited source
-//! API, never a correctness one.
+//! losing it makes the next run fetch every page again. That is idempotent under
+//! the deterministic page-ID identity — a cost trade against a rate-limited
+//! source API, never a correctness one. Every run lists the whole source, wiped
+//! cache or not, so a lost cache costs bodies and not the listing.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,14 +25,17 @@ pub(crate) struct ConnectorState {
     /// `source_page_id` -> last-seen revision marker (the page's `revision_id`
     /// when the source reports one, else its `updated_at`).
     pub pages: BTreeMap<String, String>,
-    /// Epoch seconds of the last successful sync, recorded by connectors that
-    /// drive a time-windowed catch-up (Confluence's CQL `lastmodified` filter).
-    /// The window start is derived from this with a fixed overlap, so it is only
-    /// ever an optimization: losing it falls back to a full re-list. Connectors
-    /// that list their whole source every run (MediaWiki) leave it `None`.
-    /// `serde(default)` keeps state files written before this field loadable.
+    /// Epoch seconds of the last successful sync, written by builds that drove a
+    /// time-windowed catch-up. Every connector now lists its whole source on every
+    /// run, so nothing reads or writes it. It stays so a state file written by an
+    /// older build still loads, and one written by this build still loads there.
     #[serde(default)]
     pub last_sync: Option<u64>,
+    /// The coordinate version every page in `pages` was last sent with. A state written before coordinates existed
+    /// reads as `0`, and one written under an older format reads lower than the current version. Either way the next
+    /// catch-up fetches every page once, so each gains the current coordinates.
+    #[serde(default)]
+    pub schema_version: u32,
 }
 
 /// Filename for a connector's sync state inside the per-instance cache directory.
@@ -71,8 +75,8 @@ fn sanitize_component(raw: &str, fallback: &str) -> String {
 }
 
 /// Load connector state from disk, permissively: a missing or malformed file
-/// yields the default (empty) state, so a cache wipe degrades to a full re-list
-/// rather than an error.
+/// yields the default (empty) state, so a cache wipe degrades to a full re-fetch
+/// of every page body rather than an error.
 pub(crate) fn load_connector_state(path: &Path) -> ConnectorState {
     std::fs::read_to_string(path)
         .ok()
@@ -159,7 +163,7 @@ mod tests {
     #[test]
     fn load_state_without_last_sync_defaults_to_none() {
         // A state file written before `last_sync` existed must still load, with
-        // the new field defaulting to `None` (a full re-list, no narrowing).
+        // the new field defaulting to `None`. Nothing reads it any more.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wiki-confluence-eng.json");
         std::fs::write(&path, r#"{"pages":{"1":"rev-100"}}"#).unwrap();
@@ -167,6 +171,18 @@ mod tests {
         let state = load_connector_state(&path);
         assert_eq!(state.pages.get("1").map(String::as_str), Some("rev-100"));
         assert_eq!(state.last_sync, None);
+    }
+
+    #[test]
+    fn load_state_without_a_schema_version_reads_as_version_zero() {
+        // A state file written before coordinates existed has no version. It reads as older than any real one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wiki-confluence-eng.json");
+        std::fs::write(&path, r#"{"pages":{"1":"rev-100"},"last_sync":5}"#).unwrap();
+
+        let state = load_connector_state(&path);
+        assert_eq!(state.schema_version, 0);
+        assert!(state.schema_version < elastane_core::COORDINATE_SCHEMA_VERSION);
     }
 
     #[test]

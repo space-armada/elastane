@@ -107,7 +107,7 @@ source_base_url = "https://api.atlassian.com/ex/confluence/{cloudId}/wiki"
 | Field | Purpose |
 |-------|---------|
 | `source_base_url` | The wiki base. Classic: `https://your-site.atlassian.net/wiki`. Scoped: `https://api.atlassian.com/ex/confluence/{cloudId}/wiki`. |
-| `source_collection` | The space key (e.g. `ENG`); recorded on every ingested page and used for the CQL listing query. |
+| `source_collection` | The space key (e.g. `ENG`); recorded on every ingested page and looked up to list the space's pages. |
 | `email` | The Atlassian account email paired with the API token for basic auth. Non-secret identity, not the token. |
 | `instance` | Target Elastane instance URI, as above. |
 | `credential_env` | Name of the environment variable holding the API token. Defaults to `ELASTANE_CONNECTOR_TOKEN`. |
@@ -158,7 +158,11 @@ must match the one you create:
 - A **scoped** token is least-privilege (grant only the Confluence read scopes
   when creating it) and is addressed through Atlassian's gateway:
   `source_base_url = "https://api.atlassian.com/ex/confluence/{cloudId}/wiki"`,
-  which requires your site's cloudId.
+  which requires your site's cloudId. The listing needs `read:space:confluence`,
+  to look up the space by its key, and `read:page:confluence`, to list its
+  pages and read their bodies. A token that cannot see the space fails the run
+  with a message that names the scope. The connector no longer reads the CQL
+  search index, so `search:confluence` is not needed for listing.
 
 The two base-URL forms are not interchangeable — pick the one that matches your
 token type.
@@ -255,12 +259,16 @@ than orphaning and re-creating.
 ## Step 6 — Incremental catch-up
 
 After the initial bulk load, use `--catch-up` for routine syncs. It fetches only
-pages that are new or whose revision marker changed since the last run. The
-MediaWiki connector lists all pages (a cheap metadata-only call) and compares
-markers; the Confluence connector narrows the listing with a CQL `lastmodified`
-window derived from the prior sync time, so a large slow-moving space touches
-only recently-changed pages. Both fall back to a full re-list when the cache is
-wiped (see [Catch-up state](#catch-up-state)).
+pages that are new or whose revision marker changed since the last run. Both
+connectors list every page of the source on every run (a cheap, metadata-only
+call) and compare markers. The listing decides which bodies to fetch. It also
+tells the run which pages the source still holds, so a page that left the source
+drops out of the catch-up state, and a Confluence page whose access came back is
+fetched again. A wiped cache fetches every page (see
+[Catch-up state](#catch-up-state)).
+
+Every run, in either mode, also records a listing of the pages it saw, in the
+target layer. See [Source listings](#source-listings).
 
 ```sh
 elastane ingest-wiki mediawiki --catch-up
@@ -289,10 +297,48 @@ The file maps each source page id to its last-seen revision marker. It is
 written only after a successful ingest, so a failed run never corrupts it.
 
 The state is a **disposable optimization**, not a source of truth. If it is
-deleted or the cache is swept, the next run falls back to a full re-list and
-re-fetch. That is correct — deterministic IDs make the re-sync idempotent — but
-it is not free against a rate-limited wiki API, so a cache wipe trades API
-traffic, not correctness.
+deleted or the cache is swept, the next run fetches every page again. That is correct — deterministic IDs make
+the re-sync idempotent — but it is not free against a rate-limited wiki API, so
+a cache wipe trades API traffic, not correctness.
+
+## Source listings
+
+A connector run is a complete listing of its source: MediaWiki lists the main
+namespace, and Confluence lists the space. The run says what it saw, so a later
+check can tell a page deleted at the source from one that did not change.
+
+- The run stamps its start with the target before it lists the source. A dry
+  run does not.
+- After the last batch, or with no batch when nothing changed, it sends the page
+  IDs it listed. A page that was listed but could not be fetched, for lost
+  access, still counts as present.
+- A Confluence page the token can no longer see is missing from the listing.
+  The connector cannot tell lost access from a deletion, so the listing treats
+  the page as gone.
+- A listing whose end is ambiguous fails the run instead of recording a short
+  one. MediaWiki ends a listing only when the response has `batchcomplete` and
+  no `continue`. MediaWiki began sending `batchcomplete` in 1.25. A server
+  that never sends it, such as an older one or a proxy that strips it, now fails the run with an
+  error that names the key, where it used to end the listing silently. Confluence ends it only when the response has no next link, and
+  a next link with no cursor is an error. An empty namespace or space that ends
+  cleanly is a valid empty listing.
+- A server that does not take listings gets the ingest as before, and the run
+  warns once that deletion detection is off for it.
+
+The listing is recorded in the target layer's registration. It is not a graph
+node, and syncing the layer does not copy it.
+
+A listing retires nothing. `elastane db gc <name> scan` flags the pages that
+earlier listings had and the latest one lacks. Read `--dry-run` first. The scan
+caps each source at the larger of 3 pages and 10% of its live pages. A source
+past its cap is refused whole, and `--force-source confluence:ENG` (the source
+form the refusal prints) lifts it for that source. Narrowing the token's access
+can hide many pages at once, so a refusal after such a change is expected.
+`db gc revive` clears a flag, and the next scan flags the page again while the
+listing still omits it. A remote operator uses `POST /admin/gc/scan` with
+`presence: true`, and `force_sources` without it returns 400. The request
+fields are in [reference.md](../reference.md#elastane-db-gc-scan). See
+[architecture/ingestion.md](../architecture/ingestion.md#using-deletion-detection).
 
 ## Out-of-tree connectors: `--from-json`
 
@@ -307,11 +353,28 @@ my-connector --export | elastane ingest-wiki --from-json -
 `--from-json` accepts a file path or `-` for stdin. The payload is validated
 against a published, versioned JSON Schema before any item is processed:
 
-- The schema lives at
-  `crates/elastane-cli/schemas/wiki-ingest.v1.schema.json`.
-- Each payload carries a `schema_version` field (currently `1`).
+- The schemas live at
+  `crates/elastane-cli/schemas/wiki-ingest.v1.schema.json` and
+  `crates/elastane-cli/schemas/wiki-ingest.v2.schema.json`.
+- Each payload carries a `schema_version` field (`1` or `2`).
 - An unknown or unsupported version, or a payload that fails schema
   validation, is rejected loudly before anything is ingested.
+
+Version 2 adds three optional fields. A payload that sets none of them behaves
+as a version 1 payload does.
+
+- `source_base_url` names the source, such as the wiki's address. With it the
+  pages carry source coordinates, so two wikis whose page IDs collide stay apart.
+- `listing_complete` says the documents are every page of the source. It defaults
+  to `false`. When it is `true`, the run records a listing of the page IDs, and a
+  page that is missing from a later complete payload reads as deleted at the
+  source. Declare it only for an export that covers the whole source.
+- `source_system` and `source_collection` name the source the listing speaks
+  for. Every document must carry the same ones. `listing_complete` requires both,
+  and `source_base_url` too. An empty export that declares itself complete is a
+  valid empty listing.
+
+A version 1 payload never records a listing.
 
 A minimal payload:
 
@@ -385,8 +448,8 @@ in force on this space.` or `Space-level restrictions: none.`
 **A listed-but-unreadable page is skipped and recorded, not pruned.** If a page
 appears in a listing but its body cannot be read — a permission error from a
 mid-run restriction change or eventual consistency — the run skips it with a
-warning and records its id so a later orphan scan does not mistake the lost read
-access for a deletion:
+warning and records its id, and the page still counts as present in the run's
+listing, so lost read access to a listed page is not mistaken for a deletion:
 
 ```
 Skipped 1 inaccessible page(s), recorded so they are not pruned as deletions: 103
@@ -405,9 +468,10 @@ inaccessible page never aborts a whole-space sync.
   batch call. Under the default `reject` policy a hit fails that item and the
   rest of the batch proceeds; triage with
   [secret-scanning.md](secret-scanning.md).
-- **Cache wipe is a full re-list.** Losing the catch-up state forces a full
-  re-fetch against the source API — correct but slower, and it counts against
-  rate limits.
+- **Cache wipe is a full re-fetch.** Every run lists the whole source, so a lost
+  catch-up state costs only the page bodies. The next run fetches each page
+  again from the source API — correct but slower, and it counts against rate
+  limits.
 - **Source restrictions are recorded, not enforced.** The connector captures
   source access metadata but does not mirror per-page ACLs into Elastane.
   Choose the run's target tier/layer deliberately when ingesting restricted

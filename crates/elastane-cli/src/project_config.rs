@@ -238,6 +238,78 @@ pub(crate) fn find_nearest_config(start: &Path, ceiling: Option<&Path>) -> Optio
     None
 }
 
+/// Where a corpus's root lies, as far as the `.elastane.toml` files say.
+///
+/// The root is the directory whose file names the corpus. Source-relative paths are measured from it, so a root that
+/// moves with `--directory` would give one file two paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CorpusRoot {
+    /// The ingested directory's own file sets the corpus name, and no file above it does.
+    Directory,
+    /// The ingested directory's own file sets no corpus name, so the name came from the command line alone.
+    Unnamed,
+    /// A file above the ingested directory also sets a corpus name, so the corpus has two candidate roots.
+    Nested { ancestor: PathBuf },
+    /// A file above the ingested directory cannot be read or parsed, so whether it names a corpus is unknown.
+    Unreadable { ancestor: PathBuf },
+}
+
+impl CorpusRoot {
+    /// Why the corpus has no fixed root, or `None` when it has one.
+    pub(crate) fn unrooted_reason(&self) -> Option<String> {
+        match self {
+            Self::Directory => None,
+            Self::Unnamed => Some(
+                "its name comes from the command line alone, so its root would move with `--directory`. Set \
+                 `source_system` under `[ingest]` in the directory's `.elastane.toml`"
+                    .to_string(),
+            ),
+            Self::Nested { ancestor } => Some(format!(
+                "`{}` also sets a corpus name, so its root is ambiguous. Keep the name in one `.elastane.toml`",
+                ancestor.display()
+            )),
+            Self::Unreadable { ancestor } => Some(format!(
+                "`{}` could not be read, so it may name a corpus too. Fix or remove that file",
+                ancestor.display()
+            )),
+        }
+    }
+}
+
+/// Whether the file at `path` sets `[ingest].source_system`. The directory's own file that cannot be read or parsed
+/// sets none here, since the name then comes from elsewhere and the real load reports the error.
+fn sets_source_system(path: &Path) -> bool {
+    load_ingest_source_system(path)
+        .ok()
+        .flatten()
+        .is_some_and(|name| !name.trim().is_empty())
+}
+
+/// Finds the root of the corpus at `directory`: the nearest `.elastane.toml` at or above it that sets the corpus name.
+///
+/// This walk serves source coordinates and deletion listings only. Other config resolution is unchanged, and outside git
+/// the corpus name still comes from the directory's own file. The walk starts only when that file sets a name, since a
+/// name from the command line has no file to root it. It then looks for a second file above that sets a name too. It
+/// reads `[ingest].source_system` of each file and nothing else, and never chooses the instance or the selectors. A
+/// file above that cannot be read or parsed leaves the root unknown, so the corpus is unrooted rather than guessed.
+pub(crate) fn find_corpus_root(directory: &Path) -> CorpusRoot {
+    if !sets_source_system(&directory.join(".elastane.toml")) {
+        return CorpusRoot::Unnamed;
+    }
+    for dir in directory.ancestors().skip(1) {
+        let candidate = dir.join(".elastane.toml");
+        if !candidate.is_file() {
+            continue;
+        }
+        match load_ingest_source_system(&candidate) {
+            Ok(Some(name)) if !name.trim().is_empty() => return CorpusRoot::Nested { ancestor: candidate },
+            Ok(_) => {}
+            Err(_) => return CorpusRoot::Unreadable { ancestor: candidate },
+        }
+    }
+    CorpusRoot::Directory
+}
+
 #[allow(dead_code)]
 pub(crate) fn load_project_activation_config(path: &Path) -> CliResult<ProjectActivationConfig> {
     let text = fs::read_to_string(path).map_err(|e| CliError::ConfigRead {
@@ -398,6 +470,68 @@ mod tests {
         let start = elsewhere.path().join("sub");
         fs::create_dir_all(&start).unwrap();
         assert_eq!(find_nearest_config(&start, Some(outer.path())), None);
+    }
+
+    #[test]
+    fn a_corpus_whose_own_file_names_it_is_rooted_at_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        touch_config(&root.path().join("wiki"), "[ingest]\nsource_system = \"wiki\"\n");
+        assert_eq!(find_corpus_root(&root.path().join("wiki")), CorpusRoot::Directory);
+        assert_eq!(CorpusRoot::Directory.unrooted_reason(), None);
+    }
+
+    #[test]
+    fn a_corpus_named_only_on_the_command_line_has_no_root() {
+        let root = tempfile::tempdir().unwrap();
+        // No file, and a file that sets no name, both leave the name to the command line.
+        fs::create_dir_all(root.path().join("bare")).unwrap();
+        assert_eq!(find_corpus_root(&root.path().join("bare")), CorpusRoot::Unnamed);
+        touch_config(&root.path().join("quiet"), "[ingest]\ndefault_branch = \"main\"\n");
+        assert_eq!(find_corpus_root(&root.path().join("quiet")), CorpusRoot::Unnamed);
+        // A name set only above is not the directory's own, so it roots nothing.
+        touch_config(root.path(), "[ingest]\nsource_system = \"top\"\n");
+        assert_eq!(find_corpus_root(&root.path().join("bare")), CorpusRoot::Unnamed);
+        assert!(CorpusRoot::Unnamed.unrooted_reason().unwrap().contains("command line"));
+    }
+
+    #[test]
+    fn a_file_above_that_names_the_corpus_again_makes_the_root_ambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        let top = touch_config(root.path(), "[ingest]\nsource_system = \"top\"\n");
+        // A file between them that sets no name does not matter. The walk goes on to the one that does.
+        touch_config(&root.path().join("a"), "[defaults]\ninstance = \"local://x\"\n");
+        touch_config(&root.path().join("a/wiki"), "[ingest]\nsource_system = \"wiki\"\n");
+        let found = find_corpus_root(&root.path().join("a/wiki"));
+        assert_eq!(found, CorpusRoot::Nested { ancestor: top.clone() });
+        assert!(found.unrooted_reason().unwrap().contains(&top.display().to_string()));
+    }
+
+    #[test]
+    fn an_unparseable_file_above_leaves_the_root_unknown_without_failing_the_run() {
+        let root = tempfile::tempdir().unwrap();
+        let broken = touch_config(root.path(), "this is not toml");
+        touch_config(&root.path().join("wiki"), "[ingest]\nsource_system = \"wiki\"\n");
+        // It may name the corpus too, so the directory is not taken as the root.
+        let found = find_corpus_root(&root.path().join("wiki"));
+        assert_eq!(
+            found,
+            CorpusRoot::Unreadable {
+                ancestor: broken.clone()
+            }
+        );
+        assert!(found.unrooted_reason().unwrap().contains(&broken.display().to_string()));
+    }
+
+    #[test]
+    fn the_root_lookup_reads_only_the_corpus_name_of_a_file_above() {
+        // A file above that sets an instance and selectors but no corpus name does not move the root or the config.
+        let root = tempfile::tempdir().unwrap();
+        touch_config(
+            root.path(),
+            "[defaults]\ninstance = \"local://other\"\n[project.selectors]\nproject = \"web\"\n",
+        );
+        touch_config(&root.path().join("wiki"), "[ingest]\nsource_system = \"wiki\"\n");
+        assert_eq!(find_corpus_root(&root.path().join("wiki")), CorpusRoot::Directory);
     }
 
     #[test]

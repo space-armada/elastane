@@ -64,6 +64,74 @@ pub(crate) fn resolve_head_commit(repo_path: &Path) -> CliResult<Option<String>>
     )))
 }
 
+/// Whether the checkout is a shallow clone, whose history is cut at a boundary.
+pub(crate) fn is_shallow_repository(repo_path: &Path) -> CliResult<bool> {
+    Ok(run_git(repo_path, &["rev-parse", "--is-shallow-repository"])?.trim() == "true")
+}
+
+/// Whether `ancestor` is `descendant` or one of its ancestors, by `git merge-base --is-ancestor`.
+///
+/// A commit this checkout does not hold counts as not an ancestor, whatever the reason git gives. That fails toward a
+/// missed deletion: a listing whose ancestry cannot be shown judges nothing.
+pub(crate) fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> bool {
+    // Both come from a server's answer or a stored record, so neither may read as an option.
+    if !elastane_core::is_full_commit_sha(ancestor) || !elastane_core::is_full_commit_sha(descendant) {
+        return false;
+    }
+    Command::new("git")
+        .args(["merge-base", "--is-ancestor", "--end-of-options", ancestor, descendant])
+        .current_dir(repo_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether the tree of `commit` holds `path`, a file or a directory. The empty path is the root, which it always holds.
+pub(crate) fn path_in_tree(repo_path: &Path, commit: &str, path: &str) -> CliResult<bool> {
+    if path.is_empty() {
+        return Ok(true);
+    }
+    let output = run_git_bytes(repo_path, &["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])?;
+    Ok(!output.is_empty())
+}
+
+/// Whether the index holds nothing. A checkout made with `--no-checkout` has no index until something is checked out,
+/// and every file git tracks is then missing from the working tree.
+pub(crate) fn index_is_empty(repo_path: &Path) -> CliResult<bool> {
+    Ok(run_git_bytes(repo_path, &["ls-files", "-z"])?.is_empty())
+}
+
+/// The markdown files under `dir_rel` that git tracks but leaves out of the working tree on purpose.
+///
+/// A sparse checkout, and any other file marked skip-worktree, keeps a tracked file out of the working tree. Its
+/// absence from a walk is no deletion. Paths are relative to `repo_path`.
+pub(crate) fn skip_worktree_markdown(repo_path: &Path, dir_rel: &str) -> CliResult<Vec<String>> {
+    let mut args = vec!["--literal-pathspecs", "ls-files", "-v", "-z"];
+    if !dir_rel.is_empty() {
+        args.push("--");
+        args.push(dir_rel);
+    }
+    let output = run_git_bytes(repo_path, &args)?;
+    let mut paths = Vec::new();
+    for record in output.split(|b| *b == 0) {
+        // `-v` puts a status letter and a space before the path. `S` and `s` mark skip-worktree.
+        let Some((tag, path)) = record.split_first() else {
+            continue;
+        };
+        if !matches!(tag, b'S' | b's') {
+            continue;
+        }
+        let Ok(path) = std::str::from_utf8(path.strip_prefix(b" ").unwrap_or(path)) else {
+            continue;
+        };
+        if path.ends_with(".md") {
+            paths.push(path.to_string());
+        }
+    }
+    Ok(paths)
+}
+
 /// A markdown blob in a commit's tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TreeEntry {

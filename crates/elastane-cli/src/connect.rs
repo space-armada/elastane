@@ -1013,6 +1013,7 @@ async fn handle_memory_add(
         infer,
         decree_strength: None,
         write_revision: Some(WRITE_REVISION),
+        coordinates: None,
     };
 
     let response_bytes = post_json(transport, "/memory/add", &add_request, session_id)
@@ -2151,6 +2152,7 @@ fn build_batch_request(arguments: &serde_json::Value) -> Result<MemoryAddBatchRe
             infer: None,
             decree_strength: None,
             write_revision: None,
+            coordinates: None,
         });
     }
 

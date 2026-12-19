@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use elastane_core::{ROOT_SECTION_ANCHOR, assemble_doc_canonical_id, mint_doc_page_key};
+use elastane_protocol::SourceCoordinates;
 
 use crate::ingest_docs::{Frontmatter, SOURCE_DIR_BYTE_CAP, SOURCE_PAGE_ID_BYTE_CAP};
 use crate::slug::slug_section_anchor;
@@ -70,6 +71,44 @@ pub(crate) struct SourceDocument {
     /// metadata at persistence time.
     pub frontmatter: BTreeMap<String, Value>,
     pub sections: Vec<SourceSection>,
+    /// Where the document sits in its source, which every chunk carries as server-written keys. `None` for a document
+    /// whose source is unnamed, such as a legacy-form run, so its chunks carry none.
+    #[serde(default, skip)]
+    pub coordinates: Option<SourceCoordinates>,
+}
+
+/// The coordinates of a document file in a named repo or corpus: the source's first doc ID segment, and the file's
+/// path from that source's root.
+pub(crate) fn doc_coordinates(first_segment: &str, source_relative_path: &str) -> SourceCoordinates {
+    SourceCoordinates {
+        source: first_segment.to_string(),
+        path: source_relative_path.to_string(),
+        base_url: None,
+    }
+}
+
+/// The coordinates of a connector page: its source system and collection, its page ID, and the connector's base URL.
+pub(crate) fn connector_coordinates(
+    source_system: &str,
+    source_collection: &str,
+    page_id: &str,
+    base_url: &str,
+) -> SourceCoordinates {
+    SourceCoordinates {
+        source: format!("{source_system}:{source_collection}"),
+        path: page_id.to_string(),
+        base_url: Some(normalize_base_url(base_url)),
+    }
+}
+
+/// Normalizes a connector's base URL so one wiki is one coordinate however its URL was typed.
+///
+/// The scheme and host are lowercased and a default port is dropped, both by URL parsing. Trailing slashes go. A string
+/// that is not a URL keeps its text and loses only the trailing slashes, since a coordinate must exist for it too.
+pub(crate) fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let normalized = reqwest::Url::parse(trimmed).map_or_else(|_| trimmed.to_string(), |url| url.to_string());
+    normalized.trim_end_matches('/').to_string()
 }
 
 /// One section of a [`SourceDocument`] — the content under a heading hierarchy.
@@ -555,6 +594,7 @@ mod tests {
             content_hash: "deadbeef".into(),
             frontmatter: BTreeMap::new(),
             sections: vec![],
+            coordinates: None,
         }
     }
 
@@ -838,6 +878,40 @@ mod tests {
         assert_eq!(meta["ordinal"], Value::Number(3.into()));
         assert_eq!(meta["source_directory"], Value::String("docs".into()));
         assert_eq!(meta["source_file"], Value::String("guide.md".into()));
+    }
+
+    #[test]
+    fn a_base_url_is_lowercased_in_scheme_and_host_and_loses_its_trailing_slash() {
+        for raw in [
+            "https://wiki.example.com",
+            "https://wiki.example.com/",
+            "HTTPS://Wiki.Example.COM/",
+            "https://wiki.example.com:443/",
+            "  https://wiki.example.com//  ",
+        ] {
+            assert_eq!(normalize_base_url(raw), "https://wiki.example.com", "{raw}");
+        }
+        // The path keeps its case, and only its trailing slash goes.
+        assert_eq!(
+            normalize_base_url("https://Wiki.Example.com/Confluence/"),
+            "https://wiki.example.com/Confluence"
+        );
+        // Something that is not a URL keeps its text.
+        assert_eq!(normalize_base_url("not a url/"), "not a url");
+    }
+
+    #[test]
+    fn connector_coordinates_name_the_source_the_page_and_the_normalized_base_url() {
+        let coordinates = connector_coordinates("confluence", "ENG", "12345", "https://Wiki.example.com/");
+        assert_eq!(coordinates.source, "confluence:ENG");
+        assert_eq!(coordinates.path, "12345");
+        assert_eq!(coordinates.base_url.as_deref(), Some("https://wiki.example.com"));
+        let doc = doc_coordinates("@repo/github.com/o/r", "docs/a.md");
+        assert_eq!(
+            (doc.source.as_str(), doc.path.as_str()),
+            ("@repo/github.com/o/r", "docs/a.md")
+        );
+        assert_eq!(doc.base_url, None);
     }
 
     #[test]

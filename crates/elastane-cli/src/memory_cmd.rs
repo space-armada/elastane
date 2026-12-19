@@ -1352,6 +1352,7 @@ async fn cmd_add(
         infer: if infer { Some(true) } else { None },
         decree_strength: decree.map(|d| d.as_str().to_owned()),
         write_revision: Some(elastane_protocol::WRITE_REVISION),
+        coordinates: None,
     };
     let bytes = post_json(transport, "/memory/add", &request, session_id)
         .await
@@ -1780,6 +1781,7 @@ async fn cmd_add_batch(
                 infer: item_infer,
                 decree_strength: None,
                 write_revision: None,
+                coordinates: None,
             })
         })
         .collect::<CliResult<Vec<_>>>()?;

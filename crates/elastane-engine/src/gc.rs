@@ -27,6 +27,13 @@ use elastane_core::{Layer, LayerId, PageNamespace, WIKI_PAGE_ID_PREFIX, parse_se
 
 use crate::{Error, LayerStack, Result};
 
+mod presence;
+
+pub use presence::{
+    PRESENCE_CAP_FLOOR, PRESENCE_LOAD_ROW_BUDGET, PresenceCandidate, PresenceInputs, PresenceOutcome, PresenceRefusal,
+    PresenceRefusalReason, presence_cap,
+};
+
 /// Reserved actor recorded on the `ChangeAction::Delete` timeline entry that
 /// the orphan-scan GC pass produces. Operators wanting "show me ingestion
 /// drift" join the changelog by `actor == GC_ORPHAN_SCAN_ACTOR`.
@@ -50,6 +57,8 @@ pub struct OrphanScanConfig {
     /// [`OrphanScanResult::threshold_count_cap`]; enforcement is the
     /// caller's responsibility.
     pub threshold_fraction: f64,
+    /// The listing state of the layer's registration. The default is empty, which turns the presence check off.
+    pub presence: PresenceInputs,
 }
 
 impl Default for OrphanScanConfig {
@@ -57,6 +66,7 @@ impl Default for OrphanScanConfig {
         Self {
             tolerance_ms: 0,
             threshold_fraction: 0.10,
+            presence: PresenceInputs::default(),
         }
     }
 }
@@ -89,6 +99,13 @@ pub struct OrphanScanResult {
     pub threshold_count_cap: u64,
     /// `candidates.len() as u64 > threshold_count_cap`.
     pub would_exceed_threshold: bool,
+    /// Chunks of pages that their source's listings judged absent. The layer cap does not apply to them. The
+    /// per-source cap already did, so a refused source has none here.
+    pub presence_candidates: Vec<PresenceCandidate>,
+    /// Distinct pages in `presence_candidates`.
+    pub presence_page_count: u64,
+    /// Pages the presence check found and withheld, by source and reason. Any entry makes a command exit non-zero.
+    pub presence_refusals: Vec<PresenceRefusal>,
 }
 
 /// Scans `layer` for ingestion-orphan candidates using the per-namespace
@@ -138,6 +155,8 @@ pub fn scan_layer_orphans(layer: &dyn Layer, config: &OrphanScanConfig) -> Resul
     let threshold_count_cap = compute_threshold_cap(total_live_nodes, config.threshold_fraction);
     let would_exceed_threshold = (candidates.len() as u64) > threshold_count_cap;
 
+    let presence = presence::presence_check(layer, &config.presence)?;
+
     Ok(OrphanScanResult {
         layer_id,
         total_live_nodes,
@@ -145,6 +164,9 @@ pub fn scan_layer_orphans(layer: &dyn Layer, config: &OrphanScanConfig) -> Resul
         candidates,
         threshold_count_cap,
         would_exceed_threshold,
+        presence_candidates: presence.candidates,
+        presence_page_count: presence.page_count,
+        presence_refusals: presence.refusals,
     })
 }
 
@@ -178,8 +200,16 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
     let mut marked: u64 = 0;
     let mut already_retired: u64 = 0;
 
-    for candidate in &scan.candidates {
-        let removed = stack.remove_node(layer_id_str, &candidate.canonical_id, GC_ORPHAN_SCAN_ACTOR)?;
+    // A presence candidate lists every chunk of its page, so one the high-water pass also flags is marked once.
+    let high_water: std::collections::HashSet<&str> = scan.candidates.iter().map(|c| c.canonical_id.as_str()).collect();
+    let ids = scan.candidates.iter().map(|c| c.canonical_id.as_str()).chain(
+        scan.presence_candidates
+            .iter()
+            .map(|c| c.canonical_id.as_str())
+            .filter(|id| !high_water.contains(id)),
+    );
+    for canonical_id in ids {
+        let removed = stack.remove_node(layer_id_str, canonical_id, GC_ORPHAN_SCAN_ACTOR)?;
         if removed {
             marked += 1;
         } else {
@@ -192,6 +222,83 @@ pub fn apply_orphan_marks(stack: &LayerStack, scan: &OrphanScanResult) -> Result
         marked,
         already_retired,
     })
+}
+
+/// What one scan-and-mark pass was asked to do.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanRequest<'a> {
+    /// Report what would be marked and mark nothing.
+    pub dry_run: bool,
+    /// Override the layer cap. It covers the high-water candidates only.
+    pub force: bool,
+    /// Run the presence check. A caller that cannot show its refusals leaves it off, so a deleted page stays live.
+    pub presence: bool,
+    /// The sources whose per-source cap is overridden, each by its printed form.
+    pub force_sources: &'a [String],
+}
+
+/// What one scan-and-mark pass did.
+#[derive(Debug, Clone)]
+pub struct ScanOutcome {
+    /// The scan as it found things, before the layer cap held anything back.
+    pub scan: OrphanScanResult,
+    /// The layer cap refused the high-water candidates. The presence candidates were marked all the same.
+    pub layer_cap_refused: bool,
+    /// Whether any mark was applied.
+    pub applied: bool,
+    pub mark: OrphanMarkResult,
+}
+
+/// The one gate policy of a scan, for `db gc scan` and `/admin/gc/scan` alike: scan, hold the high-water candidates
+/// back when they pass the layer cap and `force` is off, and mark. Presence candidates passed their own per-source
+/// cap, so a refused layer cap does not hold them back. Returns `None` when the stack has no such layer.
+///
+/// `registry` supplies the listing state for the presence check. Without one, or with `request.presence` off, the
+/// check does not run.
+pub fn scan_and_mark(
+    stack: &LayerStack,
+    registry: Option<&elastane_core::LayerRegistry>,
+    layer_id: &str,
+    request: &ScanRequest<'_>,
+) -> Result<Option<ScanOutcome>> {
+    let Some(layer) = stack.get_layer(layer_id) else {
+        return Ok(None);
+    };
+    let presence = match registry {
+        Some(registry) if request.presence => {
+            let id = LayerId::new(layer_id)?;
+            PresenceInputs::load(registry, &id, request.force_sources)?
+        }
+        _ => PresenceInputs::default(),
+    };
+    let scan = scan_layer_orphans(
+        layer,
+        &OrphanScanConfig {
+            presence,
+            ..OrphanScanConfig::default()
+        },
+    )?;
+    let layer_cap_refused = scan.would_exceed_threshold && !request.force;
+    let applied = !request.dry_run && (!layer_cap_refused || !scan.presence_candidates.is_empty());
+    let mark = if applied {
+        let mut to_apply = scan.clone();
+        if layer_cap_refused {
+            to_apply.candidates.clear();
+        }
+        apply_orphan_marks(stack, &to_apply)?
+    } else {
+        OrphanMarkResult {
+            layer_id: scan.layer_id.clone(),
+            marked: 0,
+            already_retired: 0,
+        }
+    };
+    Ok(Some(ScanOutcome {
+        scan,
+        layer_cap_refused,
+        applied,
+        mark,
+    }))
 }
 
 /// Clears the orphan soft-mark on the newest retired copy of `canonical_id` in `layer_id`, recording a

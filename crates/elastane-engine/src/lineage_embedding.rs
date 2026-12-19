@@ -118,6 +118,10 @@ pub struct LineageEmbeddingApplyResult {
     pub orphans_no_match: u64,
     pub orphans_already_linked: u64,
     pub skipped_already_linked: Vec<crate::lineage::SkippedOrphan>,
+    /// Candidates whose state changed after the scan read it: the orphan was revived or removed, or the successor was
+    /// retired or removed. No edge was written for them.
+    pub orphans_stale: u64,
+    pub skipped_stale: Vec<crate::lineage::SkippedOrphan>,
 }
 
 /// Configuration for the apply step. The clock is injectable so tests can
@@ -191,11 +195,58 @@ pub async fn scan_layer_lineage_embedding(
     })
 }
 
+/// What the gate decided for one scan, and the apply it led to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineageEmbeddingOutcome {
+    /// The edge cap refused the pass and `force` did not override it.
+    pub gated: bool,
+    /// Edges were written. False for a dry run and for a gated pass.
+    pub applied: bool,
+    /// The walk's result. Present when edges were written, and on a dry run, which walks without writing. A gated
+    /// real run walks nothing.
+    pub result: Option<LineageEmbeddingApplyResult>,
+}
+
+/// Applies one scan under the edge-cap gate. The CLI and `/admin/gc/lineage-embedding` both call it, so the two
+/// surfaces cannot disagree.
+///
+/// The caller holds the database's write guard for the whole call: the manager lock for the server, the directory's
+/// process lock for the CLI. The scan only read, so the apply re-checks each candidate against the stack it is handed
+/// ([`apply_embedding_lineage_edges`]).
+pub fn apply_embedding_scan(
+    stack: &LayerStack,
+    scan: &LineageEmbeddingScanResult,
+    force: bool,
+    dry_run: bool,
+    now_ms: i64,
+) -> Result<LineageEmbeddingOutcome> {
+    let gated = scan.would_exceed_threshold && !force;
+    let applied = !dry_run && !gated;
+    let result = if applied || dry_run {
+        Some(apply_embedding_lineage_edges(
+            stack,
+            scan,
+            GC_LINEAGE_EMBEDDING_ACTOR,
+            &LineageEmbeddingApplyConfig {
+                now_ms,
+                dry_run: !applied,
+            },
+        )?)
+    } else {
+        None
+    };
+    Ok(LineageEmbeddingOutcome { gated, applied, result })
+}
+
 /// Emits one `(successor)-[:SUPERSEDES]->(orphan)` edge per candidate with
 /// a successor, recording a `ChangeAction::Update` timeline entry on the
 /// successor under `actor` (typically [`GC_LINEAGE_EMBEDDING_ACTOR`]).
 /// Idempotency mirrors the heuristic pass — the SUPERSEDES target set is
 /// read once per successor and cached for the duration of the call.
+///
+/// The scan's view may be stale by the time the edges are written, because the scan embeds and searches without the
+/// database's write guard. Each candidate is checked again here: the orphan must still be retired and the successor
+/// still live. A candidate that no longer holds writes no edge and is reported in `skipped_stale`.
 pub fn apply_embedding_lineage_edges(
     stack: &LayerStack,
     scan: &LineageEmbeddingScanResult,
@@ -214,6 +265,24 @@ pub fn apply_embedding_lineage_edges(
     let mut orphans_no_match: u64 = 0;
     let mut orphans_already_linked: u64 = 0;
     let mut skipped_already_linked: Vec<crate::lineage::SkippedOrphan> = Vec::new();
+    let mut orphans_stale: u64 = 0;
+    let mut skipped_stale: Vec<crate::lineage::SkippedOrphan> = Vec::new();
+
+    // One read of the layer's nodes serves every candidate, so the work held under the caller's lock is one scan and
+    // not a scan per candidate.
+    let states = read_node_states(
+        layer,
+        scan.candidates
+            .iter()
+            .filter(|c| c.successor_canonical_id.is_some())
+            .flat_map(|c| {
+                [
+                    c.orphan_canonical_id.as_str(),
+                    c.successor_canonical_id.as_deref().unwrap_or_default(),
+                ]
+            }),
+    )?;
+    let state_of = |cid: &str| states.get(cid).copied().unwrap_or(NodeState::Missing);
 
     for candidate in &scan.candidates {
         let successor_cid = match candidate.successor_canonical_id.as_deref() {
@@ -223,6 +292,16 @@ pub fn apply_embedding_lineage_edges(
                 continue;
             }
         };
+
+        if state_of(&candidate.orphan_canonical_id) != NodeState::Retired || state_of(successor_cid) != NodeState::Live
+        {
+            orphans_stale += 1;
+            skipped_stale.push(crate::lineage::SkippedOrphan {
+                successor_canonical_id: successor_cid.to_owned(),
+                orphan_canonical_id: candidate.orphan_canonical_id.clone(),
+            });
+            continue;
+        }
 
         if !existing_targets.contains_key(successor_cid) {
             let set = read_existing_supersedes_targets(layer, successor_cid)?;
@@ -270,7 +349,47 @@ pub fn apply_embedding_lineage_edges(
         orphans_no_match,
         orphans_already_linked,
         skipped_already_linked,
+        orphans_stale,
+        skipped_stale,
     })
+}
+
+/// Whether a node is live, soft-marked, or absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeState {
+    Live,
+    Retired,
+    Missing,
+}
+
+/// Reads the retirement state of every `Memory` node in `canonical_ids`, in one pass over the layer.
+///
+/// The query names `retired_at`, which keeps the layer from hiding a retired node. Any non-null `retired_at` reads as
+/// retired, as the orphan scan's `IS NOT NULL` does. An ID with no row is absent from the map.
+fn read_node_states<'a>(
+    layer: &dyn Layer,
+    canonical_ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, NodeState>> {
+    let want: HashSet<&str> = canonical_ids.collect();
+    if want.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let result = layer.execute_query("MATCH (n:Memory) RETURN n.canonical_id, n.retired_at")?;
+    let mut out = HashMap::new();
+    for row in result.rows() {
+        let Some(Value::String(cid)) = row.first() else {
+            continue;
+        };
+        if !want.contains(cid.as_str()) {
+            continue;
+        }
+        let state = match row.get(1) {
+            None | Some(Value::Null) => NodeState::Live,
+            Some(_) => NodeState::Retired,
+        };
+        out.entry(cid.to_string()).or_insert(state);
+    }
+    Ok(out)
 }
 
 /// Embeds a single orphan body and runs vector_search against the layer's
@@ -627,5 +746,113 @@ mod tests {
         assert_eq!(scan.successor_count, 0);
         assert_eq!(scan.candidates.len(), 1);
         assert!(scan.candidates[0].successor_canonical_id.is_none());
+    }
+
+    fn candidate(orphan: &str, successor: &str) -> EmbeddingCandidate {
+        EmbeddingCandidate {
+            orphan_canonical_id: orphan.to_owned(),
+            namespace_source_dir: "docs".to_owned(),
+            namespace_relative_path: "old.md".to_owned(),
+            successor_canonical_id: Some(successor.to_owned()),
+            similarity_score: Some(0.99),
+            runner_up_score: None,
+        }
+    }
+
+    fn scan_of(layer_id: &str, candidates: Vec<EmbeddingCandidate>, cap: u64) -> LineageEmbeddingScanResult {
+        let successor_count = candidates.len() as u64;
+        LineageEmbeddingScanResult {
+            layer_id: elastane_core::LayerId::new(layer_id).unwrap(),
+            candidates,
+            no_match_orphans_considered: successor_count,
+            successor_count,
+            threshold_count_cap: cap,
+            would_exceed_threshold: successor_count > cap,
+            similarity_threshold: DEFAULT_EMBEDDING_SIMILARITY_THRESHOLD,
+        }
+    }
+
+    #[test]
+    fn apply_skips_a_candidate_whose_state_changed_since_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+
+        // The scan saw a retired orphan and a live successor. These four nodes are what the apply finds now.
+        insert_memory(layer, "ingest:doc:a:orphan-revived", "x", None, None);
+        insert_memory(layer, "ingest:doc:a:succ-1", "x", None, None);
+        insert_memory(layer, "ingest:doc:b:orphan-ok", "x", None, Some(100));
+        insert_memory(layer, "ingest:doc:b:succ-ok", "x", None, None);
+        insert_memory(layer, "ingest:doc:c:orphan-retired-succ", "x", None, Some(100));
+        insert_memory(layer, "ingest:doc:c:succ-retired", "x", None, Some(100));
+        insert_memory(layer, "ingest:doc:d:orphan-missing-succ", "x", None, Some(100));
+
+        let scan = scan_of(
+            "alice",
+            vec![
+                candidate("ingest:doc:a:orphan-revived", "ingest:doc:a:succ-1"),
+                candidate("ingest:doc:b:orphan-ok", "ingest:doc:b:succ-ok"),
+                candidate("ingest:doc:c:orphan-retired-succ", "ingest:doc:c:succ-retired"),
+                candidate("ingest:doc:d:orphan-missing-succ", "ingest:doc:d:succ-gone"),
+            ],
+            100,
+        );
+
+        let result = apply_embedding_lineage_edges(
+            &stack,
+            &scan,
+            GC_LINEAGE_EMBEDDING_ACTOR,
+            &LineageEmbeddingApplyConfig {
+                now_ms: 1,
+                dry_run: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result.edges_emitted, 1);
+        assert_eq!(result.orphans_stale, 3);
+        assert_eq!(result.skipped_stale.len(), 3);
+        assert_eq!(
+            supersedes_targets(layer, "ingest:doc:b:succ-ok"),
+            vec!["ingest:doc:b:orphan-ok".to_string()]
+        );
+        assert!(supersedes_targets(layer, "ingest:doc:a:succ-1").is_empty());
+        assert!(supersedes_targets(layer, "ingest:doc:c:succ-retired").is_empty());
+    }
+
+    #[test]
+    fn the_gate_refuses_past_the_cap_and_force_overrides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        init_layer(dir.path(), "alice");
+        let manager = DatabaseManager::open_with_registry(dir.path(), test_hierarchy()).unwrap();
+        let stack = manager.build_layer_stack().unwrap();
+        let layer = stack.get_layer("alice").unwrap();
+        for i in 0..2 {
+            insert_memory(layer, &format!("ingest:doc:p{i}:orphan"), "x", None, Some(100));
+            insert_memory(layer, &format!("ingest:doc:q{i}:succ"), "x", None, None);
+        }
+        let scan = scan_of(
+            "alice",
+            (0..2)
+                .map(|i| candidate(&format!("ingest:doc:p{i}:orphan"), &format!("ingest:doc:q{i}:succ")))
+                .collect(),
+            1,
+        );
+
+        let refused = apply_embedding_scan(&stack, &scan, false, false, 1).unwrap();
+        assert!(refused.gated && !refused.applied && refused.result.is_none());
+        assert!(supersedes_targets(layer, "ingest:doc:q0:succ").is_empty());
+
+        let dry = apply_embedding_scan(&stack, &scan, false, true, 1).unwrap();
+        assert!(dry.gated && !dry.applied);
+        assert_eq!(dry.result.unwrap().edges_emitted, 2);
+        assert!(supersedes_targets(layer, "ingest:doc:q0:succ").is_empty());
+
+        let forced = apply_embedding_scan(&stack, &scan, true, false, 1).unwrap();
+        assert!(!forced.gated && forced.applied);
+        assert_eq!(forced.result.unwrap().edges_emitted, 2);
+        assert_eq!(supersedes_targets(layer, "ingest:doc:q1:succ").len(), 1);
     }
 }

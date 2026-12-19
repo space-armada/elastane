@@ -11,6 +11,10 @@
 //! reserved markers, and a repo that requests several projects and names the one it writes. A file that gains or loses
 //! a frontmatter page ID has its other page retired the same way, locally and over a server.
 //!
+//! Every chunk of a repo or rooted corpus also carries its source and its path from the source's root as server-written
+//! keys. A page-ID file joins its source through them, and a moved file takes its new path. A corpus named only on the
+//! command line, or by two config files, carries none.
+//!
 //! Scope guard: asserts on exit status, the run's JSON report, and the canonical IDs and `SUPERSEDES` edges in the
 //! database after the run. It does NOT inspect chunk text or embeddings.
 
@@ -520,6 +524,162 @@ fn a_server_run_stores_the_links_and_the_path_alias() {
 
     drop(serve);
     assert_links_stored(&project);
+}
+
+/// The source and path coordinates a chunk carries, or `None` for a chunk that carries none.
+fn coordinates(project: &Project, canonical_id: &str) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    (
+        live_property(project.db_dir(), "e2e", canonical_id, "_coord_source"),
+        live_property(project.db_dir(), "e2e", canonical_id, "_coord_path"),
+    )
+}
+
+fn repo_coordinates(path: &str) -> (Option<serde_json::Value>, Option<serde_json::Value>) {
+    (
+        Some(serde_json::json!("@repo/github.com/acme/web")),
+        Some(serde_json::json!(path)),
+    )
+}
+
+#[test]
+fn a_local_run_writes_coordinates_whatever_directory_was_passed() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    let instance = local(&project);
+
+    docs_json(&project, &repo, &instance, &["--bulk"]);
+    assert_eq!(coordinates(&project, REPO_GUIDE), repo_coordinates("docs/guide.md"));
+
+    // The same file from the toplevel has the same ID and the same path.
+    let from_root = project
+        .cmd()
+        .args([
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            str_path(&repo),
+            "--instance",
+            &instance,
+            "--json",
+        ])
+        .assert()
+        .success();
+    let report: serde_json::Value = serde_json::from_slice(&from_root.get_output().stdout).expect("json");
+    assert_eq!(count(&report, "/processed"), 1, "{report}");
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![REPO_GUIDE.to_owned()]);
+    assert_eq!(coordinates(&project, REPO_GUIDE), repo_coordinates("docs/guide.md"));
+
+    // Its skip entry records the coordinate version, so a catch-up run does not send the file again.
+    let again = docs_json(&project, &repo, &instance, &["--catch-up"]);
+    assert_eq!(count(&again, "/processed"), 0, "{again}");
+    assert_eq!(count(&again, "/skipped"), 1, "{again}");
+}
+
+#[test]
+fn a_server_run_writes_coordinates_and_a_moved_page_id_file_takes_its_new_path() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let repo = originless_repo(tmp.path(), "web");
+    git_add_origin(&repo, "https://github.com/acme/web.git");
+    commit_file(&repo, "docs/guide.md", GUIDE_WITH_ID, "docs: add an id");
+
+    let bind = format!("127.0.0.1:{}", free_tcp_port());
+    let serve = ServeChild::spawn_http(&project, &bind);
+    serve.wait_until_ready().expect("serve becomes ready");
+    let url = serve.base_url();
+    let flags = ["--catch-up", "--source-system", "wiki"];
+
+    docs_json(&project, &repo, &url, &flags);
+
+    // The server holds the coordinate version with the entry, so the unchanged file is skipped.
+    let again = docs_json(&project, &repo, &url, &flags);
+    assert_eq!(count(&again, "/processed"), 0, "{again}");
+    assert_eq!(count(&again, "/skipped"), 1, "{again}");
+
+    // The page's ID has no repo in it. Its coordinates are what join it to its source. The database is read with the
+    // server stopped, since it holds the lock.
+    drop(serve);
+    assert_eq!(coordinates(&project, ID_GUIDE), repo_coordinates("docs/guide.md"));
+
+    // The file moves. Its page ID is the same, so it stays one page, and the page takes the new path.
+    let serve = ServeChild::spawn_http(&project, &format!("127.0.0.1:{}", free_tcp_port()));
+    serve.wait_until_ready().expect("serve becomes ready again");
+    let url = serve.base_url();
+    std::fs::remove_file(repo.join("docs/guide.md")).expect("remove the old path");
+    commit_file(&repo, "docs/moved/guide.md", GUIDE_WITH_ID, "docs: move the guide");
+    let moved = docs_json(&project, &repo, &url, &flags);
+    assert_eq!(count(&moved, "/processed"), 1, "{moved}");
+
+    drop(serve);
+    assert_eq!(live_doc_ids(project.db_dir(), "e2e"), vec![ID_GUIDE.to_owned()]);
+    assert_eq!(coordinates(&project, ID_GUIDE), repo_coordinates("docs/moved/guide.md"));
+}
+
+#[test]
+fn a_corpus_records_coordinates_only_when_one_config_file_roots_it() {
+    let tmp = tempdir();
+    let project = Project::bootstrap(tmp.path());
+    let instance = local(&project);
+    let corpus_id = "ingest:doc:@corpus/team-notes:a.md:notes";
+    let run = |dir: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "ingest-docs",
+            "--bulk",
+            "--directory",
+            str_path(dir),
+            "--instance",
+            &instance,
+        ];
+        args.extend_from_slice(extra);
+        let assert = project.cmd().args(args).assert().success();
+        String::from_utf8_lossy(&assert.get_output().stdout).to_string()
+    };
+    let write_corpus = |dir: &Path, config: &str| {
+        std::fs::create_dir_all(dir).expect("corpus dir");
+        std::fs::write(dir.join(".elastane.toml"), config).expect("config");
+        std::fs::write(dir.join("a.md"), "# Notes\n\nA page.\n").expect("page");
+    };
+
+    // The directory's own file names the corpus and no file above does, so the directory is the root.
+    let rooted = tmp.path().join("rooted");
+    write_corpus(&rooted, "[ingest]\nsource_system = \"team-notes\"\n");
+    let stdout = run(&rooted, &[]);
+    assert!(!stdout.contains("records no source coordinates"), "{stdout}");
+    assert_eq!(
+        coordinates(&project, corpus_id),
+        (
+            Some(serde_json::json!("@corpus/team-notes")),
+            Some(serde_json::json!("a.md"))
+        )
+    );
+
+    // A name given only on the command line has no file to root it, so the chunks carry no coordinates.
+    let flag_only = tmp.path().join("flag-only");
+    write_corpus(&flag_only, "");
+    let stdout = run(&flag_only, &["--source-system", "other-notes"]);
+    assert!(stdout.contains("records no source coordinates"), "{stdout}");
+    assert!(stdout.contains(".elastane.toml"), "{stdout}");
+    let other_id = "ingest:doc:@corpus/other-notes:a.md:notes";
+    assert!(live_doc_ids(project.db_dir(), "e2e").contains(&other_id.to_owned()));
+    assert_eq!(coordinates(&project, other_id), (None, None));
+
+    // A file above that names a corpus too makes the root ambiguous.
+    let outer = tmp.path().join("outer");
+    std::fs::create_dir_all(&outer).expect("outer dir");
+    std::fs::write(
+        outer.join(".elastane.toml"),
+        "[ingest]\nsource_system = \"outer-notes\"\n",
+    )
+    .expect("config");
+    let nested = outer.join("nested");
+    write_corpus(&nested, "[ingest]\nsource_system = \"inner-notes\"\n");
+    let stdout = run(&nested, &[]);
+    assert!(stdout.contains("also sets a corpus name"), "{stdout}");
+    let inner_id = "ingest:doc:@corpus/inner-notes:a.md:notes";
+    assert!(live_doc_ids(project.db_dir(), "e2e").contains(&inner_id.to_owned()));
+    assert_eq!(coordinates(&project, inner_id), (None, None));
 }
 
 #[test]

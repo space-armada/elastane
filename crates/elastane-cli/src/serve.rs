@@ -71,10 +71,10 @@ use elastane_protocol::{
     PageDeleteRequest, PageDeleteResponse, PageGetRequest, PageGetResponse, PageHiddenDecreeDto, PageHolderDto,
     PageListRequest, PageListResponse, PagePublishRequest, PagePublishResponse, PagePutRequest, PagePutResponse,
     PageRenameRequest, PageRenameResponse, PageRestoreRequest, PageRestoreResponse, PageSectionDto, PageSummaryDto,
-    PageUndecidableDto, PathEdgeDto, RankedHitDto, RemovedNodeResponse, RevokeCertificationRequest,
-    RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse, SessionDestroyRequest, SharedLayerDto,
-    SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto, TierPolicyDto,
-    TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
+    PageUndecidableDto, PathEdgeDto, PresenceCandidateDto, PresenceRefusalDto, RankedHitDto, RemovedNodeResponse,
+    RevokeCertificationRequest, RevokeCertificationResponse, SessionCreateRequest, SessionCreateResponse,
+    SessionDestroyRequest, SharedLayerDto, SkippedLineageDto, SyncCursorLookupRequest, SyncCursorResponse, TierInfoDto,
+    TierPolicyDto, TimelineEntriesResponse, TokenInfoDto, VectorQueryDto,
 };
 use elastane_secret_scanner::{AllowlistPatternKind, SecretScanPolicy};
 use elastane_timeline::{Timeline, WriteProvenance};
@@ -422,6 +422,8 @@ const INSECURE_OPT_OUT_DATA_PLANE_PATHS: &[&str] = &[
     "/memory/add",
     "/memory/add-batch",
     "/route/resolve",
+    "/ingest/run-start",
+    "/ingest/run-complete",
     "/memory/extract",
     "/memory/update",
     "/memory/clear-decree",
@@ -1209,6 +1211,8 @@ pub(crate) async fn router(
         .route("/memory/add", post(memory_add))
         .route("/memory/add-batch", post(memory_add_batch))
         .route("/route/resolve", post(route_resolve))
+        .route("/ingest/run-start", post(ingest_run_start))
+        .route("/ingest/run-complete", post(ingest_run_complete))
         .route("/memory/extract", post(memory_extract))
         .route("/memory/update", post(memory_update))
         .route("/memory/clear-decree", post(memory_clear_decree))
@@ -2561,6 +2565,8 @@ fn admin_router(state: AppState) -> Router {
         .route("/admin/gc/lineage", post(admin_gc_lineage))
         .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
         .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+        .route("/admin/gc/listings/list", post(admin_gc_listings_list))
+        .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
         .route("/admin/backup/full", post(admin_backup_full))
         .route("/admin/backup/incremental", post(admin_backup_incremental))
         .route("/admin/backup/chain", post(admin_backup_chain))
@@ -3936,28 +3942,68 @@ async fn admin_extraction_set(
     }))
 }
 
-/// Scans `layer_id` for orphan candidates and, unless `dry_run` is set,
-/// applies the soft-mark via `apply_orphan_marks`. The mass-mark threshold
-/// gate suppresses marking when more than the layer's threshold fraction
-/// (10% by default) of live nodes would be retired in one pass; `force =
-/// true` overrides the gate. When suppressed, the response carries the
-/// full candidate list so the caller can inspect the heuristic inputs and
-/// re-issue the request with `force: true`.
+/// Adapts `gc::scan_and_mark`, the gate policy `db gc scan` shares, to the wire.
+///
+/// The scan and the mark run under one manager lock. Pages that their source's listings judged deleted are scanned
+/// only when the request sets `presence`. A client that does not could not show their refusals, so none is marked.
+/// Those pages are marked even when the layer cap holds the high-water candidates back, and the response carries the
+/// refusals. `applied` is true when any mark was made.
 async fn admin_gc_scan(
     State(state): State<AppState>,
     Json(req): Json<AdminGcScanRequest>,
 ) -> ApiResult<AdminGcScanResponse> {
+    if !req.force_sources.is_empty() && !req.presence {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "`force_sources` overrides the presence check's cap, so it needs `presence: true`".to_owned(),
+        ));
+    }
     let manager = lock_manager(&state)?;
     let stack = manager.build_layer_stack().map_err(map_error)?;
-    let layer = stack.get_layer(req.layer_id.as_str()).ok_or_else(|| {
+    let outcome = elastane_engine::gc::scan_and_mark(
+        &stack,
+        manager.registry(),
+        req.layer_id.as_str(),
+        &elastane_engine::gc::ScanRequest {
+            dry_run: req.dry_run,
+            force: req.force,
+            presence: req.presence,
+            force_sources: &req.force_sources,
+        },
+    )
+    .map_err(map_error)?
+    .ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             format!("layer `{}` not found", req.layer_id.as_str()),
         )
     })?;
+    let scan = outcome.scan;
 
-    let scan = elastane_engine::gc::scan_layer_orphans(layer, &elastane_engine::gc::OrphanScanConfig::default())
-        .map_err(map_error)?;
+    let layer_id_text = scan.layer_id.as_str().to_owned();
+    let presence_candidates: Vec<PresenceCandidateDto> = scan
+        .presence_candidates
+        .iter()
+        .map(|c| PresenceCandidateDto {
+            canonical_id: c.canonical_id.clone(),
+            source: c.source.clone(),
+            path: c.path.clone(),
+            judged_run_started_at_ms: c.judged_run_started_at_ms,
+        })
+        .collect();
+    let presence_refusals: Vec<PresenceRefusalDto> = scan
+        .presence_refusals
+        .iter()
+        .map(|r| PresenceRefusalDto {
+            source: r.source.clone(),
+            kind: r.kind().to_owned(),
+            message: r.message(&layer_id_text),
+            paths: r.paths.clone(),
+            live_pages: r.live_pages,
+            cap: r.cap,
+            force_source: r.forceable().then(|| r.source.clone()),
+        })
+        .collect();
 
     let candidates: Vec<OrphanCandidateDto> = scan
         .candidates
@@ -3971,15 +4017,7 @@ async fn admin_gc_scan(
         })
         .collect();
 
-    let gated = scan.would_exceed_threshold && !req.force;
-    let should_apply = !req.dry_run && !gated;
-
-    let (marked, already_retired) = if should_apply {
-        let mark = elastane_engine::gc::apply_orphan_marks(&stack, &scan).map_err(map_error)?;
-        (mark.marked, mark.already_retired)
-    } else {
-        (0, 0)
-    };
+    let (marked, already_retired, should_apply) = (outcome.mark.marked, outcome.mark.already_retired, outcome.applied);
 
     Ok(Json(AdminGcScanResponse {
         layer_id: scan.layer_id,
@@ -3992,6 +4030,9 @@ async fn admin_gc_scan(
         already_retired,
         dry_run: req.dry_run,
         applied: should_apply,
+        presence_candidates,
+        presence_page_count: scan.presence_page_count,
+        presence_refusals,
     }))
 }
 
@@ -4084,6 +4125,11 @@ async fn admin_gc_lineage(
     }))
 }
 
+/// Runs the embedding lineage pass over one layer.
+///
+/// The scan awaits the provider, so it runs without the manager lock. The edges are written under the lock, after the
+/// stack is rebuilt, and each candidate is checked again there. `db gc lineage-embedding` shares the gate and the
+/// apply through `apply_embedding_scan`.
 #[tracing::instrument(level = "info", skip_all, name = "admin_gc_lineage_embedding", fields(layer_id = %req.layer_id.as_str(), feature = "lineage-gc"))]
 async fn admin_gc_lineage_embedding(
     State(state): State<AppState>,
@@ -4129,42 +4175,41 @@ async fn admin_gc_lineage_embedding(
         })
         .collect();
 
-    let gated = scan.would_exceed_threshold && !req.force;
-    let should_apply = !req.dry_run && !gated;
-    let should_walk = should_apply || req.dry_run;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_millis() as i64;
+    // The edges are written under the manager lock, so they cannot interleave with live ingest. The scan above ran
+    // without it, since a std guard cannot span the provider's await. The apply checks each candidate again against
+    // the stack it builds here, and skips any whose state changed in between.
+    let outcome = {
+        let manager = lock_manager(&state)?;
+        let stack = manager.build_layer_stack().map_err(map_error)?;
+        elastane_engine::lineage_embedding::apply_embedding_scan(&stack, &scan, req.force, req.dry_run, now_ms)
+            .map_err(map_error)?
+    };
 
-    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked) = if should_walk {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_millis() as i64;
-        let result = elastane_engine::lineage_embedding::apply_embedding_lineage_edges(
-            &stack,
-            &scan,
-            elastane_engine::lineage_embedding::GC_LINEAGE_EMBEDDING_ACTOR,
-            &elastane_engine::lineage_embedding::LineageEmbeddingApplyConfig {
-                now_ms,
-                dry_run: !should_apply,
-            },
-        )
-        .map_err(map_error)?;
-        let skipped: Vec<SkippedLineageDto> = result
-            .skipped_already_linked
+    let to_skipped_dtos = |skipped: Vec<elastane_engine::lineage::SkippedOrphan>| -> Vec<SkippedLineageDto> {
+        skipped
             .into_iter()
             .map(|s| SkippedLineageDto {
                 successor_canonical_id: s.successor_canonical_id,
                 orphan_canonical_id: s.orphan_canonical_id,
             })
-            .collect();
-        (
-            result.edges_emitted,
-            result.orphans_no_match,
-            result.orphans_already_linked,
-            skipped,
-        )
-    } else {
-        (0, 0, 0, Vec::new())
+            .collect()
     };
+    let (edges_emitted, orphans_no_match, orphans_already_linked, skipped_already_linked, orphans_stale, skipped_stale) =
+        match outcome.result {
+            Some(result) => (
+                result.edges_emitted,
+                result.orphans_no_match,
+                result.orphans_already_linked,
+                to_skipped_dtos(result.skipped_already_linked),
+                result.orphans_stale,
+                to_skipped_dtos(result.skipped_stale),
+            ),
+            None => (0, 0, 0, Vec::new(), 0, Vec::new()),
+        };
 
     Ok(Json(AdminGcLineageEmbeddingResponse {
         layer_id: scan.layer_id,
@@ -4177,9 +4222,45 @@ async fn admin_gc_lineage_embedding(
         orphans_no_match,
         orphans_already_linked,
         skipped_already_linked,
+        orphans_stale,
+        skipped_stale,
         dry_run: req.dry_run,
-        applied: should_apply,
+        applied: outcome.applied,
     }))
+}
+
+/// Lists the source listings a layer holds and the scopes whose protecting set is full.
+async fn admin_gc_listings_list(
+    State(state): State<AppState>,
+    Json(req): Json<elastane_protocol::AdminGcListingsListRequest>,
+) -> ApiResult<elastane_protocol::AdminGcListingsListResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let response = crate::ingest_listing::admin_list(registry, &req.layer_id).map_err(map_ingest_error)?;
+    Ok(Json(response))
+}
+
+/// Drops one source listing, for a remote operator holding the admin token. The local form is the direct-DB
+/// `db gc listings drop`, and both call one function.
+///
+/// The write passes both tests that keep a mutation local-only. It deletes one head and its pages under the manager
+/// lock for the time of that delete, so the hold is bounded. It is one record's worth of work, so it needs no
+/// multi-step consistency. A bounded write like that may be served over HTTP, here on the admin token's surface and
+/// not on the data plane. A drop only lifts protection. It retires nothing, since a page is flagged by a scan, and the
+/// scan has its own dry run, cap and revive.
+async fn admin_gc_listings_drop(
+    State(state): State<AppState>,
+    Json(req): Json<elastane_protocol::AdminGcListingsDropRequest>,
+) -> ApiResult<elastane_protocol::AdminGcListingsDropResponse> {
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let response =
+        crate::ingest_listing::admin_drop(registry, &req.layer_id, &req.run_uuid).map_err(map_ingest_error)?;
+    Ok(Json(response))
 }
 
 async fn admin_gc_lineage_revert(
@@ -8555,6 +8636,104 @@ async fn route_resolve(
     Ok(Json(response))
 }
 
+/// Resolves the layer a listing request writes to and authorizes the write, as a batch of the same run would be.
+///
+/// The routing input is resolved again with the function the pre-flight call used, so a rule that changed mid-run
+/// refuses the request. The principal's own layer is created if it is missing, as the run's first write would. Returns
+/// the layer and the principal the server records for the run.
+fn listing_target(
+    state: &AppState,
+    headers: &HeaderMap,
+    auth: Option<&AuthenticatedUser>,
+    routing: &elastane_protocol::RoutingInput,
+) -> HandlerResult<(LayerId, String)> {
+    let route = {
+        let manager = lock_manager(state)?;
+        let route = resolve_session_route(
+            state,
+            headers,
+            &manager,
+            auth,
+            &routing.source,
+            routing.default_branch.as_deref(),
+            &routing.write_target,
+        )?;
+        check_declared_target(&routing.target_layer_id, &route.layer_id)
+            .map_err(|r| (route_refusal_status(&r), r.message()))?;
+        route
+    };
+    let layer_id = if route.identity_target {
+        let (layer_id, _) = resolve_layer_and_allowlist(headers, state, None, auth, true)?;
+        check_declared_target(&routing.target_layer_id, &layer_id)
+            .map_err(|r| (route_refusal_status(&r), r.message()))?;
+        layer_id
+    } else {
+        route.layer_id.clone()
+    };
+    let manager = lock_manager(state)?;
+    check_write_authorization(state, headers, &manager, layer_id.as_str(), auth)?;
+    Ok((layer_id, resolve_operator_identity(auth).identity))
+}
+
+/// Stamps the start of an ingest run that will send a source listing.
+async fn ingest_run_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<elastane_protocol::ListingRunStartRequest>,
+) -> ApiResult<elastane_protocol::ListingRunStartResponse> {
+    crate::ingest_listing::check_run_uuid(&request.run_uuid).map_err(map_ingest_error)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let (layer_id, principal) = listing_target(&state, &headers, auth, &request.routing)?;
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let started = crate::ingest_listing::start(
+        registry,
+        &layer_id,
+        &request.run_uuid,
+        &principal,
+        now_epoch_ms(),
+        request.history.as_ref(),
+    )
+    .map_err(map_ingest_error)?;
+    Ok(Json(elastane_protocol::ListingRunStartResponse {
+        started_at_ms: started.started_at_ms,
+        history: started.history.map(crate::ingest_listing::history_dto),
+    }))
+}
+
+/// Takes one page of an ingest run's source listing. The page that carries the completion stamps the run.
+async fn ingest_run_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_user: Option<axum::Extension<AuthenticatedUser>>,
+    Json(request): Json<elastane_protocol::ListingCompleteRequest>,
+) -> ApiResult<elastane_protocol::ListingCompleteResponse> {
+    crate::ingest_listing::check_run_uuid(&request.run_uuid).map_err(map_ingest_error)?;
+    crate::ingest_listing::check_page(&request.entries, request.completion.as_ref()).map_err(map_ingest_error)?;
+    let auth = auth_user.as_ref().map(|axum::Extension(u)| u);
+    let (layer_id, principal) = listing_target(&state, &headers, auth, &request.routing)?;
+    let manager = lock_manager(&state)?;
+    let registry = manager
+        .registry()
+        .ok_or_else(|| (StatusCode::INTERNAL_SERVER_ERROR, "no registry loaded".to_string()))?;
+    let complete = crate::ingest_listing::accept_page(
+        registry,
+        &layer_id,
+        &principal,
+        &request.run_uuid,
+        request.page,
+        &request.entries,
+        request.completion.as_ref(),
+        request.routing.default_branch.as_deref(),
+        now_epoch_ms(),
+    )
+    .map_err(map_ingest_error)?;
+    Ok(Json(elastane_protocol::ListingCompleteResponse { complete }))
+}
+
 /// Reads live nodes for the embedding check, taking the manager lock only for the read.
 struct ManagerLiveNodes<'a> {
     state: &'a AppState,
@@ -9635,7 +9814,7 @@ pub(crate) fn map_error(error: elastane_engine::Error) -> (StatusCode, String) {
 /// fixture.
 #[cfg(test)]
 pub(crate) mod test_support {
-    pub(crate) use super::tests::spawn_server_with_setup;
+    pub(crate) use super::tests::{spawn_server_with_embedding_provider, spawn_server_with_setup};
 }
 
 #[cfg(test)]
@@ -11199,6 +11378,8 @@ mod tests {
             .route("/admin/gc/lineage", post(admin_gc_lineage))
             .route("/admin/gc/lineage-embedding", post(admin_gc_lineage_embedding))
             .route("/admin/gc/lineage-revert", post(admin_gc_lineage_revert))
+            .route("/admin/gc/listings/list", post(admin_gc_listings_list))
+            .route("/admin/gc/listings/drop", post(admin_gc_listings_drop))
             .route("/admin/backup/full", post(admin_backup_full))
             .route("/admin/backup/incremental", post(admin_backup_incremental))
             .route("/admin/backup/chain", post(admin_backup_chain))
@@ -11218,7 +11399,15 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, None, None, setup)
+        spawn_server_with_setup_inner(db_dir, true, None, None, None, setup)
+    }
+
+    /// Builds the test server with an injected embedding provider, so tests can drive the endpoints that embed.
+    pub(crate) fn spawn_server_with_embedding_provider(
+        db_dir: PathBuf,
+        provider: Arc<dyn EmbeddingProvider>,
+    ) -> TestServer {
+        spawn_server_with_setup_inner(db_dir, true, None, None, Some(provider), |_| {})
     }
 
     /// Builds a secure (`insecure: false`) test server that reads the bearer
@@ -11228,7 +11417,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, None, Some(Arc::from(bearer_header)), setup)
+        spawn_server_with_setup_inner(db_dir, false, None, Some(Arc::from(bearer_header)), None, setup)
     }
 
     /// Builds the test server with `insecure: false`, matching the production
@@ -11239,7 +11428,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, false, None, None, setup)
+        spawn_server_with_setup_inner(db_dir, false, None, None, None, setup)
     }
 
     /// Builds the test server with an injected extraction provider, so tests
@@ -11247,7 +11436,7 @@ mod tests {
     /// post-extraction code path without a live OpenAI provider. Mirrors
     /// `spawn_server` semantics (insecure: true, no setup).
     pub(crate) fn spawn_server_with_extraction(db_dir: PathBuf, provider: Arc<dyn ExtractionProvider>) -> TestServer {
-        spawn_server_with_setup_inner(db_dir, true, Some(provider), None, |_| {})
+        spawn_server_with_setup_inner(db_dir, true, Some(provider), None, None, |_| {})
     }
 
     /// Builds the test server with both an injected extraction provider and a
@@ -11262,7 +11451,7 @@ mod tests {
     where
         F: FnOnce(&DatabaseManager) + Send + 'static,
     {
-        spawn_server_with_setup_inner(db_dir, true, provider, None, setup)
+        spawn_server_with_setup_inner(db_dir, true, provider, None, None, setup)
     }
 
     fn spawn_server_with_setup_inner<F>(
@@ -11270,6 +11459,7 @@ mod tests {
         insecure: bool,
         extraction_provider: Option<Arc<dyn ExtractionProvider>>,
         bearer_header: Option<Arc<str>>,
+        embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
         setup: F,
     ) -> TestServer
     where
@@ -11321,7 +11511,7 @@ mod tests {
                 let state = AppState {
                     manager: Arc::new(Mutex::new(manager)),
                     sessions: Arc::new(RwLock::new(HashMap::new())),
-                    embedding_provider: None,
+                    embedding_provider,
                     extraction_provider: Arc::new(RwLock::new(extraction_provider)),
                     auth_required: Arc::new(AtomicBool::new(auth_required)),
                     has_active_tokens: Arc::new(AtomicBool::new(has_active_tokens)),
@@ -11377,6 +11567,8 @@ mod tests {
                     .route("/memory/add", post(memory_add))
                     .route("/memory/add-batch", post(memory_add_batch))
                     .route("/route/resolve", post(route_resolve))
+                    .route("/ingest/run-start", post(ingest_run_start))
+                    .route("/ingest/run-complete", post(ingest_run_complete))
                     .route("/memory/extract", post(memory_extract))
                     .route("/memory/update", post(memory_update))
                     .route("/memory/clear-decree", post(memory_clear_decree))
@@ -22603,11 +22795,11 @@ mod tests {
             "path appears in both posture arrays — every data-plane endpoint must declare exactly one posture"
         );
         assert_eq!(always.len(), 9, "always-auth data-plane set size drifted");
-        assert_eq!(opt_out.len(), 33, "auth_with_insecure_opt_out set size drifted");
+        assert_eq!(opt_out.len(), 35, "auth_with_insecure_opt_out set size drifted");
         assert_eq!(
             always.len() + opt_out.len(),
-            42,
-            "total data-plane endpoint count drifted from audited surface (42)"
+            44,
+            "total data-plane endpoint count drifted from audited surface (44)"
         );
     }
 
@@ -25087,6 +25279,212 @@ mod tests {
         let provenance = &history["entries"][0]["provenance"];
         assert_eq!(provenance["grantee_value"], "alice@test.com", "{history}");
         assert!(provenance["grant_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // ── Source listings ──────────────────────────────────────────────
+
+    const LISTING_RUN: &str = "aaaaaaaa-2222-3333-4444-555555555555";
+
+    fn listing_call(
+        server: &TestServer,
+        client: &reqwest::blocking::Client,
+        token: &str,
+        session_id: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> reqwest::blocking::Response {
+        client
+            .post(format!("{}{path}", server.base_url))
+            .header("Authorization", format!("Bearer {token}"))
+            .header("x-elastane-session", session_id)
+            .json(&body)
+            .send()
+            .unwrap()
+    }
+
+    fn listing_routing() -> serde_json::Value {
+        serde_json::json!({
+            "source": { "kind": "branch", "name": "main" },
+            "target_layer_id": "infra-policy"
+        })
+    }
+
+    fn listing_page(run: &str, page: u32, paths: &[&str], completion: Option<serde_json::Value>) -> serde_json::Value {
+        let entries: Vec<serde_json::Value> = paths
+            .iter()
+            .map(|path| serde_json::json!({ "path": path, "tracked": true }))
+            .collect();
+        let mut body = serde_json::json!({
+            "run_uuid": run,
+            "routing": listing_routing(),
+            "page": page,
+            "entries": entries,
+        });
+        if let Some(completion) = completion {
+            body["completion"] = completion;
+        }
+        body
+    }
+
+    fn doc_completion(source: &str, pages: u32, entries: u64) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "doc",
+            "source": source,
+            "scope": "docs",
+            "total_pages": pages,
+            "total_entries": entries,
+            "revision": "a".repeat(40),
+            "git": { "lineage": { "remote": "github.com/o/r", "branch": "main" } },
+        })
+    }
+
+    #[test]
+    fn a_listing_is_started_paged_and_stamped_and_a_retry_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let session_id = open_session(&server, &client, &alice_token, "alice@test.com");
+        let call =
+            |path: &str, body: serde_json::Value| listing_call(&server, &client, &alice_token, &session_id, path, body);
+
+        let start = call(
+            "/ingest/run-start",
+            serde_json::json!({ "run_uuid": LISTING_RUN, "routing": listing_routing() }),
+        );
+        assert_eq!(start.status().as_u16(), 200);
+        let started: serde_json::Value = start.json().unwrap();
+        assert!(started["started_at_ms"].as_i64().unwrap() > 0, "{started}");
+
+        let source = "@repo/github.com/o/r";
+        let first = call(
+            "/ingest/run-complete",
+            listing_page(LISTING_RUN, 0, &["docs/a.md", "docs/b.md"], None),
+        );
+        assert_eq!(first.status().as_u16(), 200);
+        assert_eq!(first.json::<serde_json::Value>().unwrap()["complete"], false);
+        let last = || {
+            call(
+                "/ingest/run-complete",
+                listing_page(LISTING_RUN, 1, &["docs/c.md"], Some(doc_completion(source, 2, 3))),
+            )
+        };
+        let done = last();
+        assert_eq!(done.status().as_u16(), 200);
+        assert_eq!(done.json::<serde_json::Value>().unwrap()["complete"], true);
+        // The stamp sent again, and an early page sent after it, change nothing.
+        assert_eq!(last().json::<serde_json::Value>().unwrap()["complete"], true);
+        let early = call(
+            "/ingest/run-complete",
+            listing_page(LISTING_RUN, 0, &["docs/a.md", "docs/b.md"], None),
+        );
+        assert_eq!(early.json::<serde_json::Value>().unwrap()["complete"], true);
+        drop(server);
+
+        let manager = crate::transport::open_existing(dir.path()).unwrap();
+        let registry = manager.registry().unwrap();
+        let layer = LayerId::new("infra-policy").unwrap();
+        let heads = registry.list_listing_heads(&layer).unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!((heads[0].pages, heads[0].entries), (2, 3));
+        assert_eq!(heads[0].principal, "alice@test.com");
+        assert_eq!(registry.load_listing_entries(&layer, LISTING_RUN).unwrap().len(), 3);
+        assert!(registry.list_pending_runs(&layer).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listing_is_refused_for_another_principal_a_legacy_source_and_an_unstarted_run() {
+        let dir = tempfile::tempdir().unwrap();
+        init_authority_db(dir.path());
+        let alice_token = store_token_for_identity(dir.path(), "alice@test.com");
+        let bob_token = store_token_for_identity(dir.path(), "bob@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "alice@test.com");
+        store_identity_grant(dir.path(), "infra-policy", "bob@test.com");
+        let carol_token = store_token_for_identity(dir.path(), "carol@test.com");
+        let server = spawn_server_with_setup(dir.path().to_path_buf(), with_rule(main_branch(), "shared"));
+        let client = reqwest::blocking::Client::new();
+        let alice = open_session(&server, &client, &alice_token, "alice@test.com");
+        let bob = open_session(&server, &client, &bob_token, "bob@test.com");
+        let carol = open_session(&server, &client, &carol_token, "carol@test.com");
+        let start = serde_json::json!({ "run_uuid": LISTING_RUN, "routing": listing_routing() });
+
+        // A run that was never started cannot take a page.
+        let unstarted = listing_call(
+            &server,
+            &client,
+            &alice_token,
+            &alice,
+            "/ingest/run-complete",
+            listing_page(LISTING_RUN, 0, &["docs/a.md"], None),
+        );
+        assert_eq!(unstarted.status().as_u16(), 400);
+        assert!(unstarted.text().unwrap().contains("not pending"));
+
+        let ok = listing_call(
+            &server,
+            &client,
+            &alice_token,
+            &alice,
+            "/ingest/run-start",
+            start.clone(),
+        );
+        assert_eq!(ok.status().as_u16(), 200);
+
+        // Another principal with the same grant cannot take over the run, to finish it or to restart it.
+        let stolen = listing_call(
+            &server,
+            &client,
+            &bob_token,
+            &bob,
+            "/ingest/run-complete",
+            listing_page(
+                LISTING_RUN,
+                0,
+                &["docs/a.md"],
+                Some(doc_completion("@repo/github.com/o/r", 1, 1)),
+            ),
+        );
+        assert_eq!(stolen.status().as_u16(), 400);
+        assert!(stolen.text().unwrap().contains("another principal"));
+        let restart = listing_call(&server, &client, &bob_token, &bob, "/ingest/run-start", start.clone());
+        assert_eq!(restart.status().as_u16(), 400);
+
+        // A principal with no write to the layer is refused as for a batch.
+        let outsider = listing_call(
+            &server,
+            &client,
+            &carol_token,
+            &carol,
+            "/ingest/run-start",
+            start.clone(),
+        );
+        assert_eq!(outsider.status().as_u16(), 403);
+
+        // A source in the legacy form, which names no repo or corpus, records no listing.
+        let legacy = listing_call(
+            &server,
+            &client,
+            &alice_token,
+            &alice,
+            "/ingest/run-complete",
+            listing_page(LISTING_RUN, 0, &["docs/a.md"], Some(doc_completion("docs", 1, 1))),
+        );
+        assert_eq!(legacy.status().as_u16(), 400);
+        let text = legacy.text().unwrap();
+        assert!(text.contains("legacy form") && text.contains("--repo-name"), "{text}");
+
+        // A request that names a field the server does not know is refused rather than half-read.
+        let unknown = listing_call(
+            &server,
+            &client,
+            &alice_token,
+            &alice,
+            "/ingest/run-start",
+            serde_json::json!({ "run_uuid": LISTING_RUN, "routing": listing_routing(), "extra": 1 }),
+        );
+        assert!(unknown.status().is_client_error());
     }
 
     const NEW_PAGE: &str = "ingest:doc:@repo/github.com/o/r:docs/a.md";

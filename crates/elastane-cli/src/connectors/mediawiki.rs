@@ -123,6 +123,16 @@ impl MediaWikiConnector<HttpWikiApi> {
 }
 
 impl<A: WikiApi> MediaWikiConnector<A> {
+    /// The `api.php` URL the connector reads. Listings and coordinates are keyed by it.
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The collection every page of the run belongs to.
+    pub(crate) fn source_collection(&self) -> &str {
+        &self.source_collection
+    }
+
     /// Issue one Action API call and reject an API-level `error` object loudly so a
     /// source failure never masquerades as an empty result.
     async fn call(&self, params: Vec<(String, String)>) -> CliResult<Value> {
@@ -166,6 +176,12 @@ impl<A: WikiApi> MediaWikiConnector<A> {
             content_hash,
             frontmatter: BTreeMap::new(),
             sections,
+            coordinates: Some(crate::source_document::connector_coordinates(
+                SOURCE_SYSTEM,
+                &self.source_collection,
+                page_id,
+                &self.base_url,
+            )),
         };
         assign_canonical_ids(&mut doc)?;
         Ok(doc)
@@ -265,16 +281,30 @@ fn check_api_error(value: &Value) -> CliResult<()> {
 
 /// Turn a `query` response into a [`PageListing`], carrying the continuation
 /// cursor when more pages remain.
+///
+/// The listing ends only when the response carries no `continue` and does carry `batchcomplete`. That pair is how the
+/// API says it has returned every page, so a response with neither is ambiguous and fails the run. Taking it for the
+/// end would record a truncated listing as complete. An empty result that ends cleanly is a valid empty listing.
 fn parse_listing(value: &Value) -> CliResult<PageListing> {
     let pages = match value.pointer("/query/pages") {
         Some(Value::Array(arr)) => arr.iter().map(page_summary).collect::<CliResult<Vec<_>>>()?,
-        // An empty or absent page set is a valid (exhausted) listing.
-        _ => Vec::new(),
+        // A batch with no pages carries no `query` at all. Whether that ends the listing is decided below.
+        None => Vec::new(),
+        Some(_) => {
+            return Err(CliError::IngestWiki {
+                reason: "MediaWiki listing has a `query.pages` that is not a list".to_string(),
+            });
+        }
     };
-    Ok(PageListing {
-        pages,
-        next_cursor: parse_continue(value),
-    })
+    let next_cursor = parse_continue(value)?;
+    if next_cursor.is_none() && value.get("batchcomplete").is_none() {
+        return Err(CliError::IngestWiki {
+            reason: "MediaWiki listing ended without `batchcomplete` and without `continue`, so it cannot be told \
+                     from a truncated one. The run fails rather than record a partial listing as complete"
+                .to_string(),
+        });
+    }
+    Ok(PageListing { pages, next_cursor })
 }
 
 /// Read one listing entry into a [`PageSummary`]. The numeric `pageid` is the
@@ -291,12 +321,20 @@ fn page_summary(page: &Value) -> CliResult<PageSummary> {
     })
 }
 
-/// Capture the whole `continue` object as the next cursor, or `None` once the
-/// listing is exhausted.
-fn parse_continue(value: &Value) -> Option<Cursor> {
+/// Capture the whole `continue` object as the next cursor, or `None` when the
+/// response carries none. A `continue` that is not a non-empty object is malformed,
+/// and ending the listing on it would drop every page after it.
+fn parse_continue(value: &Value) -> CliResult<Option<Cursor>> {
     match value.get("continue") {
-        Some(cont) if cont.is_object() => serde_json::to_string(cont).ok().map(Cursor),
-        _ => None,
+        None => Ok(None),
+        Some(Value::Object(cont)) if !cont.is_empty() => serde_json::to_string(cont)
+            .map(|text| Some(Cursor(text)))
+            .map_err(|e| CliError::IngestWiki {
+                reason: format!("MediaWiki `continue` could not be kept as a cursor: {e}"),
+            }),
+        Some(other) => Err(CliError::IngestWiki {
+            reason: format!("MediaWiki listing has a malformed `continue` ({other}), so the listing cannot be resumed"),
+        }),
     }
 }
 
@@ -468,6 +506,7 @@ mod tests {
                 ]},
             }),
             json!({
+                "batchcomplete": true,
                 "query": {"pages": [
                     {"pageid": 3, "title": "Cherry", "lastrevid": 33, "touched": "2026-01-03T00:00:00Z"},
                 ]},
@@ -506,6 +545,53 @@ mod tests {
             second.contains(&("continue".to_string(), "gapcontinue||".to_string())),
             "{second:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_ends_with_batchcomplete_and_no_continue_is_complete() {
+        let (first, _) = connector(vec![json!({
+            "batchcomplete": true,
+            "query": {"pages": [{"pageid": 1, "title": "Apple", "lastrevid": 11}]},
+        })]);
+        let listing = first.list_pages(None).await.unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert!(listing.next_cursor.is_none());
+        // The legacy format sends an empty string, and the key is what counts.
+        let (legacy, _) = connector(vec![json!({"batchcomplete": "", "query": {"pages": []}})]);
+        assert!(legacy.list_pages(None).await.unwrap().next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_empty_namespace_that_the_api_reports_complete_is_a_valid_empty_listing() {
+        let (connector, _) = connector(vec![json!({"batchcomplete": true})]);
+        let listing = connector.list_pages(None).await.unwrap();
+        assert!(listing.pages.is_empty());
+        assert!(listing.next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listing_with_no_continue_and_no_batchcomplete_is_an_error() {
+        // The pages look fine, but nothing says the API had no more. It could be a truncated listing.
+        let (with_pages, _) = connector(vec![json!({
+            "query": {"pages": [{"pageid": 1, "title": "Apple", "lastrevid": 11}]},
+        })]);
+        let error = with_pages.list_pages(None).await.unwrap_err().to_string();
+        assert!(error.contains("batchcomplete"), "{error}");
+        // A response with no pages and no end marker is ambiguous too.
+        let (bare, _) = connector(vec![json!({})]);
+        assert!(bare.list_pages(None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_continue_or_page_set_is_an_error() {
+        for bad in [
+            json!({"batchcomplete": true, "continue": "gapcontinue||", "query": {"pages": []}}),
+            json!({"batchcomplete": true, "continue": {}, "query": {"pages": []}}),
+            json!({"batchcomplete": true, "query": {"pages": {"1": {"pageid": 1}}}}),
+        ] {
+            let (connector, _) = connector(vec![bad.clone()]);
+            assert!(connector.list_pages(None).await.is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

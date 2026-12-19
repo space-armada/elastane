@@ -235,6 +235,31 @@ pub struct MemoryAddRequest {
     /// The write contract revision the client expects. See [`WRITE_REVISION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_revision: Option<u32>,
+    /// Where the item sits in its source. Only add-batch accepts it, and the server writes it as server keys. Omitted,
+    /// never null, so a server that predates coordinates never sees the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<SourceCoordinates>,
+}
+
+/// Where a document chunk sits in its source.
+///
+/// It rides outside `metadata`, which a caller may not use for server-written keys. The server checks it against the
+/// item's ID and writes it to the chunk, then refreshes it in place on every send.
+///
+/// A doc chunk names its repo or corpus and its path within it. A connector chunk names its source system and
+/// collection, its page ID, and the connector's normalized base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceCoordinates {
+    /// A doc source is the first segment of its doc IDs, marker included, such as `@repo/github.com/org/web`. A
+    /// connector source is `{source_system}:{source_collection}`.
+    pub source: String,
+    /// A doc source's path is relative to its git toplevel or its corpus root. A connector source's is the page ID.
+    pub path: String,
+    /// The connector's base URL, lowercased in scheme and host and without a trailing slash. Set only for a connector
+    /// chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1370,6 +1395,13 @@ pub struct CatchUpState {
     /// read it ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub doc_skip_forms: BTreeMap<String, BTreeMap<String, String>>,
+    /// For each requested doc key, the coordinate version of the files whose chunks were sent with coordinates, by
+    /// relative path.
+    ///
+    /// A file with no entry here was recorded before coordinates existed, so a run that writes them reads it as
+    /// changed. A client that does not read it ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub doc_skip_coordinate_versions: BTreeMap<String, BTreeMap<String, u32>>,
 }
 
 /// The answer to a route resolution. Later fields are additive, and unknown fields are ignored.
@@ -1407,6 +1439,27 @@ pub struct RouteResolveResponse {
     /// `false`, so the client sends the narrower shape or none.
     #[serde(default)]
     pub retires_identity_forms: bool,
+    /// Whether the server writes the source coordinates an item carries, and records the coordinate version of each
+    /// skip entry.
+    ///
+    /// A client sends coordinates and the version only when this is true. A response without the field reads as
+    /// `false`, so an older server never sees a field it would refuse, and the client does not read a missing version as
+    /// a change.
+    #[serde(default)]
+    pub source_coordinates: bool,
+    /// Whether the server takes the run-start and run-completion requests that record a source listing.
+    ///
+    /// A client sends either only when this is true. A response without the field reads as `false`, so the client
+    /// ingests as before, records no listing, and warns once that deletion detection is off for that server.
+    #[serde(default)]
+    pub source_listings: bool,
+    /// Whether the server keeps listing history: the lineage of a git listing, the protecting set, and the absence
+    /// records a listing makes.
+    ///
+    /// A client sends a git listing, and the history fields of the run-start and run-completion requests, only when this
+    /// is true. A response without the field reads as `false`, so a client records no git listing for that server.
+    #[serde(default)]
+    pub listing_history: bool,
     /// The catch-up records the request asked for. Absent when it asked for none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up: Option<CatchUpState>,
@@ -1445,6 +1498,10 @@ pub struct DocFileDone {
     /// server that retires identity forms. The server records it beside the hash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_form: Option<String>,
+    /// The coordinate version the file's chunks were sent with. Set only against a server that records coordinates. The
+    /// server refuses it unless every chunk of the file carries coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinate_version: Option<u32>,
 }
 
 /// Why the write to the routed layer is allowed.
@@ -1540,6 +1597,168 @@ pub struct FormMigrationReport {
     /// The `SUPERSEDES` edges written. Zero on a dry run.
     #[serde(default)]
     pub edges: usize,
+}
+
+/// Marks the start of a run that will send a source listing, before the run walks its source.
+///
+/// The server stamps a pending-run record with its own clock, keyed by `run_uuid`, and records the principal. A page
+/// written after that moment is newer than the listing. The request is a class-1 data-plane write of one record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingRunStartRequest {
+    pub run_uuid: String,
+    /// The routing input the run's batches carry. The server resolves it again, as for a batch.
+    pub routing: RoutingInput,
+    /// What the run is about to list, so the answer can carry the history the run needs. Set only by a git run, and only
+    /// against a server whose route answer says it keeps listing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<ListingHistoryQuery>,
+}
+
+/// The lineage of a git listing: the remote that HEAD's branch tracks, and the branch.
+///
+/// The remote is the normalized URL, so a fork's `main` stays apart from upstream's. A checkout with no remote has an
+/// empty one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitLineageDto {
+    pub remote: String,
+    pub branch: String,
+}
+
+/// The listing a git run is about to take, so the server can say which earlier listings bear on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingHistoryQuery {
+    /// The source: `@repo/{identity}`.
+    pub source: String,
+    /// The source-relative directory the run walks, with no trailing slash. Empty for the source's root.
+    pub scope: String,
+    pub lineage: GitLineageDto,
+}
+
+/// One earlier listing the server still holds, as far as a client needs to know to test its ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedListingDto {
+    pub scope: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<GitLineageDto>,
+}
+
+/// The last listed revision of another git identity in the layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameCandidateDto {
+    pub source: String,
+    pub revision: String,
+}
+
+/// The listing history that bears on a run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingHistoryDto {
+    /// The retained listings of the query's scope and of every scope that encloses it or lies under it, and the retained
+    /// listings of the query's lineage in any scope.
+    #[serde(default)]
+    pub retained: Vec<RetainedListingDto>,
+    /// On the first run of the source in the layer: the last listed revision of each other git source in the layer.
+    #[serde(default)]
+    pub rename_candidates: Vec<RenameCandidateDto>,
+}
+
+/// The server's answer to a run-start request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingRunStartResponse {
+    /// The server time of the stamp, in milliseconds since the Unix epoch.
+    pub started_at_ms: i64,
+    /// The history the request asked for. Absent when it asked for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<ListingHistoryDto>,
+}
+
+/// What kind of source a listing speaks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingSourceKind {
+    /// A doc source: `@repo/{identity}` or `@corpus/{name}`. Entries are source-relative paths.
+    Doc,
+    /// A connector source: `{source_system}:{source_collection}`. Entries are page IDs.
+    Connector,
+}
+
+/// One source page or file a run saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingEntry {
+    /// The source-relative path of a doc, or the page ID of a connector page.
+    pub path: String,
+    /// Whether git tracked the file at the run's HEAD. Set on every entry of a git listing, and on none other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked: Option<bool>,
+}
+
+/// The last page of a listing carries this, and the server stamps the run complete when it arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingCompletion {
+    pub kind: ListingSourceKind,
+    /// The source: `@repo/{identity}`, `@corpus/{name}` or `{source_system}:{source_collection}`.
+    pub source: String,
+    /// The source-relative directory the run walked, with `/` separators and no trailing slash. Empty for the source's
+    /// root and for a connector.
+    pub scope: String,
+    /// How many pages the listing has, this one included.
+    pub total_pages: u32,
+    /// How many entries the pages hold in all.
+    pub total_entries: u64,
+    /// The commit a git listing was taken at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The normalized base URL a connector listing speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// What a git listing adds: its lineage, and the history the client tested locally. Set only on a `@repo/` listing,
+    /// and only against a server whose route answer says it keeps listing history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<ListingGitFacts>,
+}
+
+/// The facts a git run reports with its listing.
+///
+/// Ancestry is the client's word. The server trusts the set, as it trusts the tip a run reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingGitFacts {
+    pub lineage: GitLineageDto,
+    /// The retained revisions the client found equal to or an ancestor of the listing's revision, and present locally.
+    #[serde(default)]
+    pub ancestors: Vec<String>,
+    /// Scopes the run closes out: each has an entry for this lineage, its root is absent from the revision's tree, and
+    /// the entry's revision is an ancestor. Each gets an empty listing at the revision.
+    #[serde(default)]
+    pub closeouts: Vec<String>,
+}
+
+/// One page of a run's listing. Entries have set semantics, and a page sent again replaces itself.
+///
+/// The last page carries `completion`. The server refuses a principal other than the one that started the run, and a
+/// source in the legacy form. A page sent again, or the stamp sent again, changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingCompleteRequest {
+    pub run_uuid: String,
+    pub routing: RoutingInput,
+    /// The page's number, from zero.
+    pub page: u32,
+    pub entries: Vec<ListingEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<ListingCompletion>,
+}
+
+/// The server's answer to a listing page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingCompleteResponse {
+    /// Whether the run is now stamped complete.
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3399,10 +3618,16 @@ pub struct OrphanCandidateDto {
 }
 
 /// Request to scan one layer for orphan candidates and, unless `dry_run` is
-/// set, apply the soft-mark to each. When the scan would mark more than the
-/// layer's threshold of live nodes, `force = false` makes the server skip
-/// marking and return the candidate list with `applied: false`; `force =
-/// true` overrides the gate.
+/// set, apply the soft-mark to each.
+///
+/// Two gates apply. When the high-water scan would mark more than the layer's
+/// threshold of live nodes, `force = false` makes the server skip those marks
+/// and report `would_exceed_threshold`; `force = true` overrides the gate.
+/// Pages that their source's listings judged deleted (the presence check) run
+/// only when `presence` is true, since a client that cannot read
+/// `presence_refusals` must not have pages marked that it never sees. They are
+/// marked even when the layer gate refuses, and each source has its own cap.
+/// `applied` is true when any mark was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminGcScanRequest {
@@ -3411,12 +3636,53 @@ pub struct AdminGcScanRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub force: bool,
+    /// Run the presence check, and report its candidates and refusals in the response. Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence: bool,
+    /// Sources whose per-source cap is overridden, each by its printed form: `@repo/github.com/org/web`,
+    /// `@corpus/wiki`, or `confluence:ENG`. `force` covers the layer cap only. It needs `presence`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub force_sources: Vec<String>,
+}
+
+/// One chunk of a page that the presence check flags, because its source's listings judged the page absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceCandidateDto {
+    pub canonical_id: String,
+    /// The source's printed form.
+    pub source: String,
+    /// The page's path within its source.
+    pub path: String,
+    /// The start of the run that made the latest absence record.
+    pub judged_run_started_at_ms: i64,
+}
+
+/// Pages of one source that the presence check found and did not flag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresenceRefusalDto {
+    /// The source's printed form.
+    pub source: String,
+    /// `over_cap`, `full_set` or `unreadable`.
+    pub kind: String,
+    /// The refusal as one sentence, naming the remedy.
+    pub message: String,
+    /// The source-relative paths of the withheld pages.
+    pub paths: Vec<String>,
+    pub live_pages: u64,
+    pub cap: u64,
+    /// The exact `force_sources` entry that overrides this refusal. `None` when no override exists.
+    #[serde(default)]
+    pub force_source: Option<String>,
 }
 
 /// Result of one orphan-scan invocation. Always carries the full candidate
 /// list and threshold inputs so a caller can reason about the gate without a
 /// second round-trip; `marked` / `already_retired` are zero unless the
 /// server actually applied the soft-mark (`applied == true`).
+///
+/// The `presence_*` fields are the presence check's. An older server omits
+/// them, and a request without `presence` leaves them empty. Either way they
+/// read as empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminGcScanResponse {
     pub layer_id: LayerId,
@@ -3429,6 +3695,15 @@ pub struct AdminGcScanResponse {
     pub already_retired: u64,
     pub dry_run: bool,
     pub applied: bool,
+    /// Chunks of pages judged absent that the scan flags. The layer cap does not gate them.
+    #[serde(default)]
+    pub presence_candidates: Vec<PresenceCandidateDto>,
+    /// Distinct pages in `presence_candidates`.
+    #[serde(default)]
+    pub presence_page_count: u64,
+    /// Pages withheld, by source and reason. Any entry means a CLI exits non-zero.
+    #[serde(default)]
+    pub presence_refusals: Vec<PresenceRefusalDto>,
 }
 
 /// Request to take a hot backup round (full or incremental). The slug is
@@ -3604,6 +3879,12 @@ pub struct AdminGcLineageEmbeddingResponse {
     pub orphans_already_linked: u64,
     #[serde(default)]
     pub skipped_already_linked: Vec<SkippedLineageDto>,
+    /// Candidates whose orphan or successor changed state between the scan and the apply. No edge was written for
+    /// them. An older server sends neither field, which reads as none.
+    #[serde(default)]
+    pub orphans_stale: u64,
+    #[serde(default)]
+    pub skipped_stale: Vec<SkippedLineageDto>,
     pub dry_run: bool,
     pub applied: bool,
 }
@@ -3627,6 +3908,67 @@ pub struct AdminGcLineageRevertRequest {
 pub struct DroppedLineageEdgeDto {
     pub from_canonical_id: String,
     pub to_canonical_id: String,
+}
+
+/// Lists the source listings a layer holds, so an operator can find one to drop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcListingsListRequest {
+    pub layer_id: LayerId,
+}
+
+/// One source listing a layer holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminListingDto {
+    pub run_uuid: String,
+    pub source: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<GitLineageDto>,
+    /// Whether the listing protects the pages it lists. A released one is kept only as history.
+    pub protecting: bool,
+    /// Whether the listing is the default branch's, which no merge or eviction releases.
+    pub pinned: bool,
+    pub entries: u64,
+    pub completed_at_ms: i64,
+    /// Why the listing's completion judged fewer paths than the rules name, when a budget cut it short.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judgment_skipped: Option<String>,
+}
+
+/// A scope whose protecting set is over its limit. GC flags nothing in it until a listing is dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminFullScopeDto {
+    pub source: String,
+    pub scope: String,
+}
+
+/// The listings of a layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminGcListingsListResponse {
+    pub layer_id: LayerId,
+    pub listings: Vec<AdminListingDto>,
+    #[serde(default)]
+    pub full_scopes: Vec<AdminFullScopeDto>,
+}
+
+/// Drops one source listing, which releases the protection it gave. A bounded single-record write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminGcListingsDropRequest {
+    pub layer_id: LayerId,
+    pub run_uuid: String,
+}
+
+/// Result of a listing drop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminGcListingsDropResponse {
+    pub layer_id: LayerId,
+    pub dropped: Option<AdminListingDto>,
 }
 
 /// Result of a lineage-revert invocation.
@@ -4089,6 +4431,146 @@ mod tests {
         assert!(with.repo_scoped_doc_ids);
         assert!(with.scans_cites);
         assert!(with.retires_identity_forms);
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_writes_coordinates_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" }
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(!absent.source_coordinates);
+        let mut with = base;
+        with["source_coordinates"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .source_coordinates
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_takes_listings_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" }
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(!absent.source_listings);
+        let mut with = base;
+        with["source_listings"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .source_listings
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_say_it_keeps_listing_history_is_taken_not_to() {
+        let base = serde_json::json!({
+            "layer_id": "alice", "tier": "user", "authorization": { "basis": "own-layer" },
+            "source_listings": true
+        });
+        let absent: RouteResolveResponse = serde_json::from_value(base.clone()).unwrap();
+        assert!(absent.source_listings && !absent.listing_history);
+        let mut with = base;
+        with["listing_history"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<RouteResolveResponse>(with)
+                .unwrap()
+                .listing_history
+        );
+    }
+
+    #[test]
+    fn history_fields_are_omitted_when_absent_and_refused_when_unknown() {
+        let routing = serde_json::json!({
+            "source": { "kind": "not-a-git-source" },
+            "target_layer_id": "alice"
+        });
+        // An older client sends no history query, and an older server answers with none.
+        let plain: ListingRunStartRequest =
+            serde_json::from_value(serde_json::json!({ "run_uuid": "u", "routing": routing })).unwrap();
+        assert!(plain.history.is_none());
+        assert!(serde_json::to_value(&plain).unwrap().get("history").is_none());
+        let answer: ListingRunStartResponse =
+            serde_json::from_value(serde_json::json!({ "started_at_ms": 5 })).unwrap();
+        assert!(answer.history.is_none());
+
+        let query = serde_json::json!({
+            "run_uuid": "u", "routing": routing,
+            "history": { "source": "@repo/x", "scope": "", "lineage": { "remote": "r", "branch": "main" } }
+        });
+        assert!(
+            serde_json::from_value::<ListingRunStartRequest>(query)
+                .unwrap()
+                .history
+                .is_some()
+        );
+
+        let facts = serde_json::json!({ "lineage": { "remote": "r", "branch": "main" }, "extra": 1 });
+        assert!(serde_json::from_value::<ListingGitFacts>(facts).is_err());
+        let bare = serde_json::json!({ "lineage": { "remote": "r", "branch": "main" } });
+        let parsed: ListingGitFacts = serde_json::from_value(bare).unwrap();
+        assert!(parsed.ancestors.is_empty() && parsed.closeouts.is_empty());
+
+        // Answers accept fields a newer server adds.
+        let newer = serde_json::json!({ "retained": [], "rename_candidates": [], "added_later": 1 });
+        assert!(serde_json::from_value::<ListingHistoryDto>(newer).is_ok());
+    }
+
+    #[test]
+    fn listing_requests_refuse_unknown_fields_and_omit_absent_ones() {
+        let routing = serde_json::json!({
+            "source": { "kind": "not-a-git-source" },
+            "target_layer_id": "alice"
+        });
+        let start = serde_json::json!({ "run_uuid": "u", "routing": routing, "extra": 1 });
+        assert!(serde_json::from_value::<ListingRunStartRequest>(start).is_err());
+        let page = serde_json::json!({
+            "run_uuid": "u", "routing": routing, "page": 0,
+            "entries": [{ "path": "a.md" }]
+        });
+        let parsed: ListingCompleteRequest = serde_json::from_value(page).unwrap();
+        assert_eq!(parsed.entries[0].tracked, None);
+        assert!(parsed.completion.is_none());
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert!(json.get("completion").is_none());
+        assert!(json["entries"][0].get("tracked").is_none());
+    }
+
+    #[test]
+    fn coordinates_ride_outside_metadata_and_are_omitted_when_absent() {
+        let item = |coordinates: Option<SourceCoordinates>| MemoryAddRequest {
+            content: "c".to_owned(),
+            canonical_id: None,
+            layer_id: None,
+            actor: "a".to_owned(),
+            memory_type: None,
+            metadata: None,
+            infer: None,
+            decree_strength: None,
+            write_revision: None,
+            coordinates,
+        };
+        // A client that has none sends no field, so a server that predates it never sees one.
+        assert!(serde_json::to_value(item(None)).unwrap().get("coordinates").is_none());
+
+        let coordinates = SourceCoordinates {
+            source: "@repo/github.com/o/r".to_owned(),
+            path: "docs/a.md".to_owned(),
+            base_url: None,
+        };
+        let json = serde_json::to_value(item(Some(coordinates.clone()))).unwrap();
+        assert_eq!(json["coordinates"]["path"], "docs/a.md");
+        assert!(json["coordinates"].get("base_url").is_none(), "{json}");
+        assert_eq!(
+            serde_json::from_value::<MemoryAddRequest>(json).unwrap().coordinates,
+            Some(coordinates)
+        );
+
+        let bad = serde_json::json!({ "source": "s", "path": "p", "extra": 1 });
+        assert!(serde_json::from_value::<SourceCoordinates>(bad).is_err());
     }
 
     #[test]

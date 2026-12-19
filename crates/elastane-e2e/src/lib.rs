@@ -298,6 +298,79 @@ pub fn live_doc_ids(db_dir: &Path, layer_id: &str) -> Vec<String> {
     ids
 }
 
+/// How many `IngestionRun` nodes one layer holds.
+///
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn ingestion_run_count(db_dir: &Path, layer_id: &str) -> usize {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let stack = manager.build_layer_stack().expect("build layer stack");
+    let layer = stack
+        .get_layer(layer_id)
+        .unwrap_or_else(|| panic!("no layer `{layer_id}`"));
+    layer
+        .list_canonical_ids()
+        .expect("list canonical ids")
+        .into_iter()
+        .filter(|id| id.starts_with("ingest:run:"))
+        .count()
+}
+
+/// The source listings a layer's registration holds, and the pending runs it still waits on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingState {
+    /// The finished listings, oldest first.
+    pub heads: Vec<elastane_core::ListingHead>,
+    /// The runs that started and did not finish.
+    pub pending: Vec<elastane_core::PendingRun>,
+}
+
+impl ListingState {
+    /// The entries of one finished listing as `(path, tracked)`, sorted.
+    pub fn entries(&self, db_dir: &Path, layer_id: &str, run_uuid: &str) -> Vec<(String, Option<bool>)> {
+        let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+        let registry = manager.registry().expect("database has a registry");
+        let layer = elastane_core::LayerId::new(layer_id).expect("a layer id");
+        let mut entries: Vec<(String, Option<bool>)> = registry
+            .load_listing_entries(&layer, run_uuid)
+            .expect("load the listing entries")
+            .into_iter()
+            .map(|entry| (entry.path, entry.tracked))
+            .collect();
+        entries.sort();
+        entries
+    }
+}
+
+/// Reads the listing state of one layer from the registry.
+///
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn listing_state(db_dir: &Path, layer_id: &str) -> ListingState {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let registry = manager.registry().expect("database has a registry");
+    let layer = elastane_core::LayerId::new(layer_id).expect("a layer id");
+    ListingState {
+        heads: registry.list_listing_heads(&layer).expect("list the listing heads"),
+        pending: registry.list_pending_runs(&layer).expect("list the pending runs"),
+    }
+}
+
+/// The paths a layer's listings judged absent for one source, as `(scope, path)` sorted.
+///
+/// Call it only when the database is quiescent, as [`live_doc_ids`].
+pub fn absence_paths(db_dir: &Path, layer_id: &str, source: &str) -> Vec<(String, String)> {
+    let manager = DatabaseManager::open_existing(db_dir).expect("open existing database");
+    let registry = manager.registry().expect("database has a registry");
+    let layer = elastane_core::LayerId::new(layer_id).expect("a layer id");
+    let mut records: Vec<(String, String)> = registry
+        .absence_records(&layer, source)
+        .expect("read the absence records")
+        .into_iter()
+        .map(|record| (record.scope, record.path))
+        .collect();
+    records.sort();
+    records
+}
+
 /// One property of a live node, as plain JSON, or `None` when the node lacks it.
 ///
 /// A list becomes an array, a map an object and a null a JSON null, so a test compares the stored shape with `json!`.
@@ -361,6 +434,12 @@ pub fn commit_file(repo: &Path, name: &str, contents: &str, message: &str) {
 
     run_git(repo, ["add", name]);
     run_git_with_identity(repo, ["commit", "--quiet", "-m", message]);
+}
+
+/// Runs any git command in `repo` with the fixture author and committer identity, and fails the test when git does.
+/// Use it for what [`commit_file`] does not cover: removing and moving files, branches, merges and worktrees.
+pub fn git(repo: &Path, args: &[&str]) {
+    run_git_with_identity(repo, args.iter().copied());
 }
 
 fn run_git<I, S>(repo: &Path, args: I)

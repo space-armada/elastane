@@ -61,11 +61,13 @@ pub use policy::{
     filter_layers_by_read_scope, resolve_effective_policy,
 };
 pub use registry::{
-    AllowlistRecord, AllowlistScope, AttributeMapping, DocSkipEntry, DocSkipRecord, EmbeddingConfig,
-    EmbeddingConfigEntry, ExtractionConfig, GrantCapability, GranteeKind, IdentityMapping, IngestTip, LayerGrant,
-    LayerRegistry, MAX_INGEST_TIPS, MAX_KNOWN_MISSING, OidcAttributeClaimRecord, OidcIssuerRecord,
-    OidcJtiRevocationRecord, OidcPrincipalTypeRuleRecord, RoutingRuleAdded, allowlist_scope_applies,
-    compile_in_scope_allowlist, is_full_commit_sha,
+    AbsenceRecord, AllowlistRecord, AllowlistScope, AttributeMapping, CompletionInputs, DocSkipEntry, DocSkipRecord,
+    EmbeddingConfig, EmbeddingConfigEntry, EntryState, ExtractionConfig, FullScope, GitInputs, GitLineage,
+    GrantCapability, GranteeKind, HistoryAnswer, HistoryQuery, IdentityMapping, IngestTip, LayerGrant, LayerRegistry,
+    ListingEntryRow, ListingHead, MAX_HISTORY_GIT, MAX_HISTORY_LINEAR, MAX_INGEST_TIPS, MAX_KNOWN_MISSING,
+    MAX_LISTING_ENTRIES, MAX_PROTECTING_PER_SCOPE, OidcAttributeClaimRecord, OidcIssuerRecord, OidcJtiRevocationRecord,
+    OidcPrincipalTypeRuleRecord, PENDING_RUN_TTL_MS, PendingRun, RenameCandidate, RetainedListing, RoutingRuleAdded,
+    allowlist_scope_applies, compile_in_scope_allowlist, is_full_commit_sha, path_under, protects, scope_covers,
 };
 pub use routing::{
     ROUTING_EXCLUDED_SELECTOR_KEYS, RoutePattern, RoutingRule, SHARED_LAYER_ID_PREFIX,
@@ -73,7 +75,8 @@ pub use routing::{
     validate_branch_name,
 };
 pub use server_keys::{
-    BODY_DERIVED_KEYS, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
+    BODY_DERIVED_KEYS, COORDINATE_BASE_URL_KEY, COORDINATE_KEYS, COORDINATE_PATH_KEY, COORDINATE_SCHEMA_VERSION,
+    COORDINATE_SOURCE_KEY, IDENTITY_KEYS, INGESTION_STAMP_KEYS, NEVER_CARRIED_KEYS, OTHER_SERVER_KEYS,
     RECOMPUTED_KEY_PREFIXES, RECOMPUTED_KEYS, RESERVED_KEY_PREFIX, SECRET_SCAN_KEY_PREFIX, SYNC_EDGES_COMPLETE,
     ServerKeyClass, is_recomputed_key, is_server_written_key, server_key_class,
 };

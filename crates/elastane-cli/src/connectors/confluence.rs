@@ -19,9 +19,15 @@
 //!   extra lookup: a classic token uses `https://{site}.atlassian.net/wiki`, a
 //!   scoped token uses `https://api.atlassian.com/ex/confluence/{cloudId}/wiki`.
 //!   Endpoint paths are appended to whichever base the operator supplies.
-//! - **Hybrid v2 + v1 surface.** Page and space fetches use REST API v2; CQL
-//!   search uses the v1 `/rest/api/search` endpoint, because v2 has no search
-//!   equivalent. Both ride the same host and auth, so the HTTP seam takes a path.
+//! - **Hybrid v2 + v1 surface.** Listing, page fetches and space reads use REST
+//!   API v2. Direct page restrictions use the v1 content restriction endpoint,
+//!   because v2 has none. Both ride the same host and auth, so the HTTP seam
+//!   takes a path.
+//! - **The listing is the space's page list.** Every run lists the space through
+//!   `/api/v2/spaces/{id}/pages`, not through the CQL search index. The search
+//!   index lags behind edits and deletions, and a lagging listing would read a
+//!   page that is still in the space as gone. The list ends when the response
+//!   carries no `_links.next`.
 //!
 //! The HTTP call sits behind a trait ([`ConfluenceApi`]) so the production reqwest
 //! client and an in-memory test double share one request-shaping path — the same
@@ -50,18 +56,10 @@ use crate::{CliError, CliResult};
 /// page-ID identity form (`ingest:doc:confluence:{contentId}:{anchor}`).
 const SOURCE_SYSTEM: &str = "confluence";
 
-/// How many results to request per CQL search round trip. The endpoint's cursor
-/// drives further pages, so this only bounds one response.
-const DEFAULT_SEARCH_LIMIT: &str = "50";
-
-/// Search `expand` fields requested when listing a space. The version number is
-/// the per-page staleness marker the runner compares to skip unchanged bodies.
-const EXPAND_FIELDS: &str = "content.version";
-
-/// One day in seconds — the catch-up window's overlap. CQL `lastmodified` is
-/// date-granular and timezone-sensitive, so the window starts a full day before
-/// the last sync to avoid missing edits near the boundary.
-const ONE_DAY_SECS: u64 = 86_400;
+/// How many pages to request per space-listing round trip. 250 is the most the v2
+/// endpoint returns. Its cursor drives further requests, so this only bounds one
+/// response.
+const LIST_LIMIT: &str = "250";
 
 // ---------------------------------------------------------------------------
 // HTTP seam
@@ -78,7 +76,7 @@ pub(crate) struct ConfluenceHttpError {
 
 /// One authenticated GET against the Confluence REST surface, behind a trait so
 /// tests can inject canned responses without a live site. `path` is relative to
-/// the wiki base (e.g. `/api/v2/pages/{id}` or `/rest/api/search`); `query`
+/// the wiki base (e.g. `/api/v2/pages/{id}` or `/api/v2/spaces/{id}/pages`); `query`
 /// carries the endpoint's parameters. The error carries the HTTP status so the
 /// connector can classify and (where transient) retry.
 #[async_trait]
@@ -240,6 +238,16 @@ impl ConfluenceConnector<HttpConfluenceApi> {
 }
 
 impl<A: ConfluenceApi> ConfluenceConnector<A> {
+    /// The wiki base the connector reads. Listings and coordinates are keyed by it.
+    pub(crate) fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// The space key every page of the run belongs to.
+    pub(crate) fn source_collection(&self) -> &str {
+        &self.source_collection
+    }
+
     /// Issue one authenticated GET, retrying transient failures, and reject a
     /// Confluence error envelope loudly so a source failure never masquerades as
     /// an empty result. Every failure maps to a plain [`CliError::IngestWiki`];
@@ -271,12 +279,6 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
                 }
             }
         }
-    }
-
-    /// Run a CQL query via the v1 search endpoint, resuming from `cursor` when
-    /// supplied. v2 has no search equivalent, so listing leans on this surface.
-    async fn search(&self, cql: &str, cursor: Option<&str>) -> CliResult<Value> {
-        self.call(SEARCH_PATH, search_params(cql, cursor)).await
     }
 
     /// Fetch one page's storage-format body and version via the v2 page endpoint,
@@ -333,40 +335,36 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
         self.call(&ancestors_path(page_id), Vec::new()).await
     }
 
-    /// List one page of the connector's space via CQL search, resuming from
-    /// `cursor` when supplied. With `since` unset the listing is the full space
-    /// (the disposable-cache fallback and orphan-prune sweep); with `since` set it
-    /// is the routine catch-up window (`lastmodified >= since`), which touches only
-    /// recently-changed pages. Either way each summary carries the page's version
-    /// number so the runner can skip unchanged bodies. The returned cursor drives
-    /// the next call; it is `None` once the result set is exhausted.
-    async fn list_space_pages(&self, since: Option<&str>, cursor: Option<&str>) -> CliResult<PageListing> {
-        let cql = cql_for_space(&self.source_collection, since);
-        let value = self.call(SEARCH_PATH, list_search_params(&cql, cursor)).await?;
-        parse_search_listing(&value)
+    /// Look up the numeric ID of the connector's space from its key. The v2 listing
+    /// is addressed by ID. The key must match exactly one visible space, and a space
+    /// the token cannot see reads as no space, so the run fails instead of listing
+    /// an empty space.
+    async fn resolve_space_id(&self) -> CliResult<String> {
+        let value = self
+            .call(SPACES_PATH, space_lookup_params(&self.source_collection))
+            .await?;
+        parse_space_id(&value, &self.source_collection)
     }
 
-    /// Page the space listing to exhaustion, returning every summary in listing
-    /// order. With `since` unset this is the full-space re-list; with `since` set it
-    /// is the incremental catch-up window (`lastmodified >= since`), which touches
-    /// only recently-changed pages. The generic [`runner::list_all_summaries`] drives
-    /// the trait's unwindowed [`Connector::list_pages`]; the windowed walk is
-    /// Confluence-specific (the CQL filter), so it lives here rather than changing
-    /// the connector interface.
+    /// List one page of the connector's space through the v2 space page listing,
+    /// resuming from `cursor` when supplied. Each summary carries the page's version
+    /// number so the runner can skip unchanged bodies. The returned cursor drives
+    /// the next call; it is `None` only when the response says the list is over.
     ///
-    /// [`runner::list_all_summaries`]: crate::connectors::runner::list_all_summaries
-    pub(crate) async fn list_window_summaries(&self, since: Option<&str>) -> CliResult<Vec<PageSummary>> {
-        let mut summaries: Vec<PageSummary> = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let mut listing = self.list_space_pages(since, cursor.as_deref()).await?;
-            summaries.append(&mut listing.pages);
-            match listing.next_cursor {
-                Some(Cursor(next)) => cursor = Some(next),
-                None => break,
-            }
-        }
-        Ok(summaries)
+    /// The first call looks up the space ID. The cursor carries it from then on, so
+    /// one listing costs one lookup.
+    async fn list_space_pages(&self, cursor: Option<&Cursor>) -> CliResult<PageListing> {
+        let (space_id, token) = match cursor {
+            Some(cursor) => split_space_cursor(cursor)?,
+            None => (self.resolve_space_id().await?, None),
+        };
+        let value = self
+            .call(&space_pages_path(&space_id), list_pages_params(token.as_deref()))
+            .await?;
+        let mut listing = parse_space_listing(&value)?;
+        // The cursor must name the space it belongs to, since the next call has no other way to know it.
+        listing.next_cursor = listing.next_cursor.map(|next| join_space_cursor(&space_id, &next.0));
+        Ok(listing)
     }
 
     /// Map one fetched v2 page (plus its ancestor-id chain) into the normalized
@@ -448,6 +446,12 @@ impl<A: ConfluenceApi> ConfluenceConnector<A> {
             content_hash,
             frontmatter,
             sections,
+            coordinates: Some(crate::source_document::connector_coordinates(
+                SOURCE_SYSTEM,
+                &self.source_collection,
+                page_id,
+                &self.base_url,
+            )),
         };
         assign_canonical_ids(&mut doc)?;
         Ok(doc)
@@ -461,10 +465,9 @@ impl<A: ConfluenceApi> Connector for ConfluenceConnector<A> {
     }
 
     async fn list_pages(&self, cursor: Option<Cursor>) -> CliResult<PageListing> {
-        // A full space list every run: the always-correct, idempotent re-list. The
-        // incremental CQL `lastmodified` window stays available on `list_space_pages`
-        // for the catch-up path that lands with the CLI dispatch.
-        self.list_space_pages(None, cursor.as_ref().map(|c| c.0.as_str())).await
+        // The whole space on every run, whatever the mode: the always-correct, idempotent re-list. The mode only
+        // decides which bodies the runner fetches.
+        self.list_space_pages(cursor.as_ref()).await
     }
 
     async fn fetch_page(&self, page_id: &str) -> CliResult<SourceDocument> {
@@ -480,8 +483,37 @@ impl<A: ConfluenceApi> Connector for ConfluenceConnector<A> {
 // Request shaping (pure)
 // ---------------------------------------------------------------------------
 
-/// The v1 CQL search endpoint, relative to the wiki base.
-const SEARCH_PATH: &str = "/rest/api/search";
+/// The v2 space lookup path, relative to the wiki base. It finds a space by key.
+const SPACES_PATH: &str = "/api/v2/spaces";
+
+/// The v2 page listing path for one numeric space ID, relative to the wiki base.
+fn space_pages_path(space_id: &str) -> String {
+    format!("/api/v2/spaces/{space_id}/pages")
+}
+
+/// Build the space lookup query: the space key. A second result would make the key ambiguous, so ask for two and fail
+/// on the second.
+fn space_lookup_params(space_key: &str) -> Vec<(String, String)> {
+    vec![
+        ("keys".to_string(), space_key.to_string()),
+        ("limit".to_string(), "2".to_string()),
+    ]
+}
+
+/// Build the space page listing query. `status=current` keeps the listing to the pages the CQL listing returned: the
+/// endpoint's default also returns archived pages, which would arrive as new content. `depth=all` is explicit, since
+/// the listing must cover pages at every level.
+fn list_pages_params(cursor: Option<&str>) -> Vec<(String, String)> {
+    let mut params = vec![
+        ("limit".to_string(), LIST_LIMIT.to_string()),
+        ("status".to_string(), "current".to_string()),
+        ("depth".to_string(), "all".to_string()),
+    ];
+    if let Some(cursor) = cursor {
+        params.push(("cursor".to_string(), cursor.to_string()));
+    }
+    params
+}
 
 /// The v2 page path for one content ID, relative to the wiki base.
 fn page_path(page_id: &str) -> String {
@@ -511,40 +543,6 @@ fn restriction_path(page_id: &str) -> String {
 /// base. Reading it requires space-admin, so the call is best-effort.
 fn space_restriction_path(space_id: &str) -> String {
     format!("/api/v2/spaces/{space_id}/restrictions")
-}
-
-/// Build the v1 search query: a CQL expression, a page-size limit, and the cursor
-/// when resuming. The endpoint returns the next cursor in its response.
-fn search_params(cql: &str, cursor: Option<&str>) -> Vec<(String, String)> {
-    let mut params = vec![
-        ("cql".to_string(), cql.to_string()),
-        ("limit".to_string(), DEFAULT_SEARCH_LIMIT.to_string()),
-    ];
-    if let Some(cursor) = cursor {
-        params.push(("cursor".to_string(), cursor.to_string()));
-    }
-    params
-}
-
-/// The CQL listing a space's pages. Without `since` it matches every page in the
-/// space; with `since` it narrows to pages modified on or after that date for the
-/// routine catch-up window. The space key is quoted so a personal-space key
-/// (e.g. `~user`) or one with spaces still parses.
-fn cql_for_space(space_key: &str, since: Option<&str>) -> String {
-    let mut cql = format!("space = \"{space_key}\" AND type = page");
-    if let Some(since) = since {
-        cql.push_str(&format!(" AND lastmodified >= \"{since}\""));
-    }
-    cql
-}
-
-/// Build the space-listing search query: the base search params plus the `expand`
-/// that carries each result's version number (the staleness marker). Layered over
-/// [`search_params`] so the limit/cursor shaping stays in one place.
-fn list_search_params(cql: &str, cursor: Option<&str>) -> Vec<(String, String)> {
-    let mut params = search_params(cql, cursor);
-    params.push(("expand".to_string(), EXPAND_FIELDS.to_string()));
-    params
 }
 
 /// Assemble the basic-auth header value: `Basic base64(email:api_token)`. Kept a
@@ -621,47 +619,92 @@ fn page_fetch_error(page_id: &str, status: Option<u16>, reason: String) -> CliEr
     }
 }
 
-/// Turn a v1 search response into a [`PageListing`]: each `results` entry becomes
-/// a [`PageSummary`], and the `_links.next` cursor (when present) drives the next
-/// page. An absent or empty result set is a valid (exhausted) listing.
-fn parse_search_listing(value: &Value) -> CliResult<PageListing> {
-    let pages = match value.get("results") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .map(search_result_to_summary)
-            .collect::<CliResult<Vec<_>>>()?,
-        _ => Vec::new(),
+/// Read the numeric ID of the space `space_key` from a v2 space lookup. Exactly one result must carry that key. None
+/// means the space does not exist or the token cannot see it, and more than one means the key is ambiguous. Either
+/// way the run fails, since listing the wrong space, or none, would read every page as gone.
+fn parse_space_id(value: &Value, space_key: &str) -> CliResult<String> {
+    let Some(Value::Array(results)) = value.get("results") else {
+        return Err(CliError::IngestWiki {
+            reason: format!("Confluence space lookup for `{space_key}` has no `results` list"),
+        });
     };
+    let matching: Vec<&Value> = results
+        .iter()
+        .filter(|space| space.get("key").and_then(Value::as_str) == Some(space_key))
+        .collect();
+    match matching.as_slice() {
+        [space] => id_string(space.get("id")).ok_or_else(|| CliError::IngestWiki {
+            reason: format!("Confluence space `{space_key}` has no `id`"),
+        }),
+        [] => Err(CliError::IngestWiki {
+            reason: format!(
+                "Confluence space `{space_key}` was not found, or the token cannot see it. The listing needs the \
+                 `read:space:confluence` scope on a scoped token"
+            ),
+        }),
+        _ => Err(CliError::IngestWiki {
+            reason: format!("Confluence space key `{space_key}` matches more than one space"),
+        }),
+    }
+}
+
+/// Turn a v2 space page listing into a [`PageListing`]: each `results` entry
+/// becomes a [`PageSummary`], and the `_links.next` cursor drives the next page.
+///
+/// The list ends when `_links.next` is absent. A response with no `results` list,
+/// or a `next` link that carries no cursor, cannot be told from a truncated
+/// listing, so it is an error. An empty `results` with no `next` is an empty space.
+fn parse_space_listing(value: &Value) -> CliResult<PageListing> {
+    let Some(Value::Array(results)) = value.get("results") else {
+        return Err(CliError::IngestWiki {
+            reason: "Confluence space listing has no `results` list, so it cannot be told from a truncated one"
+                .to_string(),
+        });
+    };
+    let pages = results
+        .iter()
+        .map(space_page_to_summary)
+        .collect::<CliResult<Vec<_>>>()?;
     Ok(PageListing {
         pages,
-        next_cursor: next_cursor_from_links(value),
+        next_cursor: next_cursor_from_links(value)?,
     })
 }
 
-/// Read one search result into a [`PageSummary`]. The content id is the keying
-/// field; its absence is a malformed response. The version number is the staleness
-/// marker, and the result's `lastModified` rides along as the fallback marker. The
-/// title prefers the content's own title, falling back to the result's.
-fn search_result_to_summary(result: &Value) -> CliResult<PageSummary> {
-    let content = result.get("content");
-    let source_page_id = content
-        .and_then(|c| id_string(c.get("id")))
-        .ok_or_else(|| CliError::IngestWiki {
-            reason: "Confluence search result is missing a content id".to_string(),
-        })?;
-    let title = content
-        .and_then(|c| c.get("title"))
-        .or_else(|| result.get("title"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    let revision_id = content.and_then(|c| id_string(c.pointer("/version/number")));
-    let updated_at = result.get("lastModified").and_then(|v| v.as_str()).map(str::to_string);
+/// Read one entry of a space page listing into a [`PageSummary`]. The page id is
+/// the keying field; its absence is a malformed response. The version number is
+/// the staleness marker, and the version's `createdAt` rides along as the fallback
+/// marker.
+fn space_page_to_summary(page: &Value) -> CliResult<PageSummary> {
+    let source_page_id = id_string(page.get("id")).ok_or_else(|| CliError::IngestWiki {
+        reason: "Confluence space listing entry is missing a page id".to_string(),
+    })?;
     Ok(PageSummary {
         source_page_id,
-        title,
-        updated_at,
-        revision_id,
+        title: page.get("title").and_then(|v| v.as_str()).map(str::to_string),
+        updated_at: page
+            .pointer("/version/createdAt")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        revision_id: id_string(page.pointer("/version/number")),
     })
+}
+
+/// A cursor that names its space: `{space id}|{token}`. The space ID is numeric, so the first `|` splits it.
+fn join_space_cursor(space_id: &str, token: &str) -> Cursor {
+    Cursor(format!("{space_id}|{token}"))
+}
+
+/// Split a cursor made by [`join_space_cursor`] into the space ID and the token to resume from.
+fn split_space_cursor(cursor: &Cursor) -> CliResult<(String, Option<String>)> {
+    match cursor.0.split_once('|') {
+        Some((space_id, token)) if !space_id.is_empty() && !token.is_empty() => {
+            Ok((space_id.to_string(), Some(token.to_string())))
+        }
+        _ => Err(CliError::IngestWiki {
+            reason: "Confluence listing cursor is malformed".to_string(),
+        }),
+    }
 }
 
 /// Read the ancestor-id chain from a v2 ancestors response (`results[].id`),
@@ -779,9 +822,22 @@ fn page_url(page: &Value, base_url: &str, space_key: &str) -> Option<String> {
 /// returns the resume point as a relative URL carrying a `cursor` query parameter;
 /// `None` once the link is absent (listing exhausted). The decoded token is stored
 /// raw so the next request re-encodes it once rather than double-encoding.
-fn next_cursor_from_links(value: &Value) -> Option<Cursor> {
-    let next = value.pointer("/_links/next")?.as_str()?;
-    query_param(next, "cursor").map(Cursor)
+///
+/// A `next` link that is not a string, or that carries no cursor, is an error. The
+/// list does not end there, and treating it as the end would drop every later page.
+fn next_cursor_from_links(value: &Value) -> CliResult<Option<Cursor>> {
+    let Some(next) = value.pointer("/_links/next") else {
+        return Ok(None);
+    };
+    let cursor = next
+        .as_str()
+        .and_then(|link| query_param(link, "cursor"))
+        .filter(|token| !token.is_empty());
+    cursor
+        .map(|token| Some(Cursor(token)))
+        .ok_or_else(|| CliError::IngestWiki {
+            reason: format!("Confluence listing has a `next` link ({next}) with no cursor, so it cannot be resumed"),
+        })
 }
 
 /// A page or revision id as a string, from either the numeric form Confluence
@@ -839,41 +895,6 @@ fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-// ---------------------------------------------------------------------------
-// Catch-up window (pure)
-// ---------------------------------------------------------------------------
-
-/// The CQL `lastmodified` window start for a catch-up run: the civil (UTC) date a
-/// full day before the last successful sync, so the date-granular, timezone-
-/// sensitive filter never skips an edit made near the boundary. The connector is
-/// handed the result; it never reads the clock itself.
-pub(crate) fn catch_up_window_start(last_sync_epoch_secs: u64) -> String {
-    civil_date_utc(last_sync_epoch_secs.saturating_sub(ONE_DAY_SECS))
-}
-
-/// Format a Unix timestamp as a `YYYY-MM-DD` UTC date for use in a CQL
-/// `lastmodified` comparison.
-fn civil_date_utc(epoch_secs: u64) -> String {
-    let (y, m, d) = civil_from_days((epoch_secs / ONE_DAY_SECS) as i64);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-/// Convert days since the Unix epoch into a `(year, month, day)` civil date.
-/// Howard Hinnant's well-known constant-time algorithm; avoids a date-library
-/// dependency for the single conversion the catch-up window needs.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// A short, single-line slice of a response body for error messages, so a large
@@ -1481,37 +1502,15 @@ mod tests {
         assert_eq!(
             join_url(
                 "https://api.atlassian.com/ex/confluence/abc-123/wiki",
-                "/rest/api/search"
+                "/api/v2/spaces/7/pages"
             ),
-            "https://api.atlassian.com/ex/confluence/abc-123/wiki/rest/api/search"
+            "https://api.atlassian.com/ex/confluence/abc-123/wiki/api/v2/spaces/7/pages"
         );
         // A trailing slash on the base does not double up.
         assert_eq!(
             join_url("https://acme.atlassian.net/wiki/", "/api/v2/pages/42"),
             "https://acme.atlassian.net/wiki/api/v2/pages/42"
         );
-    }
-
-    #[tokio::test]
-    async fn search_targets_v1_endpoint_with_cql_and_cursor() {
-        let (connector, api) = connector(vec![json!({"results": []}), json!({"results": []})]);
-
-        connector.search("space = ENG AND type = page", None).await.unwrap();
-        connector
-            .search("space = ENG AND type = page", Some("cursor-2"))
-            .await
-            .unwrap();
-
-        let captured = api.captured();
-        // First call: the v1 search path with cql + limit, no cursor.
-        let (path, query) = &captured[0];
-        assert_eq!(path, "/rest/api/search");
-        assert!(query.contains(&("cql".to_string(), "space = ENG AND type = page".to_string())));
-        assert!(query.contains(&("limit".to_string(), DEFAULT_SEARCH_LIMIT.to_string())));
-        assert!(!query.iter().any(|(k, _)| k == "cursor"));
-        // Second call: the cursor rides along when resuming.
-        let (_, query) = &captured[1];
-        assert!(query.contains(&("cursor".to_string(), "cursor-2".to_string())));
     }
 
     #[tokio::test]
@@ -1528,12 +1527,12 @@ mod tests {
     #[tokio::test]
     async fn array_error_envelope_is_surfaced_loudly() {
         let (connector, _) = connector(vec![json!({
-            "errors": [{"status": 400, "title": "Invalid CQL"}]
+            "errors": [{"status": 400, "title": "Invalid cursor"}]
         })]);
 
-        let err = connector.search("bogus", None).await.unwrap_err().to_string();
+        let err = connector.list_space_pages(None).await.unwrap_err().to_string();
         assert!(err.contains("400"), "got: {err}");
-        assert!(err.contains("Invalid CQL"), "got: {err}");
+        assert!(err.contains("Invalid cursor"), "got: {err}");
     }
 
     #[tokio::test]
@@ -1650,152 +1649,168 @@ mod tests {
     }
 
     #[test]
-    fn cql_lists_a_space_without_a_window() {
-        assert_eq!(cql_for_space("ENG", None), r#"space = "ENG" AND type = page"#);
-    }
-
-    #[test]
-    fn cql_adds_the_lastmodified_window() {
-        assert_eq!(
-            cql_for_space("ENG", Some("2026-06-13")),
-            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#
-        );
-    }
-
-    #[test]
-    fn list_params_carry_cql_limit_expand_and_cursor() {
-        let params = list_search_params(r#"space = "ENG" AND type = page"#, Some("cur-2"));
-        assert!(params.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
-        assert!(params.contains(&("limit".to_string(), DEFAULT_SEARCH_LIMIT.to_string())));
-        assert!(params.contains(&("expand".to_string(), EXPAND_FIELDS.to_string())));
+    fn list_params_carry_limit_status_depth_and_cursor() {
+        let params = list_pages_params(Some("cur-2"));
+        assert!(params.contains(&("limit".to_string(), LIST_LIMIT.to_string())));
+        // The endpoint's default also returns archived pages, which the listing must not.
+        assert!(params.contains(&("status".to_string(), "current".to_string())));
+        assert!(params.contains(&("depth".to_string(), "all".to_string())));
         assert!(params.contains(&("cursor".to_string(), "cur-2".to_string())));
 
         // No cursor on the first request.
-        let first = list_search_params("cql", None);
+        let first = list_pages_params(None);
         assert!(!first.iter().any(|(k, _)| k == "cursor"));
     }
 
-    fn search_result(id: &str, title: &str, version: u64, last_modified: &str) -> Value {
+    /// One entry of a v2 space page listing.
+    fn listed_page(id: &str, title: &str, version: u64, created_at: &str) -> Value {
         json!({
-            "content": {"id": id, "type": "page", "title": title, "version": {"number": version}},
+            "id": id,
+            "status": "current",
             "title": title,
-            "lastModified": last_modified,
+            "spaceId": "777",
+            "version": {"number": version, "createdAt": created_at},
         })
+    }
+
+    /// The v2 space lookup answer for `ENG`.
+    fn space_lookup() -> Value {
+        json!({"results": [{"id": "777", "key": "ENG", "name": "Engineering"}]})
+    }
+
+    /// Lists the whole space, as the runner does, and returns the page IDs.
+    async fn list_all_ids(connector: &ConfluenceConnector<FakeConfluenceApi>) -> CliResult<Vec<PageSummary>> {
+        crate::connectors::runner::list_all_summaries(connector).await
     }
 
     #[tokio::test]
     async fn list_space_pages_walks_every_page_via_cursor() {
         let (connector, api) = connector(vec![
+            space_lookup(),
             json!({
                 "results": [
-                    search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z"),
-                    search_result("102", "Banana", 5, "2026-01-02T00:00:00.000Z"),
+                    listed_page("101", "Apple", 3, "2026-01-01T00:00:00.000Z"),
+                    listed_page("102", "Banana", 5, "2026-01-02T00:00:00.000Z"),
                 ],
-                "_links": {"next": "/rest/api/search?cql=space&cursor=page-2&limit=50"},
+                "_links": {"next": "/wiki/api/v2/spaces/777/pages?cursor=page-2&limit=250"},
             }),
             json!({
-                "results": [search_result("103", "Cherry", 1, "2026-01-03T00:00:00.000Z")],
+                "results": [listed_page("103", "Cherry", 1, "2026-01-03T00:00:00.000Z")],
                 "_links": {},
             }),
         ]);
 
-        let mut seen: Vec<String> = Vec::new();
-        let mut summaries: Vec<PageSummary> = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let listing = connector.list_space_pages(None, cursor.as_deref()).await.unwrap();
-            for page in listing.pages {
-                seen.push(page.source_page_id.clone());
-                summaries.push(page);
-            }
-            match listing.next_cursor {
-                Some(Cursor(next)) => cursor = Some(next),
-                None => break,
-            }
-        }
-
+        let summaries = list_all_ids(&connector).await.unwrap();
+        let seen: Vec<&str> = summaries.iter().map(|s| s.source_page_id.as_str()).collect();
         assert_eq!(seen, ["101", "102", "103"]);
         // Listing metadata rides through for the runner's staleness decisions.
         assert_eq!(summaries[0].title.as_deref(), Some("Apple"));
         assert_eq!(summaries[0].revision_id.as_deref(), Some("3"));
         assert_eq!(summaries[0].updated_at.as_deref(), Some("2026-01-01T00:00:00.000Z"));
 
-        // First request targets the space-listing CQL with no cursor; the second
-        // replays the cursor parsed from `_links.next`.
+        // The space is looked up by key once, then listed by ID. The second request replays the cursor parsed from
+        // `_links.next` and still names the space.
         let captured = api.captured();
-        let (path, first) = &captured[0];
-        assert_eq!(path, "/rest/api/search");
-        assert!(first.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
+        assert_eq!(captured.len(), 3, "one lookup and two pages");
+        let (path, lookup) = &captured[0];
+        assert_eq!(path, "/api/v2/spaces");
+        assert!(lookup.contains(&("keys".to_string(), "ENG".to_string())));
+        let (path, first) = &captured[1];
+        assert_eq!(path, "/api/v2/spaces/777/pages");
+        assert!(first.contains(&("status".to_string(), "current".to_string())));
         assert!(!first.iter().any(|(k, _)| k == "cursor"));
-        let (_, second) = &captured[1];
+        let (path, second) = &captured[2];
+        assert_eq!(path, "/api/v2/spaces/777/pages");
         assert!(second.contains(&("cursor".to_string(), "page-2".to_string())));
     }
 
     #[tokio::test]
-    async fn list_space_pages_windows_catch_up_with_since() {
-        let (connector, api) = connector(vec![json!({"results": [], "_links": {}})]);
+    async fn an_empty_space_whose_listing_ends_cleanly_is_a_valid_empty_listing() {
+        let (connector, _) = connector(vec![space_lookup(), json!({"results": [], "_links": {}})]);
+        assert!(list_all_ids(&connector).await.unwrap().is_empty());
+        // The end marker is the missing link, so a response with no `_links` at all ends it too.
+        let (connector, _) = connector_from(FakeConfluenceApi::new(vec![space_lookup(), json!({"results": []})]));
+        assert!(list_all_ids(&connector).await.unwrap().is_empty());
+    }
 
-        connector.list_space_pages(Some("2026-06-13"), None).await.unwrap();
+    #[tokio::test]
+    async fn a_next_link_without_a_cursor_or_a_missing_results_list_is_an_error() {
+        for bad in [
+            json!({"results": [], "_links": {"next": "/wiki/api/v2/spaces/777/pages?limit=250"}}),
+            json!({"results": [], "_links": {"next": "/wiki/api/v2/spaces/777/pages?cursor=&limit=250"}}),
+            json!({"results": [], "_links": {"next": 7}}),
+            json!({"_links": {}}),
+            json!({"results": {"0": {"id": "1"}}, "_links": {}}),
+        ] {
+            let (connector, _) = connector(vec![space_lookup(), bad.clone()]);
+            assert!(list_all_ids(&connector).await.is_err(), "{bad}");
+        }
+    }
 
-        let (_, query) = &api.captured()[0];
-        assert!(query.contains(&(
-            "cql".to_string(),
-            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#.to_string()
-        )));
+    #[tokio::test]
+    async fn a_space_the_lookup_cannot_find_or_cannot_pin_down_fails_the_run() {
+        let (none, _) = connector(vec![json!({"results": []})]);
+        let error = list_all_ids(&none).await.unwrap_err().to_string();
+        assert!(
+            error.contains("not found") && error.contains("read:space:confluence"),
+            "{error}"
+        );
+
+        let two = json!({"results": [{"id": "1", "key": "ENG"}, {"id": "2", "key": "ENG"}]});
+        let (ambiguous, _) = connector(vec![two]);
+        assert!(list_all_ids(&ambiguous).await.is_err());
+
+        // A near-miss of the key is not the space.
+        let (near, _) = connector(vec![json!({"results": [{"id": "1", "key": "ENGINEERING"}]})]);
+        assert!(list_all_ids(&near).await.is_err());
+        let (bare, _) = connector(vec![json!({})]);
+        assert!(list_all_ids(&bare).await.is_err());
     }
 
     #[test]
-    fn summary_falls_back_to_result_title_and_reports_markers() {
-        // The content carries no title of its own; the result's title is used.
-        let result = json!({
-            "content": {"id": "55", "version": {"number": 9}},
-            "title": "Outer Title",
-            "lastModified": "2026-02-02T00:00:00.000Z",
-        });
-        let summary = search_result_to_summary(&result).unwrap();
+    fn a_listed_page_reports_its_markers_and_needs_an_id() {
+        let summary = space_page_to_summary(&listed_page("55", "Page", 9, "2026-02-02T00:00:00.000Z")).unwrap();
         assert_eq!(summary.source_page_id, "55");
-        assert_eq!(summary.title.as_deref(), Some("Outer Title"));
+        assert_eq!(summary.title.as_deref(), Some("Page"));
         assert_eq!(summary.revision_id.as_deref(), Some("9"));
         assert_eq!(summary.updated_at.as_deref(), Some("2026-02-02T00:00:00.000Z"));
-    }
 
-    #[test]
-    fn summary_without_a_content_id_is_an_error() {
-        let result = json!({"content": {"title": "No id"}, "title": "No id"});
-        assert!(search_result_to_summary(&result).is_err());
+        assert!(space_page_to_summary(&json!({"title": "No id"})).is_err());
     }
 
     #[test]
     fn next_cursor_extracted_from_links_else_none() {
-        let with_next = json!({"_links": {"next": "/rest/api/search?cql=x&cursor=abc123&limit=50"}});
-        assert_eq!(next_cursor_from_links(&with_next), Some(Cursor("abc123".to_string())));
+        let with_next = json!({"_links": {"next": "/wiki/api/v2/spaces/1/pages?limit=250&cursor=abc123"}});
+        assert_eq!(
+            next_cursor_from_links(&with_next).unwrap(),
+            Some(Cursor("abc123".to_string()))
+        );
 
         // Exhausted listing: no `next` link.
         let exhausted = json!({"_links": {}});
-        assert_eq!(next_cursor_from_links(&exhausted), None);
+        assert_eq!(next_cursor_from_links(&exhausted).unwrap(), None);
     }
 
     #[test]
     fn cursor_is_percent_decoded_so_it_round_trips() {
         // A cursor carrying reserved characters comes back percent-encoded in the
         // URL; decoding it keeps the next request from double-encoding.
-        let links = json!({"_links": {"next": "/rest/api/search?cursor=a%2Bb%2Fc%3D&limit=50"}});
-        assert_eq!(next_cursor_from_links(&links), Some(Cursor("a+b/c=".to_string())));
+        let links = json!({"_links": {"next": "/wiki/api/v2/spaces/1/pages?cursor=a%2Bb%2Fc%3D&limit=250"}});
+        assert_eq!(
+            next_cursor_from_links(&links).unwrap(),
+            Some(Cursor("a+b/c=".to_string()))
+        );
     }
 
     #[test]
-    fn civil_date_formats_known_epochs() {
-        assert_eq!(civil_date_utc(0), "1970-01-01");
-        // 1700000000 = 2023-11-14T22:13:20Z.
-        assert_eq!(civil_date_utc(1_700_000_000), "2023-11-14");
-    }
-
-    #[test]
-    fn window_start_backs_off_a_full_day() {
-        // One day before 2023-11-14.
-        assert_eq!(catch_up_window_start(1_700_000_000), "2023-11-13");
-        // A near-zero last sync saturates rather than underflowing.
-        assert_eq!(catch_up_window_start(0), "1970-01-01");
+    fn a_listing_cursor_names_its_space_and_survives_a_pipe_in_the_token() {
+        let cursor = join_space_cursor("777", "tok|with|pipes");
+        assert_eq!(
+            split_space_cursor(&cursor).unwrap(),
+            ("777".to_string(), Some("tok|with|pipes".to_string()))
+        );
+        assert!(split_space_cursor(&Cursor("no-space".to_string())).is_err());
+        assert!(split_space_cursor(&Cursor("777|".to_string())).is_err());
     }
 
     // ── page → SourceDocument mapping ───────────────────────────────
@@ -1969,58 +1984,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_pages_full_lists_the_space() {
-        let (connector, api) = connector(vec![json!({
-            "results": [search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z")],
-            "_links": {},
-        })]);
-
-        let listing = connector.list_pages(None).await.unwrap();
-        assert_eq!(listing.pages.len(), 1);
-        assert_eq!(listing.pages[0].source_page_id, "101");
-        // The trait listing uses the unwindowed full-space CQL (no lastmodified).
-        let (_, query) = &api.captured()[0];
-        assert!(query.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
-    }
-
-    #[tokio::test]
-    async fn list_window_summaries_pages_the_full_space() {
+    async fn list_pages_lists_the_whole_space_through_the_v2_page_listing() {
         let (connector, api) = connector(vec![
+            space_lookup(),
             json!({
-                "results": [search_result("101", "Apple", 3, "2026-01-01T00:00:00.000Z")],
-                "_links": {"next": "/rest/api/search?cursor=page-2&limit=50"},
-            }),
-            json!({
-                "results": [search_result("102", "Banana", 5, "2026-01-02T00:00:00.000Z")],
+                "results": [listed_page("101", "Apple", 3, "2026-01-01T00:00:00.000Z")],
                 "_links": {},
             }),
         ]);
 
-        let summaries = connector.list_window_summaries(None).await.unwrap();
-        let ids: Vec<&str> = summaries.iter().map(|s| s.source_page_id.as_str()).collect();
-        assert_eq!(ids, ["101", "102"]);
-
-        // First request uses the unwindowed full-space CQL with no cursor; the second
-        // replays the cursor parsed from `_links.next`.
+        let listing = connector.list_pages(None).await.unwrap();
+        assert_eq!(listing.pages.len(), 1);
+        assert_eq!(listing.pages[0].source_page_id, "101");
+        assert!(listing.next_cursor.is_none(), "no `next` link ends the list");
         let captured = api.captured();
-        let (_, first) = &captured[0];
-        assert!(first.contains(&("cql".to_string(), r#"space = "ENG" AND type = page"#.to_string())));
-        assert!(!first.iter().any(|(k, _)| k == "cursor"));
-        let (_, second) = &captured[1];
-        assert!(second.contains(&("cursor".to_string(), "page-2".to_string())));
-    }
-
-    #[tokio::test]
-    async fn list_window_summaries_applies_the_lastmodified_window() {
-        let (connector, api) = connector(vec![json!({"results": [], "_links": {}})]);
-
-        connector.list_window_summaries(Some("2026-06-13")).await.unwrap();
-
-        let (_, query) = &api.captured()[0];
-        assert!(query.contains(&(
-            "cql".to_string(),
-            r#"space = "ENG" AND type = page AND lastmodified >= "2026-06-13""#.to_string()
-        )));
+        assert_eq!(captured[1].0, "/api/v2/spaces/777/pages");
+        assert!(
+            !captured.iter().any(|(path, _)| path.contains("/rest/api/search")),
+            "the listing no longer reads the search index"
+        );
     }
 
     // ── restriction capture ─────────────────────────────────────────
@@ -2334,11 +2316,12 @@ mod tests {
     /// the resilient fetch never reaches its ancestors or restrictions.
     fn test_space_responses() -> Vec<Result<Value, ConfluenceHttpError>> {
         vec![
+            Ok(space_lookup()),
             Ok(json!({
                 "results": [
-                    search_result("101", "Setup", 1, "2026-01-01T00:00:00.000Z"),
-                    search_result("102", "Secret", 1, "2026-01-02T00:00:00.000Z"),
-                    search_result("103", "Gone", 1, "2026-01-03T00:00:00.000Z"),
+                    listed_page("101", "Setup", 1, "2026-01-01T00:00:00.000Z"),
+                    listed_page("102", "Secret", 1, "2026-01-02T00:00:00.000Z"),
+                    listed_page("103", "Gone", 1, "2026-01-03T00:00:00.000Z"),
                 ],
                 "_links": {},
             })),
@@ -2363,7 +2346,7 @@ mod tests {
         use elastane_protocol::IngestionRunMeta;
 
         use crate::connectors::runner::{
-            StatePolicy, SyncMode, fetch_planned_resilient, list_all_summaries, plan_fetches, reconcile_skipped,
+            SyncMode, fetch_planned_resilient, list_all_summaries, plan_fetches, reconcile_skipped,
         };
         use crate::connectors::state::ConnectorState;
 
@@ -2380,7 +2363,7 @@ mod tests {
         let (report, next_state) = rt
             .block_on(async {
                 let summaries = list_all_summaries(&connector).await?;
-                let (planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                let (planned, mut next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, true);
                 let report = fetch_planned_resilient(&connector, &planned).await?;
                 reconcile_skipped(&prev, &mut next, &report.skipped);
                 Ok::<_, CliError>((report, next))
@@ -2445,7 +2428,7 @@ mod tests {
         let docs = rt
             .block_on(async {
                 let summaries = list_all_summaries(&replay).await?;
-                let (planned, _next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, StatePolicy::Rebuild);
+                let (planned, _next) = plan_fetches(&summaries, SyncMode::Bulk, &prev, true);
                 Ok::<_, CliError>(fetch_planned_resilient(&replay, &planned).await?.documents)
             })
             .unwrap();

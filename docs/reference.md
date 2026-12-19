@@ -164,6 +164,7 @@ the data it operates on:
 | `db migrate-metadata` | Local-only |
 | `db revert-fingerprints` | Local-only |
 | `db reembed` | Local-only |
+| `db gc lineage-embedding` | Local-only (the admin endpoint serves a remote operator) |
 | `db materialize` | Local-only |
 | `token create` | Local-or-remote |
 | `token list` | Local-or-remote |
@@ -329,6 +330,22 @@ carries `path_alias`, the page key of its own file. A server that predates the
 re-ingest (`--bulk`). See
 [architecture/ingestion.md](architecture/ingestion.md#source-metadata-on-chunks).
 
+A run over a repo with an identity, or over a corpus whose own `.elastane.toml` names it,
+also records a source listing in the target layer's registration: the source, the directory it
+walked, and each file's path from the source's root. Each entry of a git listing says whether git
+tracked the file at `HEAD`. A run that changed nothing still records one. The run's `--json`
+output has a `listing` object that says whether it was recorded, and why not when it was not. A
+dry run, a source in the legacy form (pass `--repo-name` or name the corpus), a walk that found
+no markdown files, and a walk that hit an error record none. A file the run could not read is
+listed as present and named in `listing.unreadable`. Against a server that does not take
+listings the run ingests as before and warns once. A shallow clone, a detached `HEAD` without
+`--branch`, and a checkout with no commit record none either, and the run names the fix:
+`git fetch --unshallow` or `--branch`. A listing retires nothing. `db gc scan` flags the pages
+whose files left the repo's history. A renamed source keeps its old pages live until the operator
+retires them. To avoid move churn, give pages a frontmatter page id. See
+[architecture/ingestion.md](architecture/ingestion.md#source-listings) and
+[Using deletion detection](architecture/ingestion.md#using-deletion-detection).
+
 A `local://` instance writes nodes directly without embeddings. An `http(s)://`
 instance routes through the server's batch endpoint, which generates
 embeddings as part of the upsert. See
@@ -414,7 +431,13 @@ has a matching flag override with **flag > config > default** precedence. As
 with `ingest-docs`, a `local://` target writes nodes without embeddings and an
 `http(s)://` target embeds server-side. The `--from-json` payload is validated
 against a versioned JSON Schema (`schema_version`) and rejected loudly on an
-unknown version. See
+unknown version. Version 2 adds `source_base_url`, which gives the pages source
+coordinates, and `listing_complete`, which says the documents are every page of
+the source. It defaults to `false`. A payload that declares it also names
+`source_system`, `source_collection` and `source_base_url`, and the run records a
+listing of the page IDs. A version 1 payload still ingests, and never records one.
+Every in-tree connector run lists its whole source and records a listing on its
+own. See
 [operations/wiki-connector-setup.md](operations/wiki-connector-setup.md) for
 the end-to-end flow.
 
@@ -655,6 +678,150 @@ directory (`<file>.spill`) holds leftover `vectors_*.bin` files. To recover,
 move the spill directory aside and reopen. Count the live `Memory` nodes that
 hold no embedding. If there are none, delete the moved directory. Otherwise run
 `db reembed`.
+
+### elastane db gc scan
+
+Flag the orphans a layer holds and soft-mark them, unless `--dry-run`. The scan
+flags two kinds of page. A page with a section the latest run no longer sends is
+flagged by the per-namespace high-water mark. A page whose source judged its
+file deleted is flagged by the presence check (see
+[architecture/ingestion.md](architecture/ingestion.md#deletion-detection)). The
+presence check reads only the listings the layer itself holds, and skips copies
+that sync brought in.
+
+```
+elastane db gc [NAME] scan (--layer ID | --all-layers) [--dry-run] [--force] [--force-source SOURCE]...
+elastane db gc [NAME] revive --layer ID CANONICAL_ID...
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Scan a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Scan every registered layer in sequence |
+| `--dry-run` | List what a real run would flag, and what it would refuse. Nothing is marked |
+| `--force` | Override the layer cap: more than 10% of a layer's live nodes flagged by the high-water mark |
+| `--force-source` | Override the per-source cap for one source, by the form a refusal prints. Repeat it for more sources |
+
+A source has one printed form. A document source prints as its first ID
+segment, such as `@repo/github.com/org/web` or `@corpus/wiki`. A connector source
+prints as `SYSTEM:COLLECTION`, such as `confluence:ENG`.
+
+The per-source cap is the larger of 3 pages and 10% of the source's live pages,
+rounded up. It counts pages, not chunks. No flag or config key changes the
+fraction or the floor. A source over its cap is refused as a whole, and the
+refusal prints the exact `--force-source` argument. Bare `--force` does not
+override it.
+
+A refusal never stops the run. A refused source leaves the other sources in its
+layer alone. A layer refused by the layer cap leaves the other layers alone, and
+the pages the presence check flagged in it are still marked. The command prints
+each refusal as it happens and exits non-zero at the end, naming them all. A
+dry run prints the refusals it would make and exits zero.
+
+A scope whose protecting set is full refuses to flag any page under it. The
+refusal names `db gc listings drop`, and `--force-source` does not lift it. A
+page flagged by mistake comes back with `db gc revive`. The next scan flags it
+again while its source's listings still omit it.
+
+`POST /admin/gc/scan` runs the same scan through the same code. It runs the
+presence check only when the request sets `presence: true`, because a client
+that does not read `presence_refusals` must not have pages marked that it never
+sees. A request without it flags the high-water candidates only. `force_sources`
+takes the same source forms and needs `presence: true`. The response lists
+`presence_candidates` and `presence_refusals`, each refusal with the
+`force_source` that overrides it. An older server rejects a request that sends
+either field.
+
+A scan reads at most 1,000,000 listing entries to learn which pages the
+protecting listings still list. A source whose listings hold more is refused as
+unreadable. The refusal names `db gc listings drop`, and releasing listings that
+are no longer needed brings the source back under the limit.
+
+`db gc lineage` follows the same rules for its layer cap: a refused layer does
+not stop the others, the command exits non-zero at the end, and a dry run
+reports the refusal and exits zero.
+
+### elastane db gc lineage-embedding
+
+Link a moved page to the page it replaced, across namespaces. `db gc lineage`
+links a retired chunk to a live one in the same namespace. A file move or a
+directory rename changes the namespace, so that pass finds no match. This pass
+embeds the body of each orphan the first pass left unmatched, searches the
+layer's live vectors for its nearest neighbour, and writes a `SUPERSEDES` edge
+when the match is both above the similarity threshold and strictly better than
+the runner-up.
+
+```
+elastane db gc [NAME] lineage-embedding (--layer ID | --all-layers) [--dry-run] [--force] [--similarity-threshold SCORE]
+```
+
+| Flag | Description |
+|------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | Process a single layer by ID (mutually exclusive with `--all-layers`) |
+| `--all-layers` | Process every registered layer in sequence |
+| `--dry-run` | List the edges a real run would write, and what it would refuse. Nothing is written |
+| `--force` | Override the edge cap: more than 100 edges in one layer |
+| `--similarity-threshold` | Minimum cosine similarity for an edge. The default is 0.85 |
+
+The command opens the database directly, holds its process lock for the whole
+run, and takes no `--instance`. It builds its embedding provider the way
+`db reembed` does, so the database needs an embedding config. Without one the
+command fails before it reads a layer, and names `db embedding`. A database that
+never embeds has nothing for this pass to compare, so a local-mode ingest alone
+gives it no input.
+
+A layer past the edge cap is refused. The refusal never stops the run: the
+other layers are processed, and the command exits non-zero at the end, naming
+each refusal. A dry run prints `would refuse` and exits zero, as `db gc lineage`
+does.
+
+`POST /admin/gc/lineage-embedding` runs the same pass for a remote operator. It
+returns 503 when the server has no embedding provider. The server scans without
+its database lock, because the scan waits on the provider. It writes the edges
+under the lock, so they cannot interleave with live ingest. Each candidate is
+checked again there. One whose orphan was revived or whose successor was retired
+since the scan writes no edge. The response counts these as `orphans_stale` and
+lists them in `skipped_stale`.
+
+### elastane db gc listings
+
+List or drop the source listings that a layer holds. A listing records what a
+complete ingest run saw of its source (see
+[architecture/ingestion.md](architecture/ingestion.md#source-listings)). A
+listing that is protecting shields every page it lists from deletion detection.
+These commands open the database directly, like the rest of `db gc`.
+
+```
+elastane db gc [NAME] listings list --layer ID
+elastane db gc [NAME] listings drop --layer ID RUN_UUID
+```
+
+| Argument | Description |
+|----------|-------------|
+| `NAME` | Database slug (default: `default`) |
+| `--layer` | The layer that holds the listings |
+| `RUN_UUID` | For `drop`: the run ID that `list` shows for the listing |
+
+`list` prints one line per listing: its run ID, source, scope, commit, lineage
+(the remote and branch of a git listing) and state. The state is `protecting`,
+`pinned` (the default branch's entry, which no merge or retention releases) or
+`released` (kept only as history). Under it, `list` names every scope whose
+protecting set is over its limit. Deletion detection flags nothing in such a
+scope until a listing is dropped. A listing whose completion stopped judging
+paths because it reached a work limit shows `judgment skipped` and the reason.
+It still protects what it lists, and the paths it did not judge are not
+detected as deleted.
+
+`drop` removes one listing and the protection it gave. Use it for a branch that
+was abandoned or force-pushed, and for a merged branch when the repo's
+`.elastane.toml` sets no `default_branch`. It drops one record and nothing else.
+The judgments that earlier listings made stay, and any other protecting listing
+that lists a path still shields it.
+
+A remote operator reaches the same two actions through the admin endpoints
+`/admin/gc/listings/list` and `/admin/gc/listings/drop`.
 
 ### elastane db crossref
 
