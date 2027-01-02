@@ -34,7 +34,7 @@ criterion.workspace = true
 elastane-inference = { path = "../elastane-inference", features = ["test-fakes"] }
 grafeo.workspace = true
 libc = "0.2"
-metrics-util = "0.20"
+metrics-util = "0.21"
 tempfile = "3"
 tokio.workspace = true
 axum.workspace = true

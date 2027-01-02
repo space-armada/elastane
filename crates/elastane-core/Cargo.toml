@@ -17,7 +17,7 @@ grafeo-core.workspace = true
 md5.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror.workspace = true
 tracing.workspace = true
 # The page slug and anchor recipe stores IDs, so its Unicode tables are pinned exactly. A bump changes stored anchors.
